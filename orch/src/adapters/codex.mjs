@@ -31,7 +31,7 @@ import { QUOTA_RE } from './vibe.mjs';
 export const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
 
 /** Flags orch sets itself or forbids; a `--flag` may not smuggle a second value in. */
-const FORBIDDEN_FLAGS = /^(-m|--model|-s|--sandbox|--cd|-C|--json|-c|--config|--enable|--output-last-message|-o|--dangerously-bypass-approvals-and-sandbox|--full-auto|--oss|-p|--profile)(=|$)/;
+const FORBIDDEN_FLAGS = /^(?:-[mspcCo]|(?:--model|--sandbox|--cd|--json|--config|--enable|--disable|--output-last-message|--dangerously-bypass-approvals-and-sandbox|--full-auto|--oss|--profile)(?:=|$))/;
 
 export function resolveCodexExe() {
   return resolveCliExe('codex');
@@ -44,7 +44,7 @@ function listMcpServers(exe, dir) {
 function disabledMcpNames(ctx, exe) {
   try {
     const rows = JSON.parse((ctx.listMcpServers || listMcpServers)(exe, ctx.dir));
-    if (!Array.isArray(rows) || rows.some(row => !row || typeof row.name !== 'string' || !row.name.trim())) throw new Error('invalid server list');
+    if (!Array.isArray(rows) || rows.some(row => !row || typeof row.name !== 'string' || !/^[A-Za-z0-9_-]+$/.test(row.name))) throw new Error('invalid server list');
     return [...new Set(rows.map(row => row.name))];
   } catch (e) {
     throw new OrchError(`Cannot determine Codex MCP servers: ${e?.message || e}`, 'codex-tools-unknown');
@@ -220,7 +220,7 @@ export default {
       '-c', `model_reasoning_effort=${effort}`,
       ...['apps', 'plugins', 'hooks', 'browser_use', 'computer_use', 'remote_plugin'].flatMap(feature => ['--disable', feature]),
       '-c', 'notify=[]',
-      ...mcpNames.flatMap(name => ['-c', `mcp_servers.${JSON.stringify(name)}.enabled=false`]),
+      ...mcpNames.flatMap(name => ['-c', `mcp_servers.${name}.enabled=false`]),
       '--output-last-message', lastMessage,
       ...(ctx.flags || []).map(String),
       '-', // prompt on stdin (the keeper's fd 0 is the prompt file)
