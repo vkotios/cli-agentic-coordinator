@@ -1,16 +1,16 @@
 # Third-party attribution — `orch`
 
-`orch` has **zero runtime dependencies**. Everything it runs on is a Node built-in
-(`node:child_process`, `node:fs`, `node:path`, `node:crypto`, `node:net`, `node:test`) plus Windows
+`orch` declares one runtime dependency: `@modelcontextprotocol/sdk` version `1.32.0`,
+licensed under MIT (Copyright (c) 2024 Anthropic, PBC). It also uses Node built-ins
+(`node:child_process`, `node:fs`, `node:path`, `node:crypto`, `node:net`, `node:test`) and Windows
 programs already on the machine (`powershell.exe`, `taskkill.exe`, `where.exe`, and optionally `wt.exe`).
 
 ## Dev dependencies (local to `orch/`, never global)
 
 | package | version | licence | why |
 |---|---|---|---|
-| `typescript` | ^5.9 | Apache-2.0 | type check only (`tsc --noEmit --checkJs`); there is no build step and no compiled output |
+| `typescript` | ^5.9 | Apache-2.0 | type checking (`tsc --noEmit --checkJs`) and task case validation; there is no build step and no compiled output |
 | `@types/node` | ^24 | MIT | type definitions for the Node built-ins used above |
-| `@modelcontextprotocol/sdk` | 1.30.1 (exact) | MIT | **test only** - the official MCP client drives `orch mcp` in `test/mcp.test.mjs` (interop proof). The server itself does not import it: `src/mcp.mjs` is a hand-rolled stdio JSON-RPC server with zero runtime dependencies. |
 
 ## Code ported from the author's earlier project
 

@@ -50,7 +50,9 @@ When the worker has finished, in this order:
 
 Use `purgeIgnored` for caches that contain executable content, such as Python bytecode, and for build caches that acceptance should regenerate. Its defaults are `["__pycache/","node_modules/.vite/","tsconfig.tsbuildinfo"]`. A pattern ending in `/` matches a directory segment sequence at any depth. A file pattern matches the exact filename at any depth. View the current list with `orch foreman settings` or replace it with `orch foreman settings --purgeIgnored '<JSON array of strings>'`. Use `toleratedIgnored` for data-only caches such as `.pytest_cache/` that can stay in the worktree. Its entries apply at the root.
 
-A failed run is never retried automatically (orch's rule: a second attempt needs a recorded change). Requeue with `orch foreman requeue <id>` after amending. After you merge a verified item yourself, record it with `orch foreman accept <id>`.
+A failed run is never retried automatically (orch's rule: a second attempt needs a recorded change). Requeue with `orch foreman requeue <id>` after amending. After you merge a verified item yourself, record it with `orch foreman accept <id>` or the `foreman_accept` MCP tool.
+
+The Foreman MCP tools are `enqueue`, `foreman_status`, `foreman_items`, `foreman_checks`, `foreman_verdict`, and `foreman_accept`.
 
 ## Project setup command
 

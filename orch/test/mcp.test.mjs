@@ -10,6 +10,7 @@ import readline from 'node:readline';
 import { makeCase, orch, ORCH_BIN, waitForStatus, readRunRecord } from './helpers.mjs';
 import { makeRepo, commitAll } from './wf-helpers.mjs';
 import { toArgv, TOOLS, WAIT_LANE_DEFAULT_S, WAIT_LANE_MAX_S, callTool, waitLaneSeconds } from '../src/mcp.mjs';
+import { Store } from '../src/foreman/store.mjs';
 
 const TOOL_NAMES = [
   'run', 'status', 'result', 'log_tail', 'cancel', 'wait_lane', 'claim', 'release', 'claims', 'worktree_create', 'worktree_list',
@@ -23,7 +24,7 @@ const TOOL_NAMES = [
   'setup_controller_run',
   'setup_repository_smoke','setup_repository_start','setup_repository_run','setup_repository_qualify','setup_repository_qualification','setup_repository_close',
   'setup_task_smoke','setup_task_start','setup_task_step','setup_task_qualify','setup_task_qualification','setup_task_close',
-  'enqueue','foreman_status','foreman_items','foreman_checks','foreman_verdict',
+  'enqueue','foreman_status','foreman_items','foreman_checks','foreman_verdict','foreman_accept',
 ];
 
 async function setupConversation(dir,repo,call){
@@ -173,6 +174,7 @@ test('T3: protocol - legacy initialize, tools/list (every tool), ping, modern se
   const list = await srv.request('tools/list', {});
   const names = list.result.tools.map((x) => x.name);
   assert.deepEqual([...names].sort(), [...TOOL_NAMES].sort());
+  assert.deepEqual(list.result.tools.find((tl) => tl.name === 'foreman_accept').inputSchema.required, ['item']);
   for (const tl of list.result.tools) {
     assert.equal(tl.inputSchema.type, 'object', tl.name);
     assert.equal(tl.inputSchema.additionalProperties, false, tl.name);
@@ -303,6 +305,13 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   const noCheck = await srv.call('foreman_verdict', { check: '99', verdict: 'looping', reason: 'x' });
   assert.equal(noCheck.isError, true, 'an unknown check is refused');
   assert.equal(noCheck.structuredContent.error, 'foreman-no-check');
+  const fmStore = Store.open(c.stateRoot);
+  try {
+    for (const state of ['running', 'verifying', 'needs-review']) fmStore.transition('alpha-0001', state, { actor: 'fixture' });
+  } finally { fmStore.close(); }
+  const accepted = await srv.call('foreman_accept', { item: 'alpha-0001', note: 'verified and merged', by: 'claude-code' });
+  assert.equal(accepted.isError, false, text(accepted));
+  assert.equal(accepted.structuredContent.output.state, 'done');
 
   // worktree + run (fake implementer)
   const wtc = await srv.call('worktree_create', { repo, wp: 'WP-M', slice: 's1', by: 'claude-code' });
@@ -411,6 +420,9 @@ test('T3 (unit): tool input -> the CLI argv; wait_lane is capped; review is alwa
   ]);
   assert.deepEqual(toArgv('gate_status', { wp: 'W', slice: 's' }), ['status', '--wp', 'W', '--slice', 's']);
   assert.deepEqual(toArgv('review_finish', { review_id: 'rv-1' }), ['--finish', 'rv-1']);
+  assert.equal(TOOLS.foreman_accept.cmd, 'foreman');
+  assert.deepEqual(toArgv('foreman_accept', { item: 'alpha-0001' }), ['accept', 'alpha-0001']);
+  assert.deepEqual(toArgv('foreman_accept', { item: 'alpha-0001', note: 'merged', by: 'reviewer' }), ['accept', 'alpha-0001', '--note', 'merged', '--by', 'reviewer']);
   assert.deepEqual(toArgv('log_tail', { id: 'x' }), ['x', '--tail', '200']);
   assert.throws(() => toArgv('claim', { wp: '-x', by: 'owner' }), /may not start with/);
   assert.deepEqual(TOOLS.review.force, { 'no-wait': true });
