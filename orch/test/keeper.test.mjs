@@ -24,6 +24,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { connectHello, probeFree } from '../src/lanepipe.mjs';
 import { readProcessTable } from '../src/procs.mjs';
+import codex from '../src/adapters/codex.mjs';
+import opencode from '../src/adapters/opencode.mjs';
 
 const KEEPER_SRC = path.resolve(fileURLToPath(new URL('../src/keeper.mjs', import.meta.url)));
 
@@ -282,7 +284,7 @@ test('G8: an async error event with no prior spawn event is treated exactly like
  * Run `src/keeper.mjs` directly against a hand-written record, on a pipe of its own.
  * Returns the keeper's exit code, its admission line and its whole trail.
  */
-async function runKeeperDirect(c, label, mutate) {
+async function runKeeperDirect(c, label, mutate, env = process.env) {
   const runDir = path.join(c.stateRoot, 'runs', `direct-${label}`);
   fs.mkdirSync(runDir, { recursive: true });
   const pipe = process.platform !== 'win32'
@@ -312,6 +314,7 @@ async function runKeeperDirect(c, label, mutate) {
     const child = spawn(process.execPath, [KEEPER_SRC, '--state-root', c.stateRoot, '--id', `direct-${label}`, '--run-dir', runDir], {
       shell: false,
       windowsHide: true,
+      env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let out = '';
@@ -341,6 +344,35 @@ async function runKeeperDirect(c, label, mutate) {
     });
   });
 }
+
+test('keeper removes the gateway control key for Codex and OpenCode workers', { timeout: 120000 }, async (t) => {
+  const c = makeCase('worker-env');
+  t.after(() => c.cleanup());
+  const oldCodex = process.env.ORCH_CODEX_EXE, oldOpen = process.env.ORCH_OPENCODE_EXE;
+  let builds;
+  try {
+    process.env.ORCH_CODEX_EXE = process.execPath;
+    process.env.ORCH_OPENCODE_EXE = process.execPath;
+    const ctx = { model: 'test', dir: c.work, promptPath: c.handoffPath, flags: [], listMcpServers: () => '[]' };
+    builds = [codex.build(ctx), opencode.build(ctx)];
+  } finally {
+    if (oldCodex === undefined) delete process.env.ORCH_CODEX_EXE; else process.env.ORCH_CODEX_EXE = oldCodex;
+    if (oldOpen === undefined) delete process.env.ORCH_OPENCODE_EXE; else process.env.ORCH_OPENCODE_EXE = oldOpen;
+  }
+  const parent = { ...process.env, IGM_CONTROL_KEY: 'control-secret', IGM_INFERENCE_KEY: 'inference-secret', ORCH_ENV_SENTINEL: 'unchanged' };
+  for (const [index, build] of builds.entries()) {
+    const result = await runKeeperDirect(c, `env${index}`, launch => {
+      launch.args = ['-e', 'process.stdout.write(JSON.stringify(process.env))'];
+      launch.env_delete = build.envDelete;
+      launch.env_set = { ...build.envSet, IGM_CONTROL_KEY: 'attempted-reintroduction' };
+    }, parent);
+    assert.equal(result.code, 0);
+    const actual = JSON.parse(fs.readFileSync(path.join(result.runDir, 'stdout.log'), 'utf8'));
+    const expected = { ...parent, ...build.envSet };
+    delete expected.IGM_CONTROL_KEY;
+    assert.deepEqual(actual, expected);
+  }
+});
 
 test('G8: Windows shell entrypoints are refused; Linux launches a direct executable script', { timeout: 120000 }, async (t) => {
   const c = makeCase('g8-cmd');

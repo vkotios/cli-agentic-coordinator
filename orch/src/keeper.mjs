@@ -19,6 +19,8 @@ import net from 'node:net';
 import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 
+export const WORKER_ENV_ALWAYS_DELETE = Object.freeze(['IGM_CONTROL_KEY']);
+
 /* ============================== tiny local helpers ======================== */
 // Local, not imported, so the keeper's surface stays exactly four core modules.
 
@@ -433,6 +435,9 @@ function phaseB(ctx) {
   const env = { ...process.env };
   for (const k of launch.env_delete || []) delete env[k];
   for (const [k, v] of Object.entries(launch.env_set || {})) env[k] = String(v);
+  for (const k of Object.keys(env)) {
+    if (WORKER_ENV_ALWAYS_DELETE.includes(process.platform === 'win32' ? k.toUpperCase() : k)) delete env[k];
+  }
 
   // 11 spawnGuarded: a synchronous throw AND an 'error' event with no prior 'spawn'
   //    are both a safe pre-worker failure.

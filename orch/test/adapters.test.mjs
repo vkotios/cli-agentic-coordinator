@@ -47,21 +47,26 @@ function runDirWith(prompt) {
 test('S7 codex: argv exactly as specified (implement and review), model required, effort explicit', () => {
   const rd = runDirWith('hello');
   const wt = 'C:\\work\\sandbox\\wt with space';
-  const base = { model: 'gpt-5.6-terra', dir: wt, flags: [], promptPath: path.join(rd, 'prompt.txt'), runDir: rd };
+  const base = { model: 'gpt-5.6-terra', dir: wt, flags: [], promptPath: path.join(rd, 'prompt.txt'), runDir: rd, listMcpServers: () => JSON.stringify([{ name: 'igm' }, { name: 'orch' }]) };
+  const isolation = ['--disable', 'apps', '--disable', 'plugins', '--disable', 'hooks', '--disable', 'browser_use', '--disable', 'computer_use', '--disable', 'remote_plugin', '-c', 'notify=[]', '-c', 'mcp_servers."igm".enabled=false', '-c', 'mcp_servers."orch".enabled=false'];
   withEnv({ ORCH_CODEX_EXE: 'C:\\fake\\codex.exe' }, () => {
     const impl = codex.build({ ...base, role: 'implement' });
     assert.equal(impl.file, 'C:\\fake\\codex.exe');
-    assert.deepEqual(impl.args, ['exec', '--cd', wt, '--sandbox', 'workspace-write', '--json', '--color', 'never', '-m', 'gpt-5.6-terra', '-c', 'model_reasoning_effort=medium', '--output-last-message', path.join(rd, 'last-message.txt'), '-']);
+    assert.deepEqual(impl.args, ['exec', '--cd', wt, '--sandbox', 'workspace-write', '--json', '--color', 'never', '-m', 'gpt-5.6-terra', '-c', 'model_reasoning_effort=medium', ...isolation, '--output-last-message', path.join(rd, 'last-message.txt'), '-']);
+    assert.ok(impl.notes.some(n => n.includes('igm, orch')));
     assert.equal(impl.stdinFile, undefined, 'codex reads the prompt FILE on fd 0');
     assert.deepEqual(impl.envSet, { PWD: wt });
     const rev = codex.build({ ...base, role: 'review', effort: 'high', flags: ['--skip-git-repo-check'] });
-    assert.deepEqual(rev.args, ['exec', '--cd', wt, '--sandbox', 'read-only', '--json', '--color', 'never', '-m', 'gpt-5.6-terra', '-c', 'model_reasoning_effort=high', '--output-last-message', path.join(rd, 'last-message.txt'), '--skip-git-repo-check', '-']);
+    assert.deepEqual(rev.args, ['exec', '--cd', wt, '--sandbox', 'read-only', '--json', '--color', 'never', '-m', 'gpt-5.6-terra', '-c', 'model_reasoning_effort=high', ...isolation, '--output-last-message', path.join(rd, 'last-message.txt'), '--skip-git-repo-check', '-']);
     assert.equal(rev.args[rev.args.length - 1], '-', 'the prompt is never on argv');
     assert.ok(!rev.args.includes('hello'));
-    for (const f of ['--sandbox', '-m', '--model=x', '--dangerously-bypass-approvals-and-sandbox', '-c', '--json']) {
+    for (const f of ['--sandbox', '-m', '--model=x', '--dangerously-bypass-approvals-and-sandbox', '-c', '--json', '--enable', '--enable=apps']) {
       assert.throws(() => codex.build({ ...base, flags: [f] }), /may not be overridden/, f);
     }
     assert.throws(() => codex.build({ ...base, effort: 'ludicrous' }), /effort/);
+    for (const listMcpServers of [() => { throw new Error('failed'); }, () => 'not json', () => '{}', () => '[{}]']) {
+      assert.throws(() => codex.build({ ...base, listMcpServers }), e => /** @type {any} */ (e).code === 'codex-tools-unknown');
+    }
   });
   assert.equal(codex.needsModel, true);
   assert.throws(() => codex.preLaunch({ model: '' }), /needs --model/);
@@ -110,6 +115,7 @@ test('S7 codex end to end: prompt delivered on stdin BYTE-EXACT via "-", model r
   const handoff = hostileHandoff({ nonAscii: true });
   const c = makeCase('s7-codex', { handoff });
   t.after(() => c.cleanup());
+  fs.writeFileSync(path.join(c.work, 'mcp'), "process.stdout.write('[]');\n");
   // node.exe stands in for codex.exe: `node exec <args>` runs the file `exec` in the
   // worktree. It prints a codex-shaped header on stderr and JSONL on stdout.
   fs.writeFileSync(

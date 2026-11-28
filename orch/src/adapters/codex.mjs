@@ -8,6 +8,8 @@ import { pathKey } from '../git.mjs';
 //    `requires_permission` only with `--owner-approved-model`.
 //  - Reasoning effort is always passed explicitly with `-c model_reasoning_effort=<e>`
 //    (the user config has conflicting values; explicit flags on every launch).
+//  - Codex 0.172.0: --disable features and -c notify=[] suppress external tools and
+//    hooks; `mcp list --json` supplies names for per-server enabled=false overrides.
 //  - `--sandbox read-only` for a review, `workspace-write` for implementation.
 //  - Prompt on stdin through the `-` argument; the keeper hands it the prompt FILE as fd 0.
 //  - Heartbeat: `--json` JSONL events on stdout, incremental (spike Q7).
@@ -18,6 +20,7 @@ import { pathKey } from '../git.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { OrchError } from '../errors.mjs';
 import { canonicalId, assertModelPermitted } from '../models.mjs';
 import { setting } from '../config.mjs';
@@ -28,10 +31,24 @@ import { QUOTA_RE } from './vibe.mjs';
 export const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
 
 /** Flags orch sets itself or forbids; a `--flag` may not smuggle a second value in. */
-const FORBIDDEN_FLAGS = /^(-m|--model|-s|--sandbox|--cd|-C|--json|-c|--config|--output-last-message|-o|--dangerously-bypass-approvals-and-sandbox|--full-auto|--oss|-p|--profile)(=|$)/;
+const FORBIDDEN_FLAGS = /^(-m|--model|-s|--sandbox|--cd|-C|--json|-c|--config|--enable|--output-last-message|-o|--dangerously-bypass-approvals-and-sandbox|--full-auto|--oss|-p|--profile)(=|$)/;
 
 export function resolveCodexExe() {
   return resolveCliExe('codex');
+}
+
+function listMcpServers(exe, dir) {
+  return execFileSync(exe, ['mcp', 'list', '--json'], { cwd: dir, encoding: 'utf8', timeout: 15000, maxBuffer: 1024 * 1024, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+function disabledMcpNames(ctx, exe) {
+  try {
+    const rows = JSON.parse((ctx.listMcpServers || listMcpServers)(exe, ctx.dir));
+    if (!Array.isArray(rows) || rows.some(row => !row || typeof row.name !== 'string' || !row.name.trim())) throw new Error('invalid server list');
+    return [...new Set(rows.map(row => row.name))];
+  } catch (e) {
+    throw new OrchError(`Cannot determine Codex MCP servers: ${e?.message || e}`, 'codex-tools-unknown');
+  }
 }
 
 /**
@@ -191,6 +208,7 @@ export default {
     for (const f of ctx.flags || []) {
       if (FORBIDDEN_FLAGS.test(String(f))) throw new OrchError(`--flag ${f} is set by orch for codex and may not be overridden`, 'forbidden-flag');
     }
+    const mcpNames = disabledMcpNames(ctx, exe);
     const lastMessage = path.join(ctx.runDir || path.dirname(ctx.promptPath), 'last-message.txt');
     const args = [
       'exec',
@@ -200,6 +218,9 @@ export default {
       '--color', 'never',
       '-m', String(ctx.model),
       '-c', `model_reasoning_effort=${effort}`,
+      ...['apps', 'plugins', 'hooks', 'browser_use', 'computer_use', 'remote_plugin'].flatMap(feature => ['--disable', feature]),
+      '-c', 'notify=[]',
+      ...mcpNames.flatMap(name => ['-c', `mcp_servers.${JSON.stringify(name)}.enabled=false`]),
       '--output-last-message', lastMessage,
       ...(ctx.flags || []).map(String),
       '-', // prompt on stdin (the keeper's fd 0 is the prompt file)
@@ -210,7 +231,7 @@ export default {
       cwd: ctx.dir,
       envSet: { PWD: ctx.dir },
       envDelete: [],
-      notes: [`codex exe: ${exe}`, `sandbox ${sandbox} (${ctx.role || 'implement'})`, `effort ${effort}`, 'prompt on stdin via "-"'],
+      notes: [`codex exe: ${exe}`, `sandbox ${sandbox} (${ctx.role || 'implement'})`, `effort ${effort}`, 'prompt on stdin via "-"', `disabled MCP servers: ${mcpNames.join(', ') || '(none)'}`],
     };
   },
 
