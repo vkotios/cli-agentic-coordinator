@@ -80,6 +80,10 @@ An item's `acceptance` argv runs with the Foreman's privileges on the machine, a
 
 ## Progress checks
 
+For every finished run with an orch run ID, the Foreman records its outcome in the shared ledger. A previous incomplete ledger marker is never retried automatically: the Foreman records a `ledger-uncertain` event and continues the item transition. Launches without a run ID have no ledger row.
+
+When checks pass, the Foreman saves the reviewed worktree as a snapshot under `refs/orch/review/<item>/a<attempt>` without changing its branch or index. `foreman accept` refuses if the worktree no longer matches that snapshot; older items without a snapshot retain their previous acceptance behavior.
+
 Every tick (60 s by default) each running item gets **tier-1 signals**: no activity (orch's `suspected_stall`), no change in the worktree for 15 min, the same step three times in a row, test failures repeating (a heuristic), or the size-class time budget passed (XS 15, S 30, M 60 min). A signal only **asks for a check**. Nothing is ever cancelled on a number.
 
 A **tier-2 check** writes a packet (goal, acceptance, allowlist, signals, `git diff --stat`, the last 200 log lines) to `<state root>/foreman/checks/` and waits for a verdict from a frontier session or an executor:

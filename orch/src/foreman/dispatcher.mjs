@@ -18,8 +18,10 @@ import { foremanDir } from './store.mjs';
 import { readSettings } from './settings.mjs';
 import { runAcceptance, runCheck, tailOf, ignoredOutsideAllowlist, purgeIgnored, snapshotIgnored } from './acceptance.mjs';
 import { setupEnv } from './env.mjs';
-import { gitSafe } from './git.mjs';
+import { gitSafe, reviewTree } from './git.mjs';
 import { needsReview } from './schema.mjs';
+import { readRun, TERMINAL } from '../store.mjs';
+import { recordRun } from '../ledger.mjs';
 
 const TERMINAL_RUN = new Set(['completed', 'failed', 'cancelled', 'interrupted', 'blocked', 'blocked-quota', 'turn-cap']);
 
@@ -63,6 +65,13 @@ export class Dispatcher {
   // ---- watching ------------------------------------------------------------------------
 
   async reconcile(settings) {
+    const unattended = this.store.q("SELECT r.id FROM runs r JOIN items i ON i.id = r.item WHERE i.state NOT IN ('running', 'verifying') AND r.run_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events WHERE events.run = r.run_id AND events.kind IN ('ledger-recorded', 'ledger-uncertain'))").all();
+    for (const row of unattended) {
+      const run = this.store.getRun(row.id);
+      if (run.result?.admission === 'lane-busy') continue;
+      const rec = readRun(this.cfg, run.run_id);
+      if (rec && TERMINAL.has(rec.status)) await this.recordEvidence(this.store.getItem(run.item), run, rec.status === 'blocked' && !rec.started_at && !rec.worker_pid ? 'failed-launch' : 'blocked', settings);
+    }
     for (const item of this.store.activeItems()) {
       try {
         await this.reconcileItem(item, settings);
@@ -123,6 +132,9 @@ export class Dispatcher {
       const override = asked ? JSON.parse(asked) : null;
       if (asked) this.store.kvDelete(`park:${item.id}`);
       const tag = override?.tag || PARK_FOR_STATUS[derived] || 'capability-wall';
+      const rec = readRun(this.cfg, run.run_id);
+      const neverStarted = rec?.status === 'blocked' && !rec.started_at && !rec.worker_pid && rec.reason !== 'lane-busy';
+      await this.recordEvidence(item, run, tag === 'timeout' ? 'inconclusive-timeout' : neverStarted ? 'failed-launch' : 'blocked', settings);
       this.store.transition(item.id, 'parked', { actor: settings.actor, parkTag: tag, reason: override ? `${override.reason} (run ${run.run_id} ${derived})` : `run ${run.run_id} ended ${derived}` });
       await this.releaseClaim(item, settings);
       return;
@@ -141,11 +153,13 @@ export class Dispatcher {
     const scope = await this.call(['scope', run.run_id]);
     this.store.event('scope', { item: item.id, run: run.run_id, actor, data: { exit_code: scope.exitCode, result: scope.out?.result ?? null, offending: scope.out?.offending ?? [] } });
     if (scope.exitCode === 3) {
+      await this.recordEvidence(item, run, 'rejected', settings);
       this.store.transition(item.id, 'parked', { actor, parkTag: 'scope-violation', reason: `changed files outside the allowlist: ${(scope.out?.offending || []).join(', ')}` });
       await this.releaseClaim(item, settings);
       return;
     }
     if (scope.exitCode !== 0) {
+      await this.recordEvidence(item, run, 'blocked', settings);
       this.store.transition(item.id, 'parked', { actor, parkTag: 'needs-input', reason: `scope check was inconclusive: ${scope.error || scope.text.slice(0, 300)}` });
       await this.releaseClaim(item, settings);
       return;
@@ -163,6 +177,7 @@ export class Dispatcher {
       : ignoredOutsideAllowlist(run.worktree, item.spec.allowlist, settings.toleratedIgnored, baseline);
     ignored.offending = [...new Set([...purged.offending, ...ignored.offending])];
     if (!ignored.ok || ignored.offending.length) {
+      await this.recordEvidence(item, run, ignored.ok ? 'rejected' : 'blocked', settings);
       this.store.event('ignored-files', { item: item.id, run: run.run_id, actor, data: { error: ignored.error, offending: ignored.offending.slice(0, 20) } });
       this.store.transition(item.id, 'parked', {
         actor,
@@ -178,6 +193,7 @@ export class Dispatcher {
     const failed = results.find((r) => ['fail', 'timeout', 'error'].includes(r.status));
     this.store.event('acceptance', { item: item.id, run: run.run_id, actor, data: { results: results.map(({ index, kind, status, exit_code, ms, log }) => ({ index, kind, status, exit_code, ms, log })) } });
     if (failed) {
+      await this.recordEvidence(item, run, failed.status === 'timeout' ? 'inconclusive-timeout' : 'rejected', settings);
       const why = failed.status === 'timeout' ? 'timed out' : failed.status === 'error' ? `could not run (${failed.error})` : `exited ${failed.exit_code}`;
       const tail = failed.log ? tailOf(failed.log) : '';
       this.store.transition(item.id, 'parked', { actor, parkTag: failed.status === 'timeout' ? 'timeout' : 'check-failed', reason: `acceptance check ${failed.index} (${(failed.argv || []).join(' ')}) ${why}${tail ? '\n' + tail : ''}` });
@@ -186,12 +202,34 @@ export class Dispatcher {
     }
     // Everything checkable passed. Review, grading and merging stay with a person or a frontier
     // session (a deterministic daemon cannot grade findings), so the item waits here.
+    const rec = readRun(this.cfg, run.run_id);
+    const snapshot = rec?.scope?.baseline ? reviewTree(run.worktree, rec.scope.baseline, rec.orch_written || [], `refs/orch/review/${item.id}/a${run.attempt}`) : { ok: false, error: 'run has no baseline' };
+    if (!snapshot.ok) {
+      await this.recordEvidence(item, run, snapshot.scope ? 'rejected' : 'blocked', settings);
+      this.store.transition(item.id, 'parked', { actor, parkTag: snapshot.scope ? 'scope-violation' : 'needs-input', reason: `review snapshot failed: ${snapshot.error}` });
+      await this.releaseClaim(item, settings);
+      return;
+    }
+    await this.recordEvidence(item, run, 'accepted', settings);
     this.store.transition(item.id, 'needs-review', {
       actor,
       reason: needsReview(item.spec) ? 'checks passed; awaiting review' : 'checks passed',
-      data: { run: run.run_id, worktree: run.worktree, checks: results.length, judgement: results.filter((r) => r.status === 'needs-judgement').length },
+      data: { run: run.run_id, worktree: run.worktree, checks: results.length, judgement: results.filter((r) => r.status === 'needs-judgement').length, snapshot_sha: snapshot.sha, snapshot_tree: snapshot.tree },
     });
     await this.releaseClaim(item, settings);
+  }
+
+  async recordEvidence(item, run, disposition, settings) {
+    if (!run.run_id || this.store.q("SELECT 1 FROM events WHERE run = ? AND kind IN ('ledger-recorded','ledger-uncertain') LIMIT 1").get(run.run_id)) return;
+    let result;
+    try {
+      result = await recordRun(this.cfg, { _: [run.run_id], disposition, project: item.project, attempt: run.attempt, size: item.size }, { log: () => {} }, { foreman: true });
+    } catch (error) {
+      this.store.event('ledger-uncertain', { item: item.id, run: run.run_id, actor: settings.actor, data: { marker: null, error: String(error.message || error) } });
+      return;
+    }
+    const uncertain = result.record === 'refused' && result.reason !== 'this run is already in the ledger';
+    this.store.event(uncertain ? 'ledger-uncertain' : 'ledger-recorded', { item: item.id, run: run.run_id, actor: settings.actor, data: uncertain ? { marker: result.marker ?? null } : { disposition } });
   }
 
   async releaseClaim(item, settings) {
@@ -245,6 +283,9 @@ export class Dispatcher {
     try {
       await this.start(item, project, run, route, settings);
     } catch (error) {
+      const latest = this.store.getRun(run.id);
+      const rec = latest.run_id && readRun(this.cfg, latest.run_id);
+      if (rec && TERMINAL.has(rec.status)) await this.recordEvidence(item, latest, rec.status === 'blocked' && !rec.started_at && !rec.worker_pid ? 'failed-launch' : 'blocked', settings);
       this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { error: String(error && error.message ? error.message : error) } });
       this.store.transition(item.id, 'parked', { actor, parkTag: 'needs-input', reason: `launch failed: ${String(error && error.message ? error.message : error).slice(0, 400)}` });
       await this.releaseClaim({ id: item.id, wp: item.id }, settings);

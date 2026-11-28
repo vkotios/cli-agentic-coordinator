@@ -9,7 +9,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { TEST_ROOT } from './helpers.mjs';
 import { makeRepo } from './wf-helpers.mjs';
-import { gitSafe, openInspection } from '../src/foreman/git.mjs';
+import { gitSafe, openInspection, reviewTree } from '../src/foreman/git.mjs';
 import { ignoredOutsideAllowlist } from '../src/foreman/acceptance.mjs';
 import { worktreeFingerprint } from '../src/foreman/progress.mjs';
 
@@ -42,6 +42,31 @@ function setup(t, name) {
 }
 
 const ran = (c) => fs.existsSync(c.marker);
+
+test('review snapshot keeps index and head unchanged and never runs worker config', (t) => {
+  const c = setup(t, 'snapshot');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  const index = fs.readFileSync(path.join(c.dir, '.git', 'index'));
+  c.plant(c.cfg);
+  const before = gitSafe(c.dir, ['status', '--porcelain=v1', '-z', '--untracked-files=all']).stdout;
+  const snap = reviewTree(c.dir, baseline, [], 'refs/orch/review/test/a1');
+  assert.equal(snap.ok, true, snap.error);
+  assert.equal(sh(c.dir, 'rev-parse', 'refs/orch/review/test/a1'), `${snap.sha}\n`);
+  assert.equal(gitSafe(c.dir, ['status', '--porcelain=v1', '-z', '--untracked-files=all']).stdout, before);
+  assert.deepEqual(fs.readFileSync(path.join(c.dir, '.git', 'index')), index);
+  assert.equal(sh(c.dir, 'rev-parse', 'HEAD').trim(), baseline);
+  assert.equal(ran(c), false);
+  assert.equal(reviewTree(c.dir, baseline).tree, snap.tree);
+});
+
+test('review snapshot refuses gitlinks', (t) => {
+  const c = setup(t, 'gitlink');
+  makeRepo(path.join(c.dir, 'nested'), { 'file.txt': 'nested\n' });
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  const snap = reviewTree(c.dir, baseline, [], 'refs/orch/review/test/a1');
+  assert.equal(snap.ok, false);
+  assert.equal(snap.scope, true);
+});
 
 test('git: the planted config does run a program under plain git (so the other tests can detect one)', (t) => {
   const c = setup(t, 'control');

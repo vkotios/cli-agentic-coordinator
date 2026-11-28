@@ -5,12 +5,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeCase, waitFor, TEST_ROOT } from './helpers.mjs';
-import { makeRepo } from './wf-helpers.mjs';
+import { makeRepo, craftFinishedRun } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
 import { Dispatcher } from '../src/foreman/dispatcher.mjs';
 import { makeCall } from '../src/foreman/engine.mjs';
 import { addProject, enqueue } from '../src/foreman/api.mjs';
 import { saveSettings } from '../src/foreman/settings.mjs';
+import { readLedger } from '../src/ledger.mjs';
+import { cmdForeman } from '../src/foreman/commands.mjs';
+import { gitSafe } from '../src/foreman/git.mjs';
 
 const NODE_OK = ['node', '-e', "process.exit(require('fs').existsSync('out.txt') ? 0 : 1)"];
 
@@ -64,7 +67,7 @@ async function drive(dispatcher, store, id, states, timeoutMs = 90000) {
 }
 
 test('dispatcher: a ready item runs to needs-review with its worktree kept and its claim released', { timeout: 150000 }, async (t) => {
-  const { store, call, make } = setup(t, 'fm-ok');
+  const { c, store, call, make } = setup(t, 'fm-ok');
   const it = enqueue(store, item(), 'test');
   const d = make();
   const done = await drive(d, store, it.id, ['needs-review', 'parked']);
@@ -74,6 +77,23 @@ test('dispatcher: a ready item runs to needs-review with its worktree kept and i
   assert.equal(done.attempt, 1);
   assert.ok(fs.existsSync(path.join(run.worktree, 'out.txt')), 'the worker wrote its file in the worktree');
   assert.ok(fs.existsSync(run.worktree), 'the worktree is retained for review');
+  const rows = readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows;
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].disposition, 'accepted');
+  assert.equal(rows[0].by, 'foreman');
+  assert.equal(rows[0].usage.tokens_in, null);
+  await make().tick();
+  assert.equal(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows.length, 1);
+  const snapshot = store.events({ item: it.id }).find((e) => e.kind === 'item-needs-review').data;
+  assert.ok(snapshot.snapshot_sha);
+  const changed = gitSafe(run.worktree, ['cat-file', '-p', snapshot.snapshot_sha]);
+  assert.match(changed.stdout, new RegExp(`tree ${snapshot.snapshot_tree}`));
+  assert.equal(gitSafe(run.worktree, ['show', `${snapshot.snapshot_sha}:out.txt`]).stdout, fs.readFileSync(path.join(run.worktree, 'out.txt'), 'utf8'));
+  const args = { _: ['accept', it.id], 'state-root': c.stateRoot };
+  fs.appendFileSync(path.join(run.worktree, 'out.txt'), 'changed');
+  await assert.rejects(cmdForeman(args, console), { code: 'foreman-snapshot-mismatch' });
+  fs.writeFileSync(path.join(run.worktree, 'out.txt'), fs.readFileSync(path.join(run.worktree, 'out.txt'), 'utf8').slice(0, -7));
+  await cmdForeman(args, console);
   const claims = await call(['claims']);
   assert.equal(claims.ok, true, claims.text);
   const list = Array.isArray(claims.out) ? claims.out : claims.out?.claims;
@@ -84,8 +104,44 @@ test('dispatcher: a ready item runs to needs-review with its worktree kept and i
   assert.equal(store.events({ item: it.id }).find((e) => e.kind === 'launched').actor, 'foreman');
 });
 
+test('dispatcher: an incomplete ledger marker is recorded as uncertain without blocking', async (t) => {
+  const { c, store, make } = setup(t, 'fm-ledger-pending');
+  const it = enqueue(store, item(), 'test');
+  const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { scope: null } });
+  const markerDir = path.join(c.stateRoot, 'ledger.jsonl.d');
+  fs.mkdirSync(markerDir, { recursive: true });
+  fs.writeFileSync(path.join(markerDir, `${id}.recorded`), JSON.stringify({ run_id: id, state: 'pending' }));
+  const dispatcher = make();
+  await dispatcher.recordEvidence(it, { run_id: id, attempt: 1 }, 'accepted', dispatcher.settings);
+  assert.equal(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows.length, 0);
+  assert.equal(store.events({ item: it.id }).find((e) => e.kind === 'ledger-uncertain').data.marker.state, 'pending');
+  store.transition(it.id, 'parked', { actor: 'test', parkTag: 'needs-input', reason: 'test' });
+  await dispatcher.recordEvidence(it, { run_id: id, attempt: 1 }, 'accepted', dispatcher.settings);
+  assert.equal(store.events({ item: it.id }).filter((e) => e.kind === 'ledger-uncertain').length, 1);
+});
+
+test('dispatcher: a run parked by an operator is recorded after it finishes', async (t) => {
+  const { c, store, make } = setup(t, 'fm-ledger-parked');
+  const it = enqueue(store, item(), 'test');
+  const run = store.startRun(it.id, it.spec.route, 'test');
+  const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { scope: null } });
+  store.updateRun(run.id, { run_id: id, state: 'running' });
+  store.transition(it.id, 'parked', { actor: 'test', parkTag: 'operator', reason: 'parked' });
+  const dispatcher = make();
+  await dispatcher.reconcile(dispatcher.settings);
+  assert.equal(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows[0].disposition, 'blocked');
+});
+
+test('dispatcher: an acceptance timeout is recorded as inconclusive', { timeout: 120000 }, async (t) => {
+  const { c, store, make } = setup(t, 'fm-ledger-timeout');
+  const it = enqueue(store, item({ acceptance: [{ kind: 'command', argv: ['node', '-e', 'setTimeout(() => {}, 10000)'], timeout_s: 1 }] }), 'test');
+  const done = await drive(make(), store, it.id, ['parked', 'needs-review']);
+  assert.equal(done.park_tag, 'timeout');
+  assert.equal(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows[0].disposition, 'inconclusive-timeout');
+});
+
 test('dispatcher: failures park the item with the right tag and a reason', { timeout: 300000 }, async (t) => {
-  const { store, make } = setup(t, 'fm-park');
+  const { c, store, make } = setup(t, 'fm-park');
   const failedWorker = enqueue(store, item({ title: 'worker fails', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--exit', '1'] } }), 'test');
   const badCheck = enqueue(store, item({ title: 'check fails', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt'] }, acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(7)'] }] }), 'test');
   const outside = enqueue(store, item({ title: 'writes outside the allowlist', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'intruder.txt'] }, acceptance: [{ kind: 'command', argv: ['node', '--version'] }] }), 'test');
@@ -97,6 +153,7 @@ test('dispatcher: failures park the item with the right tag and a reason', { tim
   assert.match(a.park_reason, /ended failed/);
   const b = await drive(d, store, badCheck.id, ['parked', 'needs-review']);
   assert.equal(b.park_tag, 'check-failed');
+  assert.equal(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows.find((r) => r.run_id === store.currentRun(b.id).run_id).disposition, 'rejected');
   assert.match(b.park_reason, /acceptance check 1 .* exited 7/);
   const c2 = await drive(d, store, outside.id, ['parked', 'needs-review']);
   assert.equal(c2.park_tag, 'scope-violation');
@@ -155,7 +212,7 @@ test('dispatcher: an interrupted launch is parked for inspection, never retried'
   assert.equal(store.currentRun(it.id).state, 'abandoned');
 });
 
-test('dispatcher: a serial lane with no free permit leaves the item ready; concurrency is capped', { timeout: 60000 }, async (t) => {
+test('dispatcher: a serial lane with no free permit leaves the item ready; concurrency is capped', { timeout: 90000 }, async (t) => {
   const { store, make } = setup(t, 'fm-lane');
   const it = enqueue(store, item(), 'test');
   let free = 0;
@@ -167,7 +224,7 @@ test('dispatcher: a serial lane with no free permit leaves the item ready; concu
   const done = await drive(d, store, it.id, ['needs-review', 'parked']);
   assert.equal(done.state, 'needs-review', done.park_reason);
 
-  const a = enqueue(store, item({ title: 'a', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt', '--hold', '3'] } }), 'test');
+  const a = enqueue(store, item({ title: 'a', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt', '--hold', '12'] } }), 'test');
   const b = enqueue(store, item({ title: 'b' }), 'test');
   await d.tick();
   await d.tick();

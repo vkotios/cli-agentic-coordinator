@@ -22,6 +22,7 @@
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { safeEnv } from './env.mjs';
 
@@ -146,7 +147,7 @@ function copiedConfig(configFile, cwd) {
 /**
  * A git directory owned by Foreman for one inspection of `dir`.
  * @param {string} dir the worktree
- * @returns {{ok: true, run: (args: string[], options?: {timeout?: number, maxBuffer?: number}) => import('node:child_process').SpawnSyncReturns<string>, close: () => void} | {ok: false, error: string}}
+ * @returns {{ok: true, run: (args: string[], options?: {timeout?: number, maxBuffer?: number, env?: Record<string, string>}) => import('node:child_process').SpawnSyncReturns<string>, root: string, common: string, close: () => void} | {ok: false, error: string}}
  */
 export function openInspection(dir) {
   let root = null;
@@ -179,7 +180,12 @@ export function openInspection(dir) {
     };
     return {
       ok: true,
-      run: (args, { timeout = 20000, maxBuffer = 4 * 1024 * 1024 } = {}) => spawnSync('git', [...hardening(), ...args], { cwd: dir, encoding: 'utf8', windowsHide: true, timeout, maxBuffer, env }),
+      root, common: located.common,
+      run: (args, { timeout = 20000, maxBuffer = 4 * 1024 * 1024, env: extra = {} } = {}) => {
+        const allowed = new Set(['GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL']);
+        const additions = Object.fromEntries(Object.entries(extra).filter(([key]) => allowed.has(key)));
+        return spawnSync('git', [...hardening(), ...args], { cwd: dir, encoding: 'utf8', windowsHide: true, timeout, maxBuffer, env: { ...env, ...additions } });
+      },
       close: () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* a leftover temp directory is harmless */ } },
     };
   } catch (error) {
@@ -203,4 +209,49 @@ export function gitSafe(cwd, args, options = {}) {
   } finally {
     inspection.close();
   }
+}
+
+/** Build the worktree tree in a private index. A review snapshot persists its objects and ref. */
+export function reviewTree(dir, baseline, written = [], ref = null) {
+  const inspection = openInspection(dir);
+  if ('error' in inspection) return { ok: false, error: inspection.error };
+  try {
+    const status = () => inspection.run(['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+    const before = status();
+    if (before.status !== 0) throw new Error(before.stderr || 'status failed');
+    const env = { GIT_INDEX_FILE: path.join(inspection.root, 'index'), ...(ref ? { GIT_OBJECT_DIRECTORY: path.join(inspection.common, 'objects') } : {}) };
+    const run = (args) => {
+      const r = inspection.run(args, { env });
+      if (r.status !== 0) throw new Error(r.stderr || `git ${args[0]} failed`);
+      return r.stdout.trim();
+    };
+    run(['read-tree', baseline]);
+    run(['add', '-A', '--', '.']);
+    for (const entry of written) {
+      if (!entry.path || !entry.sha256) continue;
+      const file = path.resolve(dir, entry.path);
+      if (!file.startsWith(path.resolve(dir) + path.sep)) continue;
+      let digest;
+      try { digest = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'); } catch { continue; }
+      if (digest === entry.sha256) run(['update-index', '--force-remove', '--', entry.path]);
+    }
+    if (/(?:^|\0)160000 /.test(run(['ls-files', '--stage', '-z']))) return { ok: false, scope: true, error: 'gitlink in review tree' };
+    const tree = run(['write-tree']);
+    let sha = null;
+    if (ref) {
+      const identity = { ...env, GIT_AUTHOR_NAME: 'Orch Foreman', GIT_AUTHOR_EMAIL: 'foreman@orch.invalid', GIT_COMMITTER_NAME: 'Orch Foreman', GIT_COMMITTER_EMAIL: 'foreman@orch.invalid' };
+      const commit = inspection.run(['commit-tree', tree, '-p', baseline, '-m', 'Foreman review snapshot'], { env: identity });
+      if (commit.status !== 0) throw new Error(commit.stderr || 'commit-tree failed');
+      sha = commit.stdout.trim();
+      const refs = path.join(inspection.root, 'git', 'refs');
+      fs.rmSync(refs, { recursive: true });
+      fs.symlinkSync(path.join(inspection.common, 'refs'), refs, process.platform === 'win32' ? 'junction' : 'dir');
+      run(['update-ref', ref, sha]);
+    }
+    const after = status();
+    if (after.status !== 0 || after.stdout !== before.stdout) throw new Error('worktree status changed during snapshot');
+    return { ok: true, tree, sha };
+  } catch (error) {
+    return { ok: false, error: String(error.message || error) };
+  } finally { inspection.close(); }
 }
