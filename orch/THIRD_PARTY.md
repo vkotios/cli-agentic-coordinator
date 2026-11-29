@@ -3,7 +3,8 @@
 `orch` declares two runtime dependencies: `@modelcontextprotocol/sdk` version `1.32.0`,
 licensed under MIT (Copyright (c) 2024 Anthropic, PBC), and `typescript` ^5.9.2,
 licensed under Apache-2.0, used for task case validation and type checking
-(`tsc --noEmit --checkJs`). There is no build step or compiled output. It also uses Node built-ins
+(`tsc --noEmit --checkJs`). Type checking does not compile or generate JavaScript. On macOS,
+installation can build the native process helper locally. It also uses Node built-ins
 (`node:child_process`, `node:fs`, `node:path`, `node:crypto`, `node:net`, `node:test`) and Windows
 programs already on the machine (`powershell.exe`, `taskkill.exe`, `where.exe`, and optionally `wt.exe`).
 
