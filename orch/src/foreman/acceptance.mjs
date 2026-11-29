@@ -287,14 +287,14 @@ export function hashingContext(dir, left) {
   return { root, left, entriesLeft: 400000, cache: new Map() };
 }
 
-const IGNORED_BUFFER = 256 * 1024 * 1024;
+export const IGNORED_LISTING_BUDGET = { timeout: 120000, maxBuffer: 256 * 1024 * 1024 };
 
 function gitFailure(action, r) {
   return `git could not ${action} (${r.error?.message || r.stderr?.slice(0, 200) || 'exit ' + r.status})`;
 }
 
 function listIgnored(dir, timeout) {
-  const r = gitSafe(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z'], { timeout, maxBuffer: IGNORED_BUFFER });
+  const r = gitSafe(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z'], { timeout, maxBuffer: IGNORED_LISTING_BUDGET.maxBuffer });
   return r.status === 0
     ? { files: r.stdout.split('\0').filter(Boolean), error: null }
     : { files: [], error: gitFailure('list ignored files', r) };
@@ -479,7 +479,7 @@ export function purgeIgnored(dir, patterns, baseline = null, { maxBytes = 4 * 10
  * @returns {{ok: boolean, error?: string, files?: Record<string, string>, count?: number, bytes?: number}} `files`, `count` and `bytes` are set when `ok`, `error` when not
  */
 export function snapshotIgnored(dir, { maxFiles = 200000, maxBytes = 4 * 1024 ** 3 } = {}) {
-  const listed = listIgnored(dir, 120000);
+  const listed = listIgnored(dir, IGNORED_LISTING_BUDGET.timeout);
   if (listed.error) return { ok: false, error: listed.error };
   const ctx = hashingContext(dir, maxBytes);
   const { skipped, error } = workspaceAliases(dir, ctx.root, listed.files);

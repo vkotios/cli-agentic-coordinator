@@ -22,8 +22,12 @@
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { safeEnv } from './env.mjs';
+import { IGNORED_LISTING_BUDGET, underAllowlist } from './acceptance.mjs';
+import { normalizeRepoPath } from '../scope.mjs';
+import { sameStamp } from '../stamp.mjs';
 
 const NO_HOOKS = process.platform === 'win32' ? 'NUL' : '/dev/null';
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -146,7 +150,7 @@ function copiedConfig(configFile, cwd) {
 /**
  * A git directory owned by Foreman for one inspection of `dir`.
  * @param {string} dir the worktree
- * @returns {{ok: true, run: (args: string[], options?: {timeout?: number, maxBuffer?: number}) => import('node:child_process').SpawnSyncReturns<string>, close: () => void} | {ok: false, error: string}}
+ * @returns {{ok: true, run: (args: string[], options?: {timeout?: number, maxBuffer?: number, env?: Record<string, string>}) => import('node:child_process').SpawnSyncReturns<string>, root: string, common: string, admin: string, close: () => void} | {ok: false, error: string}}
  */
 export function openInspection(dir) {
   let root = null;
@@ -179,7 +183,12 @@ export function openInspection(dir) {
     };
     return {
       ok: true,
-      run: (args, { timeout = 20000, maxBuffer = 4 * 1024 * 1024 } = {}) => spawnSync('git', [...hardening(), ...args], { cwd: dir, encoding: 'utf8', windowsHide: true, timeout, maxBuffer, env }),
+      root, common: located.common, admin: located.gitdir,
+      run: (args, { timeout = 20000, maxBuffer = 4 * 1024 * 1024, env: extra = {} } = {}) => {
+        const allowed = new Set(['GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL']);
+        const additions = Object.fromEntries(Object.entries(extra).filter(([key]) => allowed.has(key)));
+        return spawnSync('git', [...hardening(), ...args], { cwd: dir, encoding: 'utf8', windowsHide: true, timeout, maxBuffer, env: { ...env, ...additions } });
+      },
       close: () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* a leftover temp directory is harmless */ } },
     };
   } catch (error) {
@@ -203,4 +212,91 @@ export function gitSafe(cwd, args, options = {}) {
   } finally {
     inspection.close();
   }
+}
+
+/** Build the worktree tree in a private index. A review snapshot persists its objects and ref. */
+export function reviewTree(dir, baseline, written = [], ref = null, allowlist = [], beforeStatusRecheck = () => {}, resource = null, verifyScope = !!ref) {
+  const inspection = openInspection(dir);
+  if ('error' in inspection) return { ok: false, error: inspection.error };
+  try {
+    if (ref) {
+      const real = (p) => fs.realpathSync.native(p);
+      const eq = (a, b) => process.platform === 'win32' ? real(a).toLowerCase() === real(b).toLowerCase() : real(a) === real(b);
+      const stamp = (p) => { const s = fs.statSync(p, { bigint: true }); return `${s.dev}:${s.ino}:${s.birthtimeNs}`; };
+      if (!resource || resource.state !== 'present' || !resource.confirmed_at || !resource.identity ||
+          !eq(dir, resource.path) || !eq(inspection.admin, resource.identity.admin_dir) || !eq(inspection.common, resource.common_dir) ||
+          !sameStamp(resource.identity.path, stamp(dir)).ok || !sameStamp(resource.identity.admin, stamp(inspection.admin)).ok ||
+          !sameStamp(resource.common_identity, stamp(resource.common_dir)).ok) throw new Error('confirmed worktree repository identity required');
+    }
+    const status = () => inspection.run(['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+    const before = status();
+    if (before.status !== 0) throw new Error(before.stderr || 'status failed');
+    const env = { GIT_INDEX_FILE: path.join(inspection.root, 'index'), ...(ref ? { GIT_OBJECT_DIRECTORY: path.join(resource.common_dir, 'objects') } : {}) };
+    const run = (args) => {
+      const r = inspection.run(args, { env });
+      if (r.status !== 0) throw new Error(r.stderr || `git ${args[0]} failed`);
+      return r.stdout.trim();
+    };
+    run(['read-tree', baseline]);
+    const added = inspection.run(['add', '-A', '--', '.'], { env });
+    if (added.status !== 0) {
+      if (/does not have a commit checked out/i.test(added.stderr)) return { ok: false, scope: true, error: added.stderr };
+      throw new Error(added.stderr || 'git add failed');
+    }
+    let ignored = [];
+    if (allowlist.length) {
+      const listing = inspection.run(['ls-files', '--others', '--ignored', '--exclude-standard', '-z'], { ...IGNORED_LISTING_BUDGET, env });
+      if (listing.status !== 0) throw new Error(listing.error?.message || listing.stderr || 'git ls-files failed');
+      ignored = listing.stdout.split('\0').filter((f) => f && underAllowlist(f, allowlist));
+      for (let i = 0; i < ignored.length; i += 50) {
+        const forced = inspection.run(['add', '-f', '--', ...ignored.slice(i, i + 50).map((file) => `:(literal)${file}`)], { env });
+        if (forced.status !== 0) {
+          if (/does not have a commit checked out/i.test(forced.stderr)) return { ok: false, scope: true, error: forced.stderr };
+          throw new Error(forced.stderr || 'git add failed');
+        }
+      }
+    }
+    for (const entry of written) {
+      if (!entry.path || !entry.sha256) continue;
+      const file = path.resolve(dir, entry.path);
+      if (!file.startsWith(path.resolve(dir) + path.sep)) continue;
+      let digest;
+      try { digest = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'); } catch { continue; }
+      if (digest === entry.sha256) run(['reset', '-q', baseline, '--', `:(literal)${entry.path}`]);
+    }
+    const entries = inspection.run(['ls-files', '--stage', '-z'], { ...IGNORED_LISTING_BUDGET, env });
+    if (entries.status !== 0) throw new Error(entries.stderr || 'index listing failed');
+    if (/(?:^|\0)160000 /.test(entries.stdout)) return { ok: false, scope: true, error: 'gitlink in review tree' };
+    const changed = inspection.run(['diff', '--cached', '--name-only', '-z', '--no-renames', baseline, '--'], { ...IGNORED_LISTING_BUDGET, env });
+    if (changed.status !== 0) throw new Error(changed.stderr || 'snapshot diff failed');
+    const caseSetting = inspection.run(['config', '--bool', 'core.ignorecase']);
+    if (caseSetting.status !== 0 && caseSetting.status !== 1) throw new Error('cannot determine path case sensitivity');
+    const norm = (p) => normalizeRepoPath(p, caseSetting.stdout.trim() === 'true');
+    const allowed = new Set(allowlist.map(norm));
+    const selectedIgnored = new Set(ignored.map(norm));
+    const offending = changed.stdout.split('\0').filter((p) => p && !allowed.has(norm(p)) && !selectedIgnored.has(norm(p)));
+    if (verifyScope && offending.length) return { ok: false, scope: true, error: `outside allowlist: ${offending.slice(0, 5).join(', ')}` };
+    const tree = run(['write-tree']);
+    let sha = null;
+    beforeStatusRecheck();
+    const after = status();
+    if (after.status !== 0 || after.stdout !== before.stdout) throw new Error('worktree status changed during snapshot');
+    if (ref) {
+      const current = reviewTree(dir, baseline, written, null, allowlist, undefined, null, true);
+      if (!current.ok || current.tree !== tree) throw new Error('worktree content changed during snapshot');
+    }
+    if (ref) {
+      const identity = { ...env, GIT_AUTHOR_NAME: 'Orch Foreman', GIT_AUTHOR_EMAIL: 'foreman@orch.invalid', GIT_COMMITTER_NAME: 'Orch Foreman', GIT_COMMITTER_EMAIL: 'foreman@orch.invalid' };
+      const commit = inspection.run(['commit-tree', tree, '-p', baseline, '-m', 'Foreman review snapshot'], { env: identity });
+      if (commit.status !== 0) throw new Error(commit.stderr || 'commit-tree failed');
+      sha = commit.stdout.trim();
+      const refs = path.join(inspection.root, 'git', 'refs');
+      fs.rmSync(refs, { recursive: true });
+      fs.symlinkSync(path.join(resource.common_dir, 'refs'), refs, process.platform === 'win32' ? 'junction' : 'dir');
+      run(['update-ref', ref, sha]);
+    }
+    return { ok: true, tree, sha };
+  } catch (error) {
+    return { ok: false, error: String(error.message || error) };
+  } finally { inspection.close(); }
 }

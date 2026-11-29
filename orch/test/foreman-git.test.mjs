@@ -6,15 +6,46 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { TEST_ROOT } from './helpers.mjs';
 import { makeRepo } from './wf-helpers.mjs';
-import { gitSafe, openInspection } from '../src/foreman/git.mjs';
-import { ignoredOutsideAllowlist } from '../src/foreman/acceptance.mjs';
+import { gitSafe, openInspection, reviewTree as inspectReviewTree } from '../src/foreman/git.mjs';
+import { IGNORED_LISTING_BUDGET, ignoredOutsideAllowlist } from '../src/foreman/acceptance.mjs';
 import { worktreeFingerprint } from '../src/foreman/progress.mjs';
 
 const fwd = (p) => p.replace(/\\/g, '/');
 const sh = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', windowsHide: true });
+const stamp = (p) => { const s = fs.statSync(p, { bigint: true }); return `${s.dev}:${s.ino}:${s.birthtimeNs}`; };
+function fixtureResource(dir) {
+  const common = path.join(dir, '.git');
+  return { state: 'present', confirmed_at: 'fixture', path: dir, common_dir: common, common_identity: stamp(common), identity: { path: stamp(dir), admin_dir: common, admin: stamp(common) } };
+}
+function reviewTree(dir, baseline, written = [], ref = null, allowlist = [], seam = () => {}) {
+  return inspectReviewTree(dir, baseline, written, ref, ref ? ['a.txt', ...allowlist] : allowlist, seam, ref ? fixtureResource(dir) : null);
+}
+
+test('snapshot rejects a mismatched trusted destination before writing', (t) => {
+  const c = setup(t, 'destination');
+  const other = path.join(c.base, 'other');
+  makeRepo(other, { 'a.txt': 'other' });
+  const resource = fixtureResource(c.dir);
+  resource.common_dir = path.join(other, '.git');
+  resource.common_identity = stamp(resource.common_dir);
+  const result = inspectReviewTree(c.dir, sh(c.dir, 'rev-parse', 'HEAD').trim(), [], 'refs/orch/review/mismatch', ['a.txt'], undefined, resource);
+  assert.equal(result.ok, false);
+  assert.notEqual(gitSafe(other, ['show-ref', '--verify', 'refs/orch/review/mismatch']).status, 0);
+});
+
+test('snapshot detects a second edit to an already modified file', (t) => {
+  const c = setup(t, 'second-edit');
+  const result = reviewTree(c.dir, sh(c.dir, 'rev-parse', 'HEAD').trim(), [], 'refs/orch/review/race-content', [], () => fs.writeFileSync(path.join(c.dir, 'a.txt'), 'another edit\n'));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /content changed/);
+  assert.notEqual(gitSafe(c.dir, ['show-ref', '--verify', 'refs/orch/review/race-content']).status, 0);
+});
 
 /** A repository with a tracked, then modified, file and a program-writing script. */
 function setup(t, name) {
@@ -42,6 +73,136 @@ function setup(t, name) {
 }
 
 const ran = (c) => fs.existsSync(c.marker);
+
+test('review tree includes allowed ignored content and excludes orch-written files', (t) => {
+  const c = setup(t, 'snapshot-ignored');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  fs.writeFileSync(path.join(c.dir, 'generated.txt'), 'orch');
+  fs.appendFileSync(path.join(c.dir, '.git', 'info', 'exclude'), '\nunrelated.log\n');
+  fs.writeFileSync(path.join(c.dir, 'unrelated.log'), 'unrelated');
+  const digest = crypto.createHash('sha256').update('orch').digest('hex');
+  const tree = reviewTree(c.dir, baseline, [{ path: 'generated.txt', sha256: digest }], 'refs/orch/review/test', ['hidden.log']);
+  assert.equal(tree.ok, true, tree.error);
+  assert.equal(gitSafe(c.dir, ['show', `${tree.sha}:hidden.log`]).stdout, 'x');
+  assert.notEqual(gitSafe(c.dir, ['cat-file', '-e', `${tree.sha}:generated.txt`]).status, 0);
+  assert.notEqual(gitSafe(c.dir, ['cat-file', '-e', `${tree.sha}:unrelated.log`]).status, 0);
+  fs.writeFileSync(path.join(c.dir, 'hidden.log'), 'changed');
+  assert.notEqual(reviewTree(c.dir, baseline, [{ path: 'generated.txt', sha256: digest }], null, ['hidden.log']).tree, tree.tree);
+});
+
+test('review tree treats ignored allowed filenames as literal pathspecs', (t) => {
+  const c = setup(t, 'snapshot-literal');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  fs.appendFileSync(path.join(c.dir, '.git', 'info', 'exclude'), '\n*.log\n');
+  fs.writeFileSync(path.join(c.dir, 'result[1].log'), 'literal');
+  fs.writeFileSync(path.join(c.dir, 'result1.log'), 'other');
+  const tree = reviewTree(c.dir, baseline, [], 'refs/orch/review/literal', ['result[1].log']);
+  assert.equal(tree.ok, true, tree.error);
+  assert.equal(gitSafe(c.dir, ['show', `${tree.sha}:result[1].log`]).stdout, 'literal');
+  assert.notEqual(gitSafe(c.dir, ['cat-file', '-e', `${tree.sha}:result1.log`]).status, 0);
+});
+
+test('review tree allows selected ignored descendants but refuses ordinary descendants', (t) => {
+  const c = setup(t, 'snapshot-ignored-directory');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  fs.appendFileSync(path.join(c.dir, '.git', 'info', 'exclude'), '\nresults/*.log\n');
+  fs.mkdirSync(path.join(c.dir, 'results'));
+  fs.writeFileSync(path.join(c.dir, 'results', 'allowed.log'), 'ignored');
+  const accepted = reviewTree(c.dir, baseline, [], 'refs/orch/review/ignored-dir', ['results']);
+  assert.equal(accepted.ok, true, accepted.error);
+  assert.equal(gitSafe(c.dir, ['show', `${accepted.sha}:results/allowed.log`]).stdout, 'ignored');
+  fs.writeFileSync(path.join(c.dir, 'results', 'ordinary.txt'), 'ordinary');
+  const refused = reviewTree(c.dir, baseline, [], 'refs/orch/review/ordinary-dir', ['results']);
+  assert.equal(refused.ok, false);
+  assert.equal(refused.scope, true, refused.error);
+  assert.match(refused.error, /results\/ordinary\.txt/);
+  assert.notEqual(gitSafe(c.dir, ['show-ref', '--verify', 'refs/orch/review/ordinary-dir']).status, 0);
+});
+
+test('review tree uses the setup listing budget and skips listing for an empty allowlist', (t) => {
+  const c = setup(t, 'snapshot-listing-budget');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  const original = childProcess.spawnSync;
+  let listings = 0;
+  Object.defineProperty(childProcess, 'spawnSync', { configurable: true, writable: true, value: function (command, args, options) {
+    if (args.includes('ls-files') && args.includes('--ignored')) {
+      listings++;
+      assert.equal(options.maxBuffer, IGNORED_LISTING_BUDGET.maxBuffer);
+      assert.equal(options.timeout, IGNORED_LISTING_BUDGET.timeout);
+      return { status: 0, stderr: '', stdout: 'unrelated/ignored-file\0'.repeat(190000) + 'hidden.log\0' };
+    }
+    return original(command, args, options);
+  } });
+  syncBuiltinESMExports();
+  try {
+    const tree = reviewTree(c.dir, baseline, [], null, ['hidden.log']);
+    assert.equal(tree.ok, true, tree.error);
+    assert.equal(listings, 1);
+    assert.equal(reviewTree(c.dir, baseline).ok, true);
+    assert.equal(listings, 1);
+  } finally {
+    Object.defineProperty(childProcess, 'spawnSync', { configurable: true, writable: true, value: original });
+    syncBuiltinESMExports();
+  }
+});
+
+test('review tree rejects a nested unborn repository as a scope violation', (t) => {
+  const c = setup(t, 'snapshot-unborn');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  fs.mkdirSync(path.join(c.dir, 'nested'));
+  sh(path.join(c.dir, 'nested'), 'init', '-q');
+  fs.writeFileSync(path.join(c.dir, 'nested', 'new.txt'), 'new');
+  const result = reviewTree(c.dir, baseline, [], 'refs/orch/review/unborn');
+  assert.equal(result.scope, true, result.error);
+  assert.notEqual(gitSafe(c.dir, ['show-ref', '--verify', 'refs/orch/review/unborn']).status, 0);
+});
+
+test('review tree rejects an ignored allowlisted unborn repository without publishing a ref', (t) => {
+  const c = setup(t, 'snapshot-ignored-unborn');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  fs.appendFileSync(path.join(c.dir, '.git', 'info', 'exclude'), '\nnested/\n');
+  fs.mkdirSync(path.join(c.dir, 'nested'));
+  sh(path.join(c.dir, 'nested'), 'init', '-q');
+  fs.writeFileSync(path.join(c.dir, 'nested', 'new.txt'), 'new');
+  const result = reviewTree(c.dir, baseline, [], 'refs/orch/review/ignored-unborn', ['nested']);
+  assert.equal(result.ok, false);
+  assert.equal(result.scope, true, result.error);
+  assert.notEqual(gitSafe(c.dir, ['show-ref', '--verify', 'refs/orch/review/ignored-unborn']).status, 0);
+});
+
+test('review tree does not publish a ref if status changes during the snapshot', (t) => {
+  const c = setup(t, 'snapshot-race');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  const result = reviewTree(c.dir, baseline, [], 'refs/orch/review/race', [], () => fs.writeFileSync(path.join(c.dir, 'new.txt'), 'changed'));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /status changed/);
+  assert.notEqual(gitSafe(c.dir, ['show-ref', '--verify', 'refs/orch/review/race']).status, 0);
+});
+
+test('review snapshot keeps index and head unchanged and never runs worker config', (t) => {
+  const c = setup(t, 'snapshot');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  const index = fs.readFileSync(path.join(c.dir, '.git', 'index'));
+  c.plant(c.cfg);
+  const before = gitSafe(c.dir, ['status', '--porcelain=v1', '-z', '--untracked-files=all']).stdout;
+  const snap = reviewTree(c.dir, baseline, [], 'refs/orch/review/test/a1');
+  assert.equal(snap.ok, true, snap.error);
+  assert.equal(sh(c.dir, 'rev-parse', 'refs/orch/review/test/a1'), `${snap.sha}\n`);
+  assert.equal(gitSafe(c.dir, ['status', '--porcelain=v1', '-z', '--untracked-files=all']).stdout, before);
+  assert.deepEqual(fs.readFileSync(path.join(c.dir, '.git', 'index')), index);
+  assert.equal(sh(c.dir, 'rev-parse', 'HEAD').trim(), baseline);
+  assert.equal(ran(c), false);
+  assert.equal(reviewTree(c.dir, baseline).tree, snap.tree);
+});
+
+test('review snapshot refuses gitlinks', (t) => {
+  const c = setup(t, 'gitlink');
+  makeRepo(path.join(c.dir, 'nested'), { 'file.txt': 'nested\n' });
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  const snap = reviewTree(c.dir, baseline, [], 'refs/orch/review/test/a1');
+  assert.equal(snap.ok, false);
+  assert.equal(snap.scope, true);
+});
 
 test('git: the planted config does run a program under plain git (so the other tests can detect one)', (t) => {
   const c = setup(t, 'control');

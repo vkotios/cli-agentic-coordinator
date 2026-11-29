@@ -25,6 +25,7 @@ import { listReviewEvidence, assertLive } from './archive.mjs';
 import { quotaSnapshot, evaluateQuota } from './quota.mjs';
 import { routingInputs, selectRouting } from './routing.mjs';
 import { adviserPolicy, adviseRouting } from './adviser.mjs';
+import { gitSafe } from './foreman/git.mjs';
 
 export const DISPOSITIONS = ['accepted', 'accepted-with-fixes', 'rejected', 'blocked', 'inconclusive-timeout', 'failed-launch'];
 /** What counts as a FAILURE of a workload for the rotation rule. `blocked` (quota,
@@ -38,11 +39,12 @@ export function ledgerPath(cfg, args = {}) {
 }
 
 /** Every well-formed line of the ledger; a torn or foreign line is skipped and counted. */
-export function readLedger(file) {
+export function readLedger(file, { strict = false } = {}) {
   let text = '';
   try {
     text = fs.readFileSync(file, 'utf8');
-  } catch {
+  } catch (error) {
+    if (strict && error.code !== 'ENOENT') throw error;
     return { rows: [], bad: 0 };
   }
   const rows = [];
@@ -66,8 +68,17 @@ function numOrNull(v) {
   return Number.isFinite(n) ? n : null;
 }
 
-async function diffStats(rec) {
+async function diffStats(rec, hardened = false) {
   if (!rec.scope || !rec.scope.baseline || !rec.dir || !fs.existsSync(rec.dir)) return { files_changed: null, diff_lines: null };
+  if (hardened) {
+    const ns = gitSafe(rec.dir, ['diff', '--numstat', '-z', '--no-renames', rec.scope.baseline, '--']);
+    const un = gitSafe(rec.dir, ['ls-files', '--others', '--exclude-standard', '-z']);
+    if (ns.status !== 0 || un.status !== 0) return { files_changed: null, diff_lines: null };
+    const entries = splitZ(ns.stdout);
+    let lines = 0;
+    for (const e of entries) { const m = /^(\d+|-)\t(\d+|-)\t/.exec(e); if (m) lines += (Number(m[1]) || 0) + (Number(m[2]) || 0); }
+    return { files_changed: entries.length + splitZ(un.stdout).length, diff_lines: lines };
+  }
   const top = await topLevel(rec.dir);
   if (!top) return { files_changed: null, diff_lines: null };
   const ns = await git(['diff', '--numstat', '-z', '--no-renames', rec.scope.baseline, '--'], { cwd: top });
@@ -90,12 +101,15 @@ function reviewsOf(cfg, runId) {
 }
 
 export async function cmdRecord(cfg, args, io) {
+  return recordRun(cfg, args, io);
+}
+export async function recordRun(cfg, args, io, { foreman = false } = {}) {
   const id = (args._ || [])[0];
   if (!id) throw new OrchError('usage: orch record <run-id> --disposition <d>', 'missing-arg');
   const rec = readRun(cfg, id);
-  return withWpOperation(cfg, rec && rec.wp, () => withRunOperation(cfg, id, () => recordLocked(cfg, args, io)));
+  return withWpOperation(cfg, rec && rec.wp, () => withRunOperation(cfg, id, () => recordLocked(cfg, args, io, foreman)));
 }
-async function recordLocked(cfg, args, io) {
+async function recordLocked(cfg, args, io, foreman) {
   const id = (args._ || [])[0];
   if (!id) throw new OrchError('usage: orch record <run-id> --disposition <d> [--notes <text>] ...', 'missing-arg');
   assertLive(cfg, 'run', id);
@@ -122,7 +136,7 @@ async function recordLocked(cfg, args, io) {
   const startedAt = typeof facts.spawned === 'string' ? facts.spawned : rec.started_at;
   const endedAt = facts.workerExit && facts.workerExit.at ? facts.workerExit.at : rec.ended_at;
   const elapsed = startedAt && endedAt ? Math.round((Date.parse(endedAt) - Date.parse(startedAt)) / 1000) : null;
-  const stats = workload === 'implement' ? await diffStats(rec) : { files_changed: null, diff_lines: null };
+  const stats = workload === 'implement' ? await diffStats(rec, foreman) : { files_changed: null, diff_lines: null };
   const rounds = rec.wp && rec.slice ? readRounds(cfg, rec.wp, rec.slice) : [];
   const gate = rounds.length ? computeGate(rounds) : null;
   const lastRound = rounds.length ? rounds[rounds.length - 1] : null;
@@ -141,7 +155,7 @@ async function recordLocked(cfg, args, io) {
   // The project is the REPOSITORY, i.e. its main worktree - not the slice worktree the
   // run happened in (found in the S8 smoke: `project` came out as "wp-s8-s1").
   let project = args.project || null;
-  if (!project && rec.dir && fs.existsSync(rec.dir)) {
+  if (!project && !foreman && rec.dir && fs.existsSync(rec.dir)) {
     const wts = await worktreeList(rec.dir);
     if (wts && wts.length) project = path.basename(wts[0].path);
   }
@@ -180,6 +194,7 @@ async function recordLocked(cfg, args, io) {
     run_status: rec.status,
     run_reason: rec.reason || null,
     review_of: rec.review_of || null,
+    ...(foreman ? { by: 'foreman', usage: { tokens_in: null, tokens_out: null, cost: null, wall_s: Number.isFinite(elapsed) ? elapsed : null, source: 'unknown' } } : {}),
   };
 
   const file = ledgerPath(cfg, args);
@@ -199,7 +214,7 @@ async function recordLocked(cfg, args, io) {
   const pub = publishExclusive(markerFile, JSON.stringify(markerDoc) + '\n');
   if (!pub.created) {
     const prev = readJson(markerFile, null);
-    const inLedger = readLedger(file).rows.some((r) => r.run_id === id);
+    const inLedger = readLedger(file, { strict: foreman }).rows.some((r) => r.run_id === id);
     if (inLedger) {
       if (prev && prev.state !== 'recorded') writeMarker(markerFile, { ...prev, state: 'recorded', completed_by: 'a later orch record that found the row' });
       const out = { run_id: id, record: 'refused', reason: 'this run is already in the ledger' };

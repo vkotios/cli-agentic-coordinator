@@ -45,7 +45,7 @@ class HttpError extends Error {
 const isLoopback = (host) => ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host);
 
 /**
- * @param {{stateRoot?: string|null, host?: string, port?: number, allowedHosts?: string[], igm?: any, log?: (s: string) => void, now?: () => number, inProcessForeman?: boolean}} options
+ * @param {{stateRoot?: string|null, host?: string, port?: number, allowedHosts?: string[], igm?: any, log?: (s: string) => void, now?: () => number, inProcessForeman?: boolean, call?: any}} options
  * @returns {Promise<{server: http.Server, port: number, host: string, close: () => Promise<void>, sessions: Sessions}>}
  */
 export async function startGui(options = {}) {
@@ -57,7 +57,8 @@ export async function startGui(options = {}) {
     throw new OrchError(`refusing to listen on ${host}: set a password first (orch gui set-password); a LAN address is never served without one`, 'gui-no-password');
   }
   const store = Store.open(cfg.stateRoot);
-  const call = makeCall(cfg.stateRoot);
+  const call = options.call ?? makeCall(cfg.stateRoot);
+  const cancelling = new Set();
   const sessions = new Sessions(options.now);
   const jobs = new Map();
   const igmCache = { at: 0, value: null };
@@ -154,7 +155,7 @@ export async function startGui(options = {}) {
     if (action === 'park') result = fm.parkItem(store, id, reasonOf(body), actor, body.tag || 'operator');
     else if (action === 'requeue') result = fm.requeueItem(store, id, actor, body.reason ? String(body.reason).slice(0, 200) : 'requeued from the GUI');
     else if (action === 'archive') result = fm.archiveItem(store, id, actor);
-    else if (action === 'accept') result = store.transition(id, 'done', { actor, reason: body.note ? String(body.note).slice(0, 300) : 'accepted from the GUI (merged outside the Foreman)' });
+    else if (action === 'accept') result = fm.acceptItem(store, id, actor, body.note ? String(body.note).slice(0, 300) : 'accepted from the GUI (merged outside the Foreman)', cfg.stateRoot);
     else if (action === 'check-now') return (audit(session, 'check-now', { item: id }, true), fm.requestCheckNow(store, id, actor));
     else {
       const fields = {};
@@ -245,12 +246,26 @@ export async function startGui(options = {}) {
     const id = runOf(params[0]);
     const reason = reasonOf(body);
     need(body.confirm === true, 'cancel needs an explicit confirmation');
-    const item = store.q('SELECT item FROM runs WHERE run_id = ?').get(id)?.item ?? null;
-    if (item) store.kvSet(`park:${item}`, JSON.stringify({ tag: 'operator', reason: `cancelled from the GUI: ${reason}` }));
-    const r = await call(['cancel', id]);
-    audit(session, 'cancel', { run: id, item }, r.ok, { reason });
-    if (!r.ok) fail(r, 'cancel');
-    return r.out;
+    if (cancelling.has(id)) throw new HttpError(409, 'cancellation already in progress; retry', 'gui-cancel-busy');
+    cancelling.add(id);
+    try {
+      const item = store.q('SELECT item FROM runs WHERE run_id = ?').get(id)?.item ?? null;
+      const key = `park-run:${id}`;
+      const intent = JSON.stringify({ tag: 'operator', reason: `cancelled from the GUI: ${reason}` });
+      const previous = item ? store.kvGet(key) : null;
+      if (item) store.kvSet(key, intent);
+      let r;
+      try { r = await call(['cancel', id]); }
+      finally {
+        if ((!r?.ok || r.out?.cancel_state === 'already-terminal') && item && store.kvGet(key) === intent) {
+          if (previous) store.kvSet(key, previous);
+          else store.kvDelete(key);
+        }
+      }
+      audit(session, 'cancel', { run: id, item }, r.ok, { reason });
+      if (!r.ok) fail(r, 'cancel');
+      return r.out;
+    } finally { cancelling.delete(id); }
   });
 
   route('GET', '/api/worktrees', async () => {

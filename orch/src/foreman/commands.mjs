@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { OrchError } from '../errors.mjs';
-import { openStore, addProject, setProjectSetup, enqueue, parkItem, requeueItem, archiveItem, summary, answerCheck, requestCheckNow } from './api.mjs';
+import { openStore, addProject, setProjectSetup, enqueue, parkItem, requeueItem, archiveItem, acceptItem, summary, answerCheck, requestCheckNow } from './api.mjs';
 import { runForeman } from './daemon.mjs';
 import { foremanHolder } from './lock.mjs';
 import { readSettings, saveSettings } from './settings.mjs';
@@ -185,7 +185,7 @@ export async function cmdForeman(args, io = console) {
         return { ...item, exitCode: 0 };
       }
       case 'accept': {
-        const item = store.transition(a1, 'done', { actor, reason: args.note || 'accepted by the operator (merged outside the Foreman)' });
+        const item = acceptItem(store, a1, actor, args.note || 'accepted by the operator (merged outside the Foreman)', args['state-root']);
         out(args, io, item, `${item.id} accepted`);
         return { ...item, exitCode: 0 };
       }
