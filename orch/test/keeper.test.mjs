@@ -367,6 +367,22 @@ test('keeper removes the gateway control key for Codex and OpenCode workers', { 
   parent[windows ? 'Igm_Control_Key' : 'IGM_CONTROL_KEY'] = 'control-secret';
   parent.IGM_INFERENCE_KEY = 'inference-secret';
   parent.ORCH_ENV_SENTINEL = 'unchanged';
+  if (windows) {
+    for (const key of Object.keys(parent)) if (key.toUpperCase() === 'PWD') delete parent[key];
+    parent.Pwd = 'inherited-collision';
+  }
+  // Node sorts names and passes only the first spelling of each Windows variable.
+  const spawnedEnv = env => {
+    if (!windows) return env;
+    const result = {};
+    const seen = new Set();
+    for (const key of Object.keys(env).sort()) {
+      const name = key.toUpperCase();
+      if (!seen.has(name)) { seen.add(name); result[key] = env[key]; }
+    }
+    return result;
+  };
+  const effective = env => windows ? Object.fromEntries(Object.entries(spawnedEnv(env)).map(([key, value]) => [key.toUpperCase(), value])) : env;
   for (const [index, build] of builds.entries()) {
     const result = await runKeeperDirect(c, `env${index}`, launch => {
       launch.args = ['-e', 'process.stdout.write(JSON.stringify(process.env))'];
@@ -375,10 +391,10 @@ test('keeper removes the gateway control key for Codex and OpenCode workers', { 
     }, parent);
     assert.equal(result.code, 0);
     const actual = JSON.parse(fs.readFileSync(path.join(result.runDir, 'stdout.log'), 'utf8'));
-    const expected = { ...parent, ...build.envSet };
+    const expected = { ...spawnedEnv(parent), ...build.envSet };
     for (const key of Object.keys(expected)) if (isControlKey(key)) delete expected[key];
     assert.equal(actual.IGM_INFERENCE_KEY, 'inference-secret');
-    assert.deepEqual(actual, expected);
+    assert.deepEqual(effective(actual), effective(expected));
   }
 });
 

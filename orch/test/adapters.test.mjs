@@ -81,6 +81,21 @@ test('S7 codex: argv exactly as specified (implement and review), model required
   assert.equal(codex.canonicalModel('openai/GPT-5.6-Terra'), 'gpt-5.6-terra');
 });
 
+test('S7 codex: discovery subprocess filters the control key and preserves its environment', () => {
+  const rd = runDirWith('hello');
+  const home = path.join(rd, 'codex-home');
+  fs.writeFileSync(path.join(rd, 'mcp'), [
+    "const names = Object.keys(process.env);",
+    "const ok = !names.some(k => k.toUpperCase() === 'IGM_CONTROL_KEY') && process.env.CODEX_HOME === process.env.ORCH_TEST_HOME && process.env.ORCH_TEST_SENTINEL === 'safe-value' && process.cwd() === process.env.ORCH_TEST_DIR;",
+    "process.stdout.write(JSON.stringify([{name: ok ? 'safe' : 'unsafe'}]));",
+  ].join('\n'));
+  withEnv({ ORCH_CODEX_EXE: process.execPath, Igm_Control_Key: 'test-control-sentinel', CODEX_HOME: home, ORCH_TEST_HOME: home, ORCH_TEST_DIR: rd, ORCH_TEST_SENTINEL: 'safe-value' }, () => {
+    const build = codex.build({ model: 'test', dir: rd, promptPath: path.join(rd, 'prompt.txt'), flags: [] });
+    assert.ok(build.args.includes('mcp_servers.safe.enabled=false'));
+    assert.ok(!build.args.includes('mcp_servers.unsafe.enabled=false'));
+  });
+});
+
 test('S7 codex: model used from the RECORDED header of a real codex run; absent header = unknown', () => {
   const stderr = fs.readFileSync(path.join(FIX, 'codex-review-astra.stderr.txt'), 'utf8');
   const got = extractCodexModel(stderr, []);

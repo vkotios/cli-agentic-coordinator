@@ -43,7 +43,9 @@ const ISOLATION_CONTROLS = [
 ];
 
 function listMcpServers(exe, dir, args) {
-  return execFileSync(exe, args, { cwd: dir, encoding: 'utf8', timeout: 15000, maxBuffer: 1024 * 1024, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (key.toUpperCase() === 'IGM_CONTROL_KEY') delete env[key];
+  return execFileSync(exe, args, { cwd: dir, env, encoding: 'utf8', timeout: 15000, maxBuffer: 1024 * 1024, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
 function disabledMcpNames(ctx, exe) {
