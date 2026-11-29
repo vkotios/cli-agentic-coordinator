@@ -31,6 +31,10 @@ function dispositionFor(rec, tag) {
   return 'blocked';
 }
 
+function laneBusy(run, rec) {
+  return run.result?.admission === 'lane-busy' || (rec?.status === 'blocked' && rec.reason === 'lane-busy');
+}
+
 const TERMINAL_RUN = new Set(['completed', 'failed', 'cancelled', 'interrupted', 'blocked', 'blocked-quota', 'turn-cap']);
 
 /** Park tag for a run that did not complete. A cancel by us carries its own tag in the item. */
@@ -90,6 +94,7 @@ export class Dispatcher {
     for (const row of unattended) {
       const run = this.store.getRun(row.id);
       const rec = readRun(this.cfg, run.run_id);
+      if (laneBusy(run, rec)) continue;
       const item = this.store.getItem(run.item);
       const asked = parkIntent(this.store, run.item, run.run_id);
       if (rec && TERMINAL.has(rec.status)) {
@@ -110,6 +115,11 @@ export class Dispatcher {
     const run = this.store.currentRun(item.id);
     if (!run) {
       this.store.transition(item.id, 'parked', { actor: settings.actor, parkTag: 'needs-input', reason: 'no run row for a running item; inspect it' });
+      return;
+    }
+    const rec = run.run_id && readRun(this.cfg, run.run_id);
+    if (laneBusy(run, rec)) {
+      await this.returnLaneBusy(item, run, settings);
       return;
     }
     if (run.state === 'preparing' && run.run_id) this.store.updateRun(run.id, { state: 'running' });
@@ -248,6 +258,7 @@ export class Dispatcher {
 
   async recordEvidence(item, run, disposition, settings) {
     if (!run.run_id || this.store.q("SELECT 1 FROM events WHERE run = ? AND kind IN ('ledger-recorded','ledger-uncertain') LIMIT 1").get(run.run_id)) return;
+    if (laneBusy(run, readRun(this.cfg, run.run_id))) return;
     const key = `disposition:${run.run_id}`;
     disposition = this.store.kvGet(key) || disposition;
     this.store.kvSet(key, disposition);
@@ -268,6 +279,12 @@ export class Dispatcher {
     if (!r.ok && r.out?.release !== 'not-claimed') {
       this.store.event('release-failed', { item: item.id, actor: settings.actor, data: { exit: r.exitCode, text: (r.error || r.text).slice(0, 300) } });
     }
+  }
+
+  async returnLaneBusy(item, run, settings) {
+    this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { admission: 'lane-busy' } });
+    if (this.store.getItem(item.id).state === 'running') this.store.transition(item.id, 'ready', { actor: settings.actor, reason: 'lane busy at launch' });
+    await this.releaseClaim(item, settings);
   }
 
   // ---- starting ------------------------------------------------------------------------
@@ -316,6 +333,10 @@ export class Dispatcher {
     } catch (error) {
       const latest = this.store.getRun(run.id);
       const rec = latest.run_id && readRun(this.cfg, latest.run_id);
+      if (laneBusy(latest, rec)) {
+        await this.returnLaneBusy(item, latest, settings);
+        return item.id;
+      }
       if (rec && TERMINAL.has(rec.status)) await this.recordEvidence(item, latest, dispositionFor(rec), settings);
       this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { error: String(error && error.message ? error.message : error) } });
       this.store.transition(item.id, 'parked', { actor, parkTag: 'needs-input', reason: `launch failed: ${String(error && error.message ? error.message : error).slice(0, 400)}` });
@@ -428,18 +449,16 @@ export class Dispatcher {
     for (const flag of route.flags || []) argv.push('--flag', flag);
     const launched = await this.call(argv);
     const id = launched.out?.id ?? null;
+    if (launched.out?.admission === 'lane-busy') {
+      // Save the admission and ID in the same write before returning the item to ready.
+      this.store.updateRun(run.id, { run_id: id, result: { admission: 'lane-busy' } });
+      await this.returnLaneBusy(item, this.store.getRun(run.id), settings);
+      return;
+    }
     if (id) this.store.updateRun(run.id, { run_id: id });
     if (launched.out?.admission === 'acquired' && id) {
       this.store.updateRun(run.id, { state: 'running' });
       this.store.event('launched', { item: item.id, run: id, actor, data: { route, worktree: wt.out.path, attempt: item.attempt + 1 } });
-      return;
-    }
-    if (launched.out?.admission === 'lane-busy') {
-      // The lane filled between our check and orch's bind. Nothing ran; the worktree is kept and
-      // the next launch gets a fresh slice, so no path is ever reused.
-      this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { admission: 'lane-busy' } });
-      this.store.transition(item.id, 'ready', { actor, reason: 'lane busy at launch' });
-      await this.releaseClaim(item, settings);
       return;
     }
     throw new Error(`run did not start: ${launched.error || launched.out?.reason || launched.text.slice(0, 300)}`);

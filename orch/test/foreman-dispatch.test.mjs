@@ -191,6 +191,58 @@ test('dispatcher: unattended interrupted launch is failed and lane-busy and miss
   assert.deepEqual(rows.map((r) => [r.run_id, r.disposition]), [[id, 'failed-launch']]);
 });
 
+test('dispatcher: recovers a split-write lane-busy admission across restart', async (t) => {
+  const { c, store, make } = setup(t, 'fm-busy-recovery');
+  const it = enqueue(store, item(), 'test');
+  const run = store.startRun(it.id, it.spec.route, 'test');
+  const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { status: 'blocked', reason: 'lane-busy', scope: null } });
+  store.updateRun(run.id, { run_id: id, worktree: c.work });
+  const calls = [];
+  const d = make({ call: async (argv) => { calls.push(argv); return { ok: true }; }, occupancy: async () => ({ serial: true, free: 0 }) });
+  await d.reconcile(d.settings);
+  assert.equal(store.getItem(it.id).state, 'ready');
+  assert.equal(store.currentRun(it.id).state, 'abandoned');
+  assert.deepEqual(store.currentRun(it.id).result, { admission: 'lane-busy' });
+  assert.equal(store.currentRun(it.id).worktree, c.work);
+  assert.equal(fs.existsSync(c.work), true);
+  assert.equal(calls.filter((argv) => argv[0] === 'release').length, 1);
+  assert.deepEqual(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows, []);
+  await make({ call: async () => ({ ok: true }), occupancy: async () => ({ serial: true, free: 0 }) }).tick();
+  assert.equal(store.getItem(it.id).state, 'ready');
+  assert.deepEqual(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows, []);
+});
+
+test('dispatcher: saves lane-busy admission with its ID and recovers a launch handling error', async (t) => {
+  const { c, store, make } = setup(t, 'fm-busy-error');
+  const it = enqueue(store, item(), 'test');
+  const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { status: 'blocked', reason: 'lane-busy', scope: null } });
+  const transition = store.transition.bind(store);
+  let injected = false;
+  store.transition = (itemId, state, options) => {
+    if (state === 'ready' && !injected) {
+      injected = true;
+      const saved = store.currentRun(itemId);
+      assert.equal(saved.run_id, id);
+      assert.deepEqual(saved.result, { admission: 'lane-busy' });
+      throw new Error('simulated handling error');
+    }
+    return transition(itemId, state, options);
+  };
+  const calls = [];
+  const d = make({ occupancy: async () => ({ serial: false }), call: async (argv) => {
+    calls.push(argv);
+    if (argv[0] === 'worktree') return { ok: true, out: { path: c.work } };
+    if (argv[0] === 'run') return { ok: false, out: { id, admission: 'lane-busy' } };
+    return { ok: true };
+  } });
+  await d.launchNext(d.settings);
+  assert.equal(injected, true);
+  assert.equal(store.getItem(it.id).state, 'ready');
+  assert.equal(store.currentRun(it.id).state, 'abandoned');
+  assert.equal(calls.filter((argv) => argv[0] === 'release').length, 1);
+  assert.deepEqual(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows, []);
+});
+
 test('dispatcher: an incomplete ledger marker is recorded as uncertain without blocking', async (t) => {
   const { c, store, make } = setup(t, 'fm-ledger-pending');
   const it = enqueue(store, item(), 'test');
