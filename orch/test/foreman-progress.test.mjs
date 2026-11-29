@@ -10,7 +10,7 @@ import { execFileSync } from 'node:child_process';
 import { TEST_ROOT, makeCase, waitFor, orch } from './helpers.mjs';
 import { makeRepo } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
-import { Progress, longestRepeat, repeatedFailures, worktreeFingerprint } from '../src/foreman/progress.mjs';
+import { Progress, longestRepeat, repeatedFailures, worktreeFingerprint, parkIntent } from '../src/foreman/progress.mjs';
 import { IgmClient } from '../src/foreman/igm.mjs';
 import { Dispatcher } from '../src/foreman/dispatcher.mjs';
 import { makeCall } from '../src/foreman/engine.mjs';
@@ -124,7 +124,7 @@ test('verdicts: looping, off-track and blocked cancel with the verdict as the re
     answerCheck(w.store, 1, { verdict, reason: `because ${verdict}`, tag }, 'claude');
     await progress.observe(w.store.getItem(r.it.id), r.run(), view(), SETTINGS);
     assert.deepEqual(r.calls.filter((c) => c[0] === 'cancel'), [['cancel', 'run-1']]);
-    const parked = JSON.parse(w.store.kvGet(`park:${r.it.id}`));
+    const parked = parkIntent(w.store, r.it.id, r.run().run_id);
     assert.equal(parked.tag, expectTag, `${verdict}/${tag}`);
     assert.match(parked.reason, new RegExp(`verdict ${verdict}: because ${verdict}`));
     const ev = w.store.events({ item: r.it.id }).find((e) => e.kind === 'cancel-requested');
@@ -159,7 +159,7 @@ test('tier 2 budget: after the allowed number of checks the next alarm parks ins
   now += 2 * 60000;
   await progress.observe(w.store.getItem(r.it.id), r.run(), view(), SETTINGS);
   assert.equal(w.store.listChecks().length, 2, 'no third check');
-  assert.equal(JSON.parse(w.store.kvGet(`park:${r.it.id}`)).tag, 'timeout');
+  assert.equal(parkIntent(w.store, r.it.id, r.run().run_id).tag, 'timeout');
   assert.deepEqual(r.calls.filter((c) => c[0] === 'cancel'), [['cancel', 'run-1']]);
 });
 

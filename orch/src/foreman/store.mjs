@@ -347,12 +347,22 @@ export class Store {
   }
 
   /** Move an item to a new state; the table of allowed moves is the only authority. */
-  transition(id, to, { actor, reason = null, parkTag = null, patch = {}, data = null }) {
+  transition(id, to, { actor, reason = null, parkTag = null, patch = {}, data = null, verifiedReview = null }) {
     if (!STATES.includes(to)) throw new OrchError(`invalid state ${to}`, 'foreman-bad-state');
     if (to === 'parked' && !PARK_TAGS.includes(parkTag)) throw new OrchError(`parking needs a tag from: ${PARK_TAGS.join(', ')}`, 'foreman-park-tag');
     return this.tx(() => {
       const item = this.q('SELECT * FROM items WHERE id = ?').get(id);
       if (!item) throw new OrchError(`no such item: ${id}`, 'foreman-no-item');
+      if (verifiedReview) {
+        const run = this.currentRun(id);
+        const review = this.q("SELECT seq FROM events WHERE item = ? AND kind = 'item-needs-review' ORDER BY seq DESC LIMIT 1").get(id);
+        if (item.state !== 'needs-review' || item.attempt !== verifiedReview.attempt || item.run_id !== verifiedReview.itemRun ||
+            (run?.id ?? null) !== verifiedReview.runId || (run?.run_id ?? null) !== verifiedReview.run ||
+            (run?.attempt ?? null) !== verifiedReview.runAttempt || (run?.worktree ?? null) !== verifiedReview.worktree ||
+            (review?.seq ?? null) !== verifiedReview.reviewSeq) {
+          throw new OrchError(`item ${id} is not awaiting review`, 'foreman-not-needs-review');
+        }
+      }
       if (!TRANSITIONS[item.state].includes(to)) {
         throw new OrchError(`item ${id} cannot go from ${item.state} to ${to}`, 'foreman-bad-transition');
       }
