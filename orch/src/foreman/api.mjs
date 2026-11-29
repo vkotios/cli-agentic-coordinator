@@ -79,7 +79,7 @@ export function acceptItem(store, id, actor, reason, stateRoot) {
   const item = store.getItem(id);
   if (!item || item.state !== 'needs-review') throw new OrchError(`item ${id} is not awaiting review`, 'foreman-not-needs-review');
   const current = store.currentRun(id);
-  const events = store.q("SELECT run, data_json FROM events WHERE item = ? AND kind = 'item-needs-review' ORDER BY seq DESC").all(id);
+  const events = store.q("SELECT seq, run, data_json FROM events WHERE item = ? AND kind = 'item-needs-review' ORDER BY seq DESC").all(id);
   const snapshots = events.map((e) => ({ run: e.run, data: e.data_json ? JSON.parse(e.data_json) : {} })).filter((e) => e.data.snapshot_tree);
   const snapshot = snapshots.find((e) => (e.data.run || e.run) === current?.run_id);
   if (snapshots.length) {
@@ -87,7 +87,10 @@ export function acceptItem(store, id, actor, reason, stateRoot) {
     const tree = snapshot && rec?.scope?.baseline && current?.worktree ? reviewTree(current.worktree, rec.scope.baseline, rec.orch_written || [], null, item.spec.allowlist) : null;
     if (!tree?.ok || tree.tree !== snapshot?.data.snapshot_tree) throw new OrchError('the worktree differs from the reviewed snapshot', 'foreman-snapshot-mismatch');
   }
-  return store.transition(id, 'done', { actor, reason });
+  return store.transition(id, 'done', { actor, reason, verifiedReview: {
+    attempt: item.attempt, itemRun: item.run_id, runId: current?.id ?? null,
+    run: current?.run_id ?? null, runAttempt: current?.attempt ?? null, worktree: current?.worktree ?? null, reviewSeq: events[0]?.seq ?? null,
+  } });
 }
 
 export function summary(store) {

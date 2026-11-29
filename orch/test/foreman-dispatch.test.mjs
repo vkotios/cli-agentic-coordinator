@@ -9,7 +9,7 @@ import { makeRepo, craftFinishedRun } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
 import { Dispatcher } from '../src/foreman/dispatcher.mjs';
 import { makeCall } from '../src/foreman/engine.mjs';
-import { addProject, enqueue, requeueItem } from '../src/foreman/api.mjs';
+import { acceptItem, addProject, enqueue, requeueItem } from '../src/foreman/api.mjs';
 import { saveSettings } from '../src/foreman/settings.mjs';
 import { readLedger } from '../src/ledger.mjs';
 import { cmdForeman } from '../src/foreman/commands.mjs';
@@ -97,6 +97,7 @@ test('dispatcher: a ready item runs to needs-review with its worktree kept and i
   fs.appendFileSync(path.join(run.worktree, 'out.txt'), 'changed');
   await assert.rejects(cmdForeman(args, console), { code: 'foreman-snapshot-mismatch' });
   fs.writeFileSync(path.join(run.worktree, 'out.txt'), fs.readFileSync(path.join(run.worktree, 'out.txt'), 'utf8').slice(0, -7));
+  store.event('audit-note', { item: it.id, actor: 'test' });
   await cmdForeman(args, console);
   const claims = await call(['claims']);
   assert.equal(claims.ok, true, claims.text);
@@ -106,6 +107,37 @@ test('dispatcher: a ready item runs to needs-review with its worktree kept and i
   const kinds = store.events({ item: it.id }).map((e) => e.kind);
   for (const k of ['item-enqueued', 'item-running', 'launched', 'item-verifying', 'acceptance', 'scope', 'item-needs-review']) assert.ok(kinds.includes(k), `${k} in ${kinds}`);
   assert.equal(store.events({ item: it.id }).find((e) => e.kind === 'launched').actor, 'foreman');
+});
+
+test('acceptance refuses a replacement attempt between validation and completion', (t) => {
+  const { c, store } = setup(t, 'fm-accept-race');
+  const it = enqueue(store, item(), 'test');
+  const dependent = enqueue(store, item({ depends_on: [it.id] }), 'test');
+  const first = store.startRun(it.id, {}, 'test');
+  store.updateRun(first.id, { run_id: 'first' });
+  store.q("UPDATE items SET state = 'needs-review', run_id = 'first' WHERE id = ?").run(it.id);
+  store.event('item-needs-review', { item: it.id, run: 'first', actor: 'test' });
+  const transition = store.transition.bind(store);
+  store.transition = (id, to, opts) => {
+    store.transition = transition;
+    requeueItem(store, id, 'test');
+    const second = store.startRun(id, {}, 'test');
+    store.updateRun(second.id, { run_id: 'second' });
+    store.q("UPDATE items SET state = 'needs-review', run_id = 'second' WHERE id = ?").run(id);
+    store.event('item-needs-review', { item: id, run: 'second', actor: 'test' });
+    return transition(id, to, opts);
+  };
+  assert.throws(() => acceptItem(store, it.id, 'test', 'accept', c.stateRoot), { code: 'foreman-not-needs-review' });
+  assert.equal(store.getItem(it.id).state, 'needs-review');
+  assert.equal(store.getItem(it.id).attempt, 2);
+  assert.equal(store.getItem(dependent.id).state, 'blocked');
+  assert.equal(store.events({ item: it.id }).some((e) => e.kind === 'item-done'), false);
+  store.transition = (id, to, opts) => {
+    store.transition = transition;
+    store.event('audit-note', { item: id, actor: 'test' });
+    return transition(id, to, opts);
+  };
+  assert.equal(acceptItem(store, it.id, 'test', 'legacy acceptance', c.stateRoot).state, 'done');
 });
 
 test('dispatcher: acceptance cannot publish an out-of-scope file', { timeout: 120000 }, async (t) => {

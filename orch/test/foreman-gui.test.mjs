@@ -22,7 +22,7 @@ function stateDir(name) {
   return root;
 }
 
-async function withGui(t, name, /** @type {{password?: boolean, setup?: (root: string) => Promise<void>}} */ { password = true, setup } = {}) {
+async function withGui(t, name, /** @type {{password?: boolean, setup?: (root: string) => Promise<void>, call?: any}} */ { password = true, setup, call } = {}) {
   const root = stateDir(name);
   const saved = process.env.ORCH_STATE_ROOT;
   process.env.ORCH_STATE_ROOT = root;
@@ -33,7 +33,7 @@ async function withGui(t, name, /** @type {{password?: boolean, setup?: (root: s
   addProject(store, { id: 'alpha', repo }, 'test');
   store.close();
   if (setup) await setup(root);
-  const gui = await startGui({ stateRoot: root, host: '127.0.0.1', port: 0 });
+  const gui = await startGui({ stateRoot: root, host: '127.0.0.1', port: 0, call });
   t.after(async () => {
     await gui.close();
     if (saved === undefined) delete process.env.ORCH_STATE_ROOT; else process.env.ORCH_STATE_ROOT = saved;
@@ -254,14 +254,78 @@ test('gui runs: list, status, log, and a cancel that needs a reason and a confir
   const store = Store.open(c.stateRoot);
   assert.deepEqual(parkIntent(store, item.id, id), { tag: 'operator', reason: 'cancelled from the GUI: wrong model for this task' });
   store.kvDelete(`park-run:${id}`);
-  const missingId = '2026-01-01-abcdef';
+  const missingId = '20260101-010101-abcdef';
   store.q('UPDATE runs SET run_id = ? WHERE id = ?').run(missingId, run.id);
   const refused = await b.post(`/api/runs/${missingId}/cancel`, { reason: 'missing run', confirm: true });
   assert.notEqual(refused.status, 200);
+  assert.ok(store.events().some((x) => x.kind === 'gui-action' && x.data.action === 'cancel' && x.data.reason === 'missing run'), 'valid missing run reached the cancellation route');
   assert.equal(store.kvGet(`park-run:${missingId}`), null);
   const e = store.events().find((x) => x.kind === 'gui-action' && x.data.action === 'cancel');
   store.close();
   assert.equal(e.data.reason, 'wrong model for this task');
+});
+
+test('gui rolls back intent when a valid associated run is missing', async (t) => {
+  const { base, root } = await withGui(t, 'cancel-missing');
+  const store = Store.open(root);
+  const it = enqueue(store, goodItem(), 'test');
+  const run = store.startRun(it.id, {}, 'test');
+  const id = '20260101-010101-abcdef';
+  store.updateRun(run.id, { run_id: id });
+  const original = JSON.stringify({ tag: 'operator', reason: 'original' });
+  store.kvSet(`park-run:${id}`, original);
+  const b = browser(base);
+  await b.login();
+  const result = await b.post(`/api/runs/${id}/cancel`, { reason: 'missing run', confirm: true });
+  assert.notEqual(result.status, 200);
+  assert.ok(store.events().some((e) => e.kind === 'gui-action' && e.data.action === 'cancel' && e.data.reason === 'missing run'));
+  assert.equal(store.kvGet(`park-run:${id}`), original);
+  store.close();
+});
+
+test('gui serializes cancellation by run and releases it after errors', async (t) => {
+  let release = () => {};
+  let entered = () => {};
+  const started = new Promise((resolve) => { entered = () => resolve(undefined); });
+  const held = new Promise((resolve) => { release = () => resolve(undefined); });
+  let calls = 0;
+  const call = async (argv) => {
+    assert.equal(argv[0], 'cancel');
+    calls++;
+    if (calls === 1) { entered(); await held; throw new Error('fixture failure'); }
+    return { ok: false, error: 'missing run', out: null };
+  };
+  const { base, root } = await withGui(t, 'cancel-serial', { call });
+  const store = Store.open(root);
+  const it = enqueue(store, goodItem(), 'test');
+  const run = store.startRun(it.id, {}, 'test');
+  const id = '20260101-010101-abcdef';
+  store.updateRun(run.id, { run_id: id });
+  const original = JSON.stringify({ tag: 'operator', reason: 'original' });
+  store.kvSet(`park-run:${id}`, original);
+  const b = browser(base);
+  await b.login();
+  const first = b.post(`/api/runs/${id}/cancel`, { reason: 'first', confirm: true });
+  try {
+    await started;
+    const overlap = await b.post(`/api/runs/${id}/cancel`, { reason: 'second', confirm: true });
+    assert.equal(overlap.status, 409);
+    assert.equal(overlap.json.code, 'gui-cancel-busy');
+    assert.match(store.kvGet(`park-run:${id}`), /first/);
+    const other = await b.post('/api/runs/20260101-010102-abcdef/cancel', { reason: 'other', confirm: true });
+    assert.notEqual(other.status, 200);
+    assert.equal(calls, 2, 'a different run reaches the command');
+  } finally {
+    release();
+    await first.catch(() => {});
+  }
+  assert.equal((await first).status, 500);
+  assert.equal(store.kvGet(`park-run:${id}`), original);
+  const retry = await b.post(`/api/runs/${id}/cancel`, { reason: 'retry', confirm: true });
+  assert.notEqual(retry.status, 200);
+  assert.equal(calls, 3);
+  assert.equal(store.kvGet(`park-run:${id}`), original);
+  store.close();
 });
 
 test('gui sign-in: a client that never finishes its body cannot block other sign-ins', async (t) => {
