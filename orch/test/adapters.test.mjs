@@ -47,8 +47,10 @@ function runDirWith(prompt) {
 test('S7 codex: argv exactly as specified (implement and review), model required, effort explicit', () => {
   const rd = runDirWith('hello');
   const wt = 'C:\\work\\sandbox\\wt with space';
-  const base = { model: 'gpt-5.6-terra', dir: wt, flags: [], promptPath: path.join(rd, 'prompt.txt'), runDir: rd, listMcpServers: () => JSON.stringify([{ name: 'igm' }, { name: 'orch' }]) };
-  const isolation = ['--disable', 'apps', '--disable', 'plugins', '--disable', 'hooks', '--disable', 'browser_use', '--disable', 'computer_use', '--disable', 'remote_plugin', '-c', 'notify=[]', '-c', 'mcp_servers.igm.enabled=false', '-c', 'mcp_servers.orch.enabled=false'];
+  const calls = [];
+  const base = { model: 'gpt-5.6-terra', dir: wt, flags: [], promptPath: path.join(rd, 'prompt.txt'), runDir: rd, listMcpServers: (exe, dir, args) => { calls.push({ exe, dir, args }); return JSON.stringify([{ name: 'igm' }, { name: 'orch' }]); } };
+  const controls = ['--disable', 'apps', '--disable', 'plugins', '--disable', 'hooks', '--disable', 'browser_use', '--disable', 'computer_use', '--disable', 'remote_plugin', '-c', 'notify=[]'];
+  const isolation = [...controls, '-c', 'mcp_servers.igm.enabled=false', '-c', 'mcp_servers.orch.enabled=false'];
   withEnv({ ORCH_CODEX_EXE: 'C:\\fake\\codex.exe' }, () => {
     const impl = codex.build({ ...base, role: 'implement' });
     assert.equal(impl.file, 'C:\\fake\\codex.exe');
@@ -60,6 +62,7 @@ test('S7 codex: argv exactly as specified (implement and review), model required
     assert.deepEqual(rev.args, ['exec', '--cd', wt, '--sandbox', 'read-only', '--json', '--color', 'never', '-m', 'gpt-5.6-terra', '-c', 'model_reasoning_effort=high', ...isolation, '--output-last-message', path.join(rd, 'last-message.txt'), '--skip-git-repo-check', '-']);
     assert.equal(rev.args[rev.args.length - 1], '-', 'the prompt is never on argv');
     assert.ok(!rev.args.includes('hello'));
+    assert.deepEqual(calls, [impl, rev].map(() => ({ exe: 'C:\\fake\\codex.exe', dir: wt, args: ['mcp', 'list', '--json', ...controls] })));
     for (const f of ['--sandbox', '-m', '--model=x', '--dangerously-bypass-approvals-and-sandbox', '-c', '--json', '--enable', '--enable=apps', '--disable', '--disable=apps', ...['c', 'p', 's', 'm', 'C', 'o'].flatMap(flag => [`-${flag}value`, `-${flag}=value`]), ...['config', 'profile', 'sandbox', 'model', 'cd', 'output-last-message'].flatMap(flag => [`--${flag}`, `--${flag}=value`])]) {
       assert.throws(() => codex.build({ ...base, flags: [f] }), /may not be overridden/, f);
     }

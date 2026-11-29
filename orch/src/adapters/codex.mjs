@@ -37,13 +37,18 @@ export function resolveCodexExe() {
   return resolveCliExe('codex');
 }
 
-function listMcpServers(exe, dir) {
-  return execFileSync(exe, ['mcp', 'list', '--json'], { cwd: dir, encoding: 'utf8', timeout: 15000, maxBuffer: 1024 * 1024, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+const ISOLATION_CONTROLS = [
+  ...['apps', 'plugins', 'hooks', 'browser_use', 'computer_use', 'remote_plugin'].flatMap(feature => ['--disable', feature]),
+  '-c', 'notify=[]',
+];
+
+function listMcpServers(exe, dir, args) {
+  return execFileSync(exe, args, { cwd: dir, encoding: 'utf8', timeout: 15000, maxBuffer: 1024 * 1024, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
 function disabledMcpNames(ctx, exe) {
   try {
-    const rows = JSON.parse((ctx.listMcpServers || listMcpServers)(exe, ctx.dir));
+    const rows = JSON.parse((ctx.listMcpServers || listMcpServers)(exe, ctx.dir, ['mcp', 'list', '--json', ...ISOLATION_CONTROLS]));
     if (!Array.isArray(rows) || rows.some(row => !row || typeof row.name !== 'string' || !/^[A-Za-z0-9_-]+$/.test(row.name))) throw new Error('invalid server list');
     return [...new Set(rows.map(row => row.name))];
   } catch (e) {
@@ -218,8 +223,7 @@ export default {
       '--color', 'never',
       '-m', String(ctx.model),
       '-c', `model_reasoning_effort=${effort}`,
-      ...['apps', 'plugins', 'hooks', 'browser_use', 'computer_use', 'remote_plugin'].flatMap(feature => ['--disable', feature]),
-      '-c', 'notify=[]',
+      ...ISOLATION_CONTROLS,
       ...mcpNames.flatMap(name => ['-c', `mcp_servers.${name}.enabled=false`]),
       '--output-last-message', lastMessage,
       ...(ctx.flags || []).map(String),
