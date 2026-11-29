@@ -366,6 +366,14 @@ export const TOOLS = {
     opts: { verdict: S('--verdict progressing|looping|off-track|blocked|unsure'), reason: S('--reason <one line>'), tag: S('--tag <park tag>, for off-track: spec-ambiguous or scope-violation'), by: S('--by <who is answering>') },
     required: ['verdict', 'reason'],
   },
+  foreman_accept: {
+    cmd: 'foreman',
+    sub: ['accept'],
+    description: 'Accept an item the caller has verified and merged. This is a state change, not a read.',
+    pos: [{ key: 'item', desc: 'the item id', required: true }],
+    opts: { note: S('--note <text>'), by: S('--by <who is accepting>') },
+    required: [],
+  },
 };
 
 export function toolList() {
