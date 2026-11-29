@@ -24,6 +24,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { connectHello, probeFree } from '../src/lanepipe.mjs';
 import { readProcessTable } from '../src/procs.mjs';
+import codex from '../src/adapters/codex.mjs';
+import opencode from '../src/adapters/opencode.mjs';
 
 const KEEPER_SRC = path.resolve(fileURLToPath(new URL('../src/keeper.mjs', import.meta.url)));
 
@@ -282,7 +284,7 @@ test('G8: an async error event with no prior spawn event is treated exactly like
  * Run `src/keeper.mjs` directly against a hand-written record, on a pipe of its own.
  * Returns the keeper's exit code, its admission line and its whole trail.
  */
-async function runKeeperDirect(c, label, mutate) {
+async function runKeeperDirect(c, label, mutate, env = process.env) {
   const runDir = path.join(c.stateRoot, 'runs', `direct-${label}`);
   fs.mkdirSync(runDir, { recursive: true });
   const pipe = process.platform !== 'win32'
@@ -312,6 +314,7 @@ async function runKeeperDirect(c, label, mutate) {
     const child = spawn(process.execPath, [KEEPER_SRC, '--state-root', c.stateRoot, '--id', `direct-${label}`, '--run-dir', runDir], {
       shell: false,
       windowsHide: true,
+      env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let out = '';
@@ -341,6 +344,59 @@ async function runKeeperDirect(c, label, mutate) {
     });
   });
 }
+
+test('keeper removes the gateway control key for Codex and OpenCode workers', { timeout: 120000 }, async (t) => {
+  const c = makeCase('worker-env');
+  t.after(() => c.cleanup());
+  const oldCodex = process.env.ORCH_CODEX_EXE, oldOpen = process.env.ORCH_OPENCODE_EXE;
+  let builds;
+  try {
+    process.env.ORCH_CODEX_EXE = process.execPath;
+    process.env.ORCH_OPENCODE_EXE = process.execPath;
+    const ctx = { model: 'test', dir: c.work, promptPath: c.handoffPath, flags: [], listMcpServers: () => '[]' };
+    builds = [codex.build(ctx), opencode.build(ctx)];
+  } finally {
+    if (oldCodex === undefined) delete process.env.ORCH_CODEX_EXE; else process.env.ORCH_CODEX_EXE = oldCodex;
+    if (oldOpen === undefined) delete process.env.ORCH_OPENCODE_EXE; else process.env.ORCH_OPENCODE_EXE = oldOpen;
+  }
+  const windows = process.platform === 'win32';
+  const isControlKey = key => (windows ? key.toUpperCase() : key) === 'IGM_CONTROL_KEY';
+  const parent = { ...process.env };
+  // Avoid duplicate Windows spellings in the inherited fixture: spawn may retain either.
+  for (const key of Object.keys(parent)) if (isControlKey(key)) delete parent[key];
+  parent[windows ? 'Igm_Control_Key' : 'IGM_CONTROL_KEY'] = 'control-secret';
+  parent.IGM_INFERENCE_KEY = 'inference-secret';
+  parent.ORCH_ENV_SENTINEL = 'unchanged';
+  if (windows) {
+    for (const key of Object.keys(parent)) if (key.toUpperCase() === 'PWD') delete parent[key];
+    parent.Pwd = 'inherited-collision';
+  }
+  // Node sorts names and passes only the first spelling of each Windows variable.
+  const spawnedEnv = env => {
+    if (!windows) return env;
+    const result = {};
+    const seen = new Set();
+    for (const key of Object.keys(env).sort()) {
+      const name = key.toUpperCase();
+      if (!seen.has(name)) { seen.add(name); result[key] = env[key]; }
+    }
+    return result;
+  };
+  const effective = env => windows ? Object.fromEntries(Object.entries(spawnedEnv(env)).map(([key, value]) => [key.toUpperCase(), value])) : env;
+  for (const [index, build] of builds.entries()) {
+    const result = await runKeeperDirect(c, `env${index}`, launch => {
+      launch.args = ['-e', 'process.stdout.write(JSON.stringify(process.env))'];
+      launch.env_delete = build.envDelete;
+      launch.env_set = { ...build.envSet, [windows ? 'igm_control_key' : 'IGM_CONTROL_KEY']: 'attempted-reintroduction' };
+    }, parent);
+    assert.equal(result.code, 0);
+    const actual = JSON.parse(fs.readFileSync(path.join(result.runDir, 'stdout.log'), 'utf8'));
+    const expected = { ...spawnedEnv(parent), ...build.envSet };
+    for (const key of Object.keys(expected)) if (isControlKey(key)) delete expected[key];
+    assert.equal(actual.IGM_INFERENCE_KEY, 'inference-secret');
+    assert.deepEqual(effective(actual), effective(expected));
+  }
+});
 
 test('G8: Windows shell entrypoints are refused; Linux launches a direct executable script', { timeout: 120000 }, async (t) => {
   const c = makeCase('g8-cmd');
