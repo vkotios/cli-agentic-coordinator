@@ -359,17 +359,25 @@ test('keeper removes the gateway control key for Codex and OpenCode workers', { 
     if (oldCodex === undefined) delete process.env.ORCH_CODEX_EXE; else process.env.ORCH_CODEX_EXE = oldCodex;
     if (oldOpen === undefined) delete process.env.ORCH_OPENCODE_EXE; else process.env.ORCH_OPENCODE_EXE = oldOpen;
   }
-  const parent = { ...process.env, IGM_CONTROL_KEY: 'control-secret', IGM_INFERENCE_KEY: 'inference-secret', ORCH_ENV_SENTINEL: 'unchanged' };
+  const windows = process.platform === 'win32';
+  const isControlKey = key => (windows ? key.toUpperCase() : key) === 'IGM_CONTROL_KEY';
+  const parent = { ...process.env };
+  // Avoid duplicate Windows spellings in the inherited fixture: spawn may retain either.
+  for (const key of Object.keys(parent)) if (isControlKey(key)) delete parent[key];
+  parent[windows ? 'Igm_Control_Key' : 'IGM_CONTROL_KEY'] = 'control-secret';
+  parent.IGM_INFERENCE_KEY = 'inference-secret';
+  parent.ORCH_ENV_SENTINEL = 'unchanged';
   for (const [index, build] of builds.entries()) {
     const result = await runKeeperDirect(c, `env${index}`, launch => {
       launch.args = ['-e', 'process.stdout.write(JSON.stringify(process.env))'];
       launch.env_delete = build.envDelete;
-      launch.env_set = { ...build.envSet, IGM_CONTROL_KEY: 'attempted-reintroduction' };
+      launch.env_set = { ...build.envSet, [windows ? 'igm_control_key' : 'IGM_CONTROL_KEY']: 'attempted-reintroduction' };
     }, parent);
     assert.equal(result.code, 0);
     const actual = JSON.parse(fs.readFileSync(path.join(result.runDir, 'stdout.log'), 'utf8'));
     const expected = { ...parent, ...build.envSet };
-    delete expected.IGM_CONTROL_KEY;
+    for (const key of Object.keys(expected)) if (isControlKey(key)) delete expected[key];
+    assert.equal(actual.IGM_INFERENCE_KEY, 'inference-secret');
     assert.deepEqual(actual, expected);
   }
 });
