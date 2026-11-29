@@ -36,10 +36,10 @@
     "install": "node tools/build-darwin-helper.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.0"
+    "@modelcontextprotocol/sdk": "1.32.0",
+    "typescript": "^5.9.2"
   },
   "devDependencies": {
-    "@types/node": "^24.0.0",
-    "typescript": "^5.9.2"
+    "@types/node": "^24.0.0"
   }
 }

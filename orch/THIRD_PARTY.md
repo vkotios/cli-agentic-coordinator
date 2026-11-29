@@ -1,7 +1,9 @@
 # Third-party attribution — `orch`
 
-`orch` declares one runtime dependency: `@modelcontextprotocol/sdk` version `1.32.0`,
-licensed under MIT (Copyright (c) 2024 Anthropic, PBC). It also uses Node built-ins
+`orch` declares two runtime dependencies: `@modelcontextprotocol/sdk` version `1.32.0`,
+licensed under MIT (Copyright (c) 2024 Anthropic, PBC), and `typescript` ^5.9.2,
+licensed under Apache-2.0, used for task case validation and type checking
+(`tsc --noEmit --checkJs`). There is no build step or compiled output. It also uses Node built-ins
 (`node:child_process`, `node:fs`, `node:path`, `node:crypto`, `node:net`, `node:test`) and Windows
 programs already on the machine (`powershell.exe`, `taskkill.exe`, `where.exe`, and optionally `wt.exe`).
 
@@ -9,7 +11,6 @@ programs already on the machine (`powershell.exe`, `taskkill.exe`, `where.exe`, 
 
 | package | version | licence | why |
 |---|---|---|---|
-| `typescript` | ^5.9 | Apache-2.0 | type checking (`tsc --noEmit --checkJs`) and task case validation; there is no build step and no compiled output |
 | `@types/node` | ^24 | MIT | type definitions for the Node built-ins used above |
 
 ## Code ported from the author's earlier project
@@ -29,7 +30,7 @@ project: a database reset rule, generated-file rules, immutable migrations, a CI
 
 No source file from Orbit, Taurus, coding-agent-a2a, Hydra, acpx, Runner, VibeAround or
 edulelis/opencode-mcp was copied into this repository. Those projects were evaluated as possible
-donors; nothing was needed, so nothing was lifted and no licence obligation is incurred beyond the dev
+donors; nothing was needed, so nothing was lifted and no licence obligation is incurred beyond the
 dependencies above.
 
 If code is ever copied, it must be recorded here with project, licence, file and the lines taken.
