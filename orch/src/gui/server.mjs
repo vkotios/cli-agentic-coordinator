@@ -246,8 +246,18 @@ export async function startGui(options = {}) {
     const reason = reasonOf(body);
     need(body.confirm === true, 'cancel needs an explicit confirmation');
     const item = store.q('SELECT item FROM runs WHERE run_id = ?').get(id)?.item ?? null;
-    if (item) store.kvSet(`park:${item}`, JSON.stringify({ tag: 'operator', reason: `cancelled from the GUI: ${reason}` }));
-    const r = await call(['cancel', id]);
+    const key = `park-run:${id}`;
+    const intent = JSON.stringify({ tag: 'operator', reason: `cancelled from the GUI: ${reason}` });
+    const previous = item ? store.kvGet(key) : null;
+    if (item) store.kvSet(key, intent);
+    let r;
+    try { r = await call(['cancel', id]); }
+    finally {
+      if ((!r?.ok || r.out?.cancel_state === 'already-terminal') && item && store.kvGet(key) === intent) {
+        if (previous) store.kvSet(key, previous);
+        else store.kvDelete(key);
+      }
+    }
     audit(session, 'cancel', { run: id, item }, r.ok, { reason });
     if (!r.ok) fail(r, 'cancel');
     return r.out;

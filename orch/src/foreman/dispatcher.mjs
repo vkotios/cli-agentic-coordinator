@@ -23,6 +23,8 @@ import { needsReview } from './schema.mjs';
 import { readRun, TERMINAL } from '../store.mjs';
 import { recordRun } from '../ledger.mjs';
 import { parkIntent } from './progress.mjs';
+import { worktreeRecordForDir } from '../worktrees.mjs';
+import { readResource } from '../resources.mjs';
 
 function dispositionFor(rec, tag) {
   if (tag === 'scope-violation') return 'rejected';
@@ -240,7 +242,9 @@ export class Dispatcher {
     // Everything checkable passed. Review, grading and merging stay with a person or a frontier
     // session (a deterministic daemon cannot grade findings), so the item waits here.
     const rec = readRun(this.cfg, run.run_id);
-    const snapshot = rec?.scope?.baseline ? reviewTree(run.worktree, rec.scope.baseline, rec.orch_written || [], `refs/orch/review/${item.id}/a${run.attempt}`, item.spec.allowlist) : { ok: false, error: 'run has no baseline' };
+    const registration = worktreeRecordForDir(this.cfg, run.worktree);
+    const resource = registration && readResource(this.cfg, registration.id);
+    const snapshot = rec?.scope?.baseline ? reviewTree(run.worktree, rec.scope.baseline, rec.orch_written || [], `refs/orch/review/${item.id}/a${run.attempt}`, item.spec.allowlist, undefined, resource) : { ok: false, error: 'run has no baseline' };
     if (!snapshot.ok) {
       await this.recordEvidence(item, run, snapshot.scope ? 'rejected' : 'blocked', settings);
       this.store.transition(item.id, 'parked', { actor, parkTag: snapshot.scope ? 'scope-violation' : 'needs-input', reason: `review snapshot failed: ${snapshot.error}` });

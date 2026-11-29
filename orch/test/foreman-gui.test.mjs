@@ -11,7 +11,8 @@ import { makeRepo } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
 import { startGui } from '../src/gui/server.mjs';
 import { setPassword, hasPassword } from '../src/gui/auth.mjs';
-import { addProject } from '../src/foreman/api.mjs';
+import { addProject, enqueue } from '../src/foreman/api.mjs';
+import { parkIntent } from '../src/foreman/progress.mjs';
 
 const PASSWORD = 'a sufficiently long test password';
 
@@ -229,6 +230,12 @@ test('gui runs: list, status, log, and a cancel that needs a reason and a confir
   const started = await orch(['run', '--cli', 'fake', '--dir', repo, '--handoff', c.handoffPath, '--no-window', '--no-monitor', '--flag', '--hold', '--flag', '60', '--flag', '--echo', '--flag', 'hello from the worker'], c.env);
   assert.equal(started.code, 0, started.stdout + started.stderr);
   const id = idFrom(started.stdout);
+  const linked = Store.open(c.stateRoot);
+  addProject(linked, { id: 'alpha', repo }, 'test');
+  const item = enqueue(linked, goodItem(), 'test');
+  const run = linked.startRun(item.id, {}, 'test');
+  linked.updateRun(run.id, { run_id: id, state: 'running' });
+  linked.close();
   const b = browser(`http://127.0.0.1:${gui.port}`);
   await b.login();
   const list = (await b.get('/api/runs')).json.runs;
@@ -245,6 +252,13 @@ test('gui runs: list, status, log, and a cancel that needs a reason and a confir
   const after = await waitFor(async () => { const r = (await b.get(`/api/runs/${id}`)).json.run; return r.derived_status === 'cancelled' ? r : null; }, { timeoutMs: 30000, what: 'the run to be cancelled' });
   assert.equal(after.derived_status, 'cancelled');
   const store = Store.open(c.stateRoot);
+  assert.deepEqual(parkIntent(store, item.id, id), { tag: 'operator', reason: 'cancelled from the GUI: wrong model for this task' });
+  store.kvDelete(`park-run:${id}`);
+  const missingId = '2026-01-01-abcdef';
+  store.q('UPDATE runs SET run_id = ? WHERE id = ?').run(missingId, run.id);
+  const refused = await b.post(`/api/runs/${missingId}/cancel`, { reason: 'missing run', confirm: true });
+  assert.notEqual(refused.status, 200);
+  assert.equal(store.kvGet(`park-run:${missingId}`), null);
   const e = store.events().find((x) => x.kind === 'gui-action' && x.data.action === 'cancel');
   store.close();
   assert.equal(e.data.reason, 'wrong model for this task');

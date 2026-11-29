@@ -12,12 +12,40 @@ import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { TEST_ROOT } from './helpers.mjs';
 import { makeRepo } from './wf-helpers.mjs';
-import { gitSafe, openInspection, reviewTree } from '../src/foreman/git.mjs';
+import { gitSafe, openInspection, reviewTree as inspectReviewTree } from '../src/foreman/git.mjs';
 import { IGNORED_LISTING_BUDGET, ignoredOutsideAllowlist } from '../src/foreman/acceptance.mjs';
 import { worktreeFingerprint } from '../src/foreman/progress.mjs';
 
 const fwd = (p) => p.replace(/\\/g, '/');
 const sh = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', windowsHide: true });
+const stamp = (p) => { const s = fs.statSync(p, { bigint: true }); return `${s.dev}:${s.ino}:${s.birthtimeNs}`; };
+function fixtureResource(dir) {
+  const common = path.join(dir, '.git');
+  return { state: 'present', confirmed_at: 'fixture', path: dir, common_dir: common, common_identity: stamp(common), identity: { path: stamp(dir), admin_dir: common, admin: stamp(common) } };
+}
+function reviewTree(dir, baseline, written = [], ref = null, allowlist = [], seam = () => {}) {
+  return inspectReviewTree(dir, baseline, written, ref, ref ? ['a.txt', ...allowlist] : allowlist, seam, ref ? fixtureResource(dir) : null);
+}
+
+test('snapshot rejects a mismatched trusted destination before writing', (t) => {
+  const c = setup(t, 'destination');
+  const other = path.join(c.base, 'other');
+  makeRepo(other, { 'a.txt': 'other' });
+  const resource = fixtureResource(c.dir);
+  resource.common_dir = path.join(other, '.git');
+  resource.common_identity = stamp(resource.common_dir);
+  const result = inspectReviewTree(c.dir, sh(c.dir, 'rev-parse', 'HEAD').trim(), [], 'refs/orch/review/mismatch', ['a.txt'], undefined, resource);
+  assert.equal(result.ok, false);
+  assert.notEqual(gitSafe(other, ['show-ref', '--verify', 'refs/orch/review/mismatch']).status, 0);
+});
+
+test('snapshot detects a second edit to an already modified file', (t) => {
+  const c = setup(t, 'second-edit');
+  const result = reviewTree(c.dir, sh(c.dir, 'rev-parse', 'HEAD').trim(), [], 'refs/orch/review/race-content', [], () => fs.writeFileSync(path.join(c.dir, 'a.txt'), 'another edit\n'));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /content changed/);
+  assert.notEqual(gitSafe(c.dir, ['show-ref', '--verify', 'refs/orch/review/race-content']).status, 0);
+});
 
 /** A repository with a tracked, then modified, file and a program-writing script. */
 function setup(t, name) {
@@ -72,6 +100,23 @@ test('review tree treats ignored allowed filenames as literal pathspecs', (t) =>
   assert.equal(tree.ok, true, tree.error);
   assert.equal(gitSafe(c.dir, ['show', `${tree.sha}:result[1].log`]).stdout, 'literal');
   assert.notEqual(gitSafe(c.dir, ['cat-file', '-e', `${tree.sha}:result1.log`]).status, 0);
+});
+
+test('review tree allows selected ignored descendants but refuses ordinary descendants', (t) => {
+  const c = setup(t, 'snapshot-ignored-directory');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  fs.appendFileSync(path.join(c.dir, '.git', 'info', 'exclude'), '\nresults/*.log\n');
+  fs.mkdirSync(path.join(c.dir, 'results'));
+  fs.writeFileSync(path.join(c.dir, 'results', 'allowed.log'), 'ignored');
+  const accepted = reviewTree(c.dir, baseline, [], 'refs/orch/review/ignored-dir', ['results']);
+  assert.equal(accepted.ok, true, accepted.error);
+  assert.equal(gitSafe(c.dir, ['show', `${accepted.sha}:results/allowed.log`]).stdout, 'ignored');
+  fs.writeFileSync(path.join(c.dir, 'results', 'ordinary.txt'), 'ordinary');
+  const refused = reviewTree(c.dir, baseline, [], 'refs/orch/review/ordinary-dir', ['results']);
+  assert.equal(refused.ok, false);
+  assert.equal(refused.scope, true, refused.error);
+  assert.match(refused.error, /results\/ordinary\.txt/);
+  assert.notEqual(gitSafe(c.dir, ['show-ref', '--verify', 'refs/orch/review/ordinary-dir']).status, 0);
 });
 
 test('review tree uses the setup listing budget and skips listing for an empty allowlist', (t) => {

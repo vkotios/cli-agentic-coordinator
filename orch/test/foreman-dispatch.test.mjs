@@ -108,6 +108,16 @@ test('dispatcher: a ready item runs to needs-review with its worktree kept and i
   assert.equal(store.events({ item: it.id }).find((e) => e.kind === 'launched').actor, 'foreman');
 });
 
+test('dispatcher: acceptance cannot publish an out-of-scope file', { timeout: 120000 }, async (t) => {
+  const { store, make } = setup(t, 'fm-acceptance-scope');
+  const it = enqueue(store, item({ acceptance: [{ kind: 'command', argv: ['node', '-e', "require('fs').writeFileSync('outside.txt', 'fixture')"] }] }), 'test');
+  const done = await drive(make(), store, it.id, ['parked', 'needs-review']);
+  assert.equal(done.state, 'parked');
+  assert.equal(done.park_tag, 'scope-violation');
+  const run = store.currentRun(it.id);
+  assert.notEqual(gitSafe(run.worktree, ['show-ref', '--verify', `refs/orch/review/${it.id}/a${run.attempt}`]).status, 0);
+});
+
 test('dispatcher: derived terminal status retains its disposition until persisted, across restart', async (t) => {
   const { c, store, make } = setup(t, 'fm-ledger-race');
   const it = enqueue(store, item(), 'test');
