@@ -39,11 +39,12 @@ export function ledgerPath(cfg, args = {}) {
 }
 
 /** Every well-formed line of the ledger; a torn or foreign line is skipped and counted. */
-export function readLedger(file) {
+export function readLedger(file, { strict = false } = {}) {
   let text = '';
   try {
     text = fs.readFileSync(file, 'utf8');
-  } catch {
+  } catch (error) {
+    if (strict && error.code !== 'ENOENT') throw error;
     return { rows: [], bad: 0 };
   }
   const rows = [];
@@ -213,7 +214,7 @@ async function recordLocked(cfg, args, io, foreman) {
   const pub = publishExclusive(markerFile, JSON.stringify(markerDoc) + '\n');
   if (!pub.created) {
     const prev = readJson(markerFile, null);
-    const inLedger = readLedger(file).rows.some((r) => r.run_id === id);
+    const inLedger = readLedger(file, { strict: foreman }).rows.some((r) => r.run_id === id);
     if (inLedger) {
       if (prev && prev.state !== 'recorded') writeMarker(markerFile, { ...prev, state: 'recorded', completed_by: 'a later orch record that found the row' });
       const out = { run_id: id, record: 'refused', reason: 'this run is already in the ledger' };

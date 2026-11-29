@@ -9,7 +9,7 @@ import { makeRepo, craftFinishedRun } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
 import { Dispatcher } from '../src/foreman/dispatcher.mjs';
 import { makeCall } from '../src/foreman/engine.mjs';
-import { addProject, enqueue } from '../src/foreman/api.mjs';
+import { addProject, enqueue, requeueItem } from '../src/foreman/api.mjs';
 import { saveSettings } from '../src/foreman/settings.mjs';
 import { readLedger } from '../src/ledger.mjs';
 import { cmdForeman } from '../src/foreman/commands.mjs';
@@ -90,6 +90,10 @@ test('dispatcher: a ready item runs to needs-review with its worktree kept and i
   assert.match(changed.stdout, new RegExp(`tree ${snapshot.snapshot_tree}`));
   assert.equal(gitSafe(run.worktree, ['show', `${snapshot.snapshot_sha}:out.txt`]).stdout, fs.readFileSync(path.join(run.worktree, 'out.txt'), 'utf8'));
   const args = { _: ['accept', it.id], 'state-root': c.stateRoot };
+  store.event('item-needs-review', { item: it.id, run: 'old-run', actor: 'test', data: { run: 'old-run', snapshot_tree: 'stale' } });
+  store.q('UPDATE runs SET run_id = ? WHERE id = ?').run('another-run', run.id);
+  await assert.rejects(cmdForeman(args, console), { code: 'foreman-snapshot-mismatch' });
+  store.q('UPDATE runs SET run_id = ? WHERE id = ?').run(run.run_id, run.id);
   fs.appendFileSync(path.join(run.worktree, 'out.txt'), 'changed');
   await assert.rejects(cmdForeman(args, console), { code: 'foreman-snapshot-mismatch' });
   fs.writeFileSync(path.join(run.worktree, 'out.txt'), fs.readFileSync(path.join(run.worktree, 'out.txt'), 'utf8').slice(0, -7));
@@ -102,6 +106,89 @@ test('dispatcher: a ready item runs to needs-review with its worktree kept and i
   const kinds = store.events({ item: it.id }).map((e) => e.kind);
   for (const k of ['item-enqueued', 'item-running', 'launched', 'item-verifying', 'acceptance', 'scope', 'item-needs-review']) assert.ok(kinds.includes(k), `${k} in ${kinds}`);
   assert.equal(store.events({ item: it.id }).find((e) => e.kind === 'launched').actor, 'foreman');
+});
+
+test('dispatcher: derived terminal status retains its disposition until persisted, across restart', async (t) => {
+  const { c, store, make } = setup(t, 'fm-ledger-race');
+  const it = enqueue(store, item(), 'test');
+  const run = store.startRun(it.id, it.spec.route, 'test');
+  const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { status: 'running', started_at: '2026-01-01T00:00:00Z', scope: null } });
+  const file = path.join(c.stateRoot, 'runs', id, 'run.json');
+  store.updateRun(run.id, { run_id: id, state: 'running' });
+  store.kvSet(`park:${it.id}`, JSON.stringify({ tag: 'scope-violation', reason: 'scope' }));
+  store.event('cancel-requested', { item: it.id, run: id, actor: 'test', data: { tag: 'scope-violation', reason: 'scope' } });
+  await make({ call: async () => ({ ok: true }) }).finishRun(store.getItem(it.id), store.getRun(run.id), 'cancelled', make().settings);
+  assert.equal(store.getItem(it.id).state, 'parked');
+  assert.ok(store.kvGet(`park-run:${id}`));
+  assert.equal(store.events({ item: it.id }).some((e) => e.kind === 'ledger-uncertain'), false);
+  const rec = JSON.parse(fs.readFileSync(file, 'utf8')); rec.status = 'cancelled'; fs.writeFileSync(file, JSON.stringify(rec));
+  await make().reconcile(make().settings);
+  await make().reconcile(make().settings);
+  const rows = readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows;
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].disposition, 'rejected');
+  assert.equal(store.kvGet(`park-run:${id}`), null);
+});
+
+test('dispatcher: delayed old evidence cannot consume a requeued run park intent', async (t) => {
+  const { c, store, make } = setup(t, 'fm-park-runs');
+  const it = enqueue(store, item(), 'test');
+  const first = store.startRun(it.id, it.spec.route, 'test');
+  const id1 = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { status: 'running', scope: null } });
+  store.updateRun(first.id, { run_id: id1, state: 'running' });
+  store.kvSet(`park:${it.id}`, JSON.stringify({ tag: 'scope-violation', reason: 'old' }));
+  store.event('cancel-requested', { item: it.id, run: id1, actor: 'test', data: { tag: 'scope-violation', reason: 'old' } });
+  const d = make({ call: async () => ({ ok: true, out: { runs: [{ status: 'running' }] } }) });
+  await d.finishRun(store.getItem(it.id), store.getRun(first.id), 'cancelled', d.settings);
+  requeueItem(store, it.id, 'test');
+  const second = store.startRun(it.id, it.spec.route, 'test');
+  const id2 = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { scope: null } });
+  store.updateRun(second.id, { run_id: id2, state: 'running' });
+  store.kvSet(`park-run:${id2}`, JSON.stringify({ tag: 'timeout', reason: 'new' }));
+  const file = path.join(c.stateRoot, 'runs', id1, 'run.json');
+  const rec = JSON.parse(fs.readFileSync(file, 'utf8')); rec.status = 'cancelled'; fs.writeFileSync(file, JSON.stringify(rec));
+  await d.reconcile(d.settings);
+  assert.equal(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows.find((r) => r.run_id === id1).disposition, 'rejected');
+  assert.equal(JSON.parse(store.kvGet(`park-run:${id2}`)).tag, 'timeout');
+  await d.finishRun(store.getItem(it.id), store.getRun(second.id), 'cancelled', d.settings);
+  assert.equal(store.getItem(it.id).park_tag, 'timeout');
+  assert.equal(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows.find((r) => r.run_id === id2).disposition, 'inconclusive-timeout');
+});
+
+test('dispatcher: missing run record does not pin a delayed failed launch as blocked', async (t) => {
+  const { c, store, make } = setup(t, 'fm-missing-launch');
+  const it = enqueue(store, item(), 'test');
+  const run = store.startRun(it.id, it.spec.route, 'test');
+  const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { status: 'interrupted', started_at: null, worker_pid: null, scope: null } });
+  const file = path.join(c.stateRoot, 'runs', id, 'run.json');
+  const record = fs.readFileSync(file, 'utf8');
+  fs.unlinkSync(file);
+  store.updateRun(run.id, { run_id: id, state: 'running' });
+  const d = make({ call: async () => ({ ok: true }) });
+  await d.finishRun(store.getItem(it.id), store.getRun(run.id), 'interrupted', d.settings);
+  assert.equal(store.kvGet(`disposition:${id}`), null);
+  fs.writeFileSync(file, record);
+  await d.reconcile(d.settings);
+  assert.equal(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows[0].disposition, 'failed-launch');
+});
+
+test('dispatcher: unattended interrupted launch is failed and lane-busy and missing IDs are excluded', async (t) => {
+  const { c, store, make } = setup(t, 'fm-ledger-launch');
+  const it = enqueue(store, item(), 'test');
+  const run = store.startRun(it.id, it.spec.route, 'test');
+  const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { status: 'interrupted', scope: null } });
+  store.updateRun(run.id, { run_id: id, state: 'abandoned' });
+  store.transition(it.id, 'parked', { actor: 'test', parkTag: 'needs-input', reason: 'launch' });
+  const busy = enqueue(store, item(), 'test');
+  const busyRun = store.startRun(busy.id, busy.spec.route, 'test');
+  const busyId = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { scope: null } });
+  store.updateRun(busyRun.id, { run_id: busyId, state: 'abandoned', result: { admission: 'lane-busy' } });
+  store.transition(busy.id, 'ready', { actor: 'test', reason: 'busy' });
+  const noId = enqueue(store, item(), 'test');
+  store.startRun(noId.id, noId.spec.route, 'test');
+  await make({ call: async () => ({ ok: true }) }).reconcile(make().settings);
+  const rows = readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows;
+  assert.deepEqual(rows.map((r) => [r.run_id, r.disposition]), [[id, 'failed-launch']]);
 });
 
 test('dispatcher: an incomplete ledger marker is recorded as uncertain without blocking', async (t) => {
@@ -118,6 +205,23 @@ test('dispatcher: an incomplete ledger marker is recorded as uncertain without b
   store.transition(it.id, 'parked', { actor: 'test', parkTag: 'needs-input', reason: 'test' });
   await dispatcher.recordEvidence(it, { run_id: id, attempt: 1 }, 'accepted', dispatcher.settings);
   assert.equal(store.events({ item: it.id }).filter((e) => e.kind === 'ledger-uncertain').length, 1);
+});
+
+test('dispatcher: a writer exception retries through its published marker', async (t) => {
+  const { c, store, make } = setup(t, 'fm-ledger-retry');
+  const it = enqueue(store, item(), 'test');
+  const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { scope: null } });
+  const ledger = path.join(c.stateRoot, 'ledger.jsonl');
+  fs.mkdirSync(ledger);
+  const d = make();
+  await d.recordEvidence(it, { run_id: id, attempt: 1 }, 'rejected', d.settings);
+  assert.equal(store.events({ item: it.id }).some((e) => e.kind.startsWith('ledger-')), false);
+  await d.recordEvidence(it, { run_id: id, attempt: 1 }, 'blocked', d.settings);
+  assert.equal(store.events({ item: it.id }).some((e) => e.kind.startsWith('ledger-')), false, 'an unreadable ledger cannot confirm a missing row');
+  fs.rmdirSync(ledger);
+  await d.recordEvidence(it, { run_id: id, attempt: 1 }, 'blocked', d.settings);
+  assert.equal(store.events({ item: it.id }).find((e) => e.kind === 'ledger-uncertain').data.marker.state, 'failed');
+  assert.equal(store.kvGet(`disposition:${id}`), 'rejected');
 });
 
 test('dispatcher: a run parked by an operator is recorded after it finishes', async (t) => {

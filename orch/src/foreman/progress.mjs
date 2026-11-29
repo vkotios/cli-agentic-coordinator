@@ -14,6 +14,24 @@ import { gitSafe } from './git.mjs';
 
 export const VERDICTS = ['progressing', 'looping', 'off-track', 'blocked', 'unsure'];
 
+// Migrate an outstanding pre-run-key request only when its event establishes ownership.
+export function parkIntent(store, itemId, runId) {
+  const legacyKey = `park:${itemId}`;
+  const legacy = store.kvGet(legacyKey);
+  if (legacy) {
+    const event = store.q("SELECT run, data_json FROM events WHERE item = ? AND kind = 'cancel-requested' ORDER BY seq DESC LIMIT 1").get(itemId);
+    const value = JSON.parse(legacy);
+    const data = event?.data_json && JSON.parse(event.data_json);
+    if (event?.run && data?.tag === value.tag && data?.reason === value.reason) {
+      const key = `park-run:${event.run}`;
+      if (!store.kvGet(key)) store.kvSet(key, legacy);
+      store.kvDelete(legacyKey);
+    }
+  }
+  const raw = store.kvGet(`park-run:${runId}`);
+  return raw ? JSON.parse(raw) : null;
+}
+
 export const PROGRESS_DEFAULTS = {
   noProgressMinutes: 15,
   repeatThreshold: 3,
@@ -214,7 +232,8 @@ export class Progress {
 
   /** Cancel with the written verdict as the recorded reason, then let the dispatcher park it with this tag. */
   async cancelAndPark(item, run, settings, tag, reason, checkId = null) {
-    this.store.kvSet(`park:${item.id}`, JSON.stringify({ tag, reason }));
+    parkIntent(this.store, item.id, run.run_id);
+    this.store.kvSet(`park-run:${run.run_id}`, JSON.stringify({ tag, reason }));
     this.store.event('cancel-requested', { item: item.id, run: run.run_id, actor: settings.actor, data: { tag, reason, check: checkId } });
     const r = await this.call(['cancel', run.run_id]);
     if (!r.ok) this.store.event('cancel-failed', { item: item.id, run: run.run_id, actor: settings.actor, data: { exit: r.exitCode, text: (r.error || r.text).slice(0, 300) } });

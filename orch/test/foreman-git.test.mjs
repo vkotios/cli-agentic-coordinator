@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { TEST_ROOT } from './helpers.mjs';
 import { makeRepo } from './wf-helpers.mjs';
@@ -42,6 +43,54 @@ function setup(t, name) {
 }
 
 const ran = (c) => fs.existsSync(c.marker);
+
+test('review tree includes allowed ignored content and excludes orch-written files', (t) => {
+  const c = setup(t, 'snapshot-ignored');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  fs.writeFileSync(path.join(c.dir, 'generated.txt'), 'orch');
+  fs.appendFileSync(path.join(c.dir, '.git', 'info', 'exclude'), '\nunrelated.log\n');
+  fs.writeFileSync(path.join(c.dir, 'unrelated.log'), 'unrelated');
+  const digest = crypto.createHash('sha256').update('orch').digest('hex');
+  const tree = reviewTree(c.dir, baseline, [{ path: 'generated.txt', sha256: digest }], 'refs/orch/review/test', ['hidden.log']);
+  assert.equal(tree.ok, true, tree.error);
+  assert.equal(gitSafe(c.dir, ['show', `${tree.sha}:hidden.log`]).stdout, 'x');
+  assert.notEqual(gitSafe(c.dir, ['cat-file', '-e', `${tree.sha}:generated.txt`]).status, 0);
+  assert.notEqual(gitSafe(c.dir, ['cat-file', '-e', `${tree.sha}:unrelated.log`]).status, 0);
+  fs.writeFileSync(path.join(c.dir, 'hidden.log'), 'changed');
+  assert.notEqual(reviewTree(c.dir, baseline, [{ path: 'generated.txt', sha256: digest }], null, ['hidden.log']).tree, tree.tree);
+});
+
+test('review tree treats ignored allowed filenames as literal pathspecs', (t) => {
+  const c = setup(t, 'snapshot-literal');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  fs.appendFileSync(path.join(c.dir, '.git', 'info', 'exclude'), '\n*.log\n');
+  fs.writeFileSync(path.join(c.dir, 'result[1].log'), 'literal');
+  fs.writeFileSync(path.join(c.dir, 'result1.log'), 'other');
+  const tree = reviewTree(c.dir, baseline, [], 'refs/orch/review/literal', ['result[1].log']);
+  assert.equal(tree.ok, true, tree.error);
+  assert.equal(gitSafe(c.dir, ['show', `${tree.sha}:result[1].log`]).stdout, 'literal');
+  assert.notEqual(gitSafe(c.dir, ['cat-file', '-e', `${tree.sha}:result1.log`]).status, 0);
+});
+
+test('review tree rejects a nested unborn repository as a scope violation', (t) => {
+  const c = setup(t, 'snapshot-unborn');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  fs.mkdirSync(path.join(c.dir, 'nested'));
+  sh(path.join(c.dir, 'nested'), 'init', '-q');
+  fs.writeFileSync(path.join(c.dir, 'nested', 'new.txt'), 'new');
+  const result = reviewTree(c.dir, baseline, [], 'refs/orch/review/unborn');
+  assert.equal(result.scope, true, result.error);
+  assert.notEqual(gitSafe(c.dir, ['show-ref', '--verify', 'refs/orch/review/unborn']).status, 0);
+});
+
+test('review tree does not publish a ref if status changes during the snapshot', (t) => {
+  const c = setup(t, 'snapshot-race');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  const result = reviewTree(c.dir, baseline, [], 'refs/orch/review/race', [], () => fs.writeFileSync(path.join(c.dir, 'new.txt'), 'changed'));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /status changed/);
+  assert.notEqual(gitSafe(c.dir, ['show-ref', '--verify', 'refs/orch/review/race']).status, 0);
+});
 
 test('review snapshot keeps index and head unchanged and never runs worker config', (t) => {
   const c = setup(t, 'snapshot');

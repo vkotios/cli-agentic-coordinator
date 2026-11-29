@@ -25,6 +25,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { safeEnv } from './env.mjs';
+import { underAllowlist } from './acceptance.mjs';
 
 const NO_HOOKS = process.platform === 'win32' ? 'NUL' : '/dev/null';
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -212,7 +213,7 @@ export function gitSafe(cwd, args, options = {}) {
 }
 
 /** Build the worktree tree in a private index. A review snapshot persists its objects and ref. */
-export function reviewTree(dir, baseline, written = [], ref = null) {
+export function reviewTree(dir, baseline, written = [], ref = null, allowlist = [], beforeStatusRecheck = () => {}) {
   const inspection = openInspection(dir);
   if ('error' in inspection) return { ok: false, error: inspection.error };
   try {
@@ -226,7 +227,13 @@ export function reviewTree(dir, baseline, written = [], ref = null) {
       return r.stdout.trim();
     };
     run(['read-tree', baseline]);
-    run(['add', '-A', '--', '.']);
+    const added = inspection.run(['add', '-A', '--', '.'], { env });
+    if (added.status !== 0) {
+      if (/does not have a commit checked out/i.test(added.stderr)) return { ok: false, scope: true, error: added.stderr };
+      throw new Error(added.stderr || 'git add failed');
+    }
+    const ignored = run(['ls-files', '--others', '--ignored', '--exclude-standard', '-z']).split('\0').filter((f) => f && underAllowlist(f, allowlist));
+    for (const file of ignored) run(['add', '-f', '--', `:(literal)${file}`]);
     for (const entry of written) {
       if (!entry.path || !entry.sha256) continue;
       const file = path.resolve(dir, entry.path);
@@ -238,6 +245,9 @@ export function reviewTree(dir, baseline, written = [], ref = null) {
     if (/(?:^|\0)160000 /.test(run(['ls-files', '--stage', '-z']))) return { ok: false, scope: true, error: 'gitlink in review tree' };
     const tree = run(['write-tree']);
     let sha = null;
+    beforeStatusRecheck();
+    const after = status();
+    if (after.status !== 0 || after.stdout !== before.stdout) throw new Error('worktree status changed during snapshot');
     if (ref) {
       const identity = { ...env, GIT_AUTHOR_NAME: 'Orch Foreman', GIT_AUTHOR_EMAIL: 'foreman@orch.invalid', GIT_COMMITTER_NAME: 'Orch Foreman', GIT_COMMITTER_EMAIL: 'foreman@orch.invalid' };
       const commit = inspection.run(['commit-tree', tree, '-p', baseline, '-m', 'Foreman review snapshot'], { env: identity });
@@ -248,8 +258,6 @@ export function reviewTree(dir, baseline, written = [], ref = null) {
       fs.symlinkSync(path.join(inspection.common, 'refs'), refs, process.platform === 'win32' ? 'junction' : 'dir');
       run(['update-ref', ref, sha]);
     }
-    const after = status();
-    if (after.status !== 0 || after.stdout !== before.stdout) throw new Error('worktree status changed during snapshot');
     return { ok: true, tree, sha };
   } catch (error) {
     return { ok: false, error: String(error.message || error) };

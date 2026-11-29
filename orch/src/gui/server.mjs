@@ -154,7 +154,7 @@ export async function startGui(options = {}) {
     if (action === 'park') result = fm.parkItem(store, id, reasonOf(body), actor, body.tag || 'operator');
     else if (action === 'requeue') result = fm.requeueItem(store, id, actor, body.reason ? String(body.reason).slice(0, 200) : 'requeued from the GUI');
     else if (action === 'archive') result = fm.archiveItem(store, id, actor);
-    else if (action === 'accept') result = store.transition(id, 'done', { actor, reason: body.note ? String(body.note).slice(0, 300) : 'accepted from the GUI (merged outside the Foreman)' });
+    else if (action === 'accept') result = fm.acceptItem(store, id, actor, body.note ? String(body.note).slice(0, 300) : 'accepted from the GUI (merged outside the Foreman)', cfg.stateRoot);
     else if (action === 'check-now') return (audit(session, 'check-now', { item: id }, true), fm.requestCheckNow(store, id, actor));
     else {
       const fields = {};

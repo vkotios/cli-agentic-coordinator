@@ -8,6 +8,8 @@ import { loadConfig } from '../config.mjs';
 import { Store } from './store.mjs';
 import { validateItem, isProjectId, validateSetup, PARK_TAGS } from './schema.mjs';
 import { VERDICTS } from './progress.mjs';
+import { readRun } from '../store.mjs';
+import { reviewTree } from './git.mjs';
 
 export function openStore(stateRootArg) {
   return Store.open(loadConfig(stateRootArg).stateRoot);
@@ -70,6 +72,22 @@ export function requeueItem(store, id, actor, reason = 'requeued') {
 
 export function archiveItem(store, id, actor) {
   return store.transition(id, 'archived', { actor, reason: 'archived' });
+}
+
+/** Accept only the current run's unchanged snapshot, retaining genuinely legacy items. */
+export function acceptItem(store, id, actor, reason, stateRoot) {
+  const item = store.getItem(id);
+  if (!item || item.state !== 'needs-review') throw new OrchError(`item ${id} is not awaiting review`, 'foreman-not-needs-review');
+  const current = store.currentRun(id);
+  const events = store.q("SELECT run, data_json FROM events WHERE item = ? AND kind = 'item-needs-review' ORDER BY seq DESC").all(id);
+  const snapshots = events.map((e) => ({ run: e.run, data: e.data_json ? JSON.parse(e.data_json) : {} })).filter((e) => e.data.snapshot_tree);
+  const snapshot = snapshots.find((e) => (e.data.run || e.run) === current?.run_id);
+  if (snapshots.length) {
+    const rec = current?.run_id && readRun(loadConfig(stateRoot), current.run_id);
+    const tree = snapshot && rec?.scope?.baseline && current?.worktree ? reviewTree(current.worktree, rec.scope.baseline, rec.orch_written || [], null, item.spec.allowlist) : null;
+    if (!tree?.ok || tree.tree !== snapshot?.data.snapshot_tree) throw new OrchError('the worktree differs from the reviewed snapshot', 'foreman-snapshot-mismatch');
+  }
+  return store.transition(id, 'done', { actor, reason });
 }
 
 export function summary(store) {

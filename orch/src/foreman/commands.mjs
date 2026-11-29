@@ -2,13 +2,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { OrchError } from '../errors.mjs';
-import { openStore, addProject, setProjectSetup, enqueue, parkItem, requeueItem, archiveItem, summary, answerCheck, requestCheckNow } from './api.mjs';
+import { openStore, addProject, setProjectSetup, enqueue, parkItem, requeueItem, archiveItem, acceptItem, summary, answerCheck, requestCheckNow } from './api.mjs';
 import { runForeman } from './daemon.mjs';
 import { foremanHolder } from './lock.mjs';
 import { readSettings, saveSettings } from './settings.mjs';
 import { loadConfig } from '../config.mjs';
-import { readRun } from '../store.mjs';
-import { reviewTree } from './git.mjs';
 
 function actorOf(args) {
   const by = args.by;
@@ -187,15 +185,7 @@ export async function cmdForeman(args, io = console) {
         return { ...item, exitCode: 0 };
       }
       case 'accept': {
-        const current = store.currentRun(a1);
-        const event = store.q("SELECT data_json FROM events WHERE item = ? AND kind = 'item-needs-review' ORDER BY seq DESC LIMIT 1").get(a1);
-        const data = event?.data_json ? JSON.parse(event.data_json) : null;
-        if (data?.snapshot_tree) {
-          const rec = current?.run_id && readRun(loadConfig(args['state-root']), current.run_id);
-          const tree = rec?.scope?.baseline && current?.worktree ? reviewTree(current.worktree, rec.scope.baseline, rec.orch_written || []) : null;
-          if (!tree?.ok || tree.tree !== data.snapshot_tree) throw new OrchError('the worktree differs from the reviewed snapshot', 'foreman-snapshot-mismatch');
-        }
-        const item = store.transition(a1, 'done', { actor, reason: args.note || 'accepted by the operator (merged outside the Foreman)' });
+        const item = acceptItem(store, a1, actor, args.note || 'accepted by the operator (merged outside the Foreman)', args['state-root']);
         out(args, io, item, `${item.id} accepted`);
         return { ...item, exitCode: 0 };
       }
