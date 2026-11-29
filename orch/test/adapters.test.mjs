@@ -89,7 +89,7 @@ test('S7 codex: discovery subprocess filters the control key and preserves its e
     "const ok = !names.some(k => k.toUpperCase() === 'IGM_CONTROL_KEY') && process.env.CODEX_HOME === process.env.ORCH_TEST_HOME && process.env.ORCH_TEST_SENTINEL === 'safe-value' && process.cwd() === process.env.ORCH_TEST_DIR;",
     "process.stdout.write(JSON.stringify([{name: ok ? 'safe' : 'unsafe'}]));",
   ].join('\n'));
-  withEnv({ ORCH_CODEX_EXE: process.execPath, Igm_Control_Key: 'test-control-sentinel', CODEX_HOME: home, ORCH_TEST_HOME: home, ORCH_TEST_DIR: rd, ORCH_TEST_SENTINEL: 'safe-value' }, () => {
+  withEnv({ ORCH_CODEX_EXE: process.execPath, Igm_Control_Key: 'test-control-sentinel', CODEX_HOME: home, ORCH_TEST_HOME: home, ORCH_TEST_DIR: fs.realpathSync.native(rd), ORCH_TEST_SENTINEL: 'safe-value' }, () => {
     const build = codex.build({ model: 'test', dir: rd, promptPath: path.join(rd, 'prompt.txt'), flags: [] });
     assert.ok(build.args.includes('mcp_servers.safe.enabled=false'));
     assert.ok(!build.args.includes('mcp_servers.unsafe.enabled=false'));
