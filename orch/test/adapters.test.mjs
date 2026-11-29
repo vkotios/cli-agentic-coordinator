@@ -47,27 +47,60 @@ function runDirWith(prompt) {
 test('S7 codex: argv exactly as specified (implement and review), model required, effort explicit', () => {
   const rd = runDirWith('hello');
   const wt = 'C:\\work\\sandbox\\wt with space';
-  const base = { model: 'gpt-5.6-terra', dir: wt, flags: [], promptPath: path.join(rd, 'prompt.txt'), runDir: rd };
+  const calls = [];
+  const base = { model: 'gpt-5.6-terra', dir: wt, flags: [], promptPath: path.join(rd, 'prompt.txt'), runDir: rd, listMcpServers: (exe, dir, args) => { calls.push({ exe, dir, args }); return JSON.stringify([{ name: 'igm' }, { name: 'orch' }]); } };
+  const controls = ['--disable', 'apps', '--disable', 'plugins', '--disable', 'hooks', '--disable', 'browser_use', '--disable', 'computer_use', '--disable', 'remote_plugin', '-c', 'notify=[]'];
+  const isolation = [...controls, '-c', 'mcp_servers.igm.enabled=false', '-c', 'mcp_servers.orch.enabled=false'];
   withEnv({ ORCH_CODEX_EXE: 'C:\\fake\\codex.exe' }, () => {
     const impl = codex.build({ ...base, role: 'implement' });
     assert.equal(impl.file, 'C:\\fake\\codex.exe');
-    assert.deepEqual(impl.args, ['exec', '--cd', wt, '--sandbox', 'workspace-write', '--json', '--color', 'never', '-m', 'gpt-5.6-terra', '-c', 'model_reasoning_effort=medium', '--output-last-message', path.join(rd, 'last-message.txt'), '-']);
+    assert.deepEqual(impl.args, ['exec', '--cd', wt, '--sandbox', 'workspace-write', '--json', '--color', 'never', '-m', 'gpt-5.6-terra', '-c', 'model_reasoning_effort=medium', ...isolation, '--output-last-message', path.join(rd, 'last-message.txt'), '-']);
+    assert.ok(impl.notes.some(n => n.includes('igm, orch')));
     assert.equal(impl.stdinFile, undefined, 'codex reads the prompt FILE on fd 0');
     assert.deepEqual(impl.envSet, { PWD: wt });
     const rev = codex.build({ ...base, role: 'review', effort: 'high', flags: ['--skip-git-repo-check'] });
-    assert.deepEqual(rev.args, ['exec', '--cd', wt, '--sandbox', 'read-only', '--json', '--color', 'never', '-m', 'gpt-5.6-terra', '-c', 'model_reasoning_effort=high', '--output-last-message', path.join(rd, 'last-message.txt'), '--skip-git-repo-check', '-']);
+    assert.deepEqual(rev.args, ['exec', '--cd', wt, '--sandbox', 'read-only', '--json', '--color', 'never', '-m', 'gpt-5.6-terra', '-c', 'model_reasoning_effort=high', ...isolation, '--output-last-message', path.join(rd, 'last-message.txt'), '--skip-git-repo-check', '-']);
     assert.equal(rev.args[rev.args.length - 1], '-', 'the prompt is never on argv');
     assert.ok(!rev.args.includes('hello'));
-    for (const f of ['--sandbox', '-m', '--model=x', '--dangerously-bypass-approvals-and-sandbox', '-c', '--json']) {
+    assert.deepEqual(calls, [impl, rev].map(() => ({ exe: 'C:\\fake\\codex.exe', dir: wt, args: ['mcp', 'list', '--json', ...controls] })));
+    for (const f of ['--sandbox', '-m', '--model=x', '--dangerously-bypass-approvals-and-sandbox', '-c', '--json', '--enable', '--enable=apps', '--disable', '--disable=apps', ...['c', 'p', 's', 'm', 'C', 'o'].flatMap(flag => [`-${flag}value`, `-${flag}=value`]), ...['config', 'profile', 'sandbox', 'model', 'cd', 'output-last-message'].flatMap(flag => [`--${flag}`, `--${flag}=value`])]) {
       assert.throws(() => codex.build({ ...base, flags: [f] }), /may not be overridden/, f);
     }
     assert.throws(() => codex.build({ ...base, effort: 'ludicrous' }), /effort/);
+    for (const listMcpServers of [() => { throw new Error('failed'); }, () => 'not json', () => '{}', () => '[{}]']) {
+      assert.throws(() => codex.build({ ...base, listMcpServers }), e => /** @type {any} */ (e).code === 'codex-tools-unknown');
+    }
+    for (const name of ['a.b', 'a=b', 'a b', '"igm"', '', 'a/b', 'a\nb']) {
+      assert.throws(() => codex.build({ ...base, listMcpServers: () => JSON.stringify([{ name }]) }), e => /** @type {any} */ (e).code === 'codex-tools-unknown', name);
+    }
   });
   assert.equal(codex.needsModel, true);
   assert.throws(() => codex.preLaunch({ model: '' }), /needs --model/);
   assert.throws(() => codex.preLaunch({ model: 'gpt-6-astra' }), /owner's permission/);
   assert.doesNotThrow(() => codex.preLaunch({ model: 'openai/GPT-6-astra', ownerApprovedModel: true }));
   assert.equal(codex.canonicalModel('openai/GPT-5.6-Terra'), 'gpt-5.6-terra');
+});
+
+test('S7 codex: discovery subprocess filters the control key and preserves its environment', () => {
+  const rd = runDirWith('hello');
+  const home = path.join(rd, 'codex-home');
+  const expectedDir = process.platform === 'win32' && /^[a-z]:/i.test(rd)
+    ? (rd[0] === rd[0].toUpperCase() ? rd[0].toLowerCase() : rd[0].toUpperCase()) + rd.slice(1)
+    : rd;
+  fs.writeFileSync(path.join(rd, 'mcp'), [
+    "import('node:fs').then(({default: fs}) => {",
+    "  const canonical = dir => { const resolved = fs.realpathSync.native(dir); return process.platform === 'win32' ? resolved.toLowerCase() : resolved; };",
+    "  const sameDirectory = () => { try { return canonical(process.cwd()) === canonical(process.env.ORCH_TEST_DIR); } catch { return false; } };",
+    "  const checks = { control_key_filtered: !Object.keys(process.env).some(k => k.toUpperCase() === 'IGM_CONTROL_KEY'), config_home_preserved: process.env.CODEX_HOME === process.env.ORCH_TEST_HOME, sentinel_preserved: process.env.ORCH_TEST_SENTINEL === 'safe-value', directory_preserved: sameDirectory() };",
+    "  process.stdout.write(JSON.stringify(Object.entries(checks).map(([name, ok]) => ({name: `${name}_${ok ? 'pass' : 'fail'}`}))));",
+    "});",
+  ].join('\n'));
+  withEnv({ ORCH_CODEX_EXE: process.execPath, Igm_Control_Key: 'test-control-sentinel', CODEX_HOME: home, ORCH_TEST_HOME: home, ORCH_TEST_DIR: expectedDir, ORCH_TEST_SENTINEL: 'safe-value' }, () => {
+    const build = codex.build({ model: 'test', dir: rd, promptPath: path.join(rd, 'prompt.txt'), flags: [] });
+    for (const name of ['control_key_filtered', 'config_home_preserved', 'sentinel_preserved', 'directory_preserved']) {
+      assert.ok(build.args.includes(`mcp_servers.${name}_pass.enabled=false`), `${name} failed`);
+    }
+  });
 });
 
 test('S7 codex: model used from the RECORDED header of a real codex run; absent header = unknown', () => {
@@ -110,6 +143,7 @@ test('S7 codex end to end: prompt delivered on stdin BYTE-EXACT via "-", model r
   const handoff = hostileHandoff({ nonAscii: true });
   const c = makeCase('s7-codex', { handoff });
   t.after(() => c.cleanup());
+  fs.writeFileSync(path.join(c.work, 'mcp'), "process.stdout.write('[]');\n");
   // node.exe stands in for codex.exe: `node exec <args>` runs the file `exec` in the
   // worktree. It prints a codex-shaped header on stderr and JSONL on stdout.
   fs.writeFileSync(

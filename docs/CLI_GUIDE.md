@@ -189,6 +189,13 @@ shims npm installs are deliberately **not** accepted (see opencode below).
 
 ## codex (implementer, reviewer, or alternative orchestrator)
 
+- Worker isolation (Codex **0.172.0**, CLI facts verified): orch passes `--disable` for
+  `apps`, `plugins`, `hooks`, `browser_use`, `computer_use` and `remote_plugin`, plus
+  `-c notify=[]`. It uses the same controls with `mcp list --json` to filter out
+  plugin-provided MCP servers during discovery, then passes
+  `-c mcp_servers.<name>.enabled=false` for each discovered server, preventing access to
+  those external tools and hooks. Discovery removes `IGM_CONTROL_KEY` (including case variants)
+  from its inherited environment. A failed or invalid list blocks the launch.
 - Observed on **0.154.0**; native Windows controller, implementer and reviewer roles also verified on
   **0.156.1**.
 - Launch: `codex.exe exec --cd <worktree> --sandbox workspace-write --json -m <model>
