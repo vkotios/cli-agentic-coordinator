@@ -8,10 +8,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { TEST_ROOT } from './helpers.mjs';
 import { makeRepo } from './wf-helpers.mjs';
 import { gitSafe, openInspection, reviewTree } from '../src/foreman/git.mjs';
-import { ignoredOutsideAllowlist } from '../src/foreman/acceptance.mjs';
+import { IGNORED_LISTING_BUDGET, ignoredOutsideAllowlist } from '../src/foreman/acceptance.mjs';
 import { worktreeFingerprint } from '../src/foreman/progress.mjs';
 
 const fwd = (p) => p.replace(/\\/g, '/');
@@ -72,6 +74,33 @@ test('review tree treats ignored allowed filenames as literal pathspecs', (t) =>
   assert.notEqual(gitSafe(c.dir, ['cat-file', '-e', `${tree.sha}:result1.log`]).status, 0);
 });
 
+test('review tree uses the setup listing budget and skips listing for an empty allowlist', (t) => {
+  const c = setup(t, 'snapshot-listing-budget');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  const original = childProcess.spawnSync;
+  let listings = 0;
+  Object.defineProperty(childProcess, 'spawnSync', { configurable: true, writable: true, value: function (command, args, options) {
+    if (args.includes('ls-files') && args.includes('--ignored')) {
+      listings++;
+      assert.equal(options.maxBuffer, IGNORED_LISTING_BUDGET.maxBuffer);
+      assert.equal(options.timeout, IGNORED_LISTING_BUDGET.timeout);
+      return { status: 0, stderr: '', stdout: 'unrelated/ignored-file\0'.repeat(190000) + 'hidden.log\0' };
+    }
+    return original(command, args, options);
+  } });
+  syncBuiltinESMExports();
+  try {
+    const tree = reviewTree(c.dir, baseline, [], null, ['hidden.log']);
+    assert.equal(tree.ok, true, tree.error);
+    assert.equal(listings, 1);
+    assert.equal(reviewTree(c.dir, baseline).ok, true);
+    assert.equal(listings, 1);
+  } finally {
+    Object.defineProperty(childProcess, 'spawnSync', { configurable: true, writable: true, value: original });
+    syncBuiltinESMExports();
+  }
+});
+
 test('review tree rejects a nested unborn repository as a scope violation', (t) => {
   const c = setup(t, 'snapshot-unborn');
   const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
@@ -81,6 +110,19 @@ test('review tree rejects a nested unborn repository as a scope violation', (t) 
   const result = reviewTree(c.dir, baseline, [], 'refs/orch/review/unborn');
   assert.equal(result.scope, true, result.error);
   assert.notEqual(gitSafe(c.dir, ['show-ref', '--verify', 'refs/orch/review/unborn']).status, 0);
+});
+
+test('review tree rejects an ignored allowlisted unborn repository without publishing a ref', (t) => {
+  const c = setup(t, 'snapshot-ignored-unborn');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  fs.appendFileSync(path.join(c.dir, '.git', 'info', 'exclude'), '\nnested/\n');
+  fs.mkdirSync(path.join(c.dir, 'nested'));
+  sh(path.join(c.dir, 'nested'), 'init', '-q');
+  fs.writeFileSync(path.join(c.dir, 'nested', 'new.txt'), 'new');
+  const result = reviewTree(c.dir, baseline, [], 'refs/orch/review/ignored-unborn', ['nested']);
+  assert.equal(result.ok, false);
+  assert.equal(result.scope, true, result.error);
+  assert.notEqual(gitSafe(c.dir, ['show-ref', '--verify', 'refs/orch/review/ignored-unborn']).status, 0);
 });
 
 test('review tree does not publish a ref if status changes during the snapshot', (t) => {

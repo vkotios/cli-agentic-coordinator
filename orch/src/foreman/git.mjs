@@ -25,7 +25,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { safeEnv } from './env.mjs';
-import { underAllowlist } from './acceptance.mjs';
+import { IGNORED_LISTING_BUDGET, underAllowlist } from './acceptance.mjs';
 
 const NO_HOOKS = process.platform === 'win32' ? 'NUL' : '/dev/null';
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -232,8 +232,18 @@ export function reviewTree(dir, baseline, written = [], ref = null, allowlist = 
       if (/does not have a commit checked out/i.test(added.stderr)) return { ok: false, scope: true, error: added.stderr };
       throw new Error(added.stderr || 'git add failed');
     }
-    const ignored = run(['ls-files', '--others', '--ignored', '--exclude-standard', '-z']).split('\0').filter((f) => f && underAllowlist(f, allowlist));
-    for (const file of ignored) run(['add', '-f', '--', `:(literal)${file}`]);
+    if (allowlist.length) {
+      const listing = inspection.run(['ls-files', '--others', '--ignored', '--exclude-standard', '-z'], { ...IGNORED_LISTING_BUDGET, env });
+      if (listing.status !== 0) throw new Error(listing.error?.message || listing.stderr || 'git ls-files failed');
+      const ignored = listing.stdout.split('\0').filter((f) => f && underAllowlist(f, allowlist));
+      for (const file of ignored) {
+        const forced = inspection.run(['add', '-f', '--', `:(literal)${file}`], { env });
+        if (forced.status !== 0) {
+          if (/does not have a commit checked out/i.test(forced.stderr)) return { ok: false, scope: true, error: forced.stderr };
+          throw new Error(forced.stderr || 'git add failed');
+        }
+      }
+    }
     for (const entry of written) {
       if (!entry.path || !entry.sha256) continue;
       const file = path.resolve(dir, entry.path);
