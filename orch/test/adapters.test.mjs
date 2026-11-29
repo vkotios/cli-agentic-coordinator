@@ -84,15 +84,22 @@ test('S7 codex: argv exactly as specified (implement and review), model required
 test('S7 codex: discovery subprocess filters the control key and preserves its environment', () => {
   const rd = runDirWith('hello');
   const home = path.join(rd, 'codex-home');
+  const expectedDir = process.platform === 'win32' && /^[a-z]:/i.test(rd)
+    ? (rd[0] === rd[0].toUpperCase() ? rd[0].toLowerCase() : rd[0].toUpperCase()) + rd.slice(1)
+    : rd;
   fs.writeFileSync(path.join(rd, 'mcp'), [
-    "const names = Object.keys(process.env);",
-    "const ok = !names.some(k => k.toUpperCase() === 'IGM_CONTROL_KEY') && process.env.CODEX_HOME === process.env.ORCH_TEST_HOME && process.env.ORCH_TEST_SENTINEL === 'safe-value' && process.cwd() === process.env.ORCH_TEST_DIR;",
-    "process.stdout.write(JSON.stringify([{name: ok ? 'safe' : 'unsafe'}]));",
+    "import('node:fs').then(({default: fs}) => {",
+    "  const canonical = dir => { const resolved = fs.realpathSync.native(dir); return process.platform === 'win32' ? resolved.toLowerCase() : resolved; };",
+    "  const sameDirectory = () => { try { return canonical(process.cwd()) === canonical(process.env.ORCH_TEST_DIR); } catch { return false; } };",
+    "  const checks = { control_key_filtered: !Object.keys(process.env).some(k => k.toUpperCase() === 'IGM_CONTROL_KEY'), config_home_preserved: process.env.CODEX_HOME === process.env.ORCH_TEST_HOME, sentinel_preserved: process.env.ORCH_TEST_SENTINEL === 'safe-value', directory_preserved: sameDirectory() };",
+    "  process.stdout.write(JSON.stringify(Object.entries(checks).map(([name, ok]) => ({name: `${name}_${ok ? 'pass' : 'fail'}`}))));",
+    "});",
   ].join('\n'));
-  withEnv({ ORCH_CODEX_EXE: process.execPath, Igm_Control_Key: 'test-control-sentinel', CODEX_HOME: home, ORCH_TEST_HOME: home, ORCH_TEST_DIR: fs.realpathSync.native(rd), ORCH_TEST_SENTINEL: 'safe-value' }, () => {
+  withEnv({ ORCH_CODEX_EXE: process.execPath, Igm_Control_Key: 'test-control-sentinel', CODEX_HOME: home, ORCH_TEST_HOME: home, ORCH_TEST_DIR: expectedDir, ORCH_TEST_SENTINEL: 'safe-value' }, () => {
     const build = codex.build({ model: 'test', dir: rd, promptPath: path.join(rd, 'prompt.txt'), flags: [] });
-    assert.ok(build.args.includes('mcp_servers.safe.enabled=false'));
-    assert.ok(!build.args.includes('mcp_servers.unsafe.enabled=false'));
+    for (const name of ['control_key_filtered', 'config_home_preserved', 'sentinel_preserved', 'directory_preserved']) {
+      assert.ok(build.args.includes(`mcp_servers.${name}_pass.enabled=false`), `${name} failed`);
+    }
   });
 });
 
