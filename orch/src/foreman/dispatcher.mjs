@@ -18,7 +18,7 @@ import { foremanDir } from './store.mjs';
 import { readSettings } from './settings.mjs';
 import { runAcceptance, runCheck, tailOf, ignoredOutsideAllowlist, purgeIgnored, snapshotIgnored } from './acceptance.mjs';
 import { setupEnv } from './env.mjs';
-import { gitSafe, reviewTree } from './git.mjs';
+import { gitSafe, reviewTree, carryReviewTree } from './git.mjs';
 import { needsReview } from './schema.mjs';
 import { readRun, TERMINAL } from '../store.mjs';
 import { recordRun } from '../ledger.mjs';
@@ -26,6 +26,7 @@ import { parkIntent } from './progress.mjs';
 import { worktreeRecordForDir } from '../worktrees.mjs';
 import { readResource, withWpOperation } from '../resources.mjs';
 import { readClaim, cmdRelease } from '../claims.mjs';
+import { reconcileReviews, launchReview, reviewRepoBusy } from './review-dispatch.mjs';
 
 const verifying = new WeakMap();
 
@@ -54,16 +55,18 @@ const PARK_FOR_STATUS = {
 
 export class Dispatcher {
   /**
-   * @param {{store: any, stateRoot: string, call: (argv: string[]) => Promise<any>, progress?: any, now?: () => number, occupancy?: (cfg: any, lane: string) => Promise<any>, testOnlyReviewPolicy?: (project: string) => boolean}} o
+   * @param {{store: any, stateRoot: string, call: (argv: string[], options?: any) => Promise<any>, progress?: any, now?: () => number, occupancy?: (cfg: any, lane: string) => Promise<any>, reviewQualified?: (project: string, review: any) => boolean, reviewRouteFacts?: (input: any) => any, resolveCorrection?: (input: any) => any}} o
    */
-  constructor({ store, stateRoot, call, progress = null, now = () => Date.now(), occupancy = laneOccupancy, testOnlyReviewPolicy = () => false }) {
+  constructor({ store, stateRoot, call, progress = null, now = () => Date.now(), occupancy = laneOccupancy, reviewQualified = () => false, reviewRouteFacts = () => null, resolveCorrection = () => null }) {
     this.store = store;
     this.stateRoot = stateRoot;
     this.call = call;
     this.progress = progress;
     this.now = now;
     this.occupancy = occupancy;
-    this.testOnlyReviewPolicy = testOnlyReviewPolicy;
+    this.reviewQualified = reviewQualified;
+    this.reviewRouteFacts = reviewRouteFacts;
+    this.resolveCorrection = resolveCorrection;
     this.cfg = loadConfig(stateRoot);
     this.dir = foremanDir(this.cfg.stateRoot);
   }
@@ -76,7 +79,11 @@ export class Dispatcher {
   async tick() {
     const settings = this.settings;
     await this.reconcile(settings);
-    if (!settings.paused) await this.launchNext(settings);
+    await reconcileReviews(this, settings);
+    if (!settings.paused) {
+      await launchReview(this, settings);
+      await this.launchNext(settings);
+    }
     return { counts: this.store.counts() };
   }
 
@@ -257,7 +264,7 @@ export class Dispatcher {
     // Everything checkable passed. Review, grading and merging stay with a person or a frontier
     // session (a deterministic daemon cannot grade findings), so the item waits here.
     const rec = readRun(this.cfg, run.run_id);
-    const autoReview = this.testOnlyReviewPolicy(item.project) === true && needsReview({ ...item.spec, review: item.review });
+    const autoReview = settings.review.enabled === true && settings.review.projects.includes(item.project) && this.reviewQualified(item.project, settings.review) === true && needsReview({ ...item.spec, review: item.review });
     const liveClaim = () => {
       const claim = readClaim(this.cfg, item.wp || item.id);
       return claim.state === 'ok' && claim.value.by === actor && resource?.claim_token && claim.value.token === resource.claim_token ? claim.value : null;
@@ -296,10 +303,11 @@ export class Dispatcher {
     if (transitioned) await this.releaseBoundClaim(item, settings, resource?.claim_token);
   }
 
-  async releaseBoundClaim(item, settings, token) {
+  async releaseBoundClaim(item, settings, token, stillCurrent = () => true) {
     if (!token) return;
     const wp = item.wp || item.id;
     await withWpOperation(this.cfg, wp, async () => {
+      if (!stillCurrent()) return;
       const claim = readClaim(this.cfg, wp);
       if (claim.state !== 'ok' || claim.value.by !== settings.actor || claim.value.token !== token) return;
       const result = await cmdRelease(this.cfg, { _: [wp], by: settings.actor }, { log() {} });
@@ -341,6 +349,8 @@ export class Dispatcher {
   // ---- starting ------------------------------------------------------------------------
 
   resolveRoute(item, settings) {
+    // Review corrections may only use their explicitly bound route.
+    if (item.carry || item.phase === 'escalated') return null;
     const route = item.spec.route || settings.defaultRoute;
     if (!route || !route.cli || !route.model) return null;
     return route;
@@ -351,8 +361,13 @@ export class Dispatcher {
     if (running >= settings.maxConcurrent) return null;
     const item = this.store.pickNext();
     if (!item) return null;
+    if (reviewRepoBusy(this, item)) return null;
     const actor = settings.actor;
-    const route = this.resolveRoute(item, settings);
+    let correction = null;
+    try { correction = JSON.parse(this.store.kvGet(`correction:${item.id}`) || 'null'); } catch { correction = { status: 'invalid' }; }
+    const lastReview = this.store.q('SELECT outcome, attempt FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(item.id);
+    if (!correction && lastReview?.attempt === item.attempt && lastReview?.outcome === 'send-back') correction = { status: 'missing' };
+    const route = correction ? (correction.status === 'ready' ? correction.route : null) : this.resolveRoute(item, settings);
     if (!route) {
       this.store.transition(item.id, 'parked', { actor, parkTag: 'needs-input', reason: 'no route: the item names none and the Foreman has no default route' });
       return item.id;
@@ -377,10 +392,16 @@ export class Dispatcher {
     if (occupancy.serial && occupancy.free < 1) return null;
 
     const project = this.store.getProject(item.project);
-    const run = this.store.startRun(item.id, route, actor);
+    let run;
+    try { run = this.store.startRun(item.id, route, actor, correction); }
+    catch (error) {
+      if (!correction) throw error;
+      this.store.transition(item.id, 'parked', { actor, parkTag: 'needs-input', reason: `correction intent refused: ${error.message}` });
+      return item.id;
+    }
     this.store.kvSet('last_project', item.project);
     try {
-      await this.start(item, project, run, route, settings);
+      await this.start(item, project, run, route, settings, correction);
     } catch (error) {
       const latest = this.store.getRun(run.id);
       const rec = latest.run_id && readRun(this.cfg, latest.run_id);
@@ -391,7 +412,8 @@ export class Dispatcher {
       if (rec && TERMINAL.has(rec.status)) await this.recordEvidence(item, latest, dispositionFor(rec), settings);
       this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { error: String(error && error.message ? error.message : error) } });
       this.store.transition(item.id, 'parked', { actor, parkTag: 'needs-input', reason: `launch failed: ${String(error && error.message ? error.message : error).slice(0, 400)}` });
-      await this.releaseClaim({ id: item.id, wp: item.id }, settings);
+      if (correction) await this.releaseBoundClaim(item, settings, correction.claimToken);
+      else await this.releaseClaim({ id: item.id, wp: item.id }, settings);
     }
     return item.id;
   }
@@ -462,10 +484,22 @@ export class Dispatcher {
     return finish(true, '', { ignored_files: snapshot.count, ignored_bytes: snapshot.bytes });
   }
 
-  async start(item, project, run, route, settings) {
+  async start(item, project, run, route, settings, correction = null) {
     const actor = settings.actor;
     const wp = item.id;
-    const claim = await this.call(['claim', wp, '--by', actor]);
+    const assertCorrection = () => {
+      const saved = JSON.parse(this.store.kvGet(`correction:${item.id}`) || 'null');
+      const claim = readClaim(this.cfg, wp);
+      const review = this.store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(item.id);
+      if (!correction || JSON.stringify(saved) !== JSON.stringify({ ...correction, status: 'consumed' }) ||
+          review?.id !== correction.reviewId || review?.nonce !== correction.nonce || review?.state !== 'finished' ||
+          review?.run_row_id !== correction.runId || review?.claim_token !== correction.claimToken ||
+          review?.snapshot !== correction.source.snapshot || review?.snapshot_tree !== correction.source.tree || review?.baseline !== correction.source.baseline ||
+          this.store.currentRun(item.id)?.id !== run.id || this.store.getItem(item.id)?.state !== 'running' ||
+          claim.state !== 'ok' || claim.value.by !== actor || claim.value.token !== correction.claimToken) throw new Error('correction intent or claim changed');
+    };
+    if (correction) assertCorrection();
+    const claim = correction ? { ok: true } : await this.call(['claim', wp, '--by', actor]);
     if (!claim.ok) {
       if (claim.exitCode === 3) {
         // Someone else holds the package. Put the item back; nothing was created.
@@ -475,7 +509,8 @@ export class Dispatcher {
       }
       throw new Error(`claim failed: ${claim.error || claim.text}`);
     }
-    const wt = await this.call(['worktree', 'create', '--repo', project.repo, '--wp', wp, '--slice', run.slice, '--by', actor, '--base', project.default_branch]);
+    const bound = correction ? { expectedClaimToken: correction.claimToken } : undefined;
+    const wt = await this.call(['worktree', 'create', '--repo', project.repo, '--wp', wp, '--slice', run.slice, '--by', actor, '--base', correction?.mode === 'fresh' ? project.default_branch : correction?.source.baseline || project.default_branch], bound);
     if (!wt.ok || !wt.out?.path) throw new Error(`worktree create failed: ${wt.error || wt.text.slice(0, 300)}`);
     this.store.updateRun(run.id, { worktree: wt.out.path });
 
@@ -485,20 +520,38 @@ export class Dispatcher {
       if (!setup.ok) {
         this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { setup: 'failed', log: setup.log } });
         this.store.transition(item.id, 'parked', { actor, parkTag: 'setup-failed', reason: setup.reason });
-        await this.releaseClaim(item, settings);
+        if (correction) await this.releaseBoundClaim(item, settings, correction.claimToken);
+        else await this.releaseClaim(item, settings);
         return;
+      }
+    }
+
+    if (correction) {
+      assertCorrection();
+      if (correction.mode === 'fresh') {
+        const object = gitSafe(wt.out.path, ['cat-file', '-p', correction.source.snapshot]);
+        const type = gitSafe(wt.out.path, ['cat-file', '-t', correction.source.snapshot]);
+        const lines = object.stdout?.split('\n') ?? [];
+        if (object.status !== 0 || type.status !== 0 || type.stdout.trim() !== 'commit' || lines[0] !== `tree ${correction.source.tree}` ||
+            lines[1] !== `parent ${correction.source.baseline}` || lines[2]?.startsWith('parent ')) throw new Error('correction snapshot identity mismatch');
+      } else {
+        const registration = worktreeRecordForDir(this.cfg, wt.out.path);
+        const resource = registration && readResource(this.cfg, registration.id);
+        const carried = carryReviewTree(wt.out.path, correction.source.baseline, correction.source.snapshot, correction.source.tree, item.spec.allowlist, resource);
+        if (!carried.ok) throw new Error(`correction carry failed: ${carried.error}`);
       }
     }
 
     const handoffDir = path.join(this.dir, 'handoffs');
     fs.mkdirSync(handoffDir, { recursive: true });
     const handoffFile = path.join(handoffDir, `${item.id}-a${item.attempt + 1}.txt`);
-    fs.writeFileSync(handoffFile, item.spec.handoff, 'utf8');
+    fs.writeFileSync(handoffFile, correction ? correction.contract : item.spec.handoff, 'utf8');
 
     const argv = ['run', '--cli', route.cli, '--model', route.model, '--dir', wt.out.path, '--handoff', handoffFile, '--wp', wp, '--slice', run.slice, '--by', actor, '--size', item.size, '--no-window'];
     for (const allowed of item.spec.allowlist) argv.push('--allow', allowed);
     for (const flag of route.flags || []) argv.push('--flag', flag);
-    const launched = await this.call(argv);
+    if (correction) assertCorrection();
+    const launched = await this.call(argv, bound);
     const id = launched.out?.id ?? null;
     if (launched.out?.admission === 'lane-busy') {
       // Save the admission and ID in the same write before returning the item to ready.

@@ -64,6 +64,7 @@ export function decideNext(item, lastRound, settings) {
         new Set(item.validations.map((v) => v.id)).size !== item.validations.length ||
         item.validations.some((v) => !item.findingIds.includes(v.id) ||
           !['confirmed', 'refuted', 'unverifiable'].includes(v.status))) return invalid();
+    if (item.validations.some((v) => v.status === 'unverifiable')) return { state: 'parked', parkTag: 'needs-input' };
     if (item.validations.some((v) => v.status === 'confirmed')) return { state: 'ready', phase: 'escalated', carry: null };
     if (item.validations.every((v) => v.status === 'refuted')) return { state: 'needs-review' };
     return { state: 'parked', parkTag: 'needs-input' };

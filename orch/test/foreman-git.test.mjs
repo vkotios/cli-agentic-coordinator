@@ -12,7 +12,7 @@ import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { TEST_ROOT } from './helpers.mjs';
 import { makeRepo } from './wf-helpers.mjs';
-import { gitSafe, openInspection, reviewTree as inspectReviewTree } from '../src/foreman/git.mjs';
+import { gitSafe, openInspection, carryReviewTree, reviewTree as inspectReviewTree } from '../src/foreman/git.mjs';
 import { IGNORED_LISTING_BUDGET, ignoredOutsideAllowlist } from '../src/foreman/acceptance.mjs';
 import { worktreeFingerprint } from '../src/foreman/progress.mjs';
 
@@ -73,6 +73,107 @@ function setup(t, name) {
 }
 
 const ran = (c) => fs.existsSync(c.marker);
+
+function carryFixture(t) {
+  const c = setup(t, 'carry');
+  sh(c.dir, 'reset', '--hard', 'HEAD');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  fs.writeFileSync(path.join(c.dir, 'a.txt'), 'reviewed\n');
+  fs.writeFileSync(path.join(c.dir, 'binary'), Buffer.from([0, 1, 255]));
+  fs.rmSync(path.join(c.dir, '.gitattributes'));
+  fs.writeFileSync(path.join(c.dir, 'new.txt'), 'new\n');
+  const snap = reviewTree(c.dir, baseline, [], 'refs/orch/review/carry', ['binary', '.gitattributes', 'new.txt']);
+  assert.equal(snap.ok, true, snap.error);
+  const wt = path.join(c.base, 'fresh');
+  sh(c.dir, 'worktree', 'add', '-q', '-b', 'correction', wt, baseline);
+  const admin = sh(wt, 'rev-parse', '--absolute-git-dir').trim();
+  const common = path.join(c.dir, '.git');
+  const resource = { state: 'present', confirmed_at: 'fixture', path: wt, common_dir: common, common_identity: stamp(common), identity: { path: stamp(wt), admin_dir: admin, admin: stamp(admin) } };
+  const allowed = ['a.txt', 'binary', '.gitattributes', 'new.txt'];
+  return { ...c, baseline, snap, wt, resource, allowed, carry: () => carryReviewTree(wt, baseline, snap.sha, snap.tree, allowed, resource) };
+}
+
+test('carry restores snapshot as unstaged changes and preserves setup output and branch', (t) => {
+  const c = carryFixture(t);
+  fs.writeFileSync(path.join(c.wt, 'setup-output'), 'keep');
+  const branch = sh(c.wt, 'symbolic-ref', 'HEAD');
+  const result = c.carry();
+  assert.equal(result.ok, true, result.error);
+  assert.equal(sh(c.wt, 'symbolic-ref', 'HEAD'), branch);
+  assert.equal(sh(c.wt, 'rev-parse', 'HEAD').trim(), c.baseline);
+  assert.equal(sh(c.wt, 'diff', '--cached', '--name-only'), '');
+  assert.equal(fs.readFileSync(path.join(c.wt, 'setup-output'), 'utf8'), 'keep');
+  assert.deepEqual(fs.readFileSync(path.join(c.wt, 'binary')), Buffer.from([0, 1, 255]));
+  const digest = crypto.createHash('sha256').update('keep').digest('hex');
+  const actual = inspectReviewTree(c.wt, c.baseline, [{ path: 'setup-output', sha256: digest }], null, c.allowed);
+  assert.equal(actual.tree, c.snap.tree);
+});
+
+test('carry preserves checkout conversion, executable mode and symlinks where supported', (t) => {
+  const c = setup(t, 'carry-modes');
+  sh(c.dir, 'reset', '--hard', 'HEAD');
+  sh(c.dir, 'config', 'core.autocrllf', 'true');
+  const baseline = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  fs.writeFileSync(path.join(c.dir, 'a.txt'), 'changed\r\n');
+  fs.writeFileSync(path.join(c.dir, 'script'), '#!/bin/sh\n');
+  if (process.platform !== 'win32') fs.chmodSync(path.join(c.dir, 'script'), 0o755);
+  let link = false;
+  try { fs.symlinkSync('a.txt', path.join(c.dir, 'link')); link = true; } catch { /* host does not permit symlinks */ }
+  const allowed = ['a.txt', 'script', ...(link ? ['link'] : [])];
+  const snap = reviewTree(c.dir, baseline, [], 'refs/orch/review/modes', allowed);
+  assert.equal(snap.ok, true, snap.error);
+  const wt = path.join(c.base, 'fresh');
+  sh(c.dir, 'worktree', 'add', '-q', '-b', 'modes', wt, baseline);
+  const common = path.join(c.dir, '.git'), admin = sh(wt, 'rev-parse', '--absolute-git-dir').trim();
+  const resource = { state: 'present', confirmed_at: 'fixture', path: wt, common_dir: common, common_identity: stamp(common), identity: { path: stamp(wt), admin_dir: admin, admin: stamp(admin) } };
+  const result = carryReviewTree(wt, baseline, snap.sha, snap.tree, allowed, resource);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(fs.readFileSync(path.join(wt, 'a.txt'), 'utf8'), 'changed\r\n');
+  if (process.platform !== 'win32') assert.ok(fs.statSync(path.join(wt, 'script')).mode & 0o111);
+  if (link) assert.equal(fs.readlinkSync(path.join(wt, 'link')), 'a.txt');
+  assert.equal(inspectReviewTree(wt, baseline).tree, snap.tree);
+});
+
+test('carry refuses mismatched identity, baseline, tree, scope, dirty files and collisions', (t) => {
+  const c = carryFixture(t);
+  const carry = (base = c.baseline, tree = c.snap.tree, allowed = c.allowed, resource = c.resource) => carryReviewTree(c.wt, base, c.snap.sha, tree, allowed, resource);
+  assert.equal(carry(c.snap.sha).ok, false);
+  assert.equal(carry(c.baseline, c.baseline).ok, false);
+  assert.equal(carry(c.baseline, c.snap.tree, []).ok, false);
+  assert.equal(carry(c.baseline, c.snap.tree, c.allowed, { ...c.resource, common_identity: 'changed' }).ok, false);
+  fs.writeFileSync(path.join(c.wt, 'a.txt'), 'local');
+  assert.equal(carry().ok, false);
+  sh(c.wt, 'add', 'a.txt');
+  assert.equal(carry().ok, false);
+  sh(c.wt, 'reset', '--hard', 'HEAD');
+  sh(c.wt, 'update-index', '--assume-unchanged', 'a.txt');
+  assert.equal(carry().ok, false);
+  sh(c.wt, 'update-index', '--no-assume-unchanged', 'a.txt');
+  sh(c.wt, 'checkout', '--', 'a.txt');
+  fs.writeFileSync(path.join(c.wt, 'new.txt'), 'setup');
+  assert.equal(carry().ok, false);
+  assert.equal(fs.readFileSync(path.join(c.wt, 'new.txt'), 'utf8'), 'setup');
+  assert.equal(sh(c.wt, 'rev-parse', 'HEAD').trim(), c.baseline);
+});
+
+test('carry reports a potentially partial operation when reset fails', (t) => {
+  const c = carryFixture(t);
+  const original = childProcess.spawnSync;
+  Object.defineProperty(childProcess, 'spawnSync', { configurable: true, writable: true, value: function (command, args, options) {
+    if (args.includes('reset') && args.includes('--mixed')) return { status: 1, stderr: 'reset failed', stdout: '' };
+    return original(command, args, options);
+  } });
+  syncBuiltinESMExports();
+  try {
+    const result = c.carry();
+    assert.equal(result.ok, false);
+    assert.equal(result.partial, true);
+    assert.match(result.error, /partially applied.*reset failed/);
+  } finally {
+    Object.defineProperty(childProcess, 'spawnSync', { configurable: true, writable: true, value: original });
+    syncBuiltinESMExports();
+  }
+});
 
 test('review tree includes allowed ignored content and excludes orch-written files', (t) => {
   const c = setup(t, 'snapshot-ignored');

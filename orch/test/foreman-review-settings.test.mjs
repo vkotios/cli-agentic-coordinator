@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { validateReviewSettings } from '../src/foreman/review-settings.mjs';
+import { readSettings, saveSettings } from '../src/foreman/settings.mjs';
 
 const route = (tier, n) => ({ cli: `cli${tier}${n}`, model: `family${tier}${n}-model` });
 const config = () => ({ enabled: true, projects: ['alpha', 'beta'], riskPaths: { alpha: [], beta: [{ pattern: '^(src|test)/.+\\.(mjs|js)$', reason: 'code', lenses: ['tests'] }] }, tiers: Object.fromEntries([1, 2, 3].map(t => [`T${t}`, { reviewers: [route(t, 1), route(t, 2)], implementers: [route(t, 1)] }])) });
@@ -45,4 +46,80 @@ test('requires known routes, workloads and complete independent tiers', () => {
   c = config(); c.tiers.T3.reviewers.pop(); invalid(c);
   c = config(); c.tiers.T1.reviewers.push({ ...c.tiers.T1.reviewers[0], model: 'provider/' + c.tiers.T1.reviewers[0].model }); invalid(c);
   c = config(); f = facts(); f.quota = { enabled: true, routes: [] }; invalid(c, f);
+  c = config(); f = facts(); delete f.roster[0].family; invalid(c, f);
+});
+
+function fixtureStore(value = {}) {
+  let row = { value, version: 0 }, events = [], inTransaction = false;
+  return {
+    tx: fn => {
+      inTransaction = true;
+      try { return fn(); } finally { inTransaction = false; }
+    },
+    getSetting: () => structuredClone(row),
+    setSetting: (key, next, actor) => {
+      assert.equal(inTransaction, true);
+      row = { value: structuredClone(next), version: row.version + 1 };
+      events.push({ key, actor, version: row.version });
+      return structuredClone(row);
+    },
+    events: () => structuredClone(events),
+  };
+}
+
+test('normal settings expose fresh disabled defaults and preserve legacy inspection', () => {
+  const store = fixtureStore();
+  readSettings(store).review.tiers.T1.reviewers.push('changed');
+  assert.equal(readSettings(store).review.enabled, false);
+  assert.deepEqual(readSettings(store).review.tiers.T1.reviewers, []);
+  const legacy = { enabled: false, oldField: 'inspectable' };
+  assert.deepEqual(readSettings(fixtureStore({ review: legacy })).review, legacy);
+});
+
+test('settings save validates all policy and qualification before persisting', () => {
+  const store = fixtureStore({ paused: false });
+  const f = facts(), c = config();
+  const trusted = { loadFacts: () => f, qualified: project => ['alpha', 'beta'].includes(project) };
+  const saved = saveSettings(store, { review: c, paused: true }, 'tester', trusted);
+  assert.equal(saved.version, 1);
+  assert.deepEqual(readSettings(store).review, validateReviewSettings(c, f));
+  assert.deepEqual(store.events(), [{ key: 'foreman', actor: 'tester', version: 1 }]);
+  const before = store.getSetting();
+  f.roster[0].family = '';
+  assert.throws(() => saveSettings(store, { review: c, paused: false }, 'tester', trusted), /family/);
+  f.roster[0].family = 'family11';
+  assert.throws(() => saveSettings(store, { review: c, paused: false }, 'tester', { ...trusted, qualified: () => false }), /qualification/);
+  assert.throws(() => saveSettings(store, { review: c, paused: false }, 'tester', { loadFacts: () => f }), /qualification/);
+  f.quota = { enabled: true, routes: [] };
+  assert.throws(() => saveSettings(store, { review: c, paused: false }, 'tester', trusted), /quota/);
+  assert.deepEqual(store.getSetting(), before);
+  assert.equal(store.events().length, 1);
+  saveSettings(store, { review: { enabled: false } }, 'tester', trusted);
+  assert.equal(readSettings(store).review.enabled, false);
+});
+
+test('pause preserves enabled review without consulting review evidence', () => {
+  const review = validateReviewSettings(config(), facts());
+  const store = fixtureStore({ paused: false, review });
+  const trusted = { loadFacts: () => { throw new Error('unexpected facts lookup'); }, qualified: () => { throw new Error('unexpected qualification'); } };
+  saveSettings(store, { paused: true }, 'tester', trusted);
+  assert.deepEqual(store.getSetting().value, { paused: true, review });
+});
+
+test('settings are read inside the save transaction for enabled and disabled policies', () => {
+  for (const review of [validateReviewSettings(config(), facts()), { enabled: false }]) {
+    const store = fixtureStore({ review });
+    const getSetting = store.getSetting, tx = store.tx;
+    let inTransaction = false;
+    store.tx = fn => tx(() => {
+      inTransaction = true;
+      try { return fn(); } finally { inTransaction = false; }
+    });
+    store.getSetting = () => {
+      assert.equal(inTransaction, true);
+      return getSetting();
+    };
+    saveSettings(store, { paused: true }, 'tester');
+    assert.deepEqual(getSetting().value, { review, paused: true });
+  }
 });

@@ -70,6 +70,14 @@ export function requeueItem(store, id, actor, reason = 'requeued') {
   return store.transition(id, 'ready', { actor, reason, patch: { failed_reviews: 0, improvement_rounds: 0, phase: 'local', carry: null, waiting_for: null } });
 }
 
+/** Atomically validate a finished review. The optional resolver is trusted runtime
+ * injection, never a CLI or answer field; its decision must include the exact
+ * review identity, confirmed finding references, higher tier and worker route. */
+export function validateReviewFindings(store, id, identity, answers, actor, resolveTrustedDecision = (_context) => null) {
+  const decision = resolveTrustedDecision({ id, identity, answers });
+  return store.validateReviewFindings(id, identity, answers, actor, decision);
+}
+
 export function archiveItem(store, id, actor) {
   return store.transition(id, 'archived', { actor, reason: 'archived' });
 }

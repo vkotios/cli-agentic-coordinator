@@ -52,7 +52,7 @@ const CANCEL_LOCK_WAIT_MS = 3 * IDENTITY_QUERY_MS + 15000 + 2 * 3000 + 10000;
 /**
  * @param {any} args
  * @param {{log:(s:string)=>void}} [io]
- * @param {{role?:string, recordExtra?:object, routingImplementerModels?:string[]}} [opts] used by `orch review` to launch a
+ * @param {{role?:string, recordExtra?:any, routingImplementerModels?:string[], expectedClaimToken?:string}} [opts] used by `orch review` to launch a
  *   reviewer through this exact machinery and link the record to the implementer run.
  */
 export async function cmdRun(args, io = console, opts = {}) {
@@ -63,6 +63,10 @@ export async function cmdRun(args, io = console, opts = {}) {
   const wp = args.wp || opts.recordExtra && opts.recordExtra.wp;
   const result = await withWpOperation(cfg, wp, () => {
     assertPackageOpen(cfg, wp, args.by || opts.recordExtra && opts.recordExtra.by);
+    if (opts.expectedClaimToken !== undefined) {
+      if (!wp) throw new OrchError('expected claim requires a work package', 'claim-changed');
+      requireClaim(cfg, wp, args.by || opts.recordExtra?.by, opts.expectedClaimToken);
+    }
     return args.dir ? guardRunResource(cfg, path.resolve(args.dir), () => runLocked(args, launchIo, opts)) : runLocked(args, launchIo, opts);
   });
   return maintenance ? { ...result, maintenance } : result;

@@ -75,7 +75,7 @@ export function readClaim(cfg, wp) {
  * Refuse unless `by` holds the claim on `wp`. Used by `orch run --wp`, `orch worktree
  * create` and `orch review`. An unreadable claim is NOT a pass.
  */
-export function requireClaim(cfg, wp, by) {
+export function requireClaim(cfg, wp, by, expectedToken = undefined) {
   assertClaimant(by);
   const r = readClaim(cfg, wp);
   if (r.state === 'absent') {
@@ -86,6 +86,9 @@ export function requireClaim(cfg, wp, by) {
   }
   if (r.value.by !== by) {
     throw new OrchError(`work package ${wp} is held by ${holderText(r.value)}, not by ${by}`, 'claim-held-by-other');
+  }
+  if (expectedToken !== undefined && (typeof expectedToken !== 'string' || !expectedToken || r.value.token !== expectedToken)) {
+    throw new OrchError(`the claim on ${wp} changed; refusing the operation`, 'claim-changed');
   }
   return r.value;
 }

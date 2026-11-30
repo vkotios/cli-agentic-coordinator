@@ -1,5 +1,5 @@
 // Pure review policy validation. All registry and policy data is supplied by the caller.
-import { canonicalId, familyOf } from '../models.mjs';
+import { canonicalId } from '../models.mjs';
 import { isProjectId } from './schema.mjs';
 
 export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
@@ -66,6 +66,7 @@ export function validateReviewSettings(raw = undefined, facts = {}) {
         assigned.add(assignment);
         const matches = (facts.roster ?? []).filter(r => r.cli === route.cli && canonicalId(r.model) === canonicalId(route.model));
         if (matches.length !== 1 || !Array.isArray(matches[0].workloads) || !matches[0].workloads.includes(role)) fail('route must match one roster entry with the required workload');
+        if (out.enabled && !nonempty(matches[0].family)) fail('enabled routes require roster family metadata');
         for (const k of ['maxTurns', 'maxPrice']) if (route[k] != null && (typeof route[k] !== 'number' || !Number.isFinite(route[k]) || route[k] <= 0 || route[k] > 1000000 || k === 'maxTurns' && !Number.isSafeInteger(route[k]))) fail(`invalid ${k}`);
         if (route.printTimeout != null && (typeof route.printTimeout !== 'string' || !/^[1-9]\d*(ms|s|m|h)$/.test(route.printTimeout))) fail('invalid printTimeout');
         if (route.profile != null && !nonempty(route.profile)) fail('invalid route profile');
@@ -81,15 +82,16 @@ export function validateReviewSettings(raw = undefined, facts = {}) {
     }
   }
   if (out.enabled) {
+    const family = route => facts.roster.find(r => r.cli === route.cli && canonicalId(r.model) === canonicalId(route.model)).family.trim().toLowerCase();
     if (!out.projects.length || out.projects.some(p => !Object.hasOwn(out.riskPaths, p))) fail('enabled projects require explicit riskPaths');
     if (facts.quota?.enabled && !nonempty(out.capability)) fail('quota requires a capability');
     for (const tier of tiers) {
       const { reviewers, implementers } = out.tiers[tier];
       const required = tier === 'T1' ? 1 : 2;
-      if (!implementers.length || new Set(reviewers.map(r => canonicalId(r.model))).size < required || new Set(reviewers.map(r => familyOf(r.model, facts.roster))).size < required) fail(`${tier} lacks implementers or independent reviewer families`);
+      if (!implementers.length || new Set(reviewers.map(r => canonicalId(r.model))).size < required || new Set(reviewers.map(family)).size < required) fail(`${tier} lacks implementers or independent reviewer families`);
     }
     for (const route of out.tiers.T3.implementers)
-      if (!out.tiers.T3.reviewers.some(r => canonicalId(r.model) !== canonicalId(route.model) && familyOf(r.model, facts.roster) !== familyOf(route.model, facts.roster))) fail('T3 implementer needs an independent T3 reviewer');
+      if (!out.tiers.T3.reviewers.some(r => canonicalId(r.model) !== canonicalId(route.model) && family(r) !== family(route))) fail('T3 implementer needs an independent T3 reviewer');
   }
   return out;
 }

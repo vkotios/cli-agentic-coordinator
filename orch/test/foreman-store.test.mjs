@@ -35,6 +35,106 @@ const good = (over = {}) => ({
   ...over,
 });
 
+test('review failures remain bounded across store reopen', () => {
+  const { root, store: initial } = fresh('persisted-review-attempts');
+  let store = initial;
+  try {
+    const item = enqueue(store, good(), 'test');
+    const route = { cli: 'fake', model: 'worker' };
+    const finding = { id: 'F1', kind: 'defect', severity: 'High', in_scope: true, path: 'test/parser.test.mjs', line: 1,
+      claim: 'Wrong result', evidence: 'Observed result', expected: 'Correct result' };
+    const repo = store.getProject('alpha').repo;
+    const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true }).trim();
+    git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid');
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'test/parser.test.mjs'), 'baseline');
+    git('add', '.'); git('commit', '-qm', 'baseline');
+    const baseline = git('rev-parse', 'HEAD');
+    let intent = null;
+    let identity;
+    for (let n = 1; n <= 3; n++) {
+      fs.writeFileSync(path.join(repo, 'test/parser.test.mjs'), `attempt ${n}`);
+      git('add', '.'); git('commit', '-qm', `attempt ${n}`);
+      const snapshot = git('rev-parse', 'HEAD'), tree = git('rev-parse', 'HEAD^{tree}');
+      const run = store.startRun(item.id, route, 'test', intent);
+      store.updateRun(run.id, { run_id: `worker-${n}` });
+      store.transition(item.id, 'verifying', { actor: 'test' });
+      const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: `worker-${n}`,
+        snapshot, tree, baseline, claimToken: 'claim', autoReview: true }, 'test');
+      store.prepareReview(item.id, row); store.attachReview(item.id, row, `rv-${n}`);
+      const result = { outcome: 'send-back', containment: 'clear', unresolved: false, findings: { blocking: [finding], needsValidation: [] } };
+      store.finishReview(item.id, row, `rv-${n}`, result, {}, { autoReview: true, maxFailedAttempts: 3,
+        correction: { tier: 'local', route, findings: [{ ...finding, blocking: true }] } }, 'test');
+      assert.equal(store.getItem(item.id).state, n === 3 ? 'awaiting-validation' : 'ready');
+      store.close(); store = Store.open(root);
+      const history = JSON.parse(store.kvGet(`review-attempts:${item.id}:T0`));
+      assert.equal(history.length, n);
+      assert.equal(history[n - 1].runRowId, run.id);
+      assert.equal(history[n - 1].decision, n === 3 ? 'validate' : 'send-back');
+      intent = JSON.parse(store.kvGet(`correction:${item.id}`));
+      identity = { ...row, review_id: `rv-${n}` };
+    }
+    const set = store.reviewValidationSet(item.id);
+    assert.equal(set.required.length, 3);
+    const refs = set.required.map(e => e.id);
+    assert.equal(new Set(refs).size, 3);
+    const answers = refs.map((id, i) => ({ id, status: i === 1 ? 'confirmed' : 'refuted', note: `round ${i + 1} checked` }));
+    assert.throws(() => store.validateReviewFindings(item.id, identity, answers.slice(1), 'test'), /complete findings/);
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM validations').get().n, 0);
+    assert.equal(store.validateReviewFindings(item.id, { ...identity, id: set.required[0].row.id }, answers, 'test').status, 'stale');
+    const decision = { identity, confirmedIds: [refs[1]], tier: 'T1', route: { cli: 'fake', model: 'higher' } };
+    assert.equal(store.validateReviewFindings(item.id, identity, answers, 'test', decision).item.state, 'ready');
+    assert.deepEqual(store.q('SELECT round, finding_ref FROM validations ORDER BY round').all().map(r => r.finding_ref), refs);
+    const escalation = JSON.parse(store.kvGet(`correction:${item.id}`));
+    assert.equal(escalation.findings[0].sourceRef, refs[1]);
+    assert.match(escalation.contract, /Round 1:/);
+    assert.match(escalation.contract, /Round 3:/);
+    const next = store.startRun(item.id, decision.route, 'test', escalation);
+    assert.equal(next.attempt, 4);
+    assert.equal(JSON.parse(store.kvGet(`correction-run:${next.id}`)).tier, 'T1');
+  } finally { store.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+for (const scenario of ['unchanged finding file', 'unprovable finding path', 'T3 exhausted']) test(`review attempt boundary: ${scenario}`, () => {
+  const { root, store, repo } = fresh('attempt-boundary');
+  try {
+    const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true }).trim();
+    git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid');
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'test/parser.test.mjs'), 'same');
+    fs.writeFileSync(path.join(repo, 'other'), 'baseline');
+    git('add', '.'); git('commit', '-qm', 'baseline');
+    const baseline = git('rev-parse', 'HEAD');
+    const item = enqueue(store, good(), 'test'), route = { cli: 'fake', model: 'worker' };
+    const finding = { id: 'F1', kind: 'defect', severity: 'High', in_scope: true, path: scenario === 'unprovable finding path' ? '../outside' : 'test/parser.test.mjs', line: 1, claim: 'Wrong', evidence: 'Observed', expected: 'Correct' };
+    let intent = null;
+    for (let n = 1; n <= (scenario === 'T3 exhausted' ? 1 : 2); n++) {
+      fs.writeFileSync(path.join(repo, 'other'), `attempt ${n}`);
+      git('add', '.'); git('commit', '-qm', `attempt ${n}`);
+      const run = store.startRun(item.id, route, 'test', intent);
+      store.updateRun(run.id, { run_id: `run-${n}` });
+      if (scenario === 'T3 exhausted') store.kvSet(`correction-run:${run.id}`, JSON.stringify({ tier: 'T3' }));
+      store.transition(item.id, 'verifying', { actor: 'test' });
+      const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: `run-${n}`, snapshot: git('rev-parse', 'HEAD'), tree: git('rev-parse', 'HEAD^{tree}'), baseline, claimToken: 'claim', autoReview: true }, 'test');
+      store.prepareReview(item.id, row); store.attachReview(item.id, row, `rv-${n}`);
+      store.finishReview(item.id, row, `rv-${n}`, { outcome: 'send-back', containment: 'clear', unresolved: false, findings: { blocking: [finding], needsValidation: [] } }, {}, { autoReview: true, escalationCorrections: 0, correction: { tier: 'local', route, findings: [{ ...finding, blocking: true }] } }, 'test');
+      if (scenario === 'T3 exhausted') {
+        assert.equal(store.getItem(item.id).park_tag, 'review-unresolved');
+        assert.equal(store.kvGet(`correction:${item.id}`), null);
+      } else if (n === 1) {
+        intent = JSON.parse(store.kvGet(`correction:${item.id}`));
+      } else if (scenario === 'unprovable finding path') {
+        assert.equal(store.getItem(item.id).park_tag, 'review-unresolved');
+      } else {
+        assert.equal(store.getItem(item.id).state, 'awaiting-validation');
+        const history = JSON.parse(store.kvGet(`review-attempts:${item.id}:T0`));
+        assert.equal(history[1].findings[0].substantiveEdit, false);
+        assert.equal(history[1].decision, 'validate');
+      }
+    }
+  } finally { store.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 function fresh(name) {
   const root = tempDir(name);
   const store = Store.open(root);
@@ -312,6 +412,16 @@ test('review launch and finish are durable, bound and atomic', () => {
       assert.deepEqual([saved.state, saved.outcome, saved.reviewer_model, saved.reviewer_identity_source, store.getItem(item.id).state],
         ['finished', 'pass', 'requested', 'runtime-reported', 'needs-review']);
     } finally { other.close(); }
+    const quota = makeReview();
+    store.prepareReview(quota.item.id, quota.review);
+    store.attachReview(quota.item.id, quota.review, 'rv-quota');
+    const receipt = { id: 'rv-quota', status: 'finished', containment: 'clean', outcome: 'not-launched', admission: 'quota-refused' };
+    assert.equal(store.deferFinishedReview(quota.item.id, quota.review, { ...receipt, id: 'other' }, 12345).status, 'stale');
+    assert.equal(store.deferFinishedReview(quota.item.id, quota.review, { ...receipt, containment: 'unknown' }, 12345).status, 'stale');
+    assert.equal(store.deferFinishedReview(quota.item.id, quota.review, receipt, 12345).status, 'deferred');
+    assert.equal(store.kvGet(`review-next:${quota.review.id}`), '12345');
+    assert.equal(JSON.parse(store.kvGet(`review-quota-receipt:${quota.review.id}:rv-quota`)).id, 'rv-quota');
+    assert.equal(store.q('SELECT review_id FROM reviews WHERE id = ?').get(quota.review.id).review_id, null);
     const identified = makeReview();
     store.prepareReview(identified.item.id, identified.review);
     store.q('UPDATE reviews SET review_id = ? WHERE id = ?').run('rv-recovered', identified.review.id);
@@ -329,6 +439,51 @@ test('review launch and finish are durable, bound and atomic', () => {
       assert.equal(reopened.q('SELECT state FROM reviews WHERE id = ?').get(lost.review.id).state, 'abandoned');
     } finally { reopened.close(); }
   } finally { done(); }
+});
+
+test('finding validation is complete, atomic and bound to the finished review', () => {
+  const { root, store } = fresh('review-validation-binding');
+  try {
+    const make = () => {
+      const item = enqueue(store, good(), 'test');
+      const run = store.startRun(item.id, {}, 'test');
+      store.updateRun(run.id, { run_id: `run-${item.id}` });
+      store.transition(item.id, 'verifying', { actor: 'test' });
+      const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: `run-${item.id}`,
+        snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true }, 'test');
+      store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
+      store.finishReview(item.id, row, 'rv-1', { outcome: 'validate-findings', containment: 'clear', unresolved: false,
+        findings: { blocking: [{ id: 'F1' }], needsValidation: [{ id: 'F2' }] } }, {}, { autoReview: true }, 'test');
+      return { item, identity: { ...row, review_id: 'rv-1' } };
+    };
+    const { item, identity } = make();
+    const answers = [{ id: 'blocking:F1', status: 'refuted', note: 'code differs' },
+      { id: 'needs-validation:F2', status: 'refuted', note: 'not reproducible' }];
+    assert.equal(store.validateReviewFindings(item.id, { ...identity, snapshot: 'wrong' }, answers, 'test').status, 'stale');
+    assert.throws(() => store.validateReviewFindings(item.id, identity, [answers[0], answers[0]], 'test'), /complete findings/);
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM validations').get().n, 0);
+    assert.equal(store.validateReviewFindings(item.id, identity, answers, 'test').item.state, 'needs-review');
+    assert.equal(store.validateReviewFindings(item.id, identity, answers, 'test').status, 'stale');
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM validations').get().n, 2);
+    const second = make();
+    assert.equal(store.validateReviewFindings(second.item.id, second.identity,
+      [{ ...answers[0], status: 'confirmed' }, answers[1]], 'test').item.state, 'parked');
+    const unbound = make();
+    assert.equal(store.validateReviewFindings(unbound.item.id, unbound.identity,
+      [{ ...answers[0], status: 'confirmed' }, answers[1]], 'test',
+      { identity: unbound.identity, confirmedIds: ['blocking:F2'], tier: 'T1', route: { cli: 'fake', model: 'worker' } }).item.state, 'parked');
+    assert.equal(store.kvGet(`correction:${unbound.item.id}`), null);
+    const unresolved = make();
+    assert.equal(store.validateReviewFindings(unresolved.item.id, unresolved.identity,
+      [{ ...answers[0], status: 'confirmed' }, { ...answers[1], status: 'unverifiable' }], 'test',
+      { identity: unresolved.identity, confirmedIds: ['blocking:F1'], tier: 'T1', route: { cli: 'fake', model: 'worker' } }).item.state, 'parked');
+    assert.equal(store.kvGet(`correction:${unresolved.item.id}`), null);
+    const staleDecision = make();
+    assert.equal(store.validateReviewFindings(staleDecision.item.id, staleDecision.identity,
+      [{ ...answers[0], status: 'confirmed' }, answers[1]], 'test',
+      { identity: unbound.identity, confirmedIds: ['blocking:F1'], tier: 'T1', route: { cli: 'fake', model: 'worker' } }).item.state, 'parked');
+    assert.equal(store.kvGet(`correction:${staleDecision.item.id}`), null);
+  } finally { store.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('review storage: explicit start requires the current manual snapshot event', () => {

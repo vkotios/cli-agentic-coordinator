@@ -214,6 +214,63 @@ export function gitSafe(cwd, args, options = {}) {
   }
 }
 
+/** Restore a recorded review snapshot into a confirmed fresh worktree. */
+export function carryReviewTree(dir, baseline, snapshot, tree, allowlist, resource) {
+  const inspection = openInspection(dir);
+  if ('error' in inspection) return { ok: false, error: inspection.error };
+  let started = false;
+  try {
+    const real = (p) => fs.realpathSync.native(p);
+    const eq = (a, b) => process.platform === 'win32' ? real(a).toLowerCase() === real(b).toLowerCase() : real(a) === real(b);
+    const stamp = (p) => { const s = fs.statSync(p, { bigint: true }); return `${s.dev}:${s.ino}:${s.birthtimeNs}`; };
+    if (!resource || resource.state !== 'present' || !resource.confirmed_at || !resource.identity ||
+        !eq(dir, resource.path) || !eq(inspection.admin, resource.identity.admin_dir) || !eq(inspection.common, resource.common_dir) ||
+        !sameStamp(resource.identity.path, stamp(dir)).ok || !sameStamp(resource.identity.admin, stamp(inspection.admin)).ok ||
+        !sameStamp(resource.common_identity, stamp(resource.common_dir)).ok) throw new Error('confirmed worktree repository identity required');
+    if (![baseline, snapshot, tree].every((s) => typeof s === 'string' && SHA.test(s)) ||
+        baseline.length !== snapshot.length || baseline.length !== tree.length) throw new Error('full object ids required');
+    if (resolveHead(locate(dir)) !== baseline) throw new Error('worktree HEAD differs from baseline');
+    const run = (args) => {
+      const r = inspection.run(args, IGNORED_LISTING_BUDGET);
+      if (r.status !== 0) throw new Error(r.error?.message || r.stderr || `git ${args[0]} failed`);
+      return r.stdout;
+    };
+    const commit = run(['cat-file', '-p', snapshot]).split('\n');
+    if (run(['cat-file', '-t', snapshot]).trim() !== 'commit' || commit[0] !== `tree ${tree}` ||
+        commit[1] !== `parent ${baseline}` || commit[2]?.startsWith('parent ')) throw new Error('snapshot identity or baseline mismatch');
+    if (run(['cat-file', '-t', baseline]).trim() !== 'commit' || run(['cat-file', '-t', tree]).trim() !== 'tree') throw new Error('invalid object type');
+    const entries = run(['ls-tree', '-r', '-z', tree]);
+    if (/(?:^|\0)160000 /.test(entries)) throw new Error('gitlink in carry tree');
+    const paths = run(['diff', '--name-only', '-z', '--no-renames', baseline, snapshot, '--']).split('\0').filter(Boolean);
+    const caseSetting = inspection.run(['config', '--bool', 'core.ignorecase']);
+    if (caseSetting.status !== 0 && caseSetting.status !== 1) throw new Error('cannot determine path case sensitivity');
+    const norm = (p) => normalizeRepoPath(p, caseSetting.stdout.trim() === 'true');
+    const allowed = new Set(allowlist.map(norm));
+    if (paths.some((p) => !allowed.has(norm(p)))) throw new Error('carry contains paths outside allowlist');
+    const indexFlags = run(['ls-files', '-v', '-z']).split('\0').filter(Boolean);
+    if (indexFlags.some((entry) => !entry.startsWith('H ')) ||
+        run(['diff', '--cached', '--name-only', '-z', baseline, '--']) || run(['diff', '--name-only', '-z', '--'])) throw new Error('tracked worktree or index is modified');
+    const tracked = new Set(run(['ls-tree', '-r', '--name-only', '-z', baseline]).split('\0').filter(Boolean).map(norm));
+    for (const file of paths) {
+      if (tracked.has(norm(file))) continue;
+      const parts = file.split('/');
+      for (let i = 1; i <= parts.length; i++) {
+        const candidate = path.join(dir, ...parts.slice(0, i));
+        let stat;
+        try { stat = fs.lstatSync(candidate); } catch (e) { if (e.code === 'ENOENT') break; throw e; }
+        if (i === parts.length || !stat.isDirectory()) throw new Error(`carry would overwrite existing output: ${file}`);
+      }
+    }
+    started = true;
+    run(['read-tree', '-m', '-u', baseline, snapshot]);
+    run(['reset', '--mixed', baseline]);
+    if (resolveHead(locate(dir)) !== baseline) throw new Error('worktree HEAD changed during carry');
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, partial: started, error: `${started ? 'carry may be partially applied; retain worktree: ' : ''}${String(error.message || error)}` };
+  } finally { inspection.close(); }
+}
+
 /** Build the worktree tree in a private index. A review snapshot persists its objects and ref. */
 export function reviewTree(dir, baseline, written = [], ref = null, allowlist = [], beforeStatusRecheck = () => {}, resource = null, verifyScope = !!ref) {
   const inspection = openInspection(dir);
