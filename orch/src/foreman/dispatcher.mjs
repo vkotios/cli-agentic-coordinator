@@ -25,6 +25,9 @@ import { recordRun } from '../ledger.mjs';
 import { parkIntent } from './progress.mjs';
 import { worktreeRecordForDir } from '../worktrees.mjs';
 import { readResource } from '../resources.mjs';
+import { readClaim } from '../claims.mjs';
+
+const verifying = new WeakMap();
 
 function dispositionFor(rec, tag) {
   if (tag === 'scope-violation') return 'rejected';
@@ -51,15 +54,16 @@ const PARK_FOR_STATUS = {
 
 export class Dispatcher {
   /**
-   * @param {{store: any, stateRoot: string, call: (argv: string[]) => Promise<any>, progress?: any, now?: () => number, occupancy?: (cfg: any, lane: string) => Promise<any>}} o
+   * @param {{store: any, stateRoot: string, call: (argv: string[]) => Promise<any>, progress?: any, now?: () => number, occupancy?: (cfg: any, lane: string) => Promise<any>, testOnlyReviewPolicy?: (project: string) => boolean}} o
    */
-  constructor({ store, stateRoot, call, progress = null, now = () => Date.now(), occupancy = laneOccupancy }) {
+  constructor({ store, stateRoot, call, progress = null, now = () => Date.now(), occupancy = laneOccupancy, testOnlyReviewPolicy = () => false }) {
     this.store = store;
     this.stateRoot = stateRoot;
     this.call = call;
     this.progress = progress;
     this.now = now;
     this.occupancy = occupancy;
+    this.testOnlyReviewPolicy = testOnlyReviewPolicy;
     this.cfg = loadConfig(stateRoot);
     this.dir = foremanDir(this.cfg.stateRoot);
   }
@@ -188,6 +192,14 @@ export class Dispatcher {
    * without running a single command.
    */
   async verify(item, run, settings) {
+    let pending = verifying.get(this.store);
+    if (!pending) verifying.set(this.store, pending = new Set());
+    if (pending.has(item.id) || this.store.getItem(item.id)?.state !== 'verifying' || this.store.currentRun(item.id)?.id !== run.id) return;
+    pending.add(item.id);
+    try { await this.verifyOnce(item, run, settings); } finally { pending.delete(item.id); }
+  }
+
+  async verifyOnce(item, run, settings) {
     const actor = settings.actor;
     const scope = await this.call(['scope', run.run_id]);
     this.store.event('scope', { item: item.id, run: run.run_id, actor, data: { exit_code: scope.exitCode, result: scope.out?.result ?? null, offending: scope.out?.offending ?? [] } });
@@ -229,6 +241,7 @@ export class Dispatcher {
     const logDir = path.join(this.dir, 'checks');
     const checks = item.spec.acceptance;
     const results = await runAcceptance(checks, { root: run.worktree, logDir, defaultTimeoutS: settings.acceptanceTimeoutSeconds, maxLogBytes: settings.maxLogBytes }, `${item.id}-a${item.attempt}`);
+    if (this.store.getItem(item.id)?.state !== 'verifying' || this.store.currentRun(item.id)?.id !== run.id) return;
     const failed = results.find((r) => ['fail', 'timeout', 'error'].includes(r.status));
     this.store.event('acceptance', { item: item.id, run: run.run_id, actor, data: { results: results.map(({ index, kind, status, exit_code, ms, log }) => ({ index, kind, status, exit_code, ms, log })) } });
     if (failed) {
@@ -244,14 +257,38 @@ export class Dispatcher {
     const rec = readRun(this.cfg, run.run_id);
     const registration = worktreeRecordForDir(this.cfg, run.worktree);
     const resource = registration && readResource(this.cfg, registration.id);
+    const autoReview = this.testOnlyReviewPolicy(item.project) === true && needsReview({ ...item.spec, review: item.review });
+    const liveClaim = () => {
+      const claim = readClaim(this.cfg, item.wp || item.id);
+      return claim.state === 'ok' && claim.value.by === actor && resource?.claim_token && claim.value.token === resource.claim_token ? claim.value : null;
+    };
+    if (autoReview && !liveClaim()) {
+      await this.recordEvidence(item, run, 'blocked', settings);
+      if (this.store.getItem(item.id)?.state === 'verifying') this.store.transition(item.id, 'parked', { actor, parkTag: 'needs-input', reason: 'review claim missing, unreadable or changed; inspect the claim and worktree' });
+      return;
+    }
     const snapshot = rec?.scope?.baseline ? reviewTree(run.worktree, rec.scope.baseline, rec.orch_written || [], `refs/orch/review/${item.id}/a${run.attempt}`, item.spec.allowlist, undefined, resource) : { ok: false, error: 'run has no baseline' };
     if (!snapshot.ok) {
       await this.recordEvidence(item, run, snapshot.scope ? 'rejected' : 'blocked', settings);
       this.store.transition(item.id, 'parked', { actor, parkTag: snapshot.scope ? 'scope-violation' : 'needs-input', reason: `review snapshot failed: ${snapshot.error}` });
-      await this.releaseClaim(item, settings);
+      if (!autoReview || liveClaim()) await this.releaseClaim(item, settings);
       return;
     }
     await this.recordEvidence(item, run, 'accepted', settings);
+    if (this.store.getItem(item.id)?.state !== 'verifying' || this.store.currentRun(item.id)?.id !== run.id) return;
+    if (autoReview) {
+      const claim = liveClaim();
+      if (!claim) {
+        this.store.transition(item.id, 'parked', { actor, parkTag: 'needs-input', reason: 'review claim missing, unreadable or changed; inspect the claim and snapshot' });
+        return;
+      }
+      try {
+        this.store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: run.run_id, snapshot: snapshot.sha, tree: snapshot.tree, baseline: rec.scope.baseline, claimToken: claim.token, autoReview: true }, actor);
+      } catch (error) {
+        if (this.store.getItem(item.id)?.state === 'verifying') this.store.transition(item.id, 'parked', { actor, parkTag: 'needs-input', reason: `could not queue review: ${error.message}` });
+      }
+      return;
+    }
     this.store.transition(item.id, 'needs-review', {
       actor,
       reason: needsReview(item.spec) ? 'checks passed; awaiting review' : 'checks passed',

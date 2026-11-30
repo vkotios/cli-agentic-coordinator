@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { makeCase, waitFor, TEST_ROOT } from './helpers.mjs';
 import { makeRepo, craftFinishedRun } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
@@ -14,6 +15,7 @@ import { saveSettings } from '../src/foreman/settings.mjs';
 import { readLedger } from '../src/ledger.mjs';
 import { cmdForeman } from '../src/foreman/commands.mjs';
 import { gitSafe } from '../src/foreman/git.mjs';
+import { readClaim } from '../src/claims.mjs';
 
 const NODE_OK = ['node', '-e', "process.exit(require('fs').existsSync('out.txt') ? 0 : 1)"];
 
@@ -65,6 +67,61 @@ async function drive(dispatcher, store, id, states, timeoutMs = 90000) {
     return states.includes(current.state) ? current : null;
   }, { timeoutMs, intervalMs: 300, what: `${id} to reach ${states.join('/')}` });
 }
+
+test('dispatcher queues one bound review and repeated verification cannot rerun checks or replace evidence', { timeout: 150000 }, async (t) => {
+  const { c, store, make } = setup(t, 'fm-auto-review');
+  const it = enqueue(store, item({ review: 'full' }), 'test');
+  const d = make({ testOnlyReviewPolicy: (project) => project === 'alpha' });
+  const done = await drive(d, store, it.id, ['reviewing', 'parked']);
+  assert.equal(done.state, 'reviewing', done.park_reason);
+  const run = store.currentRun(it.id);
+  const review = store.q('SELECT * FROM reviews WHERE item = ?').get(it.id);
+  const claim = readClaim(d.cfg, it.id);
+  assert.equal(claim.state, 'ok');
+  assert.equal(review.claim_token, claim.value.token);
+  assert.equal(review.run_id, run.run_id);
+  assert.equal(review.run_row_id, run.id);
+  assert.equal(review.attempt, run.attempt);
+  assert.equal(review.state, 'queued');
+  assert.match(gitSafe(run.worktree, ['cat-file', '-p', review.snapshot]).stdout, new RegExp(`tree ${review.snapshot_tree}`));
+  assert.equal(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows[0].disposition, 'accepted');
+  const before = store.events({ item: it.id });
+  await Promise.all([d.verify(done, run, d.settings), make({ testOnlyReviewPolicy: () => true }).verify(done, run, d.settings)]);
+  await make({ testOnlyReviewPolicy: () => true }).tick();
+  assert.deepEqual(store.q('SELECT * FROM reviews WHERE item = ?').all(it.id), [review]);
+  assert.equal(store.events({ item: it.id }).filter((e) => e.kind === 'acceptance').length, before.filter((e) => e.kind === 'acceptance').length);
+  assert.equal(execFileSync('git', ['-C', run.worktree, 'rev-parse', `refs/orch/review/${it.id}/a${run.attempt}`], { encoding: 'utf8' }).trim(), review.snapshot);
+  const rubric = enqueue(store, item({ review: 'light', acceptance: [{ kind: 'command', argv: NODE_OK }, { kind: 'rubric', text: 'output is useful' }] }), 'test');
+  const rubricDone = await drive(d, store, rubric.id, ['reviewing', 'parked']);
+  assert.equal(rubricDone.state, 'reviewing', rubricDone.park_reason);
+  assert.equal(store.q('SELECT COUNT(*) AS n FROM reviews WHERE item = ?').get(rubric.id).n, 1);
+});
+
+test('dispatcher keeps manual paths and fails closed for missing or replaced claims', { timeout: 240000 }, async (t) => {
+  const { store, call, make } = setup(t, 'fm-review-policy');
+  for (const [review, policy] of [['full', undefined], ['full', () => false], ['light', () => true]]) {
+    const it = enqueue(store, item({ review }), 'test');
+    const d = make(policy ? { testOnlyReviewPolicy: policy } : {});
+    const done = await drive(d, store, it.id, ['needs-review', 'parked']);
+    assert.equal(done.state, 'needs-review', done.park_reason);
+    assert.ok(store.events({ item: it.id }).find((e) => e.kind === 'item-needs-review').data.snapshot_sha);
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM reviews WHERE item = ?').get(it.id).n, 0);
+    assert.equal(readClaim(d.cfg, it.id).state, 'absent');
+  }
+  for (const replace of [false, true]) {
+    const it = enqueue(store, item({ review: 'full', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt', '--hold', '2'] } }), 'test');
+    const d = make({ testOnlyReviewPolicy: () => true });
+    await d.tick();
+    assert.equal((await call(['release', it.id, '--by', 'foreman'])).ok, true);
+    if (replace) assert.equal((await call(['claim', it.id, '--by', 'foreman'])).ok, true);
+    const done = await drive(d, store, it.id, ['reviewing', 'parked']);
+    assert.equal(done.state, 'parked');
+    assert.equal(done.park_tag, 'needs-input');
+    assert.match(done.park_reason, /claim/);
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM reviews WHERE item = ?').get(it.id).n, 0);
+    assert.equal(readClaim(d.cfg, it.id).state, replace ? 'ok' : 'absent');
+  }
+});
 
 test('dispatcher: a ready item runs to needs-review with its worktree kept and its claim released', { timeout: 150000 }, async (t) => {
   const { c, store, call, make } = setup(t, 'fm-ok');
