@@ -217,6 +217,8 @@ test('review storage: queue is atomic, snapshot-bound, durable and separate from
   assert.throws(() => store.queueReview(item.id, { ...args, claimToken: undefined }, 'test'), /stale/);
   assert.throws(() => store.queueReview(item.id, { ...args, claimToken: ' ' }, 'test'), /stale/);
   assert.equal(store.getItem(item.id).state, 'verifying');
+  assert.throws(() => store.transition(item.id, 'reviewing', { actor: 'test' }), /queueReview/);
+  assert.equal(store.q('SELECT COUNT(*) AS n FROM reviews WHERE item = ?').get(item.id).n, 0);
   const queued = store.queueReview(item.id, args, 'test');
   assert.equal(queued.round, 1);
   assert.equal(queued.claim_token, args.claimToken);
@@ -243,6 +245,12 @@ test('review storage: queue is atomic, snapshot-bound, durable and separate from
     reopened.q("UPDATE reviews SET state = 'finished', outcome = 'park-failed' WHERE id = ?").run(queued.id);
     assert.throws(() => reopened.applyReviewDecision(item.id, queued, { state: 'reviewing' }, pass, { autoReview: true }, 'test'), /stale/);
     reopened.applyReviewDecision(item.id, queued, { state: 'reviewing' }, { outcome: 'park-failed', containment: 'clear', unresolved: false }, { autoReview: true }, 'test');
+    const parkedBefore = reopened.getItem(item.id);
+    const historyBefore = reopened.q('SELECT * FROM reviews WHERE item = ? ORDER BY round').all(item.id);
+    assert.throws(() => reopened.applyReviewDecision(item.id, queued, { state: 'parked', action: 'start-review', reviewInFlight: false }, null, { autoReview: true }, 'test'), /stale/);
+    assert.throws(() => reopened.transition(item.id, 'reviewing', { actor: 'test' }), /queueReview/);
+    assert.deepEqual(reopened.getItem(item.id), parkedBefore);
+    assert.deepEqual(reopened.q('SELECT * FROM reviews WHERE item = ? ORDER BY round').all(item.id), historyBefore);
     assert.throws(() => reopened.queueReview(item.id, { ...args, snapshot: 'd'.repeat(40) }, 'test'), /stale/);
     const second = reopened.queueReview(item.id, args, 'test');
     assert.equal(second.round, 2);
@@ -251,6 +259,7 @@ test('review storage: queue is atomic, snapshot-bound, durable and separate from
     reopened.applyReviewDecision(item.id, second, { state: 'reviewing' }, { outcome: 'validate-advice', containment: 'clear', unresolved: false }, { autoReview: true }, 'test');
     assert.equal(reopened.getItem(item.id).waiting_for, 'advice');
     reopened.transition(item.id, 'parked', { actor: 'test', parkTag: 'needs-input' });
+    assert.equal(reopened.getItem(item.id).waiting_for, null);
     reopened.q("UPDATE items SET failed_reviews=2, improvement_rounds=1, phase='escalated', carry='x' WHERE id=?").run(item.id);
     const reset = requeueItem(reopened, item.id, 'test');
     assert.deepEqual([reset.attempt, reset.failed_reviews, reset.improvement_rounds, reset.phase, reset.carry], [1, 0, 0, 'local', null]);
@@ -270,6 +279,30 @@ test('review storage: explicit start requires the current manual snapshot event'
     assert.throws(() => store.queueReview(item.id, { ...args, tree: 'd'.repeat(40) }, 'test'), /stale/);
     assert.equal(store.getItem(item.id).state, 'needs-review');
     assert.equal(store.queueReview(item.id, args, 'test').snapshot, args.snapshot);
+  } finally { done(); }
+});
+
+test('review storage: a finished review cannot start another review from needs-review', () => {
+  const { store, done } = fresh('review-decision-bypass');
+  try {
+    const item = enqueue(store, good(), 'test');
+    const run = store.startRun(item.id, {}, 'test');
+    store.updateRun(run.id, { run_id: 'run-1' });
+    store.transition(item.id, 'verifying', { actor: 'test', patch: { run_id: 'run-1' } });
+    const args = { attempt: 1, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true };
+    const review = store.queueReview(item.id, args, 'test');
+    store.q("UPDATE reviews SET state = 'finished', outcome = 'validate-advice' WHERE id = ?").run(review.id);
+    store.applyReviewDecision(item.id, review, { state: 'reviewing' }, { outcome: 'validate-advice', containment: 'clear', unresolved: false }, { autoReview: true }, 'test');
+    assert.equal(store.getItem(item.id).waiting_for, 'advice');
+    store.applyReviewDecision(item.id, review, { state: 'awaiting-validation', action: 'skip-advice', reviewInFlight: false, waitingFor: 'findings' }, null, { autoReview: true }, 'test');
+    assert.equal(store.getItem(item.id).waiting_for, null);
+    const before = store.getItem(item.id);
+    const history = store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round').all(item.id);
+    assert.throws(() => store.applyReviewDecision(item.id, review, { state: 'needs-review', action: 'start-review', reviewInFlight: false }, null, { autoReview: true }, 'test'), /stale/);
+    assert.throws(() => store.transition(item.id, 'reviewing', { actor: 'test' }), /queueReview/);
+    assert.throws(() => store.transition(item.id, 'parked', { actor: 'test', parkTag: 'needs-input', patch: { state: 'reviewing' } }), /queueReview/);
+    assert.deepEqual(store.getItem(item.id), before);
+    assert.deepEqual(store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round').all(item.id), history);
   } finally { done(); }
 });
 

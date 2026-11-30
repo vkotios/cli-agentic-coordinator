@@ -14,6 +14,7 @@ import { TRANSITIONS, PRIORITIES, isProjectId, isItemId, STATES, PARK_TAGS } fro
 import { decideNext } from './review-decision.mjs';
 
 export const SCHEMA_VERSION = 5;
+const QUEUE_REVIEW = Symbol('queueReview');
 
 const MIGRATIONS = [
   // 1
@@ -372,7 +373,7 @@ export class Store {
   }
 
   /** Move an item to a new state; the table of allowed moves is the only authority. */
-  transition(id, to, { actor, reason = null, parkTag = null, patch = {}, data = null, verifiedReview = null }) {
+  transition(id, to, { actor, reason = null, parkTag = null, patch = {}, data = null, verifiedReview = null, queueReviewToken = null }) {
     if (!STATES.includes(to)) throw new OrchError(`invalid state ${to}`, 'foreman-bad-state');
     if (to === 'parked' && !PARK_TAGS.includes(parkTag)) throw new OrchError(`parking needs a tag from: ${PARK_TAGS.join(', ')}`, 'foreman-park-tag');
     return this.tx(() => {
@@ -391,8 +392,12 @@ export class Store {
       if (!TRANSITIONS[item.state].includes(to)) {
         throw new OrchError(`item ${id} cannot go from ${item.state} to ${to}`, 'foreman-bad-transition');
       }
+      if ((to === 'reviewing' && queueReviewToken !== QUEUE_REVIEW) || 'state' in patch) {
+        throw new OrchError('reviewing must be entered through queueReview', 'foreman-bad-transition');
+      }
       /** @type {Record<string, any>} */
       const columns = { state: to, park_tag: to === 'parked' ? parkTag : null, park_reason: to === 'parked' ? reason : null, updated_at: nowIso(), ...patch };
+      if (item.state === 'awaiting-validation' && to !== 'awaiting-validation') columns.waiting_for = null;
       const allowed = new Set(['state', 'park_tag', 'park_reason', 'updated_at', 'run_id', 'wp', 'attempt', 'paused', 'priority', 'latency', 'failed_reviews', 'improvement_rounds', 'phase', 'carry', 'waiting_for']);
       for (const key of Object.keys(columns)) if (!allowed.has(key)) throw new OrchError(`cannot set ${key}`, 'foreman-bad-column');
       const sets = Object.keys(columns).map((k) => `${k} = ?`).join(', ');
@@ -518,7 +523,7 @@ export class Store {
       const item = this.getItem(id);
       const review = this.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
       const run = this.currentRun(id);
-      if (!item || item.state !== facts.state || !review || !identity || review.id !== identity.id || review.nonce !== identity.nonce ||
+      if (!item || !['reviewing', 'awaiting-validation'].includes(item.state) || item.state !== facts.state || !review || !identity || review.id !== identity.id || review.nonce !== identity.nonce ||
           review.snapshot !== identity.snapshot || review.snapshot_tree !== identity.snapshot_tree || review.baseline !== identity.baseline ||
           review.claim_token !== identity.claim_token || typeof identity.claim_token !== 'string' || !identity.claim_token.trim() ||
           review.attempt !== item.attempt || review.run_row_id !== run?.id || review.run_id !== item.run_id || review.run_id !== run?.run_id) {
@@ -564,7 +569,7 @@ export class Store {
       const nonce = crypto.randomUUID();
       this.q("INSERT INTO reviews(item, round, attempt, run_id, run_row_id, phase, state, snapshot, snapshot_tree, baseline, claim_token, nonce, started_at) VALUES (?,?,?,?,?,?,'queued',?,?,?,?,?,?)")
         .run(id, round, attempt, run, runId, item.phase, snapshot, tree, baseline, claimToken, nonce, nowIso());
-      this.transition(id, decision.state, { actor, data: { round, attempt, snapshot_sha: snapshot, snapshot_tree: tree, nonce } });
+      this.transition(id, decision.state, { actor, queueReviewToken: QUEUE_REVIEW, data: { round, attempt, snapshot_sha: snapshot, snapshot_tree: tree, nonce } });
       return this.q('SELECT * FROM reviews WHERE item = ? AND round = ?').get(id, round);
     });
   }
