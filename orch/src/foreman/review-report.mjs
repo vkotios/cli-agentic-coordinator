@@ -9,21 +9,47 @@ export const DEFECT_CATEGORIES = Object.freeze([
 const improvements = ['simplify', 'refactor', 'reuse', 'optimise', 'clarity'];
 const nonempty = (s) => typeof s === 'string' && !!s.trim();
 const textArray = (a) => Array.isArray(a) && a.every(nonempty);
-const repoPath = (p) => nonempty(p) && !/^(?:[a-z]:|[\\/])|[\x00-\x1f]/i.test(p) &&
-  !p.replace(/\\/g, '/').split('/').some((part) => part === '..' || part === '.git');
+const repoPath = (p) => {
+  if (!nonempty(p) || /[\x00-\x1f:]/.test(p)) return false;
+  const raw = p.trim().replace(/\\/g, '/');
+  if (/^(?:[a-z]:|\/)/i.test(raw) || raw.split('/').some((part) =>
+    part.trim() === '..' || part.trim().toLowerCase() === '.git')) return false;
+  const normalized = normalizeRepoPath(raw, false);
+  return !!normalized && normalized !== '.' && !/^(?:[a-z]:|\/)/i.test(normalized);
+};
 const normalText = (s) => s.replace(/\s+/g, ' ').trim();
-const evidence = (s) => /\bcheck\s*[:#]\s*\S|\b[^\s:]+:\d+\b|\S.+\b(?:exit(?:\s+code)?|exited)\s*[:=]?\s*\d+\b/i.test(s);
+const evidence = (s, context) => {
+  const value = s.trim();
+  const check = /^check\s*[:#]\s*(\S+)$/i.exec(value);
+  if (check) return (context.successfulCheckIds || []).includes(check[1]);
+  const path = /^(.+):(\d+)$/.exec(value);
+  if (path && Number(path[2]) > 0 && repoPath(path[1]) &&
+      /(?:\/|\\|\.[a-z][a-z0-9_-]*$)/i.test(path[1])) return true;
+  const command = /^(.+?)\s+(?:exit(?:\s+code)?|exited)\s*[:=]?\s*0$/i.exec(value);
+  if (!command) return false;
+  const cited = command[1].trim();
+  // Require an executable and an argument, or an explicitly named executable file.
+  if (!/^(?:[\w./\\-]+\s+\S.*|[\w./\\-]+\.(?:exe|cmd|bat|sh|mjs|js))$/i.test(cited)) return false;
+  const results = context.acceptanceResults;
+  if (!results || !results.some((r) => r.kind === 'command')) return true;
+  return results.some((r) => r.kind === 'command' && r.status === 'pass' && r.exit_code === 0 &&
+    Array.isArray(r.argv) && r.argv.join(' ') === cited);
+};
 
 /** Parse a reviewer message against caller-supplied, trusted snapshot context.
  * @param {string} message
- * @param {{nonce:string, changedPaths:string[], allowlist:string[], handoff:string, rubricCount:number, ignoreCase:boolean}} context
+ * @param {{nonce:string, changedPaths:string[], allowlist:string[], handoff:string, rubricCount:number, ignoreCase:boolean, successfulCheckIds?:string[], acceptanceResults?:Array<{kind:string, status:string, exit_code?:number|null, argv?:string[]}>}} context
  */
 export function parseReviewReport(message, context) {
   if (!context || !nonempty(context.nonce) || !Array.isArray(context.changedPaths) ||
       !context.changedPaths.every(repoPath) || !Array.isArray(context.allowlist) ||
       !context.allowlist.every(repoPath) || typeof context.handoff !== 'string' ||
       !Number.isSafeInteger(context.rubricCount) || context.rubricCount < 0 ||
-      typeof context.ignoreCase !== 'boolean') throw new Error('Invalid trusted review context');
+      typeof context.ignoreCase !== 'boolean' ||
+      (context.successfulCheckIds !== undefined && !textArray(context.successfulCheckIds)) ||
+      (context.acceptanceResults !== undefined && (!Array.isArray(context.acceptanceResults) ||
+        !context.acceptanceResults.every((r) => r && typeof r.kind === 'string' && typeof r.status === 'string' &&
+          (r.argv === undefined || textArray(r.argv)))))) throw new Error('Invalid trusted review context');
   const fail = (reason) => ({ verdict: 'unparseable', reason });
   if (typeof message !== 'string') return fail('Review message must be text');
   // Find the last opening fence first, so a malformed final block cannot fall back to an earlier one.
@@ -38,7 +64,7 @@ export function parseReviewReport(message, context) {
   if (!report || typeof report !== 'object' || Array.isArray(report) || report.nonce !== context.nonce ||
       !Array.isArray(report.findings) || !Array.isArray(report.rubrics) ||
       !textArray(report.coverage) || !textArray(report.limitations)) return fail('Invalid review envelope');
-  const norm = (p) => normalizeRepoPath(p, context.ignoreCase);
+  const norm = (p) => normalizeRepoPath(p.trim(), context.ignoreCase);
   const changed = new Set(context.changedPaths.map(norm));
   const allowed = new Set(context.allowlist.map(norm));
   const contract = normalText(context.handoff);
@@ -73,13 +99,13 @@ export function parseReviewReport(message, context) {
     if (!r || typeof r !== 'object' || !Number.isSafeInteger(r.index) || r.index < 0 ||
         r.index >= context.rubricCount || rubricIds.has(r.index) ||
         !['met', 'unmet', 'insufficient-evidence'].includes(r.met) || !nonempty(r.reason) ||
-        (r.met === 'met' && !evidence(r.reason))) return fail('Invalid rubric');
+        (r.met === 'met' && !evidence(r.reason, context))) return fail('Invalid rubric');
     rubricIds.add(r.index);
   }
   if (rubricIds.size !== context.rubricCount) return fail('Missing rubric');
   const failedRubrics = report.rubrics.filter((r) => r.met !== 'met');
   const verdict = blocking.length || needsValidation.length || failedRubrics.length ? 'changes-required' : advice.length ? 'advised' : 'pass';
-  if (verdict === 'pass' && !report.coverage.length) return fail('Pass requires coverage');
+  if (verdict !== 'changes-required' && !report.coverage.length) return fail('Proceeding requires coverage');
   if (report.verdict !== undefined && report.verdict !== verdict) return fail('Contradictory verdict');
   return { verdict, blocking, advice, followups, needsValidation, failedRubrics,
     coverage: report.coverage, limitations: report.limitations, rubrics: report.rubrics };

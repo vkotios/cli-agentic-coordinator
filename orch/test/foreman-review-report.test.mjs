@@ -74,12 +74,39 @@ test('rubrics must be complete, typed and supported by evidence', () => {
     const r = base(); r.rubrics = [{ index: 0, met, reason: 'Not established' }];
     assert.equal(parse(r).verdict, 'changes-required');
   }
-  for (const reason of ['check: unit tests', 'npm test exit code 0']) {
-    const r = base(); r.rubrics[0].reason = reason; assert.equal(parse(r).verdict, 'pass');
+  for (const reason of ['check: ok', 'check: failed', 'npm test exit code 1', 'exit code 0',
+    '2026-11-30 12:30', '2026-11-30T12:30:45', 'looks good:1', 'src/a.mjs:0', '../src/a.mjs:1', '/src/a.mjs:1']) {
+    const r = base(); r.rubrics[0].reason = reason; assert.equal(parse(r).verdict, 'unparseable', reason);
   }
+  const trusted = { ...context, successfulCheckIds: ['negative-test'], acceptanceResults: [
+    { kind: 'command', status: 'pass', exit_code: 0, argv: ['npm', 'test'] },
+    { kind: 'command', status: 'fail', exit_code: 1, argv: ['npm', 'run', 'failed'] },
+    { kind: 'command', status: 'pass', exit_code: 1, argv: ['npm', 'run', 'inconsistent'] },
+  ] };
+  for (const reason of ['check: negative-test', 'npm test exit code 0', 'src/a file.mjs:12']) {
+    const r = base(); r.rubrics[0].reason = reason; assert.equal(parse(r, trusted).verdict, 'pass', reason);
+  }
+  for (const reason of ['check: unknown', 'npm run failed exit code 0', 'npm run inconsistent exit code 0', 'npm run other exit code 0']) {
+    const r = base(); r.rubrics[0].reason = reason; assert.equal(parse(r, trusted).verdict, 'unparseable', reason);
+  }
+  const standalone = base(); standalone.rubrics[0].reason = 'npm test exit code 0';
+  assert.equal(parse(standalone).verdict, 'pass');
+});
+test('paths reject hidden roots, traversal, metadata and empty normalization', () => {
+  for (const path of [' /etc/file', ' C:\\file', './C:/file', './', '.', 'src/../file',
+    'src/ .git /config', 'src/.GIT/config', '\\server\\share']) {
+    const r = base(); r.findings = [defect({ path })];
+    assert.equal(parse(r).verdict, 'unparseable', path);
+    assert.throws(() => parse(base(), { ...context, changedPaths: [path] }), /Invalid trusted review context/);
+  }
+  const r = base(); r.findings = [defect({ path: './src/my file.mjs' })];
+  assert.equal(parse(r, { ...context, changedPaths: ['src/my file.mjs'] }).verdict, 'changes-required');
 });
 test('coverage and explicit verdict must agree with computed outcome', () => {
   const r = base(); r.coverage = []; assert.equal(parse(r).verdict, 'unparseable');
+  r.findings = [improvement()]; assert.equal(parse(r).verdict, 'unparseable');
+  r.findings = [defect()]; assert.equal(parse(r).verdict, 'changes-required');
+  r.findings = [];
   r.coverage = ['checked']; r.verdict = 'changes-required'; assert.equal(parse(r).verdict, 'unparseable');
   r.findings = [defect()]; r.verdict = 'pass'; assert.equal(parse(r).verdict, 'unparseable');
   r.verdict = 'changes-required'; assert.equal(parse(r).verdict, 'changes-required');
