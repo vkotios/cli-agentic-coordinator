@@ -26,6 +26,23 @@ test('fingerprints use argv, the final error line, test name and numeric details
   assert.notEqual(acceptanceFingerprint(['test'], 'Error: broken', 'case 1'), acceptanceFingerprint(['test'], 'Error: broken', 'case 2'));
 });
 
+test('compound error classes distinguish failures with the same TAP header and tail', () => {
+  const output = (error) => `not ok 1 - same test\n${error}: broken\ncommon tail`;
+  for (const error of ['TypeError', 'ReferenceError', 'AssertionError']) {
+    const current = check(output(error), cmd(output('Error')));
+    assert.equal(decideAttempt(current).action, 'send-back');
+    const previous = decideAttempt(check(output('Error'))).record;
+    assert.equal(decideAttempt(current, [previous]).action, 'send-back');
+  }
+  assert.notEqual(acceptanceFingerprint(['test'], output('TypeError')), acceptanceFingerprint(['test'], output('ReferenceError')));
+});
+
+test('defect evidence requires a blocking finding identity', () => {
+  assert.throws(() => decideAttempt({ outcome: 'defect', findings: [] }), /Invalid/);
+  assert.throws(() => decideAttempt({ outcome: 'defect', findings: [], snapshot: { tree: 'a', carriedTree: 'a' } }), /Invalid/);
+  assert.throws(() => decideAttempt({ outcome: 'defect', findings: [{ key: '', substantiveEdit: false }] }), /Invalid/);
+});
+
 test('no-op is determined from trusted trees', () => {
   const result = decideAttempt({ ...defect('x'), snapshot: { tree: 'a', carriedTree: 'a' } });
   assert.equal(result.record.outcome, 'no-change');

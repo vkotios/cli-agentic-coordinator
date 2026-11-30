@@ -8,7 +8,7 @@ export function acceptanceFingerprint(argv, output, testName = '') {
   if (!Array.isArray(argv) || !argv.length || argv.some((arg) => typeof arg !== 'string') ||
       typeof output !== 'string' || typeof testName !== 'string') throw new Error('Invalid command evidence');
   const lines = output.split(/\r?\n/).map(clean).filter(Boolean);
-  const error = [...lines].reverse().find((line) => /\b(error|failed|failure|exception|assertion|expected|actual|not ok)\b/i.test(line)) || lines.at(-1) || '';
+  const error = [...lines].reverse().find((line) => /\b([a-z]*error|failed|failure|exception|assertion|expected|actual|not ok)\b/i.test(line)) || lines.at(-1) || '';
   const test = clean(testName) || [...lines].reverse().find((line) => /^(?:not ok\s+\d+\s*[-:]|(?:FAIL|FAILED)\s+)/i.test(line)) || '';
   return hash([argv, error, test]);
 }
@@ -29,6 +29,8 @@ export function decideAttempt(attempt, history = [], maxFailedAttempts = 3) {
   if (!attempt || !Array.isArray(history) || !Number.isInteger(maxFailedAttempts) || maxFailedAttempts < 1 ||
       !['defect', 'check-failed', 'no-change', 'environment', 'timeout', 'review-limitation'].includes(attempt.outcome)) return invalid();
   if (history.some((r) => !r || typeof r.qualityFailure !== 'boolean' || typeof r.outcome !== 'string')) return invalid();
+  if (attempt.outcome === 'defect' && (!Array.isArray(attempt.findings) || !attempt.findings.length ||
+      attempt.findings.some((f) => !f || typeof f.key !== 'string' || !f.key || typeof f.substantiveEdit !== 'boolean'))) return invalid();
 
   let outcome = attempt.outcome;
   let fingerprint;
@@ -53,7 +55,6 @@ export function decideAttempt(attempt, history = [], maxFailedAttempts = 3) {
   const record = { outcome, qualityFailure: ['defect', 'check-failed', 'no-change'].includes(outcome) };
   if (outcome === 'check-failed') record.fingerprint = fingerprint;
   if (outcome === 'defect') {
-    if (!Array.isArray(attempt.findings) || attempt.findings.some((f) => !f || typeof f.key !== 'string' || !f.key || typeof f.substantiveEdit !== 'boolean')) return invalid();
     record.findings = attempt.findings.map((f) => ({ key: f.key, substantiveEdit: f.substantiveEdit }));
   }
   if (outcome === 'timeout') return { record, action: 'park-timeout' };
