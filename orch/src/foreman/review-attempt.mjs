@@ -8,7 +8,7 @@ export function acceptanceFingerprint(argv, output, testName = '') {
   if (!Array.isArray(argv) || !argv.length || argv.some((arg) => typeof arg !== 'string') ||
       typeof output !== 'string' || typeof testName !== 'string') throw new Error('Invalid command evidence');
   const lines = output.split(/\r?\n/).map(clean).filter(Boolean);
-  const error = [...lines].reverse().find((line) => /\b([a-z]*error|failed|failure|exception|assertion|expected|actual|not ok)\b/i.test(line)) || lines.at(-1) || '';
+  const error = [...lines].reverse().find((line) => /\b([a-z]*(?:error|exception)|failed|failure|assertion|expected|actual|not ok)\b/i.test(line)) || lines.at(-1) || '';
   const test = clean(testName) || [...lines].reverse().find((line) => /^(?:not ok\s+\d+\s*[-:]|(?:FAIL|FAILED)\s+)/i.test(line)) || '';
   return hash([argv, error, test]);
 }

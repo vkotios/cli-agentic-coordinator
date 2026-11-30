@@ -37,6 +37,16 @@ test('compound error classes distinguish failures with the same TAP header and t
   assert.notEqual(acceptanceFingerprint(['test'], output('TypeError')), acceptanceFingerprint(['test'], output('ReferenceError')));
 });
 
+test('compound exception classes distinguish failures with the same TAP header and stack frame', () => {
+  const output = (exception) => `not ok 1 - same test\n${exception}: broken\n    at common.frame(File.java:42)`;
+  const runtime = output('RuntimeException');
+  const illegalState = output('IllegalStateException');
+  assert.notEqual(acceptanceFingerprint(['npm', 'test'], runtime), acceptanceFingerprint(['npm', 'test'], illegalState));
+  const previous = decideAttempt(check(runtime)).record;
+  assert.equal(decideAttempt(check(illegalState, cmd(runtime))).action, 'send-back');
+  assert.equal(decideAttempt(check(illegalState), [previous]).action, 'send-back');
+});
+
 test('defect evidence requires a blocking finding identity', () => {
   assert.throws(() => decideAttempt({ outcome: 'defect', findings: [] }), /Invalid/);
   assert.throws(() => decideAttempt({ outcome: 'defect', findings: [], snapshot: { tree: 'a', carriedTree: 'a' } }), /Invalid/);
