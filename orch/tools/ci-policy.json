@@ -51,6 +51,7 @@
         "orch/test/foreman-store.test.mjs",
         "orch/test/foreman-review-decision.test.mjs",
         "orch/test/foreman-review-report.test.mjs",
+        "orch/test/foreman-review-attempt.test.mjs",
         "orch/test/foreman-review-settings.test.mjs",
         "orch/test/usage-p08b.test.mjs",
         "orch/test/catalog-p06a.test.mjs",
