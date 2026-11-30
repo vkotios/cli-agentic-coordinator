@@ -24,8 +24,8 @@ import { readRun, TERMINAL } from '../store.mjs';
 import { recordRun } from '../ledger.mjs';
 import { parkIntent } from './progress.mjs';
 import { worktreeRecordForDir } from '../worktrees.mjs';
-import { readResource } from '../resources.mjs';
-import { readClaim } from '../claims.mjs';
+import { readResource, withWpOperation } from '../resources.mjs';
+import { readClaim, cmdRelease } from '../claims.mjs';
 
 const verifying = new WeakMap();
 
@@ -182,7 +182,7 @@ export class Dispatcher {
       await this.releaseClaim(item, settings);
       return;
     }
-    this.store.transition(item.id, 'verifying', { actor: settings.actor, reason: 'worker finished', data: { run: run.run_id } });
+    if (!this.store.transitionVerification(item.id, run, 'verifying', { actor: settings.actor, reason: 'worker finished', data: { run: run.run_id } }, 'running')) return;
     await this.verify(this.store.getItem(item.id), run, settings);
   }
 
@@ -201,18 +201,22 @@ export class Dispatcher {
 
   async verifyOnce(item, run, settings) {
     const actor = settings.actor;
+    const registration = worktreeRecordForDir(this.cfg, run.worktree);
+    const resource = registration && readResource(this.cfg, registration.id);
+    const transition = (to, options) => this.store.transitionVerification(item.id, run, to, options);
+    const park = async (options, release = true) => {
+      if (transition('parked', options) && release) await this.releaseBoundClaim(item, settings, resource?.claim_token);
+    };
     const scope = await this.call(['scope', run.run_id]);
     this.store.event('scope', { item: item.id, run: run.run_id, actor, data: { exit_code: scope.exitCode, result: scope.out?.result ?? null, offending: scope.out?.offending ?? [] } });
     if (scope.exitCode === 3) {
       await this.recordEvidence(item, run, 'rejected', settings);
-      this.store.transition(item.id, 'parked', { actor, parkTag: 'scope-violation', reason: `changed files outside the allowlist: ${(scope.out?.offending || []).join(', ')}` });
-      await this.releaseClaim(item, settings);
+      await park({ actor, parkTag: 'scope-violation', reason: `changed files outside the allowlist: ${(scope.out?.offending || []).join(', ')}` });
       return;
     }
     if (scope.exitCode !== 0) {
       await this.recordEvidence(item, run, 'blocked', settings);
-      this.store.transition(item.id, 'parked', { actor, parkTag: 'needs-input', reason: `scope check was inconclusive: ${scope.error || scope.text.slice(0, 300)}` });
-      await this.releaseClaim(item, settings);
+      await park({ actor, parkTag: 'needs-input', reason: `scope check was inconclusive: ${scope.error || scope.text.slice(0, 300)}` });
       return;
     }
     // orch's scope guard sees tracked and untracked files but not git-ignored ones; a worker could
@@ -230,12 +234,11 @@ export class Dispatcher {
     if (!ignored.ok || ignored.offending.length) {
       await this.recordEvidence(item, run, ignored.ok ? 'rejected' : 'blocked', settings);
       this.store.event('ignored-files', { item: item.id, run: run.run_id, actor, data: { error: ignored.error, offending: ignored.offending.slice(0, 20) } });
-      this.store.transition(item.id, 'parked', {
+      await park({
         actor,
         parkTag: ignored.ok ? 'scope-violation' : 'needs-input',
         reason: ignored.ok ? `git-ignored files outside the allowlist (nothing was run): ${ignored.offending.slice(0, 5).join(', ')}${ignored.offending.length > 5 ? ` and ${ignored.offending.length - 5} more` : ''}` : ignored.error,
       });
-      await this.releaseClaim(item, settings);
       return;
     }
     const logDir = path.join(this.dir, 'checks');
@@ -248,15 +251,12 @@ export class Dispatcher {
       await this.recordEvidence(item, run, failed.status === 'timeout' ? 'inconclusive-timeout' : 'rejected', settings);
       const why = failed.status === 'timeout' ? 'timed out' : failed.status === 'error' ? `could not run (${failed.error})` : `exited ${failed.exit_code}`;
       const tail = failed.log ? tailOf(failed.log) : '';
-      this.store.transition(item.id, 'parked', { actor, parkTag: failed.status === 'timeout' ? 'timeout' : 'check-failed', reason: `acceptance check ${failed.index} (${(failed.argv || []).join(' ')}) ${why}${tail ? '\n' + tail : ''}` });
-      await this.releaseClaim(item, settings);
+      await park({ actor, parkTag: failed.status === 'timeout' ? 'timeout' : 'check-failed', reason: `acceptance check ${failed.index} (${(failed.argv || []).join(' ')}) ${why}${tail ? '\n' + tail : ''}` });
       return;
     }
     // Everything checkable passed. Review, grading and merging stay with a person or a frontier
     // session (a deterministic daemon cannot grade findings), so the item waits here.
     const rec = readRun(this.cfg, run.run_id);
-    const registration = worktreeRecordForDir(this.cfg, run.worktree);
-    const resource = registration && readResource(this.cfg, registration.id);
     const autoReview = this.testOnlyReviewPolicy(item.project) === true && needsReview({ ...item.spec, review: item.review });
     const liveClaim = () => {
       const claim = readClaim(this.cfg, item.wp || item.id);
@@ -264,14 +264,13 @@ export class Dispatcher {
     };
     if (autoReview && !liveClaim()) {
       await this.recordEvidence(item, run, 'blocked', settings);
-      if (this.store.getItem(item.id)?.state === 'verifying') this.store.transition(item.id, 'parked', { actor, parkTag: 'needs-input', reason: 'review claim missing, unreadable or changed; inspect the claim and worktree' });
+      await park({ actor, parkTag: 'needs-input', reason: 'review claim missing, unreadable or changed; inspect the claim and worktree' }, false);
       return;
     }
     const snapshot = rec?.scope?.baseline ? reviewTree(run.worktree, rec.scope.baseline, rec.orch_written || [], `refs/orch/review/${item.id}/a${run.attempt}`, item.spec.allowlist, undefined, resource) : { ok: false, error: 'run has no baseline' };
     if (!snapshot.ok) {
       await this.recordEvidence(item, run, snapshot.scope ? 'rejected' : 'blocked', settings);
-      this.store.transition(item.id, 'parked', { actor, parkTag: snapshot.scope ? 'scope-violation' : 'needs-input', reason: `review snapshot failed: ${snapshot.error}` });
-      if (!autoReview || liveClaim()) await this.releaseClaim(item, settings);
+      await park({ actor, parkTag: snapshot.scope ? 'scope-violation' : 'needs-input', reason: `review snapshot failed: ${snapshot.error}` });
       return;
     }
     await this.recordEvidence(item, run, 'accepted', settings);
@@ -279,22 +278,33 @@ export class Dispatcher {
     if (autoReview) {
       const claim = liveClaim();
       if (!claim) {
-        this.store.transition(item.id, 'parked', { actor, parkTag: 'needs-input', reason: 'review claim missing, unreadable or changed; inspect the claim and snapshot' });
+        await park({ actor, parkTag: 'needs-input', reason: 'review claim missing, unreadable or changed; inspect the claim and snapshot' }, false);
         return;
       }
       try {
         this.store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: run.run_id, snapshot: snapshot.sha, tree: snapshot.tree, baseline: rec.scope.baseline, claimToken: claim.token, autoReview: true }, actor);
       } catch (error) {
-        if (this.store.getItem(item.id)?.state === 'verifying') this.store.transition(item.id, 'parked', { actor, parkTag: 'needs-input', reason: `could not queue review: ${error.message}` });
+        await park({ actor, parkTag: 'needs-input', reason: `could not queue review: ${error.message}` });
       }
       return;
     }
-    this.store.transition(item.id, 'needs-review', {
+    const transitioned = transition('needs-review', {
       actor,
       reason: needsReview(item.spec) ? 'checks passed; awaiting review' : 'checks passed',
       data: { run: run.run_id, worktree: run.worktree, checks: results.length, judgement: results.filter((r) => r.status === 'needs-judgement').length, snapshot_sha: snapshot.sha, snapshot_tree: snapshot.tree },
     });
-    await this.releaseClaim(item, settings);
+    if (transitioned) await this.releaseBoundClaim(item, settings, resource?.claim_token);
+  }
+
+  async releaseBoundClaim(item, settings, token) {
+    if (!token) return;
+    const wp = item.wp || item.id;
+    await withWpOperation(this.cfg, wp, async () => {
+      const claim = readClaim(this.cfg, wp);
+      if (claim.state !== 'ok' || claim.value.by !== settings.actor || claim.value.token !== token) return;
+      const result = await cmdRelease(this.cfg, { _: [wp], by: settings.actor }, { log() {} });
+      if (result.exitCode && result.release !== 'not-claimed') this.store.event('release-failed', { item: item.id, actor: settings.actor, data: { exit: result.exitCode, text: 'reason' in result ? result.reason : 'claim release refused' } });
+    });
   }
 
   async recordEvidence(item, run, disposition, settings) {

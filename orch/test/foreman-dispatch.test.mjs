@@ -123,6 +123,48 @@ test('dispatcher keeps manual paths and fails closed for missing or replaced cla
   }
 });
 
+test('verification ignores stale evidence and queue failure callbacks', { timeout: 180000 }, async (t) => {
+  const { store, make } = setup(t, 'fm-stale-verification');
+  for (const point of ['evidence', 'queue']) {
+    const it = enqueue(store, item({ review: 'full' }), 'test');
+    const d = make({ testOnlyReviewPolicy: () => true });
+    /** @type {any} */
+    let newRun;
+    const replaceAttempt = () => {
+      store.transition(it.id, 'parked', { actor: 'test', parkTag: 'needs-input', reason: 'replace attempt' });
+      requeueItem(store, it.id, 'test');
+      newRun = store.startRun(it.id, it.spec.route, 'test');
+      store.updateRun(newRun.id, { run_id: `new-${point}`, state: 'finished' });
+      store.transition(it.id, 'verifying', { actor: 'test' });
+    };
+    if (point === 'evidence') {
+      d.recordEvidence = async () => { replaceAttempt(); };
+    } else {
+      const original = store.queueReview;
+      store.queueReview = () => { replaceAttempt(); throw new Error('queue failed'); };
+      t.after(() => { store.queueReview = original; });
+    }
+    await drive(d, store, it.id, ['verifying', 'parked', 'reviewing']);
+    assert.ok(newRun, point);
+    assert.equal(store.getItem(it.id).state, 'verifying', point);
+    assert.equal(store.currentRun(it.id).id, newRun.id);
+    assert.equal(readClaim(d.cfg, it.id).state, 'ok', point);
+    if (point === 'queue') delete store.queueReview;
+    store.transition(it.id, 'parked', { actor: 'test', parkTag: 'needs-input', reason: 'test complete' });
+  }
+});
+
+test('queue failure parks current attempt and releases its claim', { timeout: 150000 }, async (t) => {
+  const { store, make } = setup(t, 'fm-review-queue-failure');
+  const it = enqueue(store, item({ review: 'full' }), 'test');
+  const d = make({ testOnlyReviewPolicy: () => true });
+  store.queueReview = () => { throw new Error('queue failed'); };
+  const done = await drive(d, store, it.id, ['parked', 'reviewing']);
+  assert.equal(done.state, 'parked');
+  assert.match(done.park_reason, /could not queue review: queue failed/);
+  assert.equal(readClaim(d.cfg, it.id).state, 'absent');
+});
+
 test('dispatcher: a ready item runs to needs-review with its worktree kept and its claim released', { timeout: 150000 }, async (t) => {
   const { c, store, call, make } = setup(t, 'fm-ok');
   const it = enqueue(store, item(), 'test');
