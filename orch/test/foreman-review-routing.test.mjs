@@ -32,6 +32,61 @@ test('strict independence for critical, second and T3 reviews', () => {
   assert.equal(selectReviewRoute(x).tier, 'T3');
 });
 
+test('risk review requires a known primary family and never falls back to a lower tier', () => {
+  const x = base();
+  x.riskPaths = [{pattern: '^src/', reason: 'sensitive path', lenses: []}];
+  x.routes = [route('unknown', null, 'T2'), route('lower', 'beta', 'T1')];
+  let result = selectReviewRoute(x);
+  assert.equal(result.status, 'policy-unknown');
+  assert.equal(result.candidates[0].reason, 'family unknown');
+  assert.equal(result.candidates[1].reason, 'wrong tier');
+  x.routes[0].available = false;
+  assert.equal(selectReviewRoute(x).status, 'no-eligible-route');
+  x.routes[0].available = true; x.routes[0].family = 'beta'; x.routes[0].quota = 'deferred';
+  assert.equal(selectReviewRoute(x).status, 'quota-deferred');
+});
+
+test('canonical family facts resolve omitted identities and conflicts still fail', () => {
+  /** @type {any} */
+  const x = base();
+  x.risk = 'critical';
+  x.implementerModels = [{model: 'provider/Impl'}];
+  x.routes = [route('impl', 'alpha'), route('provider/other', null), route('other', 'beta', 'T2')];
+  assert.equal(selectReviewRoute(x).selected.model, 'provider/other');
+  x.reviewNumber = 2;
+  x.firstReviewer = {model: 'provider/FIRST'};
+  x.routes = [route('impl', 'alpha', 'T2'), route('first', 'gamma', 'T2'), route('candidate', 'gamma'), route('other', 'beta')];
+  assert.equal(selectReviewRoute(x).selected.model, 'other');
+  x.routes.push(route('provider/first', 'delta', 'T3'));
+  assert.throws(() => selectReviewRoute(x), /conflicting model families/);
+});
+
+test('ordinary risk at T3 permits second reviewer in implementer family, while strict cases do not', () => {
+  const x = base();
+  x.implementationTier = 'T1';
+  x.riskPaths = [{pattern: '^src/', reason: 'risk', lenses: []}];
+  x.routes = [route('alpha-reviewer', 'alpha', 'T3'), route('beta-reviewer', 'beta', 'T3')];
+  assert.equal(selectReviewRoute(x).selected.model, 'beta-reviewer');
+  x.reviewNumber = 2; x.firstReviewer = {model: 'beta-reviewer', family: 'beta'};
+  assert.equal(selectReviewRoute(x).selected.model, 'alpha-reviewer');
+  x.risk = 'critical';
+  assert.equal(selectReviewRoute(x).status, 'no-eligible-route');
+  x.risk = 'standard'; x.implementationTier = 'T3';
+  assert.equal(selectReviewRoute(x).status, 'no-eligible-route');
+});
+
+test('blank patterns are rejected while regex and internal spaces remain valid', () => {
+  const x = base();
+  for (const pattern of ['', '  ', '\t\n']) {
+    x.riskPaths = [{pattern, reason: 'has spaces', lenses: []}];
+    assert.throws(() => selectReviewRoute(x), /risk pattern/);
+  }
+  x.changedPaths = ['src/auth file.mjs'];
+  x.riskPaths = [{pattern: '^src/auth file\\.mjs$', reason: 'has spaces', lenses: []}];
+  x.routes = [route('reviewer name', 'family name', 'T2')];
+  assert.equal(selectReviewRoute(x).selected.model, 'reviewer name');
+});
+
 test('risk paths normalize, aggregate metadata, raise tier, and cap at T3', () => {
   const x = base(); x.changedPaths = ['.\\src\\auth.mjs', 'src/auth.mjs', 'db/migrations/1.sql'];
   x.riskPaths = [{pattern: '^src/', reason: 'auth', lenses: ['security', 'tests']},

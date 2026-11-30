@@ -1,4 +1,4 @@
-import { canonicalId, familyOf } from '../models.mjs';
+import { canonicalId } from '../models.mjs';
 import { normalizeRepoPath } from '../scope.mjs';
 
 const lensesAllowed = new Set(['security', 'silent-failure', 'tests', 'performance']);
@@ -7,7 +7,7 @@ const fail = (message) => { throw new Error('Invalid review routing input: ' + m
 const name = (v) => typeof v === 'string' && v.trim() === v && v.length > 0 && v.length <= 120;
 
 function riskRegex(pattern) {
-  if (typeof pattern !== 'string') return fail('risk pattern');
+  if (typeof pattern !== 'string' || !pattern.trim()) return fail('risk pattern');
   try { return new RegExp(pattern); } catch { return fail('risk pattern syntax'); }
 }
 
@@ -41,22 +41,20 @@ export function selectReviewRoute(input) {
   const models = input.implementerModels;
   if (models.some(m => !m || !name(m.model) || (m.family != null && !name(m.family)))) return fail('implementer identity');
   const first = input.firstReviewer;
-  if (input.reviewNumber === 2 && (!first || !name(first.model) || !name(first.family))) return fail('second review needs first reviewer identity');
+  if (input.reviewNumber === 2 && (!first || !name(first.model) || (first.family != null && !name(first.family)))) return fail('second review needs first reviewer identity');
   if (input.reviewNumber === 1 && first != null) return fail('unexpected first reviewer');
   const paths = [...new Set(input.changedPaths.map(normalizedPath))];
   const hits = [];
   for (const rule of input.riskPaths) {
-    if (!rule || !name(rule.reason) || rule.reason.length > 256 || !Array.isArray(rule.lenses) ||
+    if (!rule || !name(rule.reason) || !Array.isArray(rule.lenses) ||
         new Set(rule.lenses).size !== rule.lenses.length || rule.lenses.some(l => !lensesAllowed.has(l))) return fail('risk rule');
     const regex = riskRegex(rule.pattern);
     const matchedPaths = paths.filter(p => regex.test(p));
     if (matchedPaths.length) hits.push({pattern: rule.pattern, reason: rule.reason, lenses: [...rule.lenses], paths: matchedPaths});
   }
   const tier = tiers[Math.min(3, tiers.indexOf(input.implementationTier) + 1 + (hits.length ? 1 : 0))];
-  const strict = input.risk === 'critical' || input.reviewNumber === 2 || input.implementationTier === 'T3';
+  const strict = input.risk === 'critical' || input.implementationTier === 'T3';
   const identities = first ? [...models, first] : models;
-  if (strict && identities.some(m => !name(m.family))) return fail('known families required');
-  const roster = identities.filter(m => m.family).map(m => ({model:m.model, family:m.family}));
   const familyMap = new Map();
   for (const m of [...identities, ...input.routes]) {
     if (!m || !name(m.model) || (m.family != null && !name(m.family))) return fail('model identity');
@@ -68,8 +66,12 @@ export function selectReviewRoute(input) {
       familyMap.set(id, family);
     }
   }
+  const familyFor = (m) => familyMap.get(canonicalId(m.model)) ?? null;
+  if (strict && models.some(m => !familyFor(m))) return fail('known families required');
+  if (first && !familyFor(first)) return fail('second review needs first reviewer identity');
   const excluded = new Set(identities.map(m => canonicalId(m.model)));
-  const knownFamilies = new Set(identities.filter(m => m.family).map(m => familyOf(m.model, roster)));
+  const implementerFamilies = new Set(models.map(familyFor).filter(Boolean));
+  const firstFamily = first ? familyFor(first) : null;
   const seen = new Set();
   const candidates = input.routes.map(route => {
     if (!tiers.includes(route.tier) || !name(route.cli) || ![true, false, null].includes(route.available) ||
@@ -77,16 +79,16 @@ export function selectReviewRoute(input) {
     const key = JSON.stringify([route.tier, route.cli, canonicalId(route.model)]);
     if (seen.has(key)) return fail('duplicate route');
     seen.add(key);
-    const family = route.family ? route.family.toLowerCase() : null;
+    const family = familyFor(route);
     let reason = null;
     if (route.tier !== tier) reason = 'wrong tier';
     else if (excluded.has(canonicalId(route.model))) reason = 'model already implemented or reviewed';
     else if (route.available === false || route.taskFit === false) reason = 'unavailable or task-incompatible';
-    else if (strict && !family) reason = 'family unknown';
-    else if (strict && knownFamilies.has(family)) reason = 'independent family required';
+    else if ((strict || first || hits.length) && !family) reason = 'family unknown';
+    else if ((strict && implementerFamilies.has(family)) || (firstFamily && family === firstFamily)) reason = 'independent family required';
     else if (route.available === null || route.taskFit === null || route.quota === 'unknown') reason = 'policy facts unknown';
     else if (route.quota === 'deferred') reason = 'quota deferred';
-    return {route, reason, differentFamily: !!family && identities.every(m => !!m.family) && !knownFamilies.has(family)};
+    return {route, reason, differentFamily: !!family && !implementerFamilies.has(family)};
   });
   const eligible = candidates.filter(c => !c.reason);
   const preferred = eligible.filter(c => c.differentFamily);
