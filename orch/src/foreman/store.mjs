@@ -408,6 +408,18 @@ export class Store {
     });
   }
 
+  /** Transition only while the complete verification identity is still current. */
+  transitionVerification(id, run, to, options, state = 'verifying') {
+    return this.tx(() => {
+      const item = this.getItem(id);
+      const current = this.currentRun(id);
+      if (!item || item.state !== state || item.attempt !== run.attempt || !run.run_id ||
+          (item.run_id !== null && item.run_id !== run.run_id) || current?.id !== run.id ||
+          current.attempt !== run.attempt || current.run_id !== run.run_id) return null;
+      return this.transition(id, to, options);
+    });
+  }
+
   /** Items whose dependencies are all done become ready. Returns the ids promoted. */
   refreshBlocked(actor) {
     const rows = this
