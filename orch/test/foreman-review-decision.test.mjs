@@ -22,14 +22,14 @@ const rows = [
     ['pass', { state: 'needs-review' }],
     ['send-back', { state: 'ready' }],
     ['park-failed', { state: 'parked', parkTag: 'review-failed' }],
-    ['validate-advice', { state: 'awaiting-validation' }],
+    ['validate-advice', { state: 'awaiting-validation', waitingFor: 'advice' }],
     ['deferred', { state: 'reviewing' }],
   ].map(([outcome, expected]) => [outcome, { state: 'reviewing' }, round(outcome), settings, expected]),
   ['recorded acceptance failures permit direct escalation', { state: 'reviewing' },
     { ...round('escalate'), allFailedAttemptsRecordedAcceptanceFailures: true }, settings,
     { state: 'ready', phase: 'escalated', carry: null }],
   ['blocking findings await validation', { state: 'reviewing' }, round('validate-findings'), settings,
-    { state: 'awaiting-validation' }],
+    { state: 'awaiting-validation', waitingFor: 'findings' }],
   ['breach', { state: 'reviewing' }, round('park-breach', 'breached'), settings, { state: 'parked', parkTag: 'review-breach' }],
   ['unresolved', { state: 'reviewing' }, round('park-unresolved', 'clear', true), settings, { state: 'parked', parkTag: 'review-unresolved' }],
   ['skip advice', waiting({ waitingFor: 'advice', action: 'skip-advice' }), null, settings, { state: 'needs-review' }],
@@ -43,6 +43,17 @@ const rows = [
 for (const [name, item, lastRound, config, expected] of rows) {
   test(`decision table: ${name}`, () => assert.deepEqual(decideNext(item, lastRound, config), expected));
 }
+
+test('validation decisions carry their reason into the next action', () => {
+  const advice = decideNext({ state: 'reviewing' }, round('validate-advice'), settings);
+  assert.deepEqual(decideNext({ ...advice, reviewInFlight: false, action: 'skip-advice' }, null, settings),
+    { state: 'needs-review' });
+
+  const blocking = decideNext({ state: 'reviewing' }, round('validate-findings'), settings);
+  assert.deepEqual(decideNext({ ...blocking, reviewInFlight: false, action: 'validate-findings',
+    findingIds: ['f0'], validations: [{ id: 'f0', status: 'confirmed' }] }, null, settings),
+  { state: 'ready', phase: 'escalated', carry: null });
+});
 
 /** @type {any[][]} */
 const rejected = [

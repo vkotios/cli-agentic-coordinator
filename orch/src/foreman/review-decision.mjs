@@ -10,7 +10,7 @@ import { needsReview } from './schema.mjs';
  * @param {{outcome: string, containment: string, unresolved: boolean,
  *   allFailedAttemptsRecordedAcceptanceFailures?: boolean} | null} lastRound
  * @param {{autoReview: boolean}} settings Project-specific auto-review setting.
- * @returns {{state: string, parkTag?: string, phase?: string, carry?: null}}
+ * @returns {{state: string, parkTag?: string, phase?: string, carry?: null, waitingFor?: 'findings' | 'advice'}}
  */
 export function decideNext(item, lastRound, settings) {
   const invalid = () => { throw new Error('Contradictory or unsupported review decision facts'); };
@@ -45,8 +45,8 @@ export function decideNext(item, lastRound, settings) {
       case 'park-breach': return { state: 'parked', parkTag: 'review-breach' };
       case 'park-failed': return { state: 'parked', parkTag: 'review-failed' };
       case 'park-unresolved': return { state: 'parked', parkTag: 'review-unresolved' };
-      case 'validate-findings':
-      case 'validate-advice': return { state: 'awaiting-validation' };
+      case 'validate-findings': return { state: 'awaiting-validation', waitingFor: 'findings' };
+      case 'validate-advice': return { state: 'awaiting-validation', waitingFor: 'advice' };
       case 'deferred': return { state: 'reviewing' };
       default: return invalid();
     }
