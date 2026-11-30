@@ -95,8 +95,7 @@ test('setup: stored on the project, audited, shown in the summary, and a version
   const repo = path.join(c.base, 'repo');
   makeRepo(repo, { 'README.md': 'r\n' });
   let store = Store.open(c.stateRoot);
-  assert.equal(SCHEMA_VERSION, 4);
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 4);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
   const p = addProject(store, { id: 'alpha', repo }, 'test');
   assert.equal(p.setup, null);
   const set = setProjectSetup(store, 'alpha', ['npm', 'ci'], 300, 'test');
@@ -110,10 +109,14 @@ test('setup: stored on the project, audited, shown in the summary, and a version
   // a version 3 database (no setup column) opens and gains the column without losing the project
   store.close();
   const raw = new DatabaseSync(path.join(c.stateRoot, 'foreman', 'foreman.db'));
-  raw.exec('ALTER TABLE projects DROP COLUMN setup_json; PRAGMA user_version = 3;');
+  raw.exec(`DROP TABLE validations; DROP TABLE reviews;
+    ALTER TABLE items DROP COLUMN failed_reviews; ALTER TABLE items DROP COLUMN improvement_rounds;
+    ALTER TABLE items DROP COLUMN phase; ALTER TABLE items DROP COLUMN carry;
+    ALTER TABLE items DROP COLUMN cloud_runs; ALTER TABLE items DROP COLUMN waiting_for;
+    ALTER TABLE projects DROP COLUMN setup_json; PRAGMA user_version = 3;`);
   raw.close();
   store = Store.open(c.stateRoot);
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 4);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
   assert.equal(store.getProject('alpha').repo, path.resolve(repo));
   assert.equal(store.getProject('alpha').setup, null);
   store.close();

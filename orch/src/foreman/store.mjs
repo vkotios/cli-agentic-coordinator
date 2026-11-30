@@ -526,7 +526,8 @@ export class Store {
       if (!item || !['reviewing', 'awaiting-validation'].includes(item.state) || item.state !== facts.state || !review || !identity || review.id !== identity.id || review.nonce !== identity.nonce ||
           review.snapshot !== identity.snapshot || review.snapshot_tree !== identity.snapshot_tree || review.baseline !== identity.baseline ||
           review.claim_token !== identity.claim_token || typeof identity.claim_token !== 'string' || !identity.claim_token.trim() ||
-          review.attempt !== item.attempt || review.run_row_id !== run?.id || review.run_id !== item.run_id || review.run_id !== run?.run_id) {
+          review.attempt !== item.attempt || review.attempt !== run?.attempt || review.run_row_id !== run?.id ||
+          (item.run_id !== null && review.run_id !== item.run_id) || review.run_id !== run?.run_id) {
         throw new OrchError('review decision is stale', 'foreman-review-stale');
       }
       const decision = decideNext({ ...facts, state: item.state, parkTag: item.park_tag,
@@ -550,15 +551,18 @@ export class Store {
       const current = this.currentRun(id);
       const fail = () => { throw new OrchError('review identity or snapshot is stale or missing', 'foreman-review-stale'); };
       if (!item || !current || !Number.isInteger(attempt) || attempt < 1 || item.attempt !== attempt || current.attempt !== attempt ||
-          current.id !== runId || !run || current.run_id !== run || item.run_id !== run ||
+          current.id !== runId || !run || current.run_id !== run || (item.run_id !== null && item.run_id !== run) ||
           typeof claimToken !== 'string' || !claimToken.trim() ||
           ![snapshot, tree, baseline].every((v) => typeof v === 'string' && /^[a-f0-9]{40,64}$/.test(v))) fail();
       const inFlight = !!this.q("SELECT 1 FROM reviews WHERE item = ? AND state IN ('queued','deferred','preparing','running') LIMIT 1").get(id);
       if (inFlight) throw new OrchError('review already in flight', 'foreman-review-in-flight');
       if (item.state !== 'verifying') {
-        const event = this.q("SELECT run, data_json FROM events WHERE item = ? AND kind = 'item-needs-review' ORDER BY seq DESC LIMIT 1").get(id);
+        const event = this.q("SELECT seq, run, data_json FROM events WHERE item = ? AND kind = 'item-needs-review' ORDER BY seq DESC LIMIT 1").get(id);
+        const launch = this.q("SELECT seq, data_json FROM events WHERE item = ? AND kind = 'item-running' ORDER BY seq DESC LIMIT 1").get(id);
         const d = JSON.parse(event?.data_json || '{}');
-        const matchingEvent = item.state === 'needs-review' && event?.run === run && d.snapshot_sha === snapshot && d.snapshot_tree === tree;
+        const launchData = JSON.parse(launch?.data_json || '{}');
+        const matchingEvent = item.state === 'needs-review' && launchData.attempt === attempt && event?.seq > launch.seq &&
+          (d.run || event.run) === run && d.snapshot_sha === snapshot && d.snapshot_tree === tree;
         const prior = this.q("SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1").get(id);
         const failed = prior && prior.attempt === attempt && prior.run_row_id === runId && prior.run_id === run && prior.snapshot === snapshot && prior.snapshot_tree === tree && prior.baseline === baseline && prior.state === 'finished' && prior.outcome === 'park-failed';
         if (!matchingEvent && !failed) fail();

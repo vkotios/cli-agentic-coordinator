@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { TEST_ROOT, orch } from './helpers.mjs';
 import { validateItem } from '../src/foreman/schema.mjs';
-import { Store } from '../src/foreman/store.mjs';
+import { Store, SCHEMA_VERSION } from '../src/foreman/store.mjs';
 import { acquireForemanLock, foremanHolder } from '../src/foreman/lock.mjs';
 import { addProject, enqueue, parkItem, requeueItem } from '../src/foreman/api.mjs';
 import { callTool } from '../src/mcp.mjs';
@@ -72,7 +72,7 @@ test('schema: paths must stay inside the repository and commands must be argv ar
 test('store: migrations are versioned, reopening keeps data, and a newer database is refused', () => {
   const { root, store, done } = fresh('migrate');
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 5);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
     const item = enqueue(store, good(), 'test');
     store.close();
     const again = Store.open(root);
@@ -210,8 +210,12 @@ test('review storage: queue is atomic, snapshot-bound, durable and separate from
   assert.equal(validateItem(good({ class: null })).ok, false);
   const run = store.startRun(item.id, {}, 'test');
   store.updateRun(run.id, { run_id: 'run-1' });
-  store.transition(item.id, 'verifying', { actor: 'test', patch: { run_id: 'run-1' } });
+  store.transition(item.id, 'verifying', { actor: 'test', data: { run: 'run-1' } });
   const args = { attempt: run.attempt, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim-secret', autoReview: true };
+  assert.equal(store.getItem(item.id).run_id, null);
+  store.q('UPDATE items SET run_id = ? WHERE id = ?').run('other-run', item.id);
+  assert.throws(() => store.queueReview(item.id, args, 'test'), /stale/);
+  store.q('UPDATE items SET run_id = NULL WHERE id = ?').run(item.id);
   assert.throws(() => store.queueReview(item.id, { ...args, attempt: 2 }, 'test'), /stale/);
   assert.throws(() => store.queueReview(item.id, { ...args, snapshot: '' }, 'test'), /stale/);
   assert.throws(() => store.queueReview(item.id, { ...args, claimToken: undefined }, 'test'), /stale/);
@@ -243,6 +247,9 @@ test('review storage: queue is atomic, snapshot-bound, durable and separate from
   try {
     assert.equal(reopened.q('SELECT nonce FROM reviews WHERE id = ?').get(queued.id).nonce, queued.nonce);
     reopened.q("UPDATE reviews SET state = 'finished', outcome = 'park-failed' WHERE id = ?").run(queued.id);
+    reopened.q('UPDATE items SET run_id = ? WHERE id = ?').run('other-run', item.id);
+    assert.throws(() => reopened.applyReviewDecision(item.id, queued, { state: 'reviewing' }, { outcome: 'park-failed', containment: 'clear', unresolved: false }, { autoReview: true }, 'test'), /stale/);
+    reopened.q('UPDATE items SET run_id = NULL WHERE id = ?').run(item.id);
     assert.throws(() => reopened.applyReviewDecision(item.id, queued, { state: 'reviewing' }, pass, { autoReview: true }, 'test'), /stale/);
     reopened.applyReviewDecision(item.id, queued, { state: 'reviewing' }, { outcome: 'park-failed', containment: 'clear', unresolved: false }, { autoReview: true }, 'test');
     const parkedBefore = reopened.getItem(item.id);
@@ -273,10 +280,50 @@ test('review storage: explicit start requires the current manual snapshot event'
     const item = enqueue(store, good(), 'test');
     const run = store.startRun(item.id, {}, 'test');
     store.updateRun(run.id, { run_id: 'run-1' });
-    store.transition(item.id, 'verifying', { actor: 'test', patch: { run_id: 'run-1' } });
+    store.transition(item.id, 'verifying', { actor: 'test', data: { run: 'run-1' } });
     const args = { attempt: 1, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'manual-claim', autoReview: false };
     store.transition(item.id, 'needs-review', { actor: 'test', data: { run: args.run, snapshot_sha: args.snapshot, snapshot_tree: args.tree } });
+    assert.equal(store.q("SELECT run FROM events WHERE item = ? AND kind = 'item-needs-review'").get(item.id).run, null);
     assert.throws(() => store.queueReview(item.id, { ...args, tree: 'd'.repeat(40) }, 'test'), /stale/);
+    const event = store.q("SELECT seq, data_json FROM events WHERE item = ? AND kind = 'item-needs-review'").get(item.id);
+    store.q('UPDATE events SET run = ?, data_json = ? WHERE seq = ?').run('run-1', JSON.stringify({ run: 'other-run', snapshot_sha: args.snapshot, snapshot_tree: args.tree }), event.seq);
+    assert.throws(() => store.queueReview(item.id, args, 'test'), /stale/, 'data.run takes precedence over the event column');
+    store.q('UPDATE events SET data_json = ? WHERE seq = ?').run(JSON.stringify({ snapshot_sha: args.snapshot, snapshot_tree: args.tree }), event.seq);
+    // Legacy events may use the event column when data.run is absent.
+    assert.equal(store.queueReview(item.id, args, 'test').snapshot, args.snapshot);
+  } finally { done(); }
+});
+
+test('review storage: a manual snapshot from an earlier attempt cannot be reused', () => {
+  const { store, done } = fresh('review-old-event');
+  try {
+    const item = enqueue(store, good(), 'test');
+    const first = store.startRun(item.id, {}, 'test');
+    store.updateRun(first.id, { run_id: 'run-1' });
+    store.transition(item.id, 'verifying', { actor: 'test', data: { run: 'run-1' } });
+    const args = { attempt: 1, runId: first.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: false };
+    store.transition(item.id, 'needs-review', { actor: 'test', data: { run: args.run, snapshot_sha: args.snapshot, snapshot_tree: args.tree } });
+    store.transition(item.id, 'ready', { actor: 'test' });
+    const second = store.startRun(item.id, {}, 'test');
+    store.updateRun(second.id, { run_id: 'run-1' });
+    store.transition(item.id, 'verifying', { actor: 'test' });
+    store.transition(item.id, 'needs-review', { actor: 'test' });
+    // Simulate an absent current snapshot event; the previous attempt's event is not evidence for this one.
+    store.q("DELETE FROM events WHERE item = ? AND kind = 'item-needs-review' AND seq > (SELECT MAX(seq) FROM events WHERE item = ? AND kind = 'item-running')").run(item.id, item.id);
+    assert.throws(() => store.queueReview(item.id, { ...args, attempt: second.attempt, runId: second.id }, 'test'), /stale/);
+  } finally { done(); }
+});
+
+test('review storage: manual start accepts the dispatcher snapshot event', () => {
+  const { store, done } = fresh('review-dispatcher-event');
+  try {
+    const item = enqueue(store, good(), 'test');
+    const run = store.startRun(item.id, {}, 'test');
+    store.updateRun(run.id, { run_id: 'run-1' });
+    store.transition(item.id, 'verifying', { actor: 'test', data: { run: 'run-1' } });
+    const args = { attempt: run.attempt, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: false };
+    store.transition(item.id, 'needs-review', { actor: 'test', reason: 'checks passed; awaiting review', data: { run: args.run, worktree: null, checks: 1, judgement: 0, snapshot_sha: args.snapshot, snapshot_tree: args.tree } });
+    assert.equal(store.q("SELECT run FROM events WHERE item = ? AND kind = 'item-needs-review'").get(item.id).run, null);
     assert.equal(store.getItem(item.id).state, 'needs-review');
     assert.equal(store.queueReview(item.id, args, 'test').snapshot, args.snapshot);
   } finally { done(); }
