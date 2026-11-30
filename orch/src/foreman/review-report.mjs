@@ -22,6 +22,12 @@ const evidence = (s, context) => {
   const value = s.trim();
   const check = /^check\s*[:#]\s*(\S+)$/i.exec(value);
   if (check) return (context.successfulCheckIds || []).includes(check[1]);
+  const command = /^(.+?)\s+(?:exit(?:\s+code)?|exited)\s*[:=]?\s*0$/i.exec(value);
+  if (command) {
+    const cited = command[1].trim();
+    return (context.acceptanceResults || []).some((r) => ['command', 'validator'].includes(r.kind) && r.status === 'pass' && r.exit_code === 0 &&
+      Array.isArray(r.argv) && r.argv.join(' ') === cited);
+  }
   const path = /^(.+):(\d+)$/.exec(value);
   if (path) {
     const line = Number(path[2]);
@@ -32,11 +38,7 @@ const evidence = (s, context) => {
       f.path === f.path.trim() && normalizeRepoPath(f.path, context.ignoreCase) === name);
     return matches.length === 1 && line <= matches[0].lineCount;
   }
-  const command = /^(.+?)\s+(?:exit(?:\s+code)?|exited)\s*[:=]?\s*0$/i.exec(value);
-  if (!command) return false;
-  const cited = command[1].trim();
-  return (context.acceptanceResults || []).some((r) => ['command', 'validator'].includes(r.kind) && r.status === 'pass' && r.exit_code === 0 &&
-    Array.isArray(r.argv) && r.argv.join(' ') === cited);
+  return false;
 };
 
 /** Parse a reviewer message against caller-supplied, trusted snapshot context.

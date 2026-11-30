@@ -87,11 +87,13 @@ test('rubrics must be complete, typed and supported by evidence', () => {
     { kind: 'command', status: 'fail', exit_code: 1, argv: ['npm', 'run', 'failed'] },
     { kind: 'command', status: 'pass', exit_code: 1, argv: ['npm', 'run', 'inconsistent'] },
   ] };
-  for (const reason of ['check: negative-test', 'npm test exit code 0', 'validate exited 0', 'src/a file.mjs:12', './readme:3']) {
+  for (const reason of ['check: negative-test', 'npm test exit code 0', 'validate exited 0',
+    'npm test exit:0', 'npm test exit code:0', 'validate exited:0', 'src/a file.mjs:12', './readme:3']) {
     const r = base(); r.rubrics[0].reason = reason; assert.equal(parse(r, trusted).verdict, 'pass', reason);
   }
   for (const reason of ['check: unknown', 'npm run failed exit code 0', 'npm run inconsistent exit code 0', 'npm run other exit code 0',
-    'src/a file.mjs:13', 'README:0', 'README:9007199254740992', 'other:1']) {
+    'npm run other exit:0', 'npm run failed exit code:0', 'npm run inconsistent exited:0',
+    'npm test exit:1', 'src/a file.mjs:13', 'README:0', 'README:9007199254740992', 'other:1']) {
     const r = base(); r.rubrics[0].reason = reason; assert.equal(parse(r, trusted).verdict, 'unparseable', reason);
   }
   const standalone = base(); standalone.rubrics[0].reason = 'npm test exit code 0';
