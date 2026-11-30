@@ -7,11 +7,13 @@
 // decides: items, dependencies, goals, checks, settings and the audit log.
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { OrchError } from '../errors.mjs';
 import { TRANSITIONS, PRIORITIES, isProjectId, isItemId, STATES, PARK_TAGS } from './schema.mjs';
+import { decideNext } from './review-decision.mjs';
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const MIGRATIONS = [
   // 1
@@ -120,6 +122,29 @@ const MIGRATIONS = [
   // 4: a per-project setup command ({argv, timeout_s} as JSON), run once in each fresh worktree before the worker.
   `
   ALTER TABLE projects ADD COLUMN setup_json TEXT;
+  `,
+  // 5: review history remains separate from worker runs and survives manual requeue.
+  `
+  ALTER TABLE items ADD COLUMN failed_reviews INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE items ADD COLUMN improvement_rounds INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE items ADD COLUMN phase TEXT NOT NULL DEFAULT 'local';
+  ALTER TABLE items ADD COLUMN carry TEXT;
+  ALTER TABLE items ADD COLUMN cloud_runs INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE items ADD COLUMN waiting_for TEXT;
+  CREATE TABLE reviews(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, item TEXT NOT NULL REFERENCES items(id),
+    round INTEGER NOT NULL, attempt INTEGER NOT NULL, run_id TEXT NOT NULL, run_row_id INTEGER NOT NULL REFERENCES runs(id),
+    phase TEXT NOT NULL, state TEXT NOT NULL, snapshot TEXT NOT NULL, snapshot_tree TEXT NOT NULL, claim_token TEXT NOT NULL,
+    baseline TEXT NOT NULL, nonce TEXT NOT NULL, review_id TEXT, reviewer_cli TEXT, reviewer_model TEXT,
+    reviewer_identity_source TEXT NOT NULL DEFAULT 'unknown' CHECK(reviewer_identity_source IN ('runtime-reported','self-reported','unknown')),
+    outcome TEXT, containment TEXT, verdict TEXT, findings_json TEXT, followups_json TEXT, contract_json TEXT,
+    started_at TEXT NOT NULL, ended_at TEXT, UNIQUE(item, round)
+  );
+  CREATE TABLE validations(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, item TEXT NOT NULL REFERENCES items(id), round INTEGER NOT NULL,
+    snapshot TEXT NOT NULL, claim_token TEXT NOT NULL, finding_ref TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('confirmed','refuted','unverifiable')), note TEXT, actor TEXT NOT NULL, at TEXT NOT NULL
+  );
   `,
 ];
 
@@ -316,7 +341,7 @@ export class Store {
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(id, item.project, seq, item.title, item.domain, item.goal_ref, item.priority, item.latency, item.size, item.capability, item.review,
-          JSON.stringify({ allowlist: item.allowlist, acceptance: item.acceptance, context_budget: item.context_budget, route: item.route, handoff, notes }), state, at, at);
+          JSON.stringify({ allowlist: item.allowlist, acceptance: item.acceptance, context_budget: item.context_budget, route: item.route, handoff, notes, ...(item.class !== undefined ? { class: item.class } : {}) }), state, at, at);
       for (const dep of item.depends_on) this.q('INSERT INTO deps(item, depends_on) VALUES (?,?)').run(id, dep);
       this.event('item-enqueued', { item: id, actor, data: { priority: item.priority, state, depends_on: item.depends_on, goal_ref: item.goal_ref } });
       return this.getItem(id);
@@ -368,7 +393,7 @@ export class Store {
       }
       /** @type {Record<string, any>} */
       const columns = { state: to, park_tag: to === 'parked' ? parkTag : null, park_reason: to === 'parked' ? reason : null, updated_at: nowIso(), ...patch };
-      const allowed = new Set(['state', 'park_tag', 'park_reason', 'updated_at', 'run_id', 'wp', 'attempt', 'paused', 'priority', 'latency']);
+      const allowed = new Set(['state', 'park_tag', 'park_reason', 'updated_at', 'run_id', 'wp', 'attempt', 'paused', 'priority', 'latency', 'failed_reviews', 'improvement_rounds', 'phase', 'carry', 'waiting_for']);
       for (const key of Object.keys(columns)) if (!allowed.has(key)) throw new OrchError(`cannot set ${key}`, 'foreman-bad-column');
       const sets = Object.keys(columns).map((k) => `${k} = ?`).join(', ');
       this.q(`UPDATE items SET ${sets} WHERE id = ?`).run(...Object.values(columns).map((v) => (typeof v === 'boolean' ? (v ? 1 : 0) : v)), id);
@@ -399,7 +424,7 @@ export class Store {
     return this.tx(() => {
       const item = this.q('SELECT * FROM items WHERE id = ?').get(id);
       if (!item) throw new OrchError(`no such item: ${id}`, 'foreman-no-item');
-      if (['running', 'verifying'].includes(item.state)) throw new OrchError(`item ${id} is ${item.state}; edit it after it stops`, 'foreman-item-busy');
+      if (['running', 'verifying', 'reviewing'].includes(item.state)) throw new OrchError(`item ${id} is ${item.state}; edit it after it stops`, 'foreman-item-busy');
       for (const [key, value] of Object.entries(fields)) {
         if (key === 'paused') this.q('UPDATE items SET paused = ?, updated_at = ? WHERE id = ?').run(value ? 1 : 0, nowIso(), id);
         else if (allowed[key]?.includes(value)) this.q(`UPDATE items SET ${key} = ?, updated_at = ? WHERE id = ?`).run(value, nowIso(), id);
@@ -481,6 +506,67 @@ export class Store {
   /** Items the dispatcher must watch: running (a worker may be alive) or verifying (it finished). */
   activeItems() {
     return this.q("SELECT id FROM items WHERE state IN ('running', 'verifying') ORDER BY updated_at").all().map((r) => this.getItem(r.id));
+  }
+
+  reviewingItems() {
+    return this.q("SELECT id FROM items WHERE state = 'reviewing' ORDER BY updated_at").all().map((r) => this.getItem(r.id));
+  }
+
+  /** Persist the decision's validation reason with its state transition. */
+  applyReviewDecision(id, identity, facts, lastRound, settings, actor) {
+    return this.tx(() => {
+      const item = this.getItem(id);
+      const review = this.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
+      const run = this.currentRun(id);
+      if (!item || item.state !== facts.state || !review || !identity || review.id !== identity.id || review.nonce !== identity.nonce ||
+          review.snapshot !== identity.snapshot || review.snapshot_tree !== identity.snapshot_tree || review.baseline !== identity.baseline ||
+          review.claim_token !== identity.claim_token || typeof identity.claim_token !== 'string' || !identity.claim_token.trim() ||
+          review.attempt !== item.attempt || review.run_row_id !== run?.id || review.run_id !== item.run_id || review.run_id !== run?.run_id) {
+        throw new OrchError('review decision is stale', 'foreman-review-stale');
+      }
+      const decision = decideNext({ ...facts, state: item.state, parkTag: item.park_tag,
+        ...(item.state === 'awaiting-validation' ? { waitingFor: item.waiting_for } : {}) }, lastRound, settings);
+      if (decision.state === item.state) return item;
+      if (review.state !== 'finished' || (item.state === 'reviewing' && review.outcome !== lastRound?.outcome)) {
+        throw new OrchError('review decision is stale or review is not finished', 'foreman-review-stale');
+      }
+      return this.transition(id, decision.state, { actor, parkTag: decision.parkTag,
+        data: { run: review.run_id, snapshot_sha: review.snapshot, snapshot_tree: review.snapshot_tree }, patch: {
+        waiting_for: decision.waitingFor ?? null, ...(decision.phase ? { phase: decision.phase } : {}),
+        ...('carry' in decision ? { carry: decision.carry } : {}),
+      } });
+    });
+  }
+
+  /** Queue a snapshot at verification, or restart from evidence already recorded for this run. */
+  queueReview(id, { attempt, runId, run, snapshot, tree, baseline, claimToken, autoReview }, actor) {
+    return this.tx(() => {
+      const item = this.getItem(id);
+      const current = this.currentRun(id);
+      const fail = () => { throw new OrchError('review identity or snapshot is stale or missing', 'foreman-review-stale'); };
+      if (!item || !current || !Number.isInteger(attempt) || attempt < 1 || item.attempt !== attempt || current.attempt !== attempt ||
+          current.id !== runId || !run || current.run_id !== run || item.run_id !== run ||
+          typeof claimToken !== 'string' || !claimToken.trim() ||
+          ![snapshot, tree, baseline].every((v) => typeof v === 'string' && /^[a-f0-9]{40,64}$/.test(v))) fail();
+      const inFlight = !!this.q("SELECT 1 FROM reviews WHERE item = ? AND state IN ('queued','deferred','preparing','running') LIMIT 1").get(id);
+      if (inFlight) throw new OrchError('review already in flight', 'foreman-review-in-flight');
+      if (item.state !== 'verifying') {
+        const event = this.q("SELECT run, data_json FROM events WHERE item = ? AND kind = 'item-needs-review' ORDER BY seq DESC LIMIT 1").get(id);
+        const d = JSON.parse(event?.data_json || '{}');
+        const matchingEvent = item.state === 'needs-review' && event?.run === run && d.snapshot_sha === snapshot && d.snapshot_tree === tree;
+        const prior = this.q("SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1").get(id);
+        const failed = prior && prior.attempt === attempt && prior.run_row_id === runId && prior.run_id === run && prior.snapshot === snapshot && prior.snapshot_tree === tree && prior.baseline === baseline && prior.state === 'finished' && prior.outcome === 'park-failed';
+        if (!matchingEvent && !failed) fail();
+      }
+      const decision = decideNext({ state: item.state, spec: { ...item.spec, review: item.review }, action: item.state === 'verifying' ? 'verified' : 'start-review', parkTag: item.park_tag, reviewInFlight: false }, null, { autoReview });
+      if (decision.state !== 'reviewing') throw new OrchError('review is not enabled for this item', 'foreman-review-disabled');
+      const round = Number(this.q('SELECT COALESCE(MAX(round), 0) + 1 AS n FROM reviews WHERE item = ?').get(id).n);
+      const nonce = crypto.randomUUID();
+      this.q("INSERT INTO reviews(item, round, attempt, run_id, run_row_id, phase, state, snapshot, snapshot_tree, baseline, claim_token, nonce, started_at) VALUES (?,?,?,?,?,?,'queued',?,?,?,?,?,?)")
+        .run(id, round, attempt, run, runId, item.phase, snapshot, tree, baseline, claimToken, nonce, nowIso());
+      this.transition(id, decision.state, { actor, data: { round, attempt, snapshot_sha: snapshot, snapshot_tree: tree, nonce } });
+      return this.q('SELECT * FROM reviews WHERE item = ? AND round = ?').get(id, round);
+    });
   }
 
   // ---- checks ------------------------------------------------------------------------

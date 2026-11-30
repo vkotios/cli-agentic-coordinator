@@ -67,7 +67,7 @@ export function parkItem(store, id, reason, actor, tag = 'operator') {
 
 /** Return a parked or reviewed item to the ready queue; its attempt count is kept. */
 export function requeueItem(store, id, actor, reason = 'requeued') {
-  return store.transition(id, 'ready', { actor, reason });
+  return store.transition(id, 'ready', { actor, reason, patch: { failed_reviews: 0, improvement_rounds: 0, phase: 'local', carry: null, waiting_for: null } });
 }
 
 export function archiveItem(store, id, actor) {

@@ -72,7 +72,7 @@ test('schema: paths must stay inside the repository and commands must be argv ar
 test('store: migrations are versioned, reopening keeps data, and a newer database is refused', () => {
   const { root, store, done } = fresh('migrate');
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 4);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 5);
     const item = enqueue(store, good(), 'test');
     store.close();
     const again = Store.open(root);
@@ -182,6 +182,95 @@ test('store: a failed transaction leaves no half-written state', () => {
   } finally {
     done();
   }
+});
+
+test('review storage: upgrade preserves populated items and runs', () => {
+  const { root, store } = fresh('review-upgrade');
+  const item = enqueue(store, good(), 'test');
+  const run = store.startRun(item.id, {}, 'test');
+  store.close();
+  const raw = new DatabaseSync(path.join(root, 'foreman', 'foreman.db'));
+  raw.exec(`DROP TABLE validations; DROP TABLE reviews;
+    ALTER TABLE items DROP COLUMN failed_reviews; ALTER TABLE items DROP COLUMN improvement_rounds;
+    ALTER TABLE items DROP COLUMN phase; ALTER TABLE items DROP COLUMN carry;
+    ALTER TABLE items DROP COLUMN cloud_runs; ALTER TABLE items DROP COLUMN waiting_for; PRAGMA user_version = 4;`);
+  raw.close();
+  const upgraded = Store.open(root);
+  try {
+    assert.equal(upgraded.getItem(item.id).title, item.title);
+    assert.equal(upgraded.currentRun(item.id).id, run.id);
+    assert.equal(upgraded.getItem(item.id).phase, 'local');
+  } finally { upgraded.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('review storage: queue is atomic, snapshot-bound, durable and separate from workers', () => {
+  const { root, store } = fresh('review-queue');
+  const item = enqueue(store, good({ class: 'C4' }), 'test');
+  assert.equal(item.spec.class, 'C4');
+  assert.equal(validateItem(good({ class: null })).ok, false);
+  const run = store.startRun(item.id, {}, 'test');
+  store.updateRun(run.id, { run_id: 'run-1' });
+  store.transition(item.id, 'verifying', { actor: 'test', patch: { run_id: 'run-1' } });
+  const args = { attempt: run.attempt, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim-secret', autoReview: true };
+  assert.throws(() => store.queueReview(item.id, { ...args, attempt: 2 }, 'test'), /stale/);
+  assert.throws(() => store.queueReview(item.id, { ...args, snapshot: '' }, 'test'), /stale/);
+  assert.throws(() => store.queueReview(item.id, { ...args, claimToken: undefined }, 'test'), /stale/);
+  assert.throws(() => store.queueReview(item.id, { ...args, claimToken: ' ' }, 'test'), /stale/);
+  assert.equal(store.getItem(item.id).state, 'verifying');
+  const queued = store.queueReview(item.id, args, 'test');
+  assert.equal(queued.round, 1);
+  assert.equal(queued.claim_token, args.claimToken);
+  const pass = { outcome: 'pass', containment: 'clear', unresolved: false };
+  for (const identity of [{ ...queued, snapshot: 'd'.repeat(40) }, { ...queued, snapshot_tree: 'd'.repeat(40) }, { ...queued, baseline: 'd'.repeat(40) }, { ...queued, claim_token: 'forged' }]) {
+    assert.throws(() => store.applyReviewDecision(item.id, identity, { state: 'reviewing' }, pass, { autoReview: true }, 'test'), /stale/);
+  }
+  const eventsBefore = store.q('SELECT COUNT(*) AS n FROM events WHERE item = ?').get(item.id).n;
+  assert.throws(() => store.applyReviewDecision(item.id, queued, { state: 'reviewing' }, pass, { autoReview: true }, 'test'), /not finished/);
+  assert.throws(() => store.applyReviewDecision(item.id, queued, { state: 'reviewing' }, { ...pass, outcome: 'validate-advice' }, { autoReview: true }, 'test'), /not finished/);
+  assert.equal(store.applyReviewDecision(item.id, queued, { state: 'reviewing' }, { ...pass, outcome: 'deferred' }, { autoReview: true }, 'test').state, 'reviewing');
+  assert.equal(store.getItem(item.id).state, 'reviewing');
+  assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(queued.id).state, 'queued');
+  assert.equal(store.q('SELECT COUNT(*) AS n FROM events WHERE item = ?').get(item.id).n, eventsBefore);
+  assert.ok(!JSON.stringify(store.q('SELECT data_json FROM events WHERE item = ?').all(item.id)).includes(args.claimToken));
+  assert.throws(() => store.queueReview(item.id, args, 'test'), /in flight/);
+  assert.throws(() => store.updateItem(item.id, { priority: 'P1' }, 'test'), /edit it after it stops/);
+  assert.equal(store.activeItems().length, 0);
+  assert.equal(store.reviewingItems().length, 1);
+  store.close();
+  const reopened = Store.open(root);
+  try {
+    assert.equal(reopened.q('SELECT nonce FROM reviews WHERE id = ?').get(queued.id).nonce, queued.nonce);
+    reopened.q("UPDATE reviews SET state = 'finished', outcome = 'park-failed' WHERE id = ?").run(queued.id);
+    assert.throws(() => reopened.applyReviewDecision(item.id, queued, { state: 'reviewing' }, pass, { autoReview: true }, 'test'), /stale/);
+    reopened.applyReviewDecision(item.id, queued, { state: 'reviewing' }, { outcome: 'park-failed', containment: 'clear', unresolved: false }, { autoReview: true }, 'test');
+    assert.throws(() => reopened.queueReview(item.id, { ...args, snapshot: 'd'.repeat(40) }, 'test'), /stale/);
+    const second = reopened.queueReview(item.id, args, 'test');
+    assert.equal(second.round, 2);
+    assert.throws(() => reopened.applyReviewDecision(item.id, queued, { state: 'reviewing' }, { outcome: 'pass', containment: 'clear', unresolved: false }, { autoReview: true }, 'test'), /stale/);
+    reopened.q("UPDATE reviews SET state = 'finished', outcome = 'validate-advice' WHERE id = ?").run(second.id);
+    reopened.applyReviewDecision(item.id, second, { state: 'reviewing' }, { outcome: 'validate-advice', containment: 'clear', unresolved: false }, { autoReview: true }, 'test');
+    assert.equal(reopened.getItem(item.id).waiting_for, 'advice');
+    reopened.transition(item.id, 'parked', { actor: 'test', parkTag: 'needs-input' });
+    reopened.q("UPDATE items SET failed_reviews=2, improvement_rounds=1, phase='escalated', carry='x' WHERE id=?").run(item.id);
+    const reset = requeueItem(reopened, item.id, 'test');
+    assert.deepEqual([reset.attempt, reset.failed_reviews, reset.improvement_rounds, reset.phase, reset.carry], [1, 0, 0, 'local', null]);
+    assert.equal(reopened.q('SELECT COUNT(*) AS n FROM reviews WHERE item=?').get(item.id).n, 2);
+  } finally { reopened.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('review storage: explicit start requires the current manual snapshot event', () => {
+  const { store, done } = fresh('review-manual-start');
+  try {
+    const item = enqueue(store, good(), 'test');
+    const run = store.startRun(item.id, {}, 'test');
+    store.updateRun(run.id, { run_id: 'run-1' });
+    store.transition(item.id, 'verifying', { actor: 'test', patch: { run_id: 'run-1' } });
+    const args = { attempt: 1, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'manual-claim', autoReview: false };
+    store.transition(item.id, 'needs-review', { actor: 'test', data: { run: args.run, snapshot_sha: args.snapshot, snapshot_tree: args.tree } });
+    assert.throws(() => store.queueReview(item.id, { ...args, tree: 'd'.repeat(40) }, 'test'), /stale/);
+    assert.equal(store.getItem(item.id).state, 'needs-review');
+    assert.equal(store.queueReview(item.id, args, 'test').snapshot, args.snapshot);
+  } finally { done(); }
 });
 
 test('lock: one Foreman per state root, with the holder named, released at once on close', async () => {

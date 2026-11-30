@@ -5,13 +5,13 @@
 // refused: the Foreman only runs work that can be checked mechanically or is explicitly
 // marked for review.
 
-export const STATES = ['ready', 'blocked', 'running', 'verifying', 'needs-review', 'parked', 'done', 'archived'];
+export const STATES = ['ready', 'blocked', 'running', 'verifying', 'reviewing', 'awaiting-validation', 'needs-review', 'parked', 'done', 'archived'];
 export const DOMAINS = ['code', 'academic', 'work'];
 export const SIZES = ['XS', 'S', 'M'];
 export const LATENCIES = ['blocking', 'today', 'whenever'];
 export const PRIORITIES = ['P0', 'P1', 'P2', 'P3'];
 export const REVIEWS = ['full', 'light'];
-export const PARK_TAGS = ['spec-ambiguous', 'flaky-test', 'timeout', 'scope-violation', 'capability-wall', 'needs-input', 'check-failed', 'setup-failed', 'operator'];
+export const PARK_TAGS = ['spec-ambiguous', 'flaky-test', 'timeout', 'scope-violation', 'capability-wall', 'needs-input', 'check-failed', 'setup-failed', 'operator', 'review-breach', 'review-failed', 'review-unresolved'];
 export const ACCEPTANCE_KINDS = ['command', 'validator', 'rubric'];
 
 export const MAX_HANDOFF_BYTES = 64 * 1024;
@@ -25,9 +25,11 @@ export const TRANSITIONS = {
   ready: ['running', 'blocked', 'parked', 'archived'],
   blocked: ['ready', 'parked', 'archived'],
   running: ['verifying', 'parked', 'ready'],
-  verifying: ['needs-review', 'done', 'parked'],
-  'needs-review': ['done', 'parked', 'ready', 'archived'],
-  parked: ['ready', 'archived'],
+  verifying: ['needs-review', 'reviewing', 'done', 'parked'],
+  reviewing: ['needs-review', 'ready', 'parked', 'awaiting-validation'],
+  'awaiting-validation': ['needs-review', 'ready', 'parked'],
+  'needs-review': ['done', 'parked', 'ready', 'archived', 'reviewing'],
+  parked: ['ready', 'archived', 'reviewing'],
   done: ['archived'],
   archived: [],
 };
@@ -118,7 +120,7 @@ export function validateItem(raw) {
   const errors = [];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, item: null, errors: ['the item must be a JSON object'] };
   const known = new Set(['project', 'title', 'domain', 'goal_ref', 'allowlist', 'acceptance', 'context_budget', 'size', 'capability', 'latency',
-    'priority', 'depends_on', 'review', 'handoff', 'route', 'notes']);
+    'priority', 'depends_on', 'review', 'handoff', 'route', 'notes', 'class']);
   for (const key of Object.keys(raw)) if (!known.has(key)) errors.push(`${key}: unknown field`);
 
   if (!isProjectId(raw.project)) errors.push('project: a registered project id (lowercase letters, digits, hyphen; at most 31 characters)');
@@ -133,6 +135,7 @@ export function validateItem(raw) {
   if (!PRIORITIES.includes(priority)) errors.push(`priority: one of ${PRIORITIES.join(', ')}`);
   const review = raw.review ?? 'full';
   if (!REVIEWS.includes(review)) errors.push(`review: one of ${REVIEWS.join(', ')}`);
+  if (raw.class !== undefined && !['C1', 'C2', 'C3', 'C4'].includes(raw.class)) errors.push('class: one of C1, C2, C3, C4');
   let goalRef = null;
   if (raw.goal_ref !== undefined && raw.goal_ref !== null) {
     if (!isString(raw.goal_ref, 80)) errors.push('goal_ref: a goal id, at most 80 characters');
@@ -187,6 +190,7 @@ export function validateItem(raw) {
       priority,
       depends_on: dependsOn,
       review,
+      ...(raw.class !== undefined ? { class: raw.class } : {}),
       handoff: raw.handoff,
       route,
       notes: raw.notes ?? null,
