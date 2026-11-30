@@ -274,6 +274,63 @@ test('review storage: queue is atomic, snapshot-bound, durable and separate from
   } finally { reopened.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('review launch and finish are durable, bound and atomic', () => {
+  const { root, store, done } = fresh('review-boundaries');
+  try {
+    const makeReview = () => {
+      const item = enqueue(store, good(), 'test');
+      const run = store.startRun(item.id, {}, 'test');
+      store.updateRun(run.id, { run_id: `run-${item.id}` });
+      store.transition(item.id, 'verifying', { actor: 'test' });
+      const review = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: `run-${item.id}`,
+        snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true }, 'test');
+      return { item, review };
+    };
+    const { item, review } = makeReview();
+    const other = Store.open(root);
+    try {
+      assert.equal(store.prepareReview(item.id, review).status, 'preparing');
+      assert.equal(other.prepareReview(item.id, review).status, 'stale');
+      assert.throws(() => store.deferReview(item.id, review, 'uncertain'), /quota refusal/);
+      assert.equal(store.deferReview(item.id, review, 'quota-refused').status, 'deferred');
+      assert.equal(other.prepareReview(item.id, review).status, 'preparing');
+      assert.equal(store.attachReview(item.id, review, 'rv-1').status, 'running');
+      assert.equal(other.attachReview(item.id, review, 'rv-1').status, 'running');
+      assert.equal(other.attachReview(item.id, review, 'rv-2').status, 'stale');
+      assert.deepEqual(other.recoverReview(item.id, review, 'test'), { status: 'finish', reviewId: 'rv-1' });
+      const result = { outcome: 'pass', containment: 'clear', unresolved: false, verdict: 'pass', findings: [] };
+      for (const key of ['round', 'attempt', 'snapshot', 'nonce', 'claim_token']) {
+        assert.equal(store.finishReview(item.id, { ...review, [key]: 'wrong' }, 'rv-1', result, {}, { autoReview: true }, 'test').status, 'stale');
+      }
+      assert.equal(store.finishReview(item.id, review, 'wrong', result, {}, { autoReview: true }, 'test').status, 'stale');
+      assert.throws(() => store.finishReview(item.id, review, 'rv-1', { ...result, outcome: 'invalid' }, {}, { autoReview: true }, 'test'));
+      assert.throws(() => store.finishReview(item.id, review, 'rv-1', result, {}, { autoReview: true }, null), /actor/);
+      assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(review.id).state, 'running');
+      assert.equal(store.getItem(item.id).state, 'reviewing');
+      assert.equal(store.finishReview(item.id, review, 'rv-1', result, { requestedModel: 'requested', identitySource: 'runtime-reported' }, { autoReview: true }, 'test').status, 'finished');
+      const saved = store.q('SELECT * FROM reviews WHERE id = ?').get(review.id);
+      assert.deepEqual([saved.state, saved.outcome, saved.reviewer_model, saved.reviewer_identity_source, store.getItem(item.id).state],
+        ['finished', 'pass', 'requested', 'runtime-reported', 'needs-review']);
+    } finally { other.close(); }
+    const identified = makeReview();
+    store.prepareReview(identified.item.id, identified.review);
+    store.q('UPDATE reviews SET review_id = ? WHERE id = ?').run('rv-recovered', identified.review.id);
+    assert.deepEqual(store.recoverReview(identified.item.id, identified.review, 'test'), { status: 'finish', reviewId: 'rv-recovered' });
+    assert.equal(store.finishReview(identified.item.id, identified.review, 'rv-recovered',
+      { outcome: 'pass', containment: 'clear', unresolved: false }, {}, { autoReview: true }, 'test').status, 'finished');
+    assert.equal(store.q('SELECT reviewer_identity_source FROM reviews WHERE id = ?').get(identified.review.id).reviewer_identity_source, 'unknown');
+    const lost = makeReview();
+    store.prepareReview(lost.item.id, lost.review);
+    const reopened = Store.open(root);
+    try {
+      assert.equal(reopened.recoverReview(lost.item.id, lost.review, 'test').status, 'abandoned');
+      assert.equal(reopened.getItem(lost.item.id).park_tag, 'needs-input');
+      assert.equal(reopened.prepareReview(lost.item.id, lost.review).status, 'stale');
+      assert.equal(reopened.q('SELECT state FROM reviews WHERE id = ?').get(lost.review.id).state, 'abandoned');
+    } finally { reopened.close(); }
+  } finally { done(); }
+});
+
 test('review storage: explicit start requires the current manual snapshot event', () => {
   const { store, done } = fresh('review-manual-start');
   try {

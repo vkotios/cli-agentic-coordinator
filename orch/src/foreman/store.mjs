@@ -517,6 +517,79 @@ export class Store {
     return this.q("SELECT id FROM items WHERE state = 'reviewing' ORDER BY updated_at").all().map((r) => this.getItem(r.id));
   }
 
+  // All daemon operations require the complete queued identity and the current run.
+  boundReview(id, identity) {
+    const item = this.getItem(id);
+    const run = this.currentRun(id);
+    const row = this.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
+    const keys = ['id', 'item', 'round', 'attempt', 'run_id', 'run_row_id', 'snapshot', 'snapshot_tree', 'baseline', 'claim_token', 'nonce'];
+    if (!item || item.state !== 'reviewing' || !run || !row || !identity ||
+        keys.some((key) => row[key] !== identity[key]) || typeof row.claim_token !== 'string' || !row.claim_token.trim() ||
+        row.attempt !== item.attempt || row.attempt !== run.attempt || row.run_row_id !== run.id ||
+        row.run_id !== run.run_id || (item.run_id !== null && row.run_id !== item.run_id)) return null;
+    return row;
+  }
+
+  prepareReview(id, identity) {
+    return this.tx(() => {
+      const row = this.boundReview(id, identity);
+      if (!row || !['queued', 'deferred'].includes(row.state) || row.review_id !== null) return { status: 'stale' };
+      this.q("UPDATE reviews SET state = 'preparing' WHERE id = ?").run(row.id);
+      return { status: 'preparing' };
+    });
+  }
+
+  attachReview(id, identity, reviewId) {
+    return this.tx(() => {
+      const row = this.boundReview(id, identity);
+      if (typeof reviewId !== 'string' || !reviewId.trim()) throw new Error('review ID is required');
+      if (!row) return { status: 'stale' };
+      if (row.state === 'running' && row.review_id === reviewId) return { status: 'running' };
+      if (row.state !== 'preparing' || row.review_id !== null) return { status: 'stale' };
+      this.q("UPDATE reviews SET state = 'running', review_id = ? WHERE id = ?").run(reviewId, row.id);
+      return { status: 'running' };
+    });
+  }
+
+  deferReview(id, identity, admission) {
+    return this.tx(() => {
+      const row = this.boundReview(id, identity);
+      if (!row || row.state !== 'preparing' || row.review_id !== null) return { status: 'stale' };
+      if (admission !== 'quota-refused') throw new Error('known quota refusal required');
+      this.q("UPDATE reviews SET state = 'deferred' WHERE id = ?").run(row.id);
+      return { status: 'deferred' };
+    });
+  }
+
+  recoverReview(id, identity, actor) {
+    return this.tx(() => {
+      const row = this.boundReview(id, identity);
+      if (!row || !['preparing', 'running'].includes(row.state)) return { status: 'stale' };
+      if (row.review_id) return { status: 'finish', reviewId: row.review_id };
+      if (row.state !== 'preparing') return { status: 'stale' };
+      this.q("UPDATE reviews SET state = 'abandoned', ended_at = ? WHERE id = ?").run(nowIso(), row.id);
+      this.transition(id, 'parked', { actor, parkTag: 'needs-input', reason: 'review launch uncertain; inspect before proceeding' });
+      return { status: 'abandoned' };
+    });
+  }
+
+  // runtimeResult is trusted runtime metadata, never parsed reviewer output.
+  finishReview(id, identity, reviewId, result, runtimeResult, settings, actor) {
+    return this.tx(() => {
+      const row = this.boundReview(id, identity);
+      if (!row || !['preparing', 'running'].includes(row.state) || !row.review_id || row.review_id !== reviewId) return { status: 'stale' };
+      const source = ['runtime-reported', 'self-reported'].includes(runtimeResult?.identitySource) ? runtimeResult.identitySource : 'unknown';
+      this.q(`UPDATE reviews SET state = 'finished', outcome = ?, containment = ?, verdict = ?, findings_json = ?, followups_json = ?, contract_json = ?,
+        reviewer_cli = ?, reviewer_model = ?, reviewer_identity_source = ?, ended_at = ? WHERE id = ?`)
+        .run(result.outcome, result.containment, result.verdict ?? null, JSON.stringify(result.findings ?? null),
+          JSON.stringify(result.followups ?? null), JSON.stringify(result.contract ?? null), runtimeResult?.reviewerCli ?? null,
+          runtimeResult?.requestedModel ?? null, source, nowIso(), row.id);
+      const item = this.applyReviewDecision(id, identity, { state: 'reviewing' }, result, settings, actor);
+      if (item.state === 'reviewing') throw new Error('finished review requires a decision');
+      return { status: 'finished', item };
+    });
+  }
+
   /** Persist the decision's validation reason with its state transition. */
   applyReviewDecision(id, identity, facts, lastRound, settings, actor) {
     return this.tx(() => {
