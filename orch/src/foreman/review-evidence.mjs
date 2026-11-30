@@ -19,7 +19,9 @@ function citations(message, nonce) {
     const report = JSON.parse(message.slice(start, start + close.index));
     if (!report || report.nonce !== nonce || !Array.isArray(report.rubrics)) return [];
     return report.rubrics.filter((r) => r?.met === 'met' && typeof r.reason === 'string')
-      .map((r) => /^(.+):(\d+)$/.exec(r.reason)).filter(Boolean).map((m) => m[1]).slice(0, MAX_CITATIONS);
+      .map((r) => r.reason).filter((s) => !/^check\s*[:#]\s*(\S+)$/i.test(s.trim()) &&
+        !/^(.+?)\s+(?:exit(?:\s+code)?|exited)\s*[:=]?\s*0$/i.test(s.trim()))
+      .map((s) => /^(.+):(\d+)$/.exec(s)).filter(Boolean).map((m) => m[1]).slice(0, MAX_CITATIONS);
   } catch { return []; }
 }
 
@@ -28,7 +30,8 @@ function literalPath(p) {
   if (!p || p !== p.trim() || /[\x00-\x1f:]/.test(p)) return null;
   const raw = p.replace(/\\/g, '/');
   if (raw.startsWith('/') || raw.split('/').some((part) => part.trim() === '..' || part.trim().toLowerCase() === '.git')) return null;
-  const name = normalizeRepoPath(raw, false);
+  let name = raw.replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+  while (name.startsWith('./')) name = name.slice(2);
   return name && name !== '.' ? name : null;
 }
 
@@ -41,6 +44,8 @@ export function collectReviewEvidence({ item, run, review, events, message, igno
   const unknown = (s) => out.unknown.push(s);
   const unusable = (s) => { unknown(s); out.changedPaths = []; out.successfulCheckIds = []; out.acceptanceResults = []; out.verifiedFiles = []; return out; };
   if (!item || !run || !review || !Array.isArray(events) || typeof ignoreCase !== 'boolean' ||
+      item.state !== 'reviewing' || !['running', 'preparing'].includes(review.state) ||
+      typeof review.review_id !== 'string' || !review.review_id.trim() ||
       item.id !== run.item || item.id !== review.item || item.attempt !== run.attempt ||
       item.attempt !== review.attempt || (item.run_id != null && item.run_id !== run.run_id) || review.run_id !== run.run_id ||
       !run.run_id || review.run_row_id !== run.id || !run.worktree || !Number.isInteger(review.round) || review.round < 1 ||
@@ -87,9 +92,12 @@ export function collectReviewEvidence({ item, run, review, events, message, igno
     if (diff.status !== 0 || (diff.stdout && !diff.stdout.endsWith('\0'))) return unusable('changed paths');
     out.changedPaths = [...new Set(diff.stdout.split('\0').filter(Boolean).map((p) => normalizeRepoPath(p, ignoreCase)))];
     if (out.changedPaths.some((p) => !p)) return unusable('changed paths');
-    for (const cited of new Set(citations(message, review.nonce))) {
+    const seen = new Set();
+    for (const cited of citations(message, review.nonce)) {
       const name = literalPath(cited);
       if (!name) { unknown(`file citation: ${cited}`); continue; }
+      if (seen.has(name)) continue;
+      seen.add(name);
       const entry = runGit(['ls-tree', '-z', '--full-tree', review.snapshot_tree, '--', `:(literal)${name}`]);
       const match = entry.status === 0 && /^(100644|100755) blob ([a-f0-9]{40}(?:[a-f0-9]{24})?)\t([^\0]+)\0$/.exec(entry.stdout);
       if (!match || match[3] !== name) { unknown(`file citation: ${cited}`); continue; }
