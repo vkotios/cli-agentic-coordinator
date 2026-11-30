@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { parseReviewReport } from '../src/foreman/review-report.mjs';
 
 const context = { nonce: 'secret', changedPaths: ['src/Changed.mjs'], allowlist: ['src/changed.mjs'],
-  handoff: 'The caller must receive a valid result.', rubricCount: 1, ignoreCase: true };
+  handoff: 'The caller must receive a valid result.', rubricCount: 1, ignoreCase: true,
+  verifiedFiles: [{ path: 'src/Changed.mjs', lineCount: 12 }] };
 /** @returns {any} */
 const base = () => ({ nonce: 'secret', findings: [], rubrics: [{ index: 0, met: 'met', reason: 'src/Changed.mjs:12' }],
   coverage: ['changed code'], limitations: [] });
@@ -78,19 +79,38 @@ test('rubrics must be complete, typed and supported by evidence', () => {
     '2026-11-30 12:30', '2026-11-30T12:30:45', 'looks good:1', 'src/a.mjs:0', '../src/a.mjs:1', '/src/a.mjs:1']) {
     const r = base(); r.rubrics[0].reason = reason; assert.equal(parse(r).verdict, 'unparseable', reason);
   }
-  const trusted = { ...context, successfulCheckIds: ['negative-test'], acceptanceResults: [
+  const trusted = { ...context, successfulCheckIds: ['negative-test'], verifiedFiles: [
+    { path: 'src/a file.mjs', lineCount: 12 }, { path: 'README', lineCount: 3 },
+  ], acceptanceResults: [
     { kind: 'command', status: 'pass', exit_code: 0, argv: ['npm', 'test'] },
+    { kind: 'validator', status: 'pass', exit_code: 0, argv: ['validate'] },
     { kind: 'command', status: 'fail', exit_code: 1, argv: ['npm', 'run', 'failed'] },
     { kind: 'command', status: 'pass', exit_code: 1, argv: ['npm', 'run', 'inconsistent'] },
   ] };
-  for (const reason of ['check: negative-test', 'npm test exit code 0', 'src/a file.mjs:12']) {
+  for (const reason of ['check: negative-test', 'npm test exit code 0', 'validate exited 0', 'src/a file.mjs:12', './readme:3']) {
     const r = base(); r.rubrics[0].reason = reason; assert.equal(parse(r, trusted).verdict, 'pass', reason);
   }
-  for (const reason of ['check: unknown', 'npm run failed exit code 0', 'npm run inconsistent exit code 0', 'npm run other exit code 0']) {
+  for (const reason of ['check: unknown', 'npm run failed exit code 0', 'npm run inconsistent exit code 0', 'npm run other exit code 0',
+    'src/a file.mjs:13', 'README:0', 'README:9007199254740992', 'other:1']) {
     const r = base(); r.rubrics[0].reason = reason; assert.equal(parse(r, trusted).verdict, 'unparseable', reason);
   }
   const standalone = base(); standalone.rubrics[0].reason = 'npm test exit code 0';
-  assert.equal(parse(standalone).verdict, 'pass');
+  assert.equal(parse(standalone).verdict, 'unparseable');
+  assert.equal(parse(standalone, { ...context, acceptanceResults: [] }).verdict, 'unparseable');
+  assert.equal(parse(standalone, { ...context, acceptanceResults: [{ kind: 'other', status: 'pass', exit_code: 0, argv: ['npm', 'test'] }] }).verdict, 'unparseable');
+  const file = base(); file.rubrics[0].reason = 'src/Changed.mjs:1';
+  assert.equal(parse(file, { ...context, verifiedFiles: [] }).verdict, 'unparseable');
+  assert.equal(parse(file, { ...context, verifiedFiles: undefined }).verdict, 'unparseable');
+  assert.equal(parse(file, { ...context, verifiedFiles: [{ path: 'src/Changed.mjs', lineCount: 12 },
+    { path: 'src/changed.mjs', lineCount: 12 }] }).verdict, 'unparseable');
+  const whitespace = base(); whitespace.rubrics[0].reason = 'src/item.mjs:2';
+  assert.equal(parse(whitespace, { ...context, verifiedFiles: [{ path: 'src/item.mjs ', lineCount: 2 }] }).verdict, 'unparseable');
+  whitespace.rubrics[0].reason = 'src/item.mjs :2';
+  assert.equal(parse(whitespace, { ...context, verifiedFiles: [{ path: 'src/item.mjs', lineCount: 2 }] }).verdict, 'unparseable');
+  whitespace.rubrics[0].reason = ' src/item.mjs:2';
+  assert.equal(parse(whitespace, { ...context, verifiedFiles: [{ path: 'src/item.mjs', lineCount: 2 }] }).verdict, 'unparseable');
+  assert.throws(() => parse(file, { ...context, verifiedFiles: [{ path: 'README', lineCount: -1 }] }), /Invalid trusted review context/);
+  assert.equal(parse({ ...base(), rubrics: [] }, { ...context, rubricCount: 0, verifiedFiles: undefined }).verdict, 'pass');
 });
 test('paths reject hidden roots, traversal, metadata and empty normalization', () => {
   for (const path of [' /etc/file', ' C:\\file', './C:/file', './', '.', 'src/../file',

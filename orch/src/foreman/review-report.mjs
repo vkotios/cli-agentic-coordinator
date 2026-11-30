@@ -23,22 +23,25 @@ const evidence = (s, context) => {
   const check = /^check\s*[:#]\s*(\S+)$/i.exec(value);
   if (check) return (context.successfulCheckIds || []).includes(check[1]);
   const path = /^(.+):(\d+)$/.exec(value);
-  if (path && Number(path[2]) > 0 && repoPath(path[1]) &&
-      /(?:\/|\\|\.[a-z][a-z0-9_-]*$)/i.test(path[1])) return true;
+  if (path) {
+    const line = Number(path[2]);
+    if (s !== value || path[1] !== path[1].trim() ||
+        !Number.isSafeInteger(line) || line < 1 || !repoPath(path[1])) return false;
+    const name = normalizeRepoPath(path[1], context.ignoreCase);
+    const matches = (context.verifiedFiles || []).filter((f) =>
+      f.path === f.path.trim() && normalizeRepoPath(f.path, context.ignoreCase) === name);
+    return matches.length === 1 && line <= matches[0].lineCount;
+  }
   const command = /^(.+?)\s+(?:exit(?:\s+code)?|exited)\s*[:=]?\s*0$/i.exec(value);
   if (!command) return false;
   const cited = command[1].trim();
-  // Require an executable and an argument, or an explicitly named executable file.
-  if (!/^(?:[\w./\\-]+\s+\S.*|[\w./\\-]+\.(?:exe|cmd|bat|sh|mjs|js))$/i.test(cited)) return false;
-  const results = context.acceptanceResults;
-  if (!results || !results.some((r) => r.kind === 'command')) return true;
-  return results.some((r) => r.kind === 'command' && r.status === 'pass' && r.exit_code === 0 &&
+  return (context.acceptanceResults || []).some((r) => ['command', 'validator'].includes(r.kind) && r.status === 'pass' && r.exit_code === 0 &&
     Array.isArray(r.argv) && r.argv.join(' ') === cited);
 };
 
 /** Parse a reviewer message against caller-supplied, trusted snapshot context.
  * @param {string} message
- * @param {{nonce:string, changedPaths:string[], allowlist:string[], handoff:string, rubricCount:number, ignoreCase:boolean, successfulCheckIds?:string[], acceptanceResults?:Array<{kind:string, status:string, exit_code?:number|null, argv?:string[]}>}} context
+ * @param {{nonce:string, changedPaths:string[], allowlist:string[], handoff:string, rubricCount:number, ignoreCase:boolean, successfulCheckIds?:string[], acceptanceResults?:Array<{kind:string, status:string, exit_code?:number|null, argv?:string[]}>, verifiedFiles?:Array<{path:string, lineCount:number}>}} context
  */
 export function parseReviewReport(message, context) {
   if (!context || !nonempty(context.nonce) || !Array.isArray(context.changedPaths) ||
@@ -47,6 +50,8 @@ export function parseReviewReport(message, context) {
       !Number.isSafeInteger(context.rubricCount) || context.rubricCount < 0 ||
       typeof context.ignoreCase !== 'boolean' ||
       (context.successfulCheckIds !== undefined && !textArray(context.successfulCheckIds)) ||
+      (context.verifiedFiles !== undefined && (!Array.isArray(context.verifiedFiles) ||
+        !context.verifiedFiles.every((f) => f && repoPath(f.path) && Number.isSafeInteger(f.lineCount) && f.lineCount >= 0))) ||
       (context.acceptanceResults !== undefined && (!Array.isArray(context.acceptanceResults) ||
         !context.acceptanceResults.every((r) => r && typeof r.kind === 'string' && typeof r.status === 'string' &&
           (r.argv === undefined || textArray(r.argv)))))) throw new Error('Invalid trusted review context');
