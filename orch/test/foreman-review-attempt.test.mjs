@@ -1,0 +1,67 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { acceptanceFingerprint, decideAttempt } from '../src/foreman/review-attempt.mjs';
+
+const cmd = (output = 'Error: expected 4 got 5', argv = ['npm', 'test']) => ({ argv, output, failed: true });
+const check = (output, baseline = { argv: ['npm', 'test'], failed: false }) =>
+  ({ outcome: 'check-failed', command: cmd(output), baseline });
+const noop = () => ({ outcome: 'no-change', snapshot: { tree: 'a', carriedTree: 'a' } });
+const defect = (key, substantiveEdit = false) => ({ outcome: 'defect', findings: [{ key, substantiveEdit }] });
+
+test('baseline requires the same command and matching failure signature', () => {
+  const same = decideAttempt(check(undefined, cmd()));
+  assert.equal(same.action, 'park-baseline');
+  assert.equal(same.record.qualityFailure, false);
+  assert.equal(decideAttempt(check(undefined, cmd('Error: expected 4 got 6'))).action, 'send-back');
+  assert.throws(() => decideAttempt(check(undefined, cmd(undefined, ['other']))), /Invalid/);
+  assert.throws(() => decideAttempt({ outcome: 'check-failed', command: cmd() }), /Invalid/);
+});
+
+test('fingerprints use argv, the final error line, test name and numeric details', () => {
+  const a = acceptanceFingerprint(['test'], 'noise\nFAIL widget\nError: expected 4 got 5\nsummary');
+  assert.equal(a, acceptanceFingerprint(['test'], 'different noise\r\nFAIL   widget\r\n Error: expected 4 got 5 \r\nsummary'));
+  assert.notEqual(a, acceptanceFingerprint(['test'], 'FAIL widget\nError: expected 4 got 6'));
+  assert.notEqual(a, acceptanceFingerprint(['test'], 'FAIL other\nError: expected 4 got 5'));
+  assert.notEqual(a, acceptanceFingerprint(['test', 'other'], 'FAIL widget\nError: expected 4 got 5'));
+  assert.notEqual(acceptanceFingerprint(['test'], 'Error: broken', 'case 1'), acceptanceFingerprint(['test'], 'Error: broken', 'case 2'));
+});
+
+test('no-op is determined from trusted trees', () => {
+  const result = decideAttempt({ ...defect('x'), snapshot: { tree: 'a', carriedTree: 'a' } });
+  assert.equal(result.record.outcome, 'no-change');
+  assert.equal(result.record.qualityFailure, true);
+  assert.throws(() => decideAttempt({ outcome: 'no-change' }), /Invalid/);
+  assert.throws(() => decideAttempt({ outcome: 'no-change', snapshot: { tree: 'a', carriedTree: 'b' } }), /Invalid/);
+});
+
+test('repeated acceptance failure survives a no-op but different failures break the sequence', () => {
+  const first = decideAttempt(check()).record;
+  const middle = decideAttempt(noop(), [first]).record;
+  assert.equal(decideAttempt(check(), [first, middle]).reason, 'repeated-check');
+  const different = decideAttempt(check('Error: expected 4 got 6'), [first]).record;
+  assert.equal(decideAttempt(check(), [first, different], 4).action, 'send-back');
+});
+
+test('repeated blocking finding requires no substantive edit and survives no-op', () => {
+  const first = decideAttempt(defect('file:issue')).record;
+  const middle = decideAttempt(noop(), [first]).record;
+  assert.equal(decideAttempt(defect('file:issue'), [first, middle]).reason, 'repeated-finding');
+  assert.equal(decideAttempt(defect('file:issue', true), [first]).action, 'send-back');
+  assert.equal(decideAttempt(defect('other'), [first]).action, 'send-back');
+});
+
+test('typed non-quality outcomes and attempt limit', () => {
+  for (const outcome of ['environment', 'review-limitation']) {
+    const result = decideAttempt({ outcome });
+    assert.equal(result.record.qualityFailure, false);
+    assert.equal(result.action, 'continue');
+  }
+  assert.equal(decideAttempt({ outcome: 'timeout' }).action, 'park-timeout');
+  const a = decideAttempt(check()).record;
+  const b = decideAttempt(check('Error: other'), [a]).record;
+  assert.equal(decideAttempt(check('Error: third'), [a, b]).action, 'escalate');
+  const d = decideAttempt(defect('x')).record;
+  assert.equal(decideAttempt(check('Error: third'), [a, d]).action, 'validate');
+  const n = decideAttempt(noop(), [a]).record;
+  assert.equal(decideAttempt(check('Error: third'), [a, n]).action, 'validate');
+});
