@@ -1,0 +1,403 @@
+// Phase 2b Slice P2B-S2: owner attention notification engine (quiet hours + scheduled digest).
+// Sends fixed-shape payloads only (ids, fixed reason/action vocabulary, sanitized titles).
+// Never includes code, diffs, log tails, park_reason, or worker/reviewer prose: every payload
+// is built from deriveAttention entries, which already exclude untrusted prose.
+// Channels are opt-in only; with both disabled notifyTick is a no-op for delivery.
+// Channel failures are recorded as notify-error events and never retried in a tight loop,
+// and notifyTick never throws out of the daemon tick.
+import { spawn } from 'node:child_process';
+import { deriveAttention } from './attention.mjs';
+import { buildDigest, formatDigestText } from './digest.mjs';
+
+/** Hard timeout for a notification channel child process (command and toast). */
+export const NOTIFY_TIMEOUT_MS = 10000;
+
+const STRICT_TIME = /^([01]\d|2[0-3]):([0-5]\d)$/;
+const STRICT_TIME_RANGE = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/;
+
+/**
+ * Parse a strict "HH:MM" 24h time into minutes since midnight, or null when malformed.
+ * @param {unknown} value
+ * @returns {number|null}
+ */
+export function parseHHMM(value) {
+  if (typeof value !== 'string') return null;
+  const match = STRICT_TIME.exec(value);
+  if (!match) return null;
+  return Number(match[1]) * 60 + Number(match[2]);
+}
+
+/**
+ * True when a local time falls inside a quiet-hours range. `now` is minutes since local
+ * midnight or a strict "HH:MM" string. Overnight ranges ("22:00-07:00") wrap midnight;
+ * same-day ranges ("09:00-17:00") do not. An empty range (start == end) is never quiet.
+ * @param {number|string} now
+ * @param {unknown} quietHours
+ * @returns {boolean}
+ */
+export function inQuietHours(now, quietHours) {
+  const current = typeof now === 'number' ? now : parseHHMM(now);
+  if (current === null || !Number.isFinite(current)) return false;
+  if (typeof quietHours !== 'string') return false;
+  const match = STRICT_TIME_RANGE.exec(quietHours);
+  if (!match) return false;
+  const start = Number(match[1]) * 60 + Number(match[2]);
+  const end = Number(match[3]) * 60 + Number(match[4]);
+  if (start === end) return false;
+  if (start < end) return current >= start && current < end;
+  return current >= start || current < end;
+}
+
+function localParts(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return {
+    minutes: date.getHours() * 60 + date.getMinutes(),
+    date: `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`,
+  };
+}
+
+function resolveAttention(settings) {
+  const raw =
+    settings && typeof settings === 'object' && settings.attention && typeof settings.attention === 'object' && !Array.isArray(settings.attention)
+      ? settings.attention
+      : {};
+  const rawNotify =
+    raw.notify && typeof raw.notify === 'object' && !Array.isArray(raw.notify) ? raw.notify : {};
+  return {
+    notify: {
+      toast: rawNotify.toast === true,
+      command: Array.isArray(rawNotify.command) && rawNotify.command.length > 0 ? [...rawNotify.command] : null,
+    },
+    quietHours: typeof raw.quietHours === 'string' ? raw.quietHours : null,
+    digestTime: typeof raw.digestTime === 'string' ? raw.digestTime : null,
+    guiUrl: typeof raw.guiUrl === 'string' ? raw.guiUrl : null,
+  };
+}
+
+function readJsonObject(raw) {
+  if (typeof raw !== 'string' || !raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function readJsonArray(raw) {
+  if (typeof raw !== 'string' || !raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+/** De-duplication key for an attention entry: `<itemId>:<reason>` (entry id when item is null). */
+function attentionKey(entry) {
+  const item = typeof entry.item === 'string' && entry.item ? entry.item : entry.id;
+  return `${item}:${entry.reason}`;
+}
+
+/** Fixed-shape attention payload: ids and fixed vocabulary only, never prose. */
+function toPayload(entry, at) {
+  return {
+    kind: 'attention',
+    project: typeof entry.project === 'string' ? entry.project : null,
+    item: typeof entry.item === 'string' ? entry.item : null,
+    title: typeof entry.title === 'string' ? entry.title : '',
+    reason: typeof entry.reason === 'string' ? entry.reason : 'unknown',
+    action: typeof entry.action === 'string' ? entry.action : 'requeue',
+    guiUrl: typeof entry.guiUrl === 'string' ? entry.guiUrl : null,
+    at,
+  };
+}
+
+function toastText(payload) {
+  if (payload.kind === 'digest') {
+    const firstLine = String(payload.summary || '').split('\n')[0] || 'Foreman daily digest';
+    return { title: 'Foreman daily digest', body: firstLine };
+  }
+  return {
+    title: payload.title || 'Foreman attention',
+    body: `${payload.reason} (action: ${payload.action})`,
+  };
+}
+
+// Fixed PowerShell toast script. Payload values travel only through environment variables;
+// nothing is ever interpolated into this script, so a hostile title cannot inject code.
+const POWERSHELL_TOAST_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  '$title = $env:ORCH_NOTIFY_TITLE',
+  '$body = $env:ORCH_NOTIFY_BODY',
+  '[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null',
+  "$template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)",
+  "$texts = $template.GetElementsByTagName('text')",
+  "$texts.Item(0).AppendChild($template.CreateTextNode($title)) | Out-Null",
+  "$texts.Item(1).AppendChild($template.CreateTextNode($body)) | Out-Null",
+  "$toast = [Windows.UI.Notifications.ToastNotification]::new($template)",
+  "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Foreman').Show($toast)",
+].join('\n');
+
+/**
+ * Run a child process with argv only (never a shell string), no stdin unless `input` is set,
+ * and a hard timeout that kills the child. Rejects on spawn failure, non-zero exit, or timeout.
+ * @param {string[]} argv
+ * @param {{input?: string|null, env?: any, timeoutMs?: number}} [options]
+ * @returns {Promise<{code: number}>}
+ */
+function runProcess(argv, { input = null, env = null, timeoutMs = NOTIFY_TIMEOUT_MS } = {}) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(argv[0], argv.slice(1), {
+        shell: false,
+        stdio: ['pipe', 'ignore', 'ignore'],
+        env: env ?? process.env,
+        windowsHide: true,
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Already gone; the timeout is the outcome either way.
+      }
+      reject(new Error(`command timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    child.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) resolve({ code });
+      else reject(new Error(`command exited with code ${code}`));
+    });
+    child.stdin.on('error', () => {
+      // The child closed stdin early; its exit code decides the outcome.
+    });
+    try {
+      if (input !== null) child.stdin.end(input);
+      else child.stdin.end();
+    } catch {
+      // The child already exited; its exit code decides the outcome.
+    }
+  });
+}
+
+/** Default toast channel: Windows PowerShell toast, otherwise Linux notify-send when present. */
+async function defaultToast(payload) {
+  const { title, body } = toastText(payload);
+  if (process.platform === 'win32') {
+    await runProcess(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', POWERSHELL_TOAST_SCRIPT], {
+      env: { ...process.env, ORCH_NOTIFY_TITLE: title, ORCH_NOTIFY_BODY: body },
+    });
+    return;
+  }
+  try {
+    await runProcess(['notify-send', title, body]);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') throw new Error('notify-send is not installed');
+    throw error;
+  }
+}
+
+/** Default command channel: argv spawn (shell: false), payload JSON on stdin, hard timeout. */
+async function defaultCommand(payload, command) {
+  await runProcess(command, { input: `${JSON.stringify(payload)}\n`, timeoutMs: NOTIFY_TIMEOUT_MS });
+}
+
+function logNotifyError(store, actor, channel, error) {
+  try {
+    store.event('notify-error', {
+      actor,
+      data: { channel, error: String(error && error.message ? error.message : error) },
+    });
+  } catch {
+    // Recording the failure must never break the tick.
+  }
+}
+
+/**
+ * Deliver one payload through every enabled channel. A channel failure is recorded as a
+ * notify-error event and never throws. Returns true when at least one channel was attempted.
+ * @param {any} store
+ * @param {string} actor
+ * @param {any} attention resolved attention settings
+ * @param {any} payload
+ * @param {any} opts
+ * @returns {Promise<boolean>}
+ */
+async function deliverPayload(store, actor, attention, payload, opts) {
+  let attempted = false;
+  if (attention.notify.toast) {
+    attempted = true;
+    try {
+      if (opts.runToast) await opts.runToast(payload);
+      else await defaultToast(payload);
+    } catch (error) {
+      logNotifyError(store, actor, 'toast', error);
+    }
+  }
+  if (attention.notify.command) {
+    attempted = true;
+    try {
+      if (opts.runCommand) await opts.runCommand(payload, attention.notify.command);
+      else await defaultCommand(payload, attention.notify.command);
+    } catch (error) {
+      logNotifyError(store, actor, 'command', error);
+    }
+  }
+  return attempted;
+}
+
+/**
+ * One notification tick: reconcile the live attention set, notify once per `<itemId>:<reason>`,
+ * queue during quiet hours and flush after them, and send the daily digest once per day.
+ * Never throws.
+ * @param {any} store
+ * @param {any} cfg
+ * @param {any} settings
+ * @param {{now?: Date|number, runToast?: (payload: any) => any, runCommand?: (payload: any, command: string[]) => any}} [opts]
+ * @returns {Promise<{sent: number, queued: number, flushed: number, digestSent: boolean}>}
+ */
+export async function notifyTick(store, cfg, settings, opts = {}) {
+  const summary = { sent: 0, queued: 0, flushed: 0, digestSent: false };
+  const actor = typeof settings?.actor === 'string' && settings.actor ? settings.actor : 'foreman';
+  try {
+    const attention = resolveAttention(settings);
+    let nowMs = Date.now();
+    if (opts.now !== undefined && opts.now !== null) {
+      const parsed = opts.now instanceof Date ? opts.now.getTime() : Number(opts.now);
+      if (Number.isFinite(parsed)) nowMs = parsed;
+    }
+    const { minutes, date } = localParts(new Date(nowMs));
+    const at = new Date(nowMs).toISOString();
+    const quiet = attention.quietHours !== null && inQuietHours(minutes, attention.quietHours);
+    const channelsOn = attention.notify.toast === true || attention.notify.command !== null;
+
+    const entries = await deriveAttention(store, {
+      stateRoot: cfg?.stateRoot ?? undefined,
+      guiUrl: attention.guiUrl ?? undefined,
+    });
+
+    // Active set, first entry wins per de-duplication key.
+    const active = new Map();
+    for (const entry of entries) {
+      const key = attentionKey(entry);
+      if (!active.has(key)) active.set(key, entry);
+    }
+
+    // Prune keys that are no longer active, so clearing + re-parking notifies again.
+    // The stored value is the entry's `since` timestamp: a newer `since` for the same key
+    // (a fresh park/validation event after a clear) is a new occurrence even when no tick
+    // ran while the item was clear, so it notifies again too.
+    const notified = readJsonObject(store.kvGet('attention:notified'));
+    let changed = false;
+    for (const key of Object.keys(notified)) {
+      if (!active.has(key)) {
+        delete notified[key];
+        changed = true;
+      }
+    }
+
+    // Monotonic notification cursor (attention:seq), one step per payload first emitted.
+    let seq = Number.parseInt(store.kvGet('attention:seq') || '0', 10);
+    if (!Number.isSafeInteger(seq) || seq < 0) seq = 0;
+
+    const fresh = [];
+    for (const [key, entry] of active) {
+      if (!Object.hasOwn(notified, key)) {
+        fresh.push([key, entry]);
+        continue;
+      }
+      const prevMs = Date.parse(notified[key]);
+      const nextMs = Date.parse(entry.since);
+      if (Number.isFinite(prevMs) && Number.isFinite(nextMs) && nextMs > prevMs) fresh.push([key, entry]);
+    }
+
+    if (channelsOn && fresh.length) {
+      if (quiet) {
+        const queued = readJsonArray(store.kvGet('attention:queued'));
+        for (const [key, entry] of fresh) {
+          queued.push({ key, payload: toPayload(entry, at) });
+          seq += 1;
+          notified[key] = entry.since;
+        }
+        store.kvSet('attention:queued', JSON.stringify(queued));
+        summary.queued = fresh.length;
+        changed = true;
+      } else {
+        for (const [key, entry] of fresh) {
+          const payload = toPayload(entry, at);
+          if (await deliverPayload(store, actor, attention, payload, opts)) {
+            seq += 1;
+            notified[key] = entry.since;
+            summary.sent += 1;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    // Flush what quiet hours held back, once outside them. Payloads whose item resolved
+    // while queued are dropped silently; attempted payloads leave the queue even when a
+    // channel failed (the failure is logged, never retried in a loop).
+    if (!quiet && channelsOn) {
+      const queued = readJsonArray(store.kvGet('attention:queued'));
+      if (queued.length) {
+        for (const held of queued) {
+          if (!held || typeof held !== 'object' || typeof held.key !== 'string' || !held.payload) continue;
+          if (!active.has(held.key)) continue;
+          if (await deliverPayload(store, actor, attention, held.payload, opts)) summary.flushed += 1;
+        }
+        store.kvSet('attention:queued', '[]');
+      }
+    }
+
+    // Daily digest: once per local day, at or after digestTime, never during quiet hours.
+    if (channelsOn && attention.digestTime !== null && !quiet) {
+      const digestMinutes = parseHHMM(attention.digestTime);
+      if (digestMinutes !== null && minutes >= digestMinutes && store.kvGet('attention:last-digest-date') !== date) {
+        try {
+          const digest = await buildDigest(store, cfg, { since: '24h', now: nowMs });
+          const payload = {
+            kind: 'digest',
+            digest,
+            summary: formatDigestText(digest),
+            guiUrl: attention.guiUrl ?? null,
+            at,
+          };
+          if (await deliverPayload(store, actor, attention, payload, opts)) {
+            store.kvSet('attention:last-digest-date', date);
+            summary.digestSent = true;
+          }
+        } catch (error) {
+          logNotifyError(store, actor, 'digest', error);
+        }
+      }
+    }
+
+    if (changed) {
+      store.kvSet('attention:notified', JSON.stringify(notified));
+      store.kvSet('attention:seq', String(seq));
+    }
+    return summary;
+  } catch (error) {
+    logNotifyError(store, actor, 'notify', error);
+    return summary;
+  }
+}
