@@ -43,6 +43,8 @@ test('D8 assertion detection covers assert variants and skips CommonJS module im
   }
   assert.deepEqual(reasonsFor("const fs = require('node:fs');\n", '\n'), []);
   assert.deepEqual(reasonsFor("const { join } = require('node:path');\n", '\n'), []);
+  assert.deepEqual(reasonsFor("const assert = require('node:assert/strict');\n", '\n'), []);
+  assert.deepEqual(reasonsFor("require('node:assert/strict').equal(1, 2);\n", '\n'), ['removed or changed assertion']);
 });
 
 test('advice evidence binds both snapshots and derives regression and growth', t => {

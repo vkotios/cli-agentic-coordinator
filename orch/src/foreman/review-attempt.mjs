@@ -2,9 +2,10 @@ import { createHash } from 'node:crypto';
 
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const clean = (line) => line.replace(/\x1b\[[0-9;]*m/g, '').trim().replace(/\s+/g, ' ');
-// Durations differ between identical failures; strip them while keeping assertion,
-// exit and line numbers intact so the fingerprint identifies the failure, not its speed.
-const stripDurations = (line) => line.replace(/\bin \d+(?:\.\d+)?s\b/gi, 'in <duration>s').replace(/\(\d+(?:\.\d+)?\s*(?:ms|s)\)/gi, '(<duration>)');
+// Durations differ between identical runs; strip elapsed runner timings on summary
+// lines while preserving durations/thresholds inside concrete failure assertions.
+const stripSummaryDurations = (line) => line.replace(/\bin \d+(?:\.\d+)?s\b/gi, 'in <duration>s').replace(/\(\d+(?:\.\d+)?\s*(?:ms|s)\)/gi, '(<duration>)');
+const stripTrailingTiming = (line) => line.replace(/\s*\(\d+(?:\.\d+)?\s*(?:ms|s)\)\s*$/i, '');
 
 /** Fingerprint trusted command output without discarding numbers that distinguish failures. */
 export function acceptanceFingerprint(argv, output, testName = '') {
@@ -14,7 +15,8 @@ export function acceptanceFingerprint(argv, output, testName = '') {
   const failureLines = lines.filter((line) => /\b([a-z]*(?:error|exception)|failed|failure|assertion|expected|actual|not ok)\b/i.test(line));
   // Prefer a detail line (assertion message, error class) over a bare summary
   // like "1 failed in 0.12s", whose duration-stripped form cannot distinguish failures.
-  const error = stripDurations([...failureLines].reverse().find((line) => /\b([a-z]*(?:error|exception)|assertion|expected|actual)\b/i.test(line)) || failureLines.at(-1) || lines.at(-1) || '');
+  const detailLine = [...failureLines].reverse().find((line) => /\b([a-z]*(?:error|exception)|assertion|expected|actual)\b/i.test(line));
+  const error = detailLine ? stripTrailingTiming(detailLine) : stripSummaryDurations(failureLines.at(-1) || lines.at(-1) || '');
   const test = clean(testName) || [...lines].reverse().find((line) => /^(?:not ok\s+\d+\s*[-:]|(?:FAIL|FAILED)\s+)/i.test(line)) || '';
   return hash([argv, error, test]);
 }

@@ -194,6 +194,7 @@ test('foreman review launch binds the effective routing task and the profile lau
   store.ensureGoal('demo', 'g1', 'test'); store.setGoalStatus('demo', 'g1', 'approved', 'test');
   /** @type {any} */ const review = structuredClone(DEFAULT_REVIEW_SETTINGS);
   review.enabled = true; review.projects = ['demo']; review.riskPaths = { demo: [] };
+  review.capability = 'review-only-cap';
   review.tiers.T1.reviewers = [{ cli: 'codex', model: reviewerModel, profile: 'rev-high' }];
   store.setSetting('foreman', { defaultRoute: { cli: 'opencode', model }, review }, 'test');
   const item = enqueue(store, { project: 'demo', goal_ref: 'g1', title: 'Test', allowlist: ['out.txt'],
@@ -233,6 +234,7 @@ test('foreman review launch binds the effective routing task and the profile lau
   assert.deepEqual(JSON.parse(fs.readFileSync(taskPath, 'utf8')), task);
   assert.equal(reviewArgv[reviewArgv.indexOf('--agent') + 1], 'reviewer-agent');
   assert.equal(reviewArgv[reviewArgv.indexOf('--effort') + 1], 'high');
+  assert.equal(reviewArgv[reviewArgv.indexOf('--capability') + 1], task.capability);
   assert.deepEqual(reviewArgv.map((a, i) => a === '--flag' ? reviewArgv[i + 1] : null).filter(Boolean), ['--strict', '--blind']);
   const row = store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(item.id);
   assert.equal(row.state, 'running');

@@ -104,8 +104,14 @@ export async function runFormatRepair(d, { item, run, originalRun, review, snaps
   }
   if (prepared.status !== 'running') return { status: 'unavailable' };
   const repair = readRun(d.cfg, prepared.record.repairRun);
-  if (!repair || !['completed', 'failed', 'blocked', 'cancelled', 'interrupted', 'blocked-quota', 'turn-cap'].includes(repair.status)) return { status: 'running' };
-  if (repair.status !== 'completed' || repair.continued_from !== originalRun || repair.session_identity?.id !== identity.session || repair.model_mismatch) return { status: 'unavailable' };
+  let view = null;
+  try { view = (await d.call(['status', prepared.record.repairRun, '--json']))?.out?.runs?.[0] ?? null; } catch { view = null; }
+  const terminalStatuses = new Set(['completed', 'failed', 'blocked', 'cancelled', 'interrupted', 'blocked-quota', 'turn-cap']);
+  const effectiveStatus = terminalStatuses.has(repair?.status) ? repair.status : (view?.derived_status || view?.status || repair?.status);
+  if (!repair && !view) return { status: 'unavailable' };
+  if (!terminalStatuses.has(effectiveStatus)) return { status: 'running' };
+  if (effectiveStatus === 'completed' && repair?.status !== 'completed') return { status: 'running' };
+  if (!repair || effectiveStatus !== 'completed' || repair.status !== 'completed' || repair.continued_from !== originalRun || repair.session_identity?.id !== identity.session || repair.model_mismatch) return { status: 'unavailable' };
   const result = await d.call(['result', repair.id, '--json']);
   if (!result.ok || result.out?.id !== repair.id || result.out.status !== 'completed' || result.out.final_message_truncated || typeof result.out.final_message !== 'string') return { status: 'unavailable' };
   const finished = finishFormatRepair(d.store, identity, { run: repair.id, originalRun, session: repair.session_identity.id, message: result.out.final_message });

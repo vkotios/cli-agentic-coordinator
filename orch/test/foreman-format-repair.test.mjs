@@ -75,3 +75,23 @@ test('Codex continuation launches the recorded session through the real run mach
   for (let i = 0; i < 100; i++) { result = await runFormatRepair(dispatcher, input); if (result.status !== 'running') break; await new Promise(resolve => setTimeout(resolve, 200)); }
   assert.deepEqual(result, { status: 'completed', message: 'F1: FIXED done' });
 });
+
+test('derived-terminal format repair stops waiting instead of stalling on stale run.json', async t => {
+  const c = makeCase('format-derived-terminal'); t.after(() => c.cleanup());
+  const store = Store.open(c.stateRoot); t.after(() => store.close());
+  const session = '00000000-0000-7000-8000-000000000003';
+  const original = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: 'a'.repeat(40), allow: ['out.txt'], wp: 'WP-R', slice: 's1',
+    extra: { cli: 'codex', model_requested: 'model', role: 'review', review_id: 'rv-1', continuation_policy: { flags: [] }, session_identity: { provider: 'codex', id: session } } });
+  const deadRepair = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: 'a'.repeat(40), allow: ['out.txt'], wp: 'WP-R', slice: 's1',
+    extra: { cli: 'codex', model_requested: 'model', role: 'review', status: 'running', continued_from: original, session_identity: { provider: 'codex', id: session } } });
+  const call = async (argv) => {
+    if (argv[0] === 'run') return { ok: true, out: { admission: 'acquired', id: deadRepair } };
+    if (argv[0] === 'status') return { ok: true, out: { runs: [{ id: deadRepair, status: 'interrupted (derived, not written)', derived_status: 'interrupted' }] } };
+    throw new Error(`unexpected ${argv[0]}`);
+  };
+  const d = { store, cfg: loadConfig(c.stateRoot), dir: path.join(c.stateRoot, 'foreman'), call };
+  const input = { item: { id: 'WP-R', wp: 'WP-R', size: 'S', spec: { allowlist: ['out.txt'] } }, run: { id: 9, attempt: 1 }, originalRun: original,
+    review: { id: 4, round: 1 }, snapshot: 'b'.repeat(40), claimToken: 'claim', fields: ['rubric:1'], message: 'malformed', settings: { actor: 'foreman' } };
+  assert.equal((await runFormatRepair(d, input)).status, 'running');
+  assert.equal((await runFormatRepair(d, input)).status, 'unavailable');
+});

@@ -314,6 +314,7 @@ function reviewPanel(item, review) {
   const validation = review.validation;
   const latest = review.rounds[review.rounds.length - 1];
   const version = latest && { round: latest.round, snapshot: latest.snapshot };
+  const overrideVersion = review.override_version || version;
   const diff = el('pre', {});
   const overrideFindings = el('textarea', { 'aria-label': 'Override findings JSON', placeholder: 'Findings JSON array' });
   const learningTrigger = el('input', { 'aria-label': 'Learning trigger', placeholder: 'Trigger' });
@@ -342,7 +343,7 @@ function reviewPanel(item, review) {
     latest && review.waiting_for !== 'acceptance' && (item.state === 'needs-review' || item.state === 'awaiting-validation' || (item.state === 'parked' && ['review-failed', 'review-unresolved', 'needs-input'].includes(item.park_tag))) ? el('div', {}, overrideFindings, el('button', { onclick: async () => {
       let findings; try { findings = JSON.parse(overrideFindings.value); } catch { notice('Enter a findings JSON array.'); return; }
       const answer = await ask({ title: `Request changes for ${item.id}?`, text: 'Record a reason and send these findings to the worker.', action: 'Request changes', reason: true });
-      if (answer) await act('Changes requested.', async () => { const result = await api(`/api/items/${item.id}/review/override-changes`, { version, reason: answer.reason, findings }); if (result.status !== 'overridden') throw new Error(`Changes not queued: ${result.status}.`); return result; });
+      if (answer) await act('Changes requested.', async () => { const result = await api(`/api/items/${item.id}/review/override-changes`, { version: overrideVersion, reason: answer.reason, findings }); if (result.status !== 'overridden') throw new Error(`Changes not queued: ${result.status}.`); return result; });
     } }, 'Override changes…')) : null,
     item.state === 'awaiting-validation' && review.waiting_for === 'advice' && latest ? el('button', { onclick: async () => {
       await act('Advice skipped.', async () => { const result = await api(`/api/items/${item.id}/review/skip-advice`, { version }); if (result.status !== 'skipped') throw new Error('Review changed; reload before skipping advice.'); return result; });

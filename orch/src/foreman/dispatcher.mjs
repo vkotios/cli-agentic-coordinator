@@ -254,6 +254,7 @@ export class Dispatcher {
       if (!recorded && !view) { await park({ actor, parkTag: 'needs-input', reason: 'worker format repair run is unavailable; inspect before retry' }, false); return; }
       const status = TERMINAL_RUN.has(recorded?.status) ? recorded.status : (view?.derived_status || view?.status || recorded?.status);
       if (!TERMINAL_RUN.has(status)) return;
+      if (status !== 'completed') { await park({ actor, parkTag: 'needs-input', reason: `worker format repair ${status}; original session needs operator attention` }, false); return; }
     }
     const scope = await this.call(['scope', run.run_id]);
     this.store.event('scope', { item: item.id, run: run.run_id, actor, data: { exit_code: scope.exitCode, result: scope.out?.result ?? null, offending: scope.out?.offending ?? [] } });
@@ -572,23 +573,29 @@ export class Dispatcher {
     }
   }
 
-  /** The claim token recorded for the run's worktree resource, when the worktree exists. */
+  /** The claim token recorded for the run or its worktree resource, when known. */
   runClaimToken(run) {
     try {
+      const recorded = run?.id ? this.store.kvGet(`run-claim:${run.id}`) : null;
+      if (recorded) return recorded;
       const registration = worktreeRecordForDir(this.cfg, run?.worktree);
       const resource = registration && readResource(this.cfg, registration.id);
-      return resource?.claim_token ?? null;
+      if (resource?.claim_token) return resource.claim_token;
+      const binding = run?.id ? JSON.parse(this.store.kvGet(`correction-run:${run.id}`) || 'null') : null;
+      return binding?.claimToken ?? null;
     } catch {
       return null;
     }
   }
 
-  /** Release the run's own claim when its token is known; a run without a worktree
-   * resource holds the item's only claim, which cannot be a replacement token. */
+  /** Release only a run claim whose bound token was recorded; never guess over live claims. */
   async releaseRunClaim(item, run, settings) {
     const token = this.runClaimToken(run);
-    if (token) await this.releaseBoundClaim(item, settings, token);
-    else await this.releaseClaim(item, settings);
+    if (token) {
+      await this.releaseBoundClaim(item, settings, token);
+      return;
+    }
+    if (readClaim(this.cfg, item.wp || item.id).state === 'absent') await this.releaseClaim(item, settings);
   }
 
   async returnLaneBusy(item, run, settings) {
@@ -626,11 +633,15 @@ export class Dispatcher {
     const actor = settings.actor;
     let correction = null;
     try { correction = JSON.parse(this.store.kvGet(`correction:${item.id}`) || 'null'); } catch { correction = { status: 'invalid' }; }
-    // A manual requeue supersedes an attempt that may still hold its claim (a lane-busy
-    // correction retains its claim); release that stale claim so the fresh launch is not refused.
+    // A manual requeue supersedes an attempt that may have retained its own claim token;
+    // release only that exact recorded token so a newer replacement claim is never touched.
     if (!correction && this.store.kvGet(`manual-requeue:${item.id}`) === String(item.attempt)) {
-      const stale = readClaim(this.cfg, item.wp || item.id);
-      if (stale.state === 'ok' && stale.value.by === actor) await this.releaseBoundClaim(item, settings, stale.value.token);
+      let saved = null;
+      try { saved = JSON.parse(this.store.kvGet(`manual-requeue-claim:${item.id}`) || 'null'); } catch { saved = null; }
+      if (saved?.attempt === item.attempt && typeof saved.token === 'string' && saved.token) {
+        await this.releaseBoundClaim(item, settings, saved.token);
+        this.store.kvDelete(`manual-requeue-claim:${item.id}`);
+      }
     }
     const lastReview = this.store.q('SELECT outcome, attempt FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(item.id);
     if (!correction && lastReview?.attempt === item.attempt && lastReview?.outcome === 'send-back' && this.store.kvGet(`manual-requeue:${item.id}`) !== String(item.attempt)) correction = { status: 'missing' };
@@ -703,7 +714,7 @@ export class Dispatcher {
       this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { error: String(error && error.message ? error.message : error) } });
       this.store.transition(item.id, 'parked', { actor, parkTag: 'needs-input', reason: `launch failed: ${String(error && error.message ? error.message : error).slice(0, 400)}` });
       if (correction) await this.releaseBoundClaim(item, settings, correction.claimToken);
-      else await this.releaseClaim({ id: item.id, wp: item.id }, settings);
+      else await this.releaseRunClaim(item, latest, settings);
     }
     return item.id;
   }
@@ -812,6 +823,8 @@ export class Dispatcher {
       }
       throw new Error(`claim failed: ${claim.error || claim.text}`);
     }
+    const claimToken = correction ? correction.claimToken : (claim.out?.token ?? readClaim(this.cfg, wp)?.value?.token ?? null);
+    if (claimToken) this.store.kvSet(`run-claim:${run.id}`, claimToken);
     const bound = correction ? { expectedClaimToken: correction.claimToken } : undefined;
     const wt = await this.call(['worktree', 'create', '--repo', project.repo, '--wp', wp, '--slice', run.slice, '--by', actor, '--base', correction?.mode === 'fresh' ? project.default_branch : correction?.source.baseline || project.default_branch], bound);
     if (!wt.ok || !wt.out?.path) throw new Error(`worktree create failed: ${wt.error || wt.text.slice(0, 300)}`);

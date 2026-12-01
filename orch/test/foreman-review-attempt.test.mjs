@@ -77,9 +77,18 @@ test('failure fingerprints ignore durations but keep failure details', () => {
   assert.equal(acceptanceFingerprint(['npm', 'test'], 'Error: boom (1200 ms)'), acceptanceFingerprint(['npm', 'test'], 'Error: boom (1.2 s)'));
   assert.notEqual(a, acceptanceFingerprint(['npm', 'test'], 'not ok 1 - case\nAssertionError: expected 4 got 6\n1 failed in 0.12s'));
   assert.notEqual(a, acceptanceFingerprint(['npm', 'test'], 'not ok 2 - case\nAssertionError: expected 4 got 5\n1 failed in 0.12s'));
-  // A duration-only change still counts as the same repeated failure.
+  // A duration-only change in a runner summary still counts as the same repeated failure.
   const first = decideAttempt(check('Error: expected 4 got 5\n1 failed in 0.12s')).record;
   assert.equal(decideAttempt(check('Error: expected 4 got 5\n1 failed in 9.99s'), [first]).reason, 'repeated-check');
+  // Concrete assertion lines keep durations/thresholds intact while stripping trailing test runner timings.
+  assert.notEqual(
+    acceptanceFingerprint(['npm', 'test'], 'AssertionError: expected response in 2s'),
+    acceptanceFingerprint(['npm', 'test'], 'AssertionError: expected response in 5s'),
+  );
+  assert.equal(
+    acceptanceFingerprint(['npm', 'test'], 'AssertionError: expected response in 2s (120 ms)'),
+    acceptanceFingerprint(['npm', 'test'], 'AssertionError: expected response in 2s (950 ms)'),
+  );
 });
 
 test('repeated blocking finding requires no substantive edit and survives no-op', () => {

@@ -1100,11 +1100,17 @@ test('override changes carries the restored snapshot after an advice revert', { 
   assert.equal(store.getItem(it.id).state, 'needs-review', store.getItem(it.id).park_reason);
   const restored = JSON.parse(store.kvGet(`accepted-restore:${it.id}`));
   assert.equal(fs.readFileSync(path.join(restored.path, 'out.txt'), 'utf8').replace(/\r\n/g, '\n'), 'implementation\n');
+  const shown = showOperatorReview(store, it.id);
+  assert.deepEqual(shown.override_version, { round: row.round, snapshot: restored.snapshot });
+  assert.equal(shown.rounds.at(-1).snapshot, row.snapshot);
   const findings = [{ id: 'F1', kind: 'defect', severity: 'high', in_scope: true, path: 'out.txt', line: 1, claim: 'Wrong', expected: 'Correct', evidence: 'Observed' }];
   assert.equal((await overrideOperatorReviewChanges(store, it.id, { round: row.round, snapshot: row.snapshot }, 'Fix it', findings, 'operator', c.stateRoot)).status, 'stale');
-  const done = await overrideOperatorReviewChanges(store, it.id, { round: row.round, snapshot: restored.snapshot }, 'Fix it', findings, 'operator', c.stateRoot);
+  const done = await overrideOperatorReviewChanges(store, it.id, shown.override_version, 'Fix it', findings, 'operator', c.stateRoot);
   assert.equal(done.status, 'overridden');
   assert.equal(done.state, 'ready');
+  const history = JSON.parse(store.kvGet(`review-attempts:${it.id}:T0`));
+  assert.equal(history.at(-1).snapshot, restored.snapshot);
+  assert.equal(history.at(-1).tree, restored.tree);
   const intent = JSON.parse(store.kvGet(`correction:${it.id}`));
   assert.deepEqual(intent.source, { kind: 'snapshot', baseline: restored.baseline, snapshot: restored.snapshot, tree: restored.tree });
   assert.notEqual(intent.source.snapshot, row.snapshot);
@@ -1213,5 +1219,44 @@ test('a declined advice correction with failing acceptance skips the advice-asse
   const current = store.getItem(it.id);
   assert.ok(['parked', 'ready'].includes(current.state), `item went through baseline attribution: ${current.state} ${current.park_reason}`);
   assert.notEqual(current.waiting_for, 'advice');
-  if (current.state === 'parked') assert.equal(current.park_tag, 'check-failed');
+  assert.equal(current.state === 'parked' ? current.park_tag : current.state, current.state === 'parked' ? 'check-failed' : current.state);
+});
+
+test('manual requeue and worktree-less termination preserve newer same-actor replacement claims', { timeout: 150000 }, async t => {
+  const { c, store, call, make } = setup(t, 'fm-requeue-replacement-claim');
+  const it = enqueueLegacyFixture(store, item(), 'test');
+  const cfg = loadConfig(c.stateRoot);
+  const first = await call(['claim', it.id, '--by', 'foreman']);
+  const run = store.startRun(it.id, it.spec.route, 'foreman');
+  store.kvSet(`run-claim:${run.id}`, first.out.token);
+  store.transition(it.id, 'parked', { actor: 'foreman', parkTag: 'needs-input', reason: 'paused' });
+  requeueItem(store, it.id, 'operator');
+  await call(['release', it.id, '--by', 'foreman']);
+  const replacement = await call(['claim', it.id, '--by', 'foreman']);
+  assert.notEqual(replacement.out.token, first.out.token);
+  const d = make();
+  await d.releaseRunClaim(it, run, d.settings);
+  assert.equal(readClaim(cfg, it.id).value.token, replacement.out.token, 'releaseRunClaim preserves replacement claim');
+  await d.launchNext(d.settings);
+  assert.equal(readClaim(cfg, it.id).value.token, replacement.out.token, 'manual requeue does not release replacement claim');
+});
+
+test('review claim change before finalization abandons the review row and preserves replacement claim', { timeout: 150000 }, async t => {
+  const { c, store, call, make } = setup(t, 'fm-review-claim-changed');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  const cfg = loadConfig(c.stateRoot);
+  const d = make.review();
+  assert.equal((await drive(d, store, it.id, ['reviewing', 'parked'])).state, 'reviewing');
+  const row = store.q('SELECT * FROM reviews WHERE item = ?').get(it.id);
+  store.prepareReview(it.id, row); store.attachReview(it.id, row, 'rv-changed');
+  await call(['release', it.id, '--by', 'foreman']);
+  const replacement = await call(['claim', it.id, '--by', 'foreman']);
+  assert.notEqual(replacement.out.token, row.claim_token);
+  const realCall = makeCall(c.stateRoot);
+  const finisher = make({ reviewQualified: () => true, call: (argv, opts) => realCall(argv, opts) });
+  await finisher.tick();
+  assert.equal(store.getItem(it.id).state, 'parked');
+  assert.equal(store.getItem(it.id).park_tag, 'needs-input');
+  assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row.id).state, 'abandoned');
+  assert.equal(readClaim(cfg, it.id).value.token, replacement.out.token);
 });

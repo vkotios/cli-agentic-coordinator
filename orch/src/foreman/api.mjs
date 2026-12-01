@@ -86,6 +86,11 @@ export function parkItem(store, id, reason, actor, tag = 'operator') {
 /** Return a parked or reviewed item to the ready queue; its attempt count is kept. */
 export function requeueItem(store, id, actor, reason = 'requeued') {
   return store.tx(() => {
+    const prevRun = store.currentRun(id);
+    let prevCorrection = null;
+    try { prevCorrection = JSON.parse(store.kvGet(`correction:${id}`) || 'null'); } catch { prevCorrection = null; }
+    const lastReview = store.q('SELECT claim_token FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
+    const prevToken = prevCorrection?.claimToken || (prevRun ? store.kvGet(`run-claim:${prevRun.id}`) : null) || lastReview?.claim_token || null;
     const item = store.transition(id, 'ready', { actor, reason, patch: { failed_reviews: 0, improvement_rounds: 0, phase: 'local', carry: null, waiting_for: null } });
     // Abandon any leftover non-terminal review rows so queueReview never deadlocks
     // after a manual requeue out of an interrupted review.
@@ -101,6 +106,8 @@ export function requeueItem(store, id, actor, reason = 'requeued') {
     }
     store.kvDelete(`correction:${id}`);
     store.kvSet(`manual-requeue:${id}`, String(item.attempt));
+    if (prevToken) store.kvSet(`manual-requeue-claim:${id}`, JSON.stringify({ attempt: item.attempt, token: prevToken }));
+    else store.kvDelete(`manual-requeue-claim:${id}`);
     return item;
   });
 }
@@ -183,9 +190,12 @@ export function showOperatorReview(store, id) {
   const event = store.q("SELECT run, data_json FROM events WHERE item = ? AND kind = 'item-needs-review' ORDER BY seq DESC LIMIT 1").get(id);
   let recorded; try { recorded = JSON.parse(event?.data_json || 'null'); } catch { recorded = null; }
   const last = rows.at(-1);
+  let restored; try { restored = JSON.parse(store.kvGet(`accepted-restore:${id}`) || 'null'); } catch { restored = null; }
+  const restoredMatches = !!last && restored?.runId === current?.id && restored?.run === current?.run_id && restored?.reviewId === last.id;
+  const overrideVersion = restoredMatches ? { round: last.round, snapshot: restored.snapshot } : null;
   const manual = item.state === 'needs-review' && (recorded?.run || event?.run) === current?.run_id ? { attempt: current.attempt, snapshot: recorded.snapshot_sha } :
     item.state === 'parked' && item.park_tag === 'review-failed' && last?.run_row_id === current?.id ? { attempt: current.attempt, snapshot: last.snapshot } : null;
-  return { item: id, state: item.state, reason: item.park_reason, waiting_for: item.waiting_for, start_version: manual?.snapshot ? manual : null,
+  return { item: id, state: item.state, reason: item.park_reason, waiting_for: item.waiting_for, start_version: manual?.snapshot ? manual : null, override_version: overrideVersion,
     rounds, validation: acceptance ? { attempt: acceptance.attempt, snapshot: acceptance.source.snapshot,
       command: acceptance.command, replay: acceptance.replay, reason: acceptance.reason,
       findings: acceptance.findings.length ? acceptance.findings.map(f => ({ ref: f.id, ...findingView(f.finding) })) : [{ ref: `acceptance:${acceptance.runId}`, type: 'acceptance' }] } : set ? { round: set.row.round, snapshot: set.row.snapshot,
@@ -319,7 +329,7 @@ export async function overrideOperatorReviewChanges(store, id, version, reason, 
     try {
       const applied = store.tx(() => {
         if (store.currentRun(id)?.id !== run.id || store.getItem(id)?.state !== item.state || store.q('SELECT id FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id)?.id !== row.id) return { status: 'stale' };
-        store.kvSet(historyKey, JSON.stringify([...history, { ...outcome.record, runRowId: run.id, runId: run.run_id, attempt: run.attempt, reviewId: row.id, snapshot: row.snapshot, tree: row.snapshot_tree, baseline: row.baseline, decision: 'send-back', findingsEvidence: selected }]));
+        store.kvSet(historyKey, JSON.stringify([...history, { ...outcome.record, runRowId: run.id, runId: run.run_id, attempt: run.attempt, reviewId: row.id, snapshot: source.snapshot, tree: source.tree, baseline: source.baseline, decision: 'send-back', findingsEvidence: selected }]));
         if (improvements.length) store.kvSet(`advice-episode:${row.id}`, JSON.stringify({ version: 1, reviewId: row.id, round: row.round, attempt: row.attempt, runId: row.run_row_id, snapshot: source.snapshot, tree: source.tree, baseline: source.baseline,
           advisor: { cli: 'operator', model: 'operator', identitySource: 'operator-authored', actor }, improvements, defectPaths: selected.map(f => f.path), evidence: { acceptance: acceptance.results, changedPaths: [] }, history: [] }));
         store.kvSet(`correction:${id}`, JSON.stringify(intent));
@@ -390,7 +400,12 @@ export function validateOperatorReview(store, id, version, answers, actor, resol
         const next = store.transition(id, 'ready', { actor, reason: 'validated advice sent to cloud implementer' });
         return { status: 'validated', item: id, state: next.state };
       }
+      const hasRevert = [...(latest?.decision?.rejected || []), ...(latest?.decision?.actionable || [])].some(o => o?.verdict === 'revert');
       if (!confirmed.length && !answers.some(a => a.status === 'unverifiable')) {
+        if (hasRevert) {
+          const next = store.transition(id, 'parked', { actor, parkTag: 'needs-input', reason: 'advice assessment includes an unperformed revert; resolve before review' });
+          return { status: 'validated', item: id, state: next.state, reason: next.park_reason };
+        }
         const next = store.transition(id, 'needs-review', { actor, reason: 'all advice refuted', data: { run: row.run_id, snapshot_sha: row.snapshot, snapshot_tree: row.snapshot_tree } });
         return { status: 'validated', item: id, state: next.state };
       }

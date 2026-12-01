@@ -154,7 +154,7 @@ export async function launchReview(d, settings) {
     const route = decision.selected;
     // An enabled routing policy binds the reviewer launch to the effective task file and
     // the selected profile's declared launch selectors; review.mjs revalidates both.
-    let taskFile = null, agent = null, effort = null, routeFlags = null;
+    let taskFile = null, agent = null, effort = null, routeFlags = null, launchCapability = settings.review.capability;
     const policyFile = setting('ORCH_ROUTING_POLICY', 'routingPolicy', null, { isPath: true });
     if (policyFile && (route.profile != null || run.route?.task != null || item.spec.task != null)) {
       try {
@@ -170,6 +170,7 @@ export async function launchReview(d, settings) {
         agent = profiles[0]?.launch.agent ?? null;
         effort = profiles[0]?.launch.effort ?? null;
         routeFlags = profiles[0]?.launch.flags ?? null;
+        if (task?.capability) launchCapability = task.capability;
       } catch {
         d.store.tx(() => { if (!d.store.boundReview(item.id, row)) return; d.store.q("UPDATE reviews SET state = 'abandoned', ended_at = ? WHERE id = ?").run(new Date(d.now()).toISOString(), row.id); d.store.transition(item.id, 'parked', { actor: settings.actor, parkTag: 'needs-input', reason: 'review routing task or profile is unavailable under the enabled routing policy' }); });
         continue;
@@ -177,7 +178,7 @@ export async function launchReview(d, settings) {
     }
     const argv = buildReviewArgv({ run: row.run_id, reviewer: route.cli, model: route.model, prompt, snapshot: row.snapshot,
       maxTurns: route.maxTurns, maxPrice: route.maxPrice, printTimeout: route.printTimeout,
-      capability: settings.review.capability, size: item.size, quotaPurpose: decision.quotaPurpose, actor: settings.actor, profile: route.profile,
+      capability: launchCapability, size: item.size, quotaPurpose: decision.quotaPurpose, actor: settings.actor, profile: route.profile,
       ...(taskFile ? { taskFile, agent, effort, flags: routeFlags } : {}) });
     const prepared = d.store.tx(() => {
       if (d.store.prepareReview(item.id, row).status !== 'preparing') return false;
@@ -233,13 +234,34 @@ export async function reconcileReviews(d, settings) {
       try { view = (await d.call(['status', pendingRepair.repairRun, '--json']))?.out?.runs?.[0] ?? null; } catch { view = null; }
       if (!recorded && !view) { d.store.transition(item.id, 'parked', { actor: settings.actor, parkTag: 'needs-input', reason: 'review format repair run is unavailable; inspect before cleanup' }); continue; }
       const status = TERMINAL.has(recorded?.status) ? recorded.status : (view?.derived_status || view?.status || recorded?.status);
-      if (!['completed', 'failed', 'blocked', 'cancelled', 'interrupted', 'blocked-quota', 'turn-cap'].includes(status)) continue;
+      if (!TERMINAL.has(status)) continue;
+      if (status !== 'completed') {
+        d.store.tx(() => {
+          if (!d.store.boundReview(item.id, row)) return;
+          d.store.q("UPDATE reviews SET state = 'abandoned', ended_at = ? WHERE id = ?").run(new Date(d.now()).toISOString(), row.id);
+          d.store.transition(item.id, 'parked', { actor: settings.actor, parkTag: 'needs-input', reason: `review format repair ${status}; original session needs operator attention` });
+        });
+        continue;
+      }
     }
     let finished, contextClosed = false, assessmentDecision = null;
-    try { finished = await d.call(['review', '--finish', recovery.reviewId, '--by', settings.actor, '--json'], { expectedClaimToken: row.claim_token, inspectOnly: true }); } catch { continue; }
+    const handleFinishClaimChange = () => {
+      const live = readClaim(d.cfg, item.wp || item.id);
+      if (live.state === 'ok' && live.value.by === settings.actor && live.value.token === row.claim_token) return false;
+      d.store.tx(() => {
+        if (!d.store.boundReview(item.id, row)) return;
+        d.store.q("UPDATE reviews SET state = 'abandoned', ended_at = ? WHERE id = ?").run(new Date(d.now()).toISOString(), row.id);
+        d.store.transition(item.id, 'parked', { actor: settings.actor, parkTag: 'needs-input', reason: 'review claim changed before finalization; inspect replacement claim and review worktree' });
+      });
+      return true;
+    };
+    try { finished = await d.call(['review', '--finish', recovery.reviewId, '--by', settings.actor, '--json'], { expectedClaimToken: row.claim_token, inspectOnly: true }); }
+    catch { if (handleFinishClaimChange()) continue; continue; }
     if (!finished.out && finished.code === 'review-context-unavailable') {
-      try { finished = await d.call(['review', '--finish', recovery.reviewId, '--by', settings.actor, '--json'], { expectedClaimToken: row.claim_token }); contextClosed = true; } catch { continue; }
+      try { finished = await d.call(['review', '--finish', recovery.reviewId, '--by', settings.actor, '--json'], { expectedClaimToken: row.claim_token }); contextClosed = true; }
+      catch { if (handleFinishClaimChange()) continue; continue; }
     }
+    if (!finished?.out && handleFinishClaimChange()) continue;
     let receipt = finished.out;
     if (!receipt || ['running', 'still-running'].includes(receipt.status)) continue;
     let route;
@@ -351,15 +373,17 @@ export async function reconcileReviews(d, settings) {
           followups: (episode.history?.[0]?.decision?.retained || []).map(o => ({ ...o, reason: 'full revert required after partial revert verification failed' })) };
         else result = { outcome: 'park-unresolved', containment: 'clear', unresolved: true, verdict: 'partial-revert-needs-defect-preserving-restore' };
       }
-    } else if (hasAssessment && assessmentDecision?.status === 'clean' && result.outcome !== 'pass') {
-      // A review with findings must not silently discard the assessment: a revert verdict
-      // parks so the restore path can undo the advised edit, other verdicts stay attached
-      // to the recorded result so independence rules see them next round.
+    } else if (hasAssessment && ['clean', 'unresolved'].includes(assessmentDecision?.status) && assessmentDecision.decision && result.outcome !== 'pass') {
+      // Preserve the non-pass review outcome/findings alongside the recorded assessment.
+      // Only validate-findings with an assessed revert escalates to park-unresolved so
+      // blocking defects cannot trigger a send-back that silently drops the revert.
       const decision = assessmentDecision.decision;
       const assessedRevert = [...(decision?.rejected || []), ...(decision?.actionable || [])].some(o => o?.verdict === 'revert');
-      const blocking = Array.isArray(result.findings?.blocking) ? result.findings.blocking : [];
-      if (assessedRevert && !blocking.length) result = { ...result, outcome: 'park-unresolved', unresolved: true, verdict: 'advice-assessment-pending', assessment: decision };
-      else result = { ...result, assessment: decision };
+      if (result.outcome === 'validate-findings' && assessedRevert) {
+        result = { ...result, outcome: 'park-unresolved', unresolved: true, verdict: 'changes-required-with-advice-revert', assessment: decision };
+      } else {
+        result = { ...result, assessment: decision };
+      }
     }
     if (route?.requiresSecondReviewer && !first && ['pass', 'validate-findings', 'park-unresolved'].includes(result.outcome)) {
       const reviewer = { model: canonicalId(route.model), family: route.family };
@@ -391,17 +415,18 @@ export async function reconcileReviews(d, settings) {
     if (!first && assessment && preAdvicePassed && separableDefects && result.verdict === 'advice-assessment-pending' && Array.isArray(outcomes) && outcomes.length &&
         outcomes.some(o => o.verdict === 'revert') && outcomes.every(o => ['revert', 'decline-accepted'].includes(o.verdict))) {
       const historyRounds = Array.isArray(originalEpisode?.history) ? originalEpisode.history : [];
-      // A full revert of a follow-up must not discard improvements an earlier round kept:
-      // restore from the last accepted post state, or park with explicit follow-up notes.
-      const earlierKept = !assessment.partialRevertFailed && historyRounds.some(h => Array.isArray(h?.decision?.retained) && h.decision.retained.some(o => o?.verdict === 'kept'));
+      // A full revert of a follow-up must not discard improvements an earlier round kept
+      // or resurrect advice an earlier round rejected with revert.
+      const earlierKept = historyRounds.some(h => Array.isArray(h?.decision?.retained) && h.decision.retained.some(o => o?.verdict === 'kept'));
+      const earlierRevert = historyRounds.some(h => [...(h?.decision?.rejected || []), ...(h?.decision?.actionable || [])].some(o => o?.verdict === 'revert'));
       const last = originalEpisode?.lastPost;
-      const lastValid = !!earlierKept && !!last && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(last.snapshot || '') && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(last.tree || '') && last.baseline === originalEpisode.baseline;
-      const episode = earlierKept
+      const lastValid = !!earlierKept && !earlierRevert && !assessment.partialRevertFailed && !!last && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(last.snapshot || '') && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(last.tree || '') && last.baseline === originalEpisode.baseline;
+      const episode = earlierKept && !assessment.partialRevertFailed
         ? (lastValid ? { ...originalEpisode, snapshot: last.snapshot, tree: last.tree, defectPaths: [], history: [] } : null)
         : { ...originalEpisode, history: historyRounds.length ? historyRounds : [{ snapshot: assessment.post.snapshot, tree: assessment.post.tree }] };
       if (!episode) {
-        result = { ...result, followups: [...(result.followups || []), ...historyRounds.flatMap(h => (h?.decision?.retained || []).filter(o => o?.verdict === 'kept')
-          .map(o => ({ ...o, reason: 'full revert required; this retained improvement must be restored manually before requeue' })))] };
+        result = { ...result, verdict: 'advice-restore-needs-manual-resolution', followups: [...(result.followups || []), ...historyRounds.flatMap(h => (h?.decision?.retained || []).filter(o => o?.verdict === 'kept')
+          .map(o => ({ ...o, reason: 'full revert required; this retained improvement must be preserved manually before requeue' })))] };
       } else {
       const key = `advice-restore:${row.id}`;
       const existing = d.store.kvGet(key);
