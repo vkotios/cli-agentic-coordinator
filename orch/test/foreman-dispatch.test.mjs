@@ -744,9 +744,11 @@ test('dispatcher: unattended interrupted launch is failed and lane-busy and miss
 });
 
 test('dispatcher: recovers a split-write lane-busy admission across restart', async (t) => {
-  const { c, store, make } = setup(t, 'fm-busy-recovery');
+  const { c, store, call, make } = setup(t, 'fm-busy-recovery');
   const it = enqueueLegacyFixture(store, item(), 'test');
+  const claim = await call(['claim', it.id, '--by', 'foreman']);
   const run = store.startRun(it.id, it.spec.route, 'test');
+  store.kvSet(`run-claim:${run.id}`, claim.out.token);
   const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { status: 'blocked', reason: 'lane-busy', scope: null } });
   store.updateRun(run.id, { run_id: id, worktree: c.work });
   const calls = [];
@@ -757,7 +759,7 @@ test('dispatcher: recovers a split-write lane-busy admission across restart', as
   assert.deepEqual(store.currentRun(it.id).result, { admission: 'lane-busy' });
   assert.equal(store.currentRun(it.id).worktree, c.work);
   assert.equal(fs.existsSync(c.work), true);
-  assert.equal(calls.filter((argv) => argv[0] === 'release').length, 1);
+  assert.equal(readClaim(loadConfig(c.stateRoot), it.id).state, 'absent');
   assert.deepEqual(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows, []);
   await make({ call: async () => ({ ok: true }), occupancy: async () => ({ serial: true, free: 0 }) }).tick();
   assert.equal(store.getItem(it.id).state, 'ready');
@@ -765,7 +767,7 @@ test('dispatcher: recovers a split-write lane-busy admission across restart', as
 });
 
 test('dispatcher: saves lane-busy admission with its ID and recovers a launch handling error', async (t) => {
-  const { c, store, make } = setup(t, 'fm-busy-error');
+  const { c, store, call: realCall, make } = setup(t, 'fm-busy-error');
   const it = enqueueLegacyFixture(store, item(), 'test');
   const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { status: 'blocked', reason: 'lane-busy', scope: null } });
   const transition = store.transition.bind(store);
@@ -781,8 +783,9 @@ test('dispatcher: saves lane-busy admission with its ID and recovers a launch ha
     return transition(itemId, state, options);
   };
   const calls = [];
-  const d = make({ occupancy: async () => ({ serial: false }), call: async (argv) => {
+  const d = make({ occupancy: async () => ({ serial: false }), call: async (argv, opts) => {
     calls.push(argv);
+    if (argv[0] === 'claim') return realCall(argv, opts);
     if (argv[0] === 'worktree') return { ok: true, out: { path: c.work } };
     if (argv[0] === 'run') return { ok: false, out: { id, admission: 'lane-busy' } };
     return { ok: true };
@@ -791,7 +794,7 @@ test('dispatcher: saves lane-busy admission with its ID and recovers a launch ha
   assert.equal(injected, true);
   assert.equal(store.getItem(it.id).state, 'ready');
   assert.equal(store.currentRun(it.id).state, 'abandoned');
-  assert.equal(calls.filter((argv) => argv[0] === 'release').length, 1);
+  assert.equal(readClaim(loadConfig(c.stateRoot), it.id).state, 'absent');
   assert.deepEqual(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows, []);
 });
 
@@ -1259,4 +1262,78 @@ test('review claim change before finalization abandons the review row and preser
   assert.equal(store.getItem(it.id).park_tag, 'needs-input');
   assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row.id).state, 'abandoned');
   assert.equal(readClaim(cfg, it.id).value.token, replacement.out.token);
+});
+
+test('unknown-token releaseRunClaim never releases a live same-actor claim on disk', async t => {
+  const { c, store, call, make } = setup(t, 'fm-unknown-run-claim');
+  const it = enqueueLegacyFixture(store, item(), 'test');
+  const cfg = loadConfig(c.stateRoot);
+  const run = store.startRun(it.id, it.spec.route, 'foreman');
+  const replacement = await call(['claim', it.id, '--by', 'foreman']);
+  const calls = [];
+  const realCall = makeCall(c.stateRoot);
+  const d = make({ call: async (argv, opts) => { calls.push(argv); return realCall(argv, opts); } });
+  await d.releaseRunClaim(it, run, d.settings);
+  assert.equal(calls.filter(argv => argv[0] === 'release').length, 0);
+  assert.equal(readClaim(cfg, it.id).state, 'ok');
+  assert.equal(readClaim(cfg, it.id).value.token, replacement.out.token);
+});
+
+test('setup failure releases its own bound claim and preserves a same-actor replacement claim', async t => {
+  for (const mode of ['own', 'replacement']) {
+    const { c, store, call, make } = setup(t, `fm-setup-fail-${mode}`);
+    const it = enqueueLegacyFixture(store, item(), 'test');
+    store.q('UPDATE projects SET setup_json = ? WHERE id = ?').run(JSON.stringify({ argv: ['node', '-e', 'process.exit(1)'], timeout_s: 10 }), it.project);
+    const cfg = loadConfig(c.stateRoot);
+    let replacementToken = null;
+    const d = make({ occupancy: async () => ({ serial: false, free: 1 }) });
+    d.runSetup = async () => {
+      if (mode === 'replacement') {
+        await call(['release', it.id, '--by', 'foreman']);
+        replacementToken = (await call(['claim', it.id, '--by', 'foreman'])).out.token;
+      }
+      return { ok: false, reason: 'setup failed', log: null };
+    };
+    await d.launchNext(d.settings);
+    assert.equal(store.getItem(it.id).state, 'parked');
+    assert.equal(store.getItem(it.id).park_tag, 'setup-failed');
+    if (mode === 'own') {
+      assert.equal(readClaim(cfg, it.id).state, 'absent');
+    } else {
+      assert.equal(readClaim(cfg, it.id).state, 'ok');
+      assert.equal(readClaim(cfg, it.id).value.token, replacementToken);
+    }
+  }
+});
+
+test('requeueItem prefers active review claim B over earlier worker claim A on the same attempt', { timeout: 150000 }, async t => {
+  const { c, store, call, make } = setup(t, 'fm-requeue-review-claim');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  const cfg = loadConfig(c.stateRoot);
+  const run = store.startRun(it.id, it.spec.route, 'foreman');
+  const workerClaim = await call(['claim', it.id, '--by', 'foreman']);
+  store.kvSet(`run-claim:${run.id}`, workerClaim.out.token);
+  await call(['release', it.id, '--by', 'foreman']);
+  store.updateRun(run.id, { run_id: 'w1', worktree: c.work, state: 'finished' });
+  store.transition(it.id, 'verifying', { actor: 'foreman' });
+  const reviewClaim = await call(['claim', it.id, '--by', 'foreman']);
+  assert.notEqual(reviewClaim.out.token, workerClaim.out.token);
+  store.queueReview(it.id, { attempt: run.attempt, runId: run.id, run: 'w1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: reviewClaim.out.token, autoReview: true }, 'foreman');
+  store.transition(it.id, 'parked', { actor: 'foreman', parkTag: 'needs-input', reason: 'paused during review' });
+  requeueItem(store, it.id, 'operator');
+  const saved = JSON.parse(store.kvGet(`manual-requeue-claim:${it.id}`));
+  assert.equal(saved.token, reviewClaim.out.token);
+  const d = make({ occupancy: async () => ({ serial: false, free: 1 }) });
+  await d.launchNext(d.settings);
+  assert.equal(store.getItem(it.id).state, 'running');
+  assert.equal(store.getItem(it.id).attempt, run.attempt + 1);
+  assert.equal(readClaim(cfg, it.id).state, 'ok');
+  assert.notEqual(readClaim(cfg, it.id).value.token, reviewClaim.out.token);
+
+  // A stale review claim from an earlier attempt never overrides the active attempt's worker claim.
+  const run2 = store.currentRun(it.id);
+  const secondClaim = readClaim(cfg, it.id).value.token;
+  store.transition(it.id, 'parked', { actor: 'foreman', parkTag: 'needs-input', reason: 'paused on attempt 2' });
+  requeueItem(store, it.id, 'operator');
+  assert.equal(JSON.parse(store.kvGet(`manual-requeue-claim:${it.id}`)).token, secondClaim);
 });

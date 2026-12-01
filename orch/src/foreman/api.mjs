@@ -89,9 +89,13 @@ export function requeueItem(store, id, actor, reason = 'requeued') {
     const prevRun = store.currentRun(id);
     let prevCorrection = null;
     try { prevCorrection = JSON.parse(store.kvGet(`correction:${id}`) || 'null'); } catch { prevCorrection = null; }
-    const lastReview = store.q('SELECT claim_token FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
-    const prevToken = prevCorrection?.claimToken || (prevRun ? store.kvGet(`run-claim:${prevRun.id}`) : null) || lastReview?.claim_token || null;
+    const lastReview = store.q('SELECT attempt, run_row_id, claim_token FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
     const item = store.transition(id, 'ready', { actor, reason, patch: { failed_reviews: 0, improvement_rounds: 0, phase: 'local', carry: null, waiting_for: null } });
+    const readyCorrectionToken = prevCorrection?.status === 'ready' && prevCorrection.attempt === item.attempt && typeof prevCorrection.claimToken === 'string' && prevCorrection.claimToken ? prevCorrection.claimToken : null;
+    const reviewToken = lastReview?.attempt === item.attempt && (!prevRun || lastReview.run_row_id === prevRun.id) && typeof lastReview.claim_token === 'string' && lastReview.claim_token ? lastReview.claim_token : null;
+    const runToken = prevRun?.attempt === item.attempt ? store.kvGet(`run-claim:${prevRun.id}`) : null;
+    const consumedCorrectionToken = prevCorrection?.status === 'consumed' && (prevCorrection.attempt == null || prevCorrection.attempt + 1 === item.attempt) && typeof prevCorrection.claimToken === 'string' && prevCorrection.claimToken ? prevCorrection.claimToken : null;
+    const prevToken = readyCorrectionToken || reviewToken || runToken || consumedCorrectionToken || null;
     // Abandon any leftover non-terminal review rows so queueReview never deadlocks
     // after a manual requeue out of an interrupted review.
     store.q("UPDATE reviews SET state = 'abandoned', ended_at = ? WHERE item = ? AND state IN ('queued','deferred','preparing','running')").run(new Date().toISOString(), id);

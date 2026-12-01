@@ -5,7 +5,9 @@ const clean = (line) => line.replace(/\x1b\[[0-9;]*m/g, '').trim().replace(/\s+/
 // Durations differ between identical runs; strip elapsed runner timings on summary
 // lines while preserving durations/thresholds inside concrete failure assertions.
 const stripSummaryDurations = (line) => line.replace(/\bin \d+(?:\.\d+)?s\b/gi, 'in <duration>s').replace(/\(\d+(?:\.\d+)?\s*(?:ms|s)\)/gi, '(<duration>)');
-const stripTrailingTiming = (line) => line.replace(/\s*\(\d+(?:\.\d+)?\s*(?:ms|s)\)\s*$/i, '');
+// Strip only runner timings in detail lines (`(120 ms)`, `(1.2 s)`) while preserving integer
+// or compact configuration thresholds such as `(2s)` or `(200ms)` and keeping `(<duration>)`.
+const stripDetailRunnerTiming = (line) => line.replace(/\(\d+(?:\.\d+)?\s+(?:ms|s)\)\s*$/i, '(<duration>)');
 
 /** Fingerprint trusted command output without discarding numbers that distinguish failures. */
 export function acceptanceFingerprint(argv, output, testName = '') {
@@ -16,7 +18,7 @@ export function acceptanceFingerprint(argv, output, testName = '') {
   // Prefer a detail line (assertion message, error class) over a bare summary
   // like "1 failed in 0.12s", whose duration-stripped form cannot distinguish failures.
   const detailLine = [...failureLines].reverse().find((line) => /\b([a-z]*(?:error|exception)|assertion|expected|actual)\b/i.test(line));
-  const error = detailLine ? stripTrailingTiming(detailLine) : stripSummaryDurations(failureLines.at(-1) || lines.at(-1) || '');
+  const error = detailLine ? stripDetailRunnerTiming(detailLine) : stripSummaryDurations(failureLines.at(-1) || lines.at(-1) || '');
   const test = clean(testName) || [...lines].reverse().find((line) => /^(?:not ok\s+\d+\s*[-:]|(?:FAIL|FAILED)\s+)/i.test(line)) || '';
   return hash([argv, error, test]);
 }

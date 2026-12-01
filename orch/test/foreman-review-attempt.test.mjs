@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { acceptanceFingerprint, decideAttempt } from '../src/foreman/review-attempt.mjs';
 
 const cmd = (output = 'Error: expected 4 got 5', argv = ['npm', 'test']) => ({ argv, output, failed: true });
@@ -88,6 +89,25 @@ test('failure fingerprints ignore durations but keep failure details', () => {
   assert.equal(
     acceptanceFingerprint(['npm', 'test'], 'AssertionError: expected response in 2s (120 ms)'),
     acceptanceFingerprint(['npm', 'test'], 'AssertionError: expected response in 2s (950 ms)'),
+  );
+  // Parenthesized assertion thresholds remain distinct while trailing runner timings preserve 7dfedac hashes.
+  assert.notEqual(
+    acceptanceFingerprint(['npm', 'test'], 'AssertionError: expected configured timeout (2s)'),
+    acceptanceFingerprint(['npm', 'test'], 'AssertionError: expected configured timeout (5s)'),
+  );
+  assert.notEqual(
+    acceptanceFingerprint(['npm', 'test'], 'AssertionError: expected configured timeout (200ms)'),
+    acceptanceFingerprint(['npm', 'test'], 'AssertionError: expected configured timeout (500ms)'),
+  );
+  assert.notEqual(
+    acceptanceFingerprint(['npm', 'test'], 'AssertionError: expected configured timeout (2.5s)'),
+    acceptanceFingerprint(['npm', 'test'], 'AssertionError: expected configured timeout (5.0s)'),
+  );
+  const legacyHash = createHash('sha256').update(JSON.stringify([['npm', 'test'], 'Error: boom (<duration>)', ''])).digest('hex');
+  assert.equal(acceptanceFingerprint(['npm', 'test'], 'Error: boom (120 ms)'), legacyHash);
+  assert.equal(
+    decideAttempt(check('Error: boom (120 ms)'), [{ outcome: 'check-failed', qualityFailure: true, fingerprint: legacyHash }]).reason,
+    'repeated-check',
   );
 });
 

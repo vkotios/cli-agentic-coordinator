@@ -29,8 +29,11 @@ export function detectTamper(input) {
     const lines = diff.stdout.split(/\r?\n/), removed = lines.filter(l => l.startsWith('-') && !l.startsWith('---')).map(l => l.slice(1)), added = lines.filter(l => l.startsWith('+') && !l.startsWith('+++')).map(l => l.slice(1));
     const reasons = [];
     // A pure CommonJS module import (`const assert = require('...')`) is not an assertion;
-    // a require call in any other position (e.g. `require('assert').equal(...)`) still is.
-    const moduleImport = /^\s*(?:const|let|var)\s+[\w$.,\s{}():[\]]*?=\s*require\s*\(\s*['"][^'"]+['"]\s*\)\s*;?\s*(?:\/\/.*)?$/i;
+    // any computed destructuring, member access, or call around require still is.
+    const ident = '[A-Za-z_$][\\w$]*';
+    const moduleImport = new RegExp(
+      `^\\s*(?:const|let|var)\\s+(?:${ident}|\\{\\s*${ident}(?:\\s*:\\s*${ident})?(?:\\s*,\\s*${ident}(?:\\s*:\\s*${ident})?)*\\s*,?\\s*\\})\\s*=\\s*require\\s*\\(\\s*['"][^'"]+['"]\\s*\\)\\s*;?\\s*(?://.*)?$`
+    );
     const assertion = (l) => !moduleImport.test(l) &&
       (/\b(?:assert[A-Za-z0-9_]*!?|expect|should|verify)\s*(?:[.(\[]|\b)/i.test(l) || /\brequire\s*\(/.test(l));
     const oldAssertions = removed.filter(assertion);

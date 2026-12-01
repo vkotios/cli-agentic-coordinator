@@ -713,7 +713,8 @@ export class Store {
         const assessment = JSON.parse(this.kvGet(`advice-assessment:${row.id}`) || 'null');
         const episode = assessment && JSON.parse(this.kvGet(`advice-episode:${assessment.episodeId}`) || 'null');
         if (!episode || assessment.runId !== row.run_row_id || assessment.post?.snapshot !== row.snapshot) throw new OrchError('advice assessment identity changed', 'foreman-review-stale');
-        episode.history.push({ reviewId: row.id, snapshot: row.snapshot, tree: row.snapshot_tree, assessor: runtimeResult.requestedModel, responses: assessment.responses, decision: result.assessment });
+        episode.history.push({ reviewId: row.id, snapshot: row.snapshot, tree: row.snapshot_tree, assessor: runtimeResult.requestedModel, responses: assessment.responses, decision: result.assessment,
+          ...(result.assessment.peerAssessments ? { peerAssessments: result.assessment.peerAssessments, disagreement: Boolean(result.assessment.disagreement) } : {}) });
         episode.lastPost = assessment.post;
         this.kvSet(`advice-episode:${assessment.episodeId}`, JSON.stringify(episode));
       }

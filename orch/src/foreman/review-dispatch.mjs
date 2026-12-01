@@ -20,6 +20,69 @@ import { validateRoutingPolicy, validateTask } from '../routing.mjs';
 import { setting } from '../config.mjs';
 
 const latest = (d, item) => d.store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(item.id);
+const receiptProvenance = (rec) => ({
+  reviewerCli: rec.reviewer_cli,
+  requestedModel: rec.reviewer_model,
+  actualModel: rec.reviewer_model_actual ?? null,
+  identitySource: rec.reviewer_model_actual ? 'runtime-reported' : 'unknown',
+});
+
+function mergeAssessmentBuckets(firstDecision, secondDecision) {
+  const out = {};
+  for (const bucket of ['retained', 'rejected', 'actionable']) {
+    const seen = new Set();
+    out[bucket] = [];
+    for (const entry of [...(firstDecision?.[bucket] || []), ...(secondDecision?.[bucket] || [])]) {
+      const dedupeKey = `${entry?.id ?? ''}:${entry?.verdict ?? ''}`;
+      if (!seen.has(dedupeKey)) {
+        seen.add(dedupeKey);
+        out[bucket].push(entry);
+      }
+    }
+  }
+  return out;
+}
+
+function verdictsById(decision) {
+  const map = new Map();
+  for (const bucket of ['retained', 'rejected', 'actionable']) {
+    for (const entry of decision?.[bucket] || []) {
+      if (!entry?.id) continue;
+      const list = map.get(entry.id) || [];
+      list.push(`${bucket}:${entry.verdict ?? ''}`);
+      map.set(entry.id, list);
+    }
+  }
+  for (const [id, list] of map.entries()) map.set(id, list.sort().join(','));
+  return map;
+}
+
+function combinePeerAssessments(firstAssessment, secondAssessment, firstProv, secondProv) {
+  if (!firstAssessment && !secondAssessment) return null;
+  const peerAssessments = [
+    ...(firstAssessment ? [{ assessor: firstProv, decision: firstAssessment }] : []),
+    ...(secondAssessment ? [{ assessor: secondProv, decision: secondAssessment }] : []),
+  ];
+  if (!firstAssessment || !secondAssessment) {
+    return { ...(firstAssessment || secondAssessment), peerAssessments, disagreement: false };
+  }
+  const merged = mergeAssessmentBuckets(firstAssessment, secondAssessment);
+  const firstMap = verdictsById(firstAssessment);
+  const secondMap = verdictsById(secondAssessment);
+  const ids = [...new Set([...firstMap.keys(), ...secondMap.keys()])].sort();
+  const disagreements = [];
+  for (const id of ids) {
+    const firstVerdict = firstMap.get(id) ?? null;
+    const secondVerdict = secondMap.get(id) ?? null;
+    if (firstVerdict !== secondVerdict) disagreements.push({ id, first: firstVerdict, second: secondVerdict });
+  }
+  return {
+    ...merged,
+    peerAssessments,
+    disagreement: disagreements.length > 0,
+    ...(disagreements.length ? { disagreements } : {}),
+  };
+}
 const key = p => process.platform === 'win32' ? p.toLowerCase() : p;
 function common(d, item) {
   const run = d.store.currentRun(item.id);
@@ -391,17 +454,24 @@ export async function reconcileReviews(d, settings) {
       d.store.queueSecondReview(item.id, row, recovery.reviewId, receipt, result, reviewer, route);
       continue;
     }
-    let provenance = { reviewerCli: receipt.reviewer_cli, requestedModel: receipt.reviewer_model, actualModel: receipt.reviewer_model_actual ?? null, identitySource: receipt.reviewer_model_actual ? 'runtime-reported' : 'unknown' };
+    let provenance = receiptProvenance(receipt);
     if (first) {
       d.store.kvSet(`review-peer-results:${row.id}`, JSON.stringify([{ receipt: first.receipt, result: first.result }, { receipt, result }]));
+      const firstProv = receiptProvenance(first.receipt);
+      const combinedAssessment = combinePeerAssessments(first.result.assessment ?? null, result.assessment ?? null, firstProv, provenance);
       // A peer cannot erase another review's findings or failure. When both have
       // findings, require human resolution instead of merging potentially colliding IDs.
       if (first.result.outcome !== 'pass' && result.outcome === 'pass') {
-        result = first.result;
-        provenance = { reviewerCli: first.receipt.reviewer_cli, requestedModel: first.receipt.reviewer_model, actualModel: first.receipt.reviewer_model_actual ?? null, identitySource: first.receipt.reviewer_model_actual ? 'runtime-reported' : 'unknown' };
+        result = combinedAssessment ? { ...first.result, assessment: combinedAssessment } : first.result;
+        provenance = firstProv;
+      } else if (first.result.outcome !== 'pass' && result.outcome !== 'pass' && !['park-breach', 'park-failed'].includes(result.outcome)) {
+        result = { outcome: 'park-unresolved', containment: 'clear', unresolved: true, verdict: 'multiple-review-findings', findings: [first.result, result], ...(combinedAssessment ? { assessment: combinedAssessment } : {}) };
+      } else if (combinedAssessment && !['park-breach', 'park-failed'].includes(result.outcome)) {
+        result = { ...result, assessment: combinedAssessment };
       }
-      else if (first.result.outcome !== 'pass' && result.outcome !== 'pass' && !['park-breach', 'park-failed'].includes(result.outcome))
-        result = { outcome: 'park-unresolved', containment: 'clear', unresolved: true, verdict: 'multiple-review-findings', findings: [first.result, result] };
+      if (combinedAssessment?.disagreement && !['park-breach', 'park-failed'].includes(result.outcome) && (result.outcome === 'pass' || result.verdict === 'advice-assessment-pending')) {
+        result = { ...result, outcome: 'park-unresolved', unresolved: true, verdict: 'advice-assessment-disagreement' };
+      }
     }
     let restored = null;
     const assessment = JSON.parse(d.store.kvGet(`advice-assessment:${row.id}`) || 'null');

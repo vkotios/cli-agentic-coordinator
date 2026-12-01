@@ -591,11 +591,7 @@ export class Dispatcher {
   /** Release only a run claim whose bound token was recorded; never guess over live claims. */
   async releaseRunClaim(item, run, settings) {
     const token = this.runClaimToken(run);
-    if (token) {
-      await this.releaseBoundClaim(item, settings, token);
-      return;
-    }
-    if (readClaim(this.cfg, item.wp || item.id).state === 'absent') await this.releaseClaim(item, settings);
+    if (token) await this.releaseBoundClaim(item, settings, token);
   }
 
   async returnLaneBusy(item, run, settings) {
@@ -837,7 +833,7 @@ export class Dispatcher {
         this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { setup: 'failed', log: setup.log } });
         this.store.transition(item.id, 'parked', { actor, parkTag: 'setup-failed', reason: setup.reason });
         if (correction) await this.releaseBoundClaim(item, settings, correction.claimToken);
-        else await this.releaseClaim(item, settings);
+        else await this.releaseRunClaim(item, run, settings);
         return;
       }
     }
