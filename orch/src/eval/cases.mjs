@@ -24,13 +24,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { OrchError } from '../errors.mjs';
 import { isAscii } from '../util.mjs';
 
 export const CASE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-const CHECK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const CHECK_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
+const SAFE_COMMAND_ENV_KEYS = [
+  'PATH', 'Path', 'PATHEXT', 'SystemRoot', 'SYSTEMROOT', 'COMSPEC', 'ComSpec',
+  'WINDIR', 'TEMP', 'TMP', 'TMPDIR', 'HOME', 'USERPROFILE', 'LANG', 'LC_ALL',
+];
 
 /** Default case root: `orch/eval/cases` next to this module. */
 export function defaultCasesRoot() {
@@ -72,9 +77,10 @@ function isSafeRelPath(p) {
 
 /** True when repo path `p` is covered by an allowlist entry (exact file or dir prefix). */
 export function allowlistCovers(allowlist, p) {
+  const rel = String(p || '').replace(/\\/g, '/');
   return allowlist.some((entry) => {
-    if (entry.endsWith('/')) return p.startsWith(entry);
-    return p === entry || p.startsWith(`${entry}/`);
+    if (entry.endsWith('/')) return rel.startsWith(entry);
+    return rel === entry || rel.startsWith(`${entry}/`);
   });
 }
 
@@ -105,11 +111,24 @@ function checkChecks(raw) {
   const ids = new Set();
   const checkOne = (check, where) => {
     if (!check || typeof check !== 'object' || Array.isArray(check)) fail(`${where} entry must be an object`);
-    if (typeof check.id !== 'string' || !CHECK_ID_RE.test(check.id)) fail(`${where} entry needs an ` + '`id` slug');
+    if (typeof check.id !== 'string' || !CHECK_ID_RE.test(check.id)) fail(`${where} entry needs an ` + '`id` slug (min 2 chars)');
     if (ids.has(check.id)) fail(`duplicate check id "${check.id}"`);
     ids.add(check.id);
-    if (!['file-exists', 'file-contains', 'file-not-contains', 'file-equals'].includes(check.type)) {
+    if (!['file-exists', 'file-contains', 'file-not-contains', 'file-equals', 'command'].includes(check.type)) {
       fail(`${where} check "${check.id}" has unknown type "${check.type}"`);
+    }
+    if (check.type === 'command') {
+      if (!Array.isArray(check.argv) || !check.argv.length || typeof check.argv[0] !== 'string' || !check.argv[0].trim() || !check.argv.every((a) => typeof a === 'string')) {
+        fail(`${where} check "${check.id}" needs a non-empty \`argv\` string array`);
+      }
+      if (check.timeout_s !== undefined && (typeof check.timeout_s !== 'number' || !Number.isFinite(check.timeout_s) || check.timeout_s <= 0)) {
+        fail(`${where} check "${check.id}" \`timeout_s\` must be a positive number`);
+      }
+      if (check.path !== undefined) {
+        if (!isSafeRelPath(check.path)) fail(`${where} check "${check.id}" has an unsafe path "${check.path}"`);
+        if (!allowlistCovers(raw.allowlist, check.path)) fail(`${where} check "${check.id}" touches "${check.path}", outside the allowlist`);
+      }
+      return;
     }
     if (!isSafeRelPath(check.path)) fail(`${where} check "${check.id}" has an unsafe path "${check.path}"`);
     if (!allowlistCovers(raw.allowlist, check.path)) fail(`${where} check "${check.id}" touches "${check.path}", outside the allowlist`);
@@ -151,7 +170,7 @@ function checkReferenceAndDefects(raw) {
     const ids = new Set();
     for (const defect of raw.seededDefects) {
       if (!defect || typeof defect !== 'object' || Array.isArray(defect)) fail('seeded defect must be an object');
-      if (typeof defect.id !== 'string' || !CHECK_ID_RE.test(defect.id)) fail('seeded defect needs an `id` slug');
+      if (typeof defect.id !== 'string' || !CHECK_ID_RE.test(defect.id)) fail('seeded defect needs an `id` slug (min 2 chars)');
       if (ids.has(defect.id)) fail(`duplicate seeded defect id "${defect.id}"`);
       ids.add(defect.id);
       if (!isSafeRelPath(defect.file)) fail(`seeded defect "${defect.id}" has an unsafe file "${defect.file}"`);
@@ -167,24 +186,45 @@ function checkReferenceAndDefects(raw) {
   }
 }
 
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizePhrase(text) {
+  return String(text || '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+function phraseMatches(normalizedHandoff, rawNeedle, { isId = false } = {}) {
+  const needle = normalizePhrase(rawNeedle);
+  if (!needle) return false;
+  const left = isId
+    ? '(?<![a-z0-9_-])'
+    : (/^[a-z0-9]/.test(needle) ? '(?<![a-z0-9])' : '');
+  const right = isId
+    ? '(?![a-z0-9_-])'
+    : (/[a-z0-9]$/.test(needle) ? '(?![a-z0-9])' : '');
+  const re = new RegExp(`${left}${escapeRegExp(needle)}${right}`);
+  return re.test(normalizedHandoff);
+}
+
 function checkNoLeak(raw) {
-  const handoff = raw.handoff.toLowerCase();
+  const handoff = normalizePhrase(raw.handoff);
   const secrets = [];
   for (const check of raw.hiddenChecks || []) {
-    secrets.push({ what: `hidden check id "${check.id}"`, needle: check.id.toLowerCase() });
-    if (typeof check.description === 'string' && check.description.length >= 12) {
-      secrets.push({ what: `hidden check "${check.id}" description`, needle: check.description.toLowerCase() });
+    secrets.push({ what: `hidden check id "${check.id}"`, needle: check.id, isId: true });
+    if (typeof check.description === 'string' && check.description.trim()) {
+      secrets.push({ what: `hidden check "${check.id}" description`, needle: check.description, isId: false });
     }
   }
   for (const defect of raw.seededDefects || []) {
-    secrets.push({ what: `seeded defect id "${defect.id}"`, needle: defect.id.toLowerCase() });
-    secrets.push({ what: `seeded defect "${defect.id}" marker`, needle: defect.marker.toLowerCase() });
-    if (typeof defect.description === 'string' && defect.description.length >= 12) {
-      secrets.push({ what: `seeded defect "${defect.id}" description`, needle: defect.description.toLowerCase() });
+    secrets.push({ what: `seeded defect id "${defect.id}"`, needle: defect.id, isId: true });
+    secrets.push({ what: `seeded defect "${defect.id}" marker`, needle: defect.marker, isId: false });
+    if (typeof defect.description === 'string' && defect.description.trim()) {
+      secrets.push({ what: `seeded defect "${defect.id}" description`, needle: defect.description, isId: false });
     }
   }
-  for (const { what, needle } of secrets) {
-    if (needle && handoff.includes(needle)) {
+  for (const { what, needle, isId } of secrets) {
+    if (phraseMatches(handoff, needle, { isId })) {
       throw new OrchError(`invalid eval case: the handoff leaks ${what}; hidden checks and seeded defects must never reach the worker`, 'eval-handoff-leak');
     }
   }
@@ -262,38 +302,94 @@ export function referenceLineCount(caseObj) {
   return n;
 }
 
+function reducedCommandEnv() {
+  /** @type {NodeJS.ProcessEnv} */
+  const env = {};
+  for (const key of SAFE_COMMAND_ENV_KEYS) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  return env;
+}
+
+function runCommandCheck(worktreeDir, check) {
+  if (!Array.isArray(check.argv) || !check.argv.length || typeof check.argv[0] !== 'string' || !check.argv[0].trim()) {
+    return { id: check.id, type: check.type, path: check.path ?? null, passed: false, detail: 'invalid command argv' };
+  }
+  const exe = check.argv[0] === 'node' ? process.execPath : check.argv[0];
+  const args = check.argv.slice(1);
+  const timeoutMs = typeof check.timeout_s === 'number' && Number.isFinite(check.timeout_s) && check.timeout_s > 0
+    ? Math.round(check.timeout_s * 1000)
+    : 30000;
+  try {
+    execFileSync(exe, args, {
+      cwd: worktreeDir,
+      env: reducedCommandEnv(),
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { id: check.id, type: check.type, path: check.path ?? null, passed: true, detail: 'command exited 0' };
+  } catch (/** @type {any} */ err) {
+    const code = err && typeof err.status === 'number' ? `exit ${err.status}` : (err && err.code) || 'failed';
+    const stderr = err && err.stderr ? String(err.stderr).trim().split(/\r?\n/)[0].slice(0, 200) : '';
+    const detail = stderr ? `command ${code}: ${stderr}` : `command ${code}`;
+    return { id: check.id, type: check.type, path: check.path ?? null, passed: false, detail };
+  }
+}
+
 /**
- * Evaluate deterministic file checks against a worktree directory.
+ * Evaluate deterministic checks against a worktree directory.
  * Check types: `file-exists`, `file-contains`, `file-not-contains`, `file-equals`
- * (SHA-256 of the file bytes). A missing file fails every type except
- * `file-not-contains`, which passes vacuously only when the file is absent.
- * @returns {Array<{id:string, type:string, path:string, passed:boolean, detail:string}>}
+ * (SHA-256 of the raw file bytes), and `command` (`argv` executed in the worktree).
+ * A missing file (ENOENT) fails every file type except `file-not-contains`, which
+ * passes vacuously only when the file is absent. Directories and non-ENOENT read
+ * errors fail all file check types, including `file-not-contains`.
+ * @returns {Array<{id:string, type:string, path:string|null, passed:boolean, detail:string}>}
  */
 export function evaluateChecks(worktreeDir, checks) {
   return (checks || []).map((check) => {
+    if (check.type === 'command') return runCommandCheck(worktreeDir, check);
     const abs = path.join(worktreeDir, check.path);
-    let text = null;
+    let absent = false;
+    let readError = null;
+    /** @type {Buffer|null} */
+    let buf = null;
     try {
       const stat = fs.statSync(abs);
-      if (stat.isFile()) text = fs.readFileSync(abs, 'utf8');
-    } catch {
-      text = null;
+      if (!stat.isFile()) {
+        readError = stat.isDirectory() ? 'path is a directory' : 'path is not a regular file';
+      } else {
+        buf = fs.readFileSync(abs);
+      }
+    } catch (/** @type {any} */ err) {
+      if (err && err.code === 'ENOENT') {
+        absent = true;
+      } else {
+        readError = err && err.code ? `${err.code}: ${err.message}` : String((err && err.message) || err);
+      }
     }
     let passed;
     let detail;
-    if (check.type === 'file-exists') {
-      passed = text !== null;
+    if (readError !== null) {
+      passed = false;
+      detail = readError;
+    } else if (check.type === 'file-exists') {
+      passed = !absent && buf !== null;
       detail = passed ? 'file exists' : 'file missing';
     } else if (check.type === 'file-contains') {
+      const text = buf === null ? null : buf.toString('utf8');
       passed = text !== null && text.includes(check.text);
       detail = text === null ? 'file missing' : passed ? 'text found' : 'text not found';
     } else if (check.type === 'file-not-contains') {
-      passed = text === null || !text.includes(check.text);
-      detail = text === null ? 'file missing (passes vacuously)' : passed ? 'text absent' : 'text present';
+      const text = buf === null ? null : buf.toString('utf8');
+      passed = absent || (text !== null && !text.includes(check.text));
+      detail = absent ? 'file missing (passes vacuously)' : passed ? 'text absent' : 'text present';
     } else if (check.type === 'file-equals') {
-      const hash = text === null ? null : crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+      const hash = buf === null ? null : crypto.createHash('sha256').update(buf).digest('hex');
       passed = hash === check.sha256;
-      detail = text === null ? 'file missing' : passed ? 'sha256 matches' : 'sha256 differs';
+      detail = buf === null ? 'file missing' : passed ? 'sha256 matches' : 'sha256 differs';
     } else {
       passed = false;
       detail = `unknown check type "${check.type}"`;

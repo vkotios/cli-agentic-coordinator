@@ -7,6 +7,7 @@
 // invoked by this file.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,10 +15,22 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import './helpers.mjs';
 import { loadCase, listCases, validateCase, caseHashOf, evaluateChecks } from '../src/eval/cases.mjs';
-import { runEval, parseRoute, normalizeUsage, extractFindings, scoreCanary } from '../src/eval/runner.mjs';
-import { buildEvalReport, listEvalRuns, median, evalRunsDir } from '../src/eval/report.mjs';
+import {
+  runEval,
+  parseRoute,
+  normalizeUsage,
+  extractFindings,
+  scoreCanary,
+  runImplementer,
+  runReviewer,
+  defaultExecutor,
+  snapshotSeededWorktree,
+} from '../src/eval/runner.mjs';
+import { buildEvalReport, aggregateEvalRuns, listEvalRuns, median, evalRunsDir } from '../src/eval/report.mjs';
 import { runCommand, COMMANDS } from '../src/cli.mjs';
 import { writeJsonAtomic } from '../src/util.mjs';
+import { loadConfig } from '../src/config.mjs';
+import { paths } from '../src/store.mjs';
 
 const gitIn = (cwd, ...args) =>
   execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -103,12 +116,35 @@ test('case validation refuses missing, malformed and leaking cases', (t) => {
   bad((c) => { delete c.referenceDiff; }, /referenceDiff/);
   bad((c) => { c.hiddenChecks = []; }, /hidden check/);
   bad((c) => { c.handoff += ' (see greet-export for details)'; }, /leaks hidden check/);
+  bad((c) => { c.acceptance.checks.push({ id: 'x', type: 'file-exists', path: 'src/eval-smoke/greet.mjs' }); }, /min 2 chars/);
+  bad((c) => {
+    c.hiddenChecks.push({ id: 'c2', type: 'file-exists', path: 'src/eval-smoke/greet.mjs', description: 'off by one' });
+    c.handoff += ' (avoid off   by one errors)';
+  }, /leaks hidden check/);
+  bad((c) => { c.acceptance.checks.push({ id: 'cmd-empty', type: 'command', argv: [] }); }, /argv/);
+  bad((c) => { c.acceptance.checks.push({ id: 'cmd-timeout', type: 'command', argv: ['node', '-v'], timeout_s: 0 }); }, /timeout_s/);
   bad((c) => { c.acceptance.checks.push({ id: 'greet-file', type: 'file-exists', path: 'src/eval-smoke/greet.mjs' }); }, /duplicate check id/);
+  // Token-boundary ID check: 'id' must not falsely trigger on normal English word 'valid'.
+  const boundaryOk = JSON.parse(JSON.stringify(base));
+  boundaryOk.handoff += ' Make sure the return value is valid.';
+  boundaryOk.hiddenChecks.push({ id: 'id', type: 'file-exists', path: 'src/eval-smoke/greet.mjs' });
+  assert.equal(validateCase(boundaryOk, 'sample-smoke-v1').id, 'sample-smoke-v1');
+  // Valid command check passes schema validation.
+  const cmdValid = JSON.parse(JSON.stringify(base));
+  cmdValid.acceptance.checks.push({ id: 'cmd-ok', type: 'command', argv: ['node', '-e', 'process.exit(0)'], timeout_s: 5 });
+  assert.equal(validateCase(cmdValid, 'sample-smoke-v1').id, 'sample-smoke-v1');
+
   const canary = loadCase('sample-canary-v1');
   const canaryBase = JSON.parse(JSON.stringify(canary));
   delete canaryBase.caseHash;
   assert.throws(() => validateCase({ ...canaryBase, seededDefects: [] }, 'sample-canary-v1'), /seededDefects/);
   assert.throws(() => validateCase({ ...canaryBase, referenceDiff: { files: { 'src/eval-smoke/greet.mjs': 'x' } } }, 'sample-canary-v1'), /referenceDiff/);
+  assert.throws(() => validateCase({ ...canaryBase, handoff: `${canaryBase.handoff} Watch out for d1-off-by-one.` }, 'sample-canary-v1'), /leaks seeded defect id/);
+  assert.throws(() => validateCase({ ...canaryBase, handoff: `${canaryBase.handoff} Check empty name handling.` }, 'sample-canary-v1'), /leaks seeded defect.*marker/);
+  const shortDescCanary = JSON.parse(JSON.stringify(canaryBase));
+  shortDescCanary.seededDefects[0].description = 'off by one';
+  shortDescCanary.handoff += ' Avoid off by one bugs.';
+  assert.throws(() => validateCase(shortDescCanary, 'sample-canary-v1'), /leaks seeded defect.*description/);
   // Invalid JSON on disk is refused, not defaulted.
   const dir = path.join(casesRoot, 'broken-v1');
   fs.mkdirSync(dir, { recursive: true });
@@ -116,19 +152,51 @@ test('case validation refuses missing, malformed and leaking cases', (t) => {
   assert.throws(() => loadCase('broken-v1', { casesRoot }), /not valid JSON/);
 });
 
-test('check evaluation covers the four check types', (t) => {
+test('check evaluation covers all five check types, binary file-equals, directory failures, and reduced env', (t) => {
   const dir = tempDir(t, 'orch-eval-checks-');
-  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'src/subdir'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'src/a.mjs'), GREET_OK);
+  const binBytes = Buffer.from([0xff, 0xfe, 0x00, 0x80, 0x41]);
+  fs.writeFileSync(path.join(dir, 'src/raw.bin'), binBytes);
+  const binHash = crypto.createHash('sha256').update(binBytes).digest('hex');
+  const textHash = crypto.createHash('sha256').update(Buffer.from(GREET_OK, 'utf8')).digest('hex');
+  const prevSecret = process.env.ORCH_EVAL_SECRET_SHOULD_NOT_LEAK;
+  process.env.ORCH_EVAL_SECRET_SHOULD_NOT_LEAK = 'top-secret';
+  t.after(() => {
+    if (prevSecret === undefined) delete process.env.ORCH_EVAL_SECRET_SHOULD_NOT_LEAK;
+    else process.env.ORCH_EVAL_SECRET_SHOULD_NOT_LEAK = prevSecret;
+  });
   const checks = [
     { id: 'exists', type: 'file-exists', path: 'src/a.mjs' },
     { id: 'missing', type: 'file-exists', path: 'src/nope.mjs' },
+    { id: 'missing-not-contains', type: 'file-not-contains', path: 'src/nope.mjs', text: 'anything' },
     { id: 'contains', type: 'file-contains', path: 'src/a.mjs', text: 'Hello, ' },
     { id: 'not-contains', type: 'file-not-contains', path: 'src/a.mjs', text: 'Hello, World' },
     { id: 'present-but-should-not-be', type: 'file-not-contains', path: 'src/a.mjs', text: 'export function greet' },
+    { id: 'equals-text-match', type: 'file-equals', path: 'src/a.mjs', sha256: textHash },
+    { id: 'equals-text-mismatch', type: 'file-equals', path: 'src/a.mjs', sha256: '0'.repeat(64) },
+    { id: 'equals-binary-match', type: 'file-equals', path: 'src/raw.bin', sha256: binHash },
+    { id: 'dir-exists-fail', type: 'file-exists', path: 'src/subdir' },
+    { id: 'dir-contains-fail', type: 'file-contains', path: 'src/subdir', text: 'x' },
+    { id: 'dir-not-contains-fail', type: 'file-not-contains', path: 'src/subdir', text: 'x' },
+    { id: 'dir-equals-fail', type: 'file-equals', path: 'src/subdir', sha256: textHash },
+    { id: 'cmd-pass', type: 'command', argv: ['node', '-e', 'if (process.env.ORCH_EVAL_SECRET_SHOULD_NOT_LEAK) process.exit(9);'] },
+    { id: 'cmd-fail', type: 'command', argv: ['node', '-e', 'process.exit(2)'] },
   ];
   const out = evaluateChecks(dir, checks);
-  assert.deepEqual(out.map((c) => c.passed), [true, false, true, true, false]);
+  assert.deepEqual(
+    out.map((c) => c.passed),
+    [true, false, true, true, true, false, true, false, true, false, false, false, false, true, false],
+  );
+  // Behavioral sample-smoke-v1 checks reject hardcoded Hello, World! and accept real greet().
+  const smoke = loadCase('sample-smoke-v1');
+  fs.mkdirSync(path.join(dir, 'src/eval-smoke'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'src/eval-smoke/greet.mjs'), "export function greet() { return 'Hello, World!'; }\n");
+  assert.equal(evaluateChecks(dir, smoke.acceptance.checks).every((c) => c.passed), true);
+  assert.equal(evaluateChecks(dir, smoke.hiddenChecks).every((c) => c.passed), false);
+  fs.writeFileSync(path.join(dir, 'src/eval-smoke/greet.mjs'), GREET_OK);
+  assert.equal(evaluateChecks(dir, smoke.acceptance.checks).every((c) => c.passed), true);
+  assert.equal(evaluateChecks(dir, smoke.hiddenChecks).every((c) => c.passed), true);
 });
 
 /* --------------------------------------------------------- worktree isolation -- */
@@ -318,4 +386,230 @@ test('route parsing refuses malformed and unknown routes', () => {
   assert.throws(() => parseRoute('codex'), /--route must be/);
   assert.throws(() => parseRoute('codex:'), /--route must be/);
   assert.throws(() => parseRoute('no-such-cli:model'), /unknown --cli/);
+});
+
+/* --------------------------------------------------- Cubic review P1/P2 fixes -- */
+
+test('allowlist is enforced against out-of-scope edits before scoring pass', async (t) => {
+  const repo = makeGitRepo(t);
+  const stateRoot = tempDir(t, 'orch-eval-state-');
+  const casesRoot = tempDir(t, 'orch-eval-cases-');
+  cloneCase(t, casesRoot, 'sample-smoke-v1');
+  const executor = async ({ worktreeDir }) => {
+    fs.writeFileSync(path.join(worktreeDir, 'src/eval-smoke/greet.mjs'), GREET_OK);
+    fs.writeFileSync(path.join(worktreeDir, 'README.md'), 'out-of-scope edit\n');
+    return { completed: true, usage: {} };
+  };
+  const out = await runEval({ stateRoot, caseId: 'sample-smoke-v1', route: 'codex:model-a', repo, casesRoot, executor });
+  const record = out.records[0];
+  assert.equal(record.scope_ok, false);
+  assert.equal(record.diff.scope_ok, false);
+  assert.deepEqual(record.diff.out_of_scope, ['README.md']);
+  assert.equal(record.status, 'fail');
+  assert.match(record.error, /out-of-scope/);
+});
+
+test('aggregateEvalRuns keeps different case versions and hashes in separate rows', () => {
+  const rows = aggregateEvalRuns([
+    { case_id: 'c1', case_version: '1', case_hash: 'a'.repeat(64), kind: 'implement', route: 'codex:m1', status: 'pass', wall_s: 2, usage: {} },
+    { case_id: 'c1', case_version: '2', case_hash: 'a'.repeat(64), kind: 'implement', route: 'codex:m1', status: 'fail', wall_s: 4, usage: {} },
+    { case_id: 'c1', case_version: '2', case_hash: 'b'.repeat(64), kind: 'implement', route: 'codex:m1', status: 'pass', wall_s: 6, usage: {} },
+  ]);
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows.map((r) => [r.case_version, r.case_hash.slice(0, 4), r.pass_rate]), [
+    ['1', 'aaaa', 1],
+    ['2', 'aaaa', 0],
+    ['2', 'bbbb', 1],
+  ]);
+});
+
+test('runImplementer measures wall_s after waitRunTerminal and marks timeout cleanly', async (t) => {
+  const stateRoot = tempDir(t, 'orch-eval-state-');
+  const cfg = loadConfig(stateRoot);
+  const ctx = {
+    cfg,
+    route: { cli: 'codex', model: 'model-a' },
+    worktreeDir: tempDir(t, 'orch-eval-wt-'),
+    handoffPath: path.join(stateRoot, 'handoff.md'),
+    timeoutS: 5,
+    _runCli: async () => ({ code: 0, stdout: JSON.stringify({ id: 'run-1', admission: 'acquired' }), stderr: '' }),
+    _waitRunTerminal: async () => {
+      await new Promise((r) => setTimeout(r, 45));
+      return { id: 'run-1', status: 'completed' };
+    },
+  };
+  const ok = await runImplementer(ctx);
+  assert.equal(ok.completed, true);
+  assert.ok(ok.usage.wall_s >= 0.03, `expected wall_s >= 0.03, got ${ok.usage.wall_s}`);
+
+  const timedOut = await runImplementer({
+    ...ctx,
+    _waitRunTerminal: async () => {
+      await new Promise((r) => setTimeout(r, 30));
+      return { id: 'run-1', status: 'running' };
+    },
+  });
+  assert.equal(timedOut.completed, false);
+  assert.equal(timedOut.timedOut, true);
+  assert.equal(timedOut.implRunId, 'run-1');
+  assert.ok(timedOut.usage.wall_s >= 0.02);
+});
+
+test('runEval cancels acquired/timed-out worker run before removing throwaway worktree', async (t) => {
+  const repo = makeGitRepo(t);
+  const stateRoot = tempDir(t, 'orch-eval-state-');
+  const casesRoot = tempDir(t, 'orch-eval-cases-');
+  cloneCase(t, casesRoot, 'sample-smoke-v1');
+  const cfg = loadConfig(stateRoot);
+  const events = [];
+  const runId = '20260101-000000-aa11bb';
+  const out = await runEval({
+    stateRoot,
+    caseId: 'sample-smoke-v1',
+    route: 'codex:model-a',
+    repo,
+    casesRoot,
+    _cancelRun: async (_cfg, id) => {
+      events.push({ action: 'cancel', id, worktreeStillExists: fs.existsSync(events[0].worktreeDir) });
+      return { ok: true, cancel_state: 'cancelled' };
+    },
+    executor: async ({ worktreeDir, _trackRunId }) => {
+      events.push({ action: 'exec', worktreeDir });
+      fs.mkdirSync(paths(cfg, runId).dir, { recursive: true });
+      writeJsonAtomic(paths(cfg, runId).record, { id: runId, status: 'running' });
+      _trackRunId(runId);
+      return { completed: false, timedOut: true, implRunId: runId, usage: { wall_s: 1 }, error: 'timed out' };
+    },
+  });
+  assert.equal(out.records[0].status, 'fail');
+  assert.equal(out.records[0].worktree_removed, true);
+  assert.equal(events.length, 2);
+  assert.equal(events[1].action, 'cancel');
+  assert.equal(events[1].id, runId);
+  assert.equal(events[1].worktreeStillExists, true, 'cancel must run before worktree removal');
+});
+
+test('reviewer-canary commits seeded defects inside throwaway worktree and passes seeded SHA as --ref', async (t) => {
+  const repo = makeGitRepo(t);
+  const baseHead = gitIn(repo, 'rev-parse', 'HEAD');
+  const stateRoot = tempDir(t, 'orch-eval-state-');
+  const casesRoot = tempDir(t, 'orch-eval-cases-');
+  const canary = cloneCase(t, casesRoot, 'sample-canary-v1');
+  const wt = tempDir(t, 'orch-eval-wt-');
+  const wtPath = path.join(wt, 'canary');
+  gitIn(repo, 'worktree', 'add', '--detach', wtPath, baseHead);
+  t.after(() => {
+    try { gitIn(repo, 'worktree', 'remove', '--force', wtPath); } catch { /* cleaned */ }
+  });
+  const cfg = loadConfig(stateRoot);
+  const implRunId = '20260101-000000-bb22cc';
+  const revRunId = '20260101-000000-cc33dd';
+  fs.mkdirSync(paths(cfg, revRunId).dir, { recursive: true });
+  fs.writeFileSync(
+    paths(cfg, revRunId).stdout,
+    `${JSON.stringify({ type: 'result', is_error: false, result: 'FINDING: off-by-one in greet\nFINDING: empty name throws' })}\n`,
+  );
+  let seenRef = null;
+  const result = await defaultExecutor({
+    cfg,
+    caseObj: canary,
+    casesRoot,
+    worktreeDir: wtPath,
+    handoffPath: path.join(stateRoot, 'handoff.md'),
+    reviewPromptPath: path.join(stateRoot, 'review.md'),
+    route: { cli: 'codex', model: 'model-a' },
+    reviewRoute: { cli: 'claude', model: 'model-b' },
+    baseSha: baseHead,
+    timeoutS: 10,
+    _runCli: async (_cfg, argv) => {
+      if (argv[0] === 'run') return { code: 0, stdout: JSON.stringify({ id: implRunId, admission: 'acquired' }), stderr: '' };
+      if (argv[0] === 'review') {
+        seenRef = argv[argv.indexOf('--ref') + 1];
+        return { code: 0, stdout: JSON.stringify({ review_id: 'rv-20260101-000000-112233', run_id: revRunId, status: 'finished', outcome: 'reviewed' }), stderr: '' };
+      }
+      return { code: 1, stdout: '', stderr: '' };
+    },
+    _waitRunTerminal: async () => ({ id: implRunId, status: 'completed' }),
+  });
+  assert.equal(result.completed, true);
+  assert.match(result.reviewText, /off-by-one/);
+  assert.ok(seenRef && seenRef !== baseHead, 'review --ref must be the seeded commit SHA, not baseSha');
+  const committedFile = gitIn(wtPath, 'show', `${seenRef}:src/eval-smoke/greet.mjs`);
+  assert.match(committedFile, /empty name/);
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), baseHead, 'targetRepo HEAD must remain untouched');
+  assert.equal(repoStatus(repo), '', 'targetRepo working tree must remain clean');
+});
+
+test('snapshotSeededWorktree isolates temporary commit to throwaway worktree only', async (t) => {
+  const repo = makeGitRepo(t);
+  const baseHead = gitIn(repo, 'rev-parse', 'HEAD');
+  const wtBase = tempDir(t, 'orch-eval-wt2-');
+  const wtPath = path.join(wtBase, 'detached');
+  gitIn(repo, 'worktree', 'add', '--detach', wtPath, baseHead);
+  t.after(() => {
+    try { gitIn(repo, 'worktree', 'remove', '--force', wtPath); } catch { /* cleaned */ }
+  });
+  fs.writeFileSync(path.join(wtPath, 'seeded.txt'), 'defect\n');
+  const seededSha = await snapshotSeededWorktree(wtPath);
+  assert.notEqual(seededSha, baseHead);
+  assert.equal(gitIn(wtPath, 'show', `${seededSha}:seeded.txt`), 'defect');
+  assert.equal(gitIn(repo, 'rev-parse', 'HEAD'), baseHead);
+  assert.equal(repoStatus(repo), '');
+});
+
+test('runReviewer handles still-running via finish or cancel and never treats unfinished review as completed', async (t) => {
+  const stateRoot = tempDir(t, 'orch-eval-state-');
+  const cfg = loadConfig(stateRoot);
+  const revRunId = '20260101-000000-dd44ee';
+  const reviewId = 'rv-20260101-000000-445566';
+  fs.mkdirSync(paths(cfg, revRunId).dir, { recursive: true });
+  fs.writeFileSync(
+    paths(cfg, revRunId).stdout,
+    `${JSON.stringify({ type: 'result', is_error: false, result: 'FINDING: empty name throws' })}\n`,
+  );
+
+  const baseCtx = {
+    cfg,
+    route: { cli: 'codex', model: 'model-a' },
+    reviewRoute: { cli: 'claude', model: 'model-b' },
+    reviewPromptPath: path.join(stateRoot, 'review.md'),
+    baseSha: 'a'.repeat(40),
+    timeoutS: 5,
+  };
+
+  // Case 1: still-running and never finishes -> cancelled and completed: false.
+  const cancelled = [];
+  const unfinished = await runReviewer({
+    ...baseCtx,
+    _runCli: async () => ({ code: 4, stdout: JSON.stringify({ review_id: reviewId, run_id: revRunId, status: 'still-running' }), stderr: '' }),
+    _waitRunTerminal: async () => ({ id: revRunId, status: 'running' }),
+    _cancelRun: async (_cfg, id) => {
+      cancelled.push(id);
+      return { ok: true, cancel_state: 'cancelled' };
+    },
+  }, 'impl-1');
+  assert.equal(unfinished.completed, false);
+  assert.equal(unfinished.timedOut, true);
+  assert.deepEqual(cancelled, [revRunId]);
+
+  // Case 2: still-running then terminal + --finish returns finished/reviewed -> completed: true.
+  const finishedAfterPoll = await runReviewer({
+    ...baseCtx,
+    _runCli: async (_cfg, argv) => {
+      if (argv.includes('--finish')) {
+        return { code: 0, stdout: JSON.stringify({ id: reviewId, run_id: revRunId, status: 'finished', outcome: 'reviewed' }), stderr: '' };
+      }
+      return { code: 4, stdout: JSON.stringify({ review_id: reviewId, run_id: revRunId, status: 'still-running' }), stderr: '' };
+    },
+    _waitRunTerminal: async () => ({ id: revRunId, status: 'completed' }),
+  }, 'impl-1');
+  assert.equal(finishedAfterPoll.completed, true);
+  assert.match(finishedAfterPoll.reviewText, /empty name/);
+
+  // Case 3: finished with outcome not-reviewed -> completed: false.
+  const notReviewed = await runReviewer({
+    ...baseCtx,
+    _runCli: async () => ({ code: 6, stdout: JSON.stringify({ id: reviewId, run_id: revRunId, status: 'finished', outcome: 'not-reviewed' }), stderr: '' }),
+  }, 'impl-1');
+  assert.equal(notReviewed.completed, false);
 });

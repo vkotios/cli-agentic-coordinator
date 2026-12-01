@@ -63,17 +63,18 @@ export function listEvalRuns(cfg, opts = {}) {
 }
 
 /**
- * Aggregate records into one row per (case, route). Failed and aborted runs are
- * never excluded from denominators or medians.
+ * Aggregate records into one row per (case_id, case_version, case_hash, route).
+ * Failed and aborted runs are never excluded from denominators or medians.
  */
 export function aggregateEvalRuns(records) {
   const groups = new Map();
   for (const record of records || []) {
-    const key = `${record.case_id || '?'}|${record.route || '?'}`;
+    const key = `${record.case_id || '?'}|${record.case_version || '?'}|${record.case_hash || '?'}|${record.route || '?'}`;
     if (!groups.has(key)) {
       groups.set(key, {
         case_id: record.case_id || null,
         case_version: record.case_version || null,
+        case_hash: record.case_hash || null,
         kind: record.kind || null,
         route: record.route || null,
         records: [],
@@ -108,6 +109,7 @@ export function aggregateEvalRuns(records) {
     rows.push({
       case_id: group.case_id,
       case_version: group.case_version,
+      case_hash: group.case_hash,
       kind: group.kind,
       route: group.route,
       runs: runs.length,
@@ -121,7 +123,12 @@ export function aggregateEvalRuns(records) {
       canary,
     });
   }
-  rows.sort((a, b) => String(a.case_id).localeCompare(String(b.case_id)) || String(a.route).localeCompare(String(b.route)));
+  rows.sort((a, b) => (
+    String(a.case_id).localeCompare(String(b.case_id)) ||
+    String(a.case_version).localeCompare(String(b.case_version)) ||
+    String(a.case_hash).localeCompare(String(b.case_hash)) ||
+    String(a.route).localeCompare(String(b.route))
+  ));
   return rows;
 }
 

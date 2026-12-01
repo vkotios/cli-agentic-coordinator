@@ -46,7 +46,7 @@ import { readRun, paths, TERMINAL } from '../store.mjs';
 import { getAdapter } from '../adapters/index.mjs';
 import { modelIdentity } from '../models.mjs';
 import { extractFinalMessage } from '../commands.mjs';
-import { loadCase, listCases, evaluateChecks, handoffText, referenceLineCount, caseDir } from './cases.mjs';
+import { loadCase, listCases, evaluateChecks, handoffText, referenceLineCount, caseDir, allowlistCovers } from './cases.mjs';
 import { evalRunsDir, evalWorktreesDir } from './report.mjs';
 
 const ORCH_BIN = path.resolve(fileURLToPath(new URL('../../bin/orch.mjs', import.meta.url)));
@@ -176,19 +176,25 @@ async function diffStats(worktreeDir, baseSha) {
   const files = new Set();
   let added = 0;
   let deleted = 0;
-  const diff = await git(['diff', '--numstat', baseSha], { cwd: worktreeDir });
+  const diff = await git(['diff', '--numstat', '--no-renames', '-z', baseSha], { cwd: worktreeDir });
   if (diff.ok) {
-    for (const line of diff.stdout.split('\n')) {
-      const parts = line.split('\t');
-      if (parts.length < 3) continue;
-      files.add(parts[2]);
-      if (parts[0] !== '-') added += Number(parts[0]) || 0;
-      if (parts[1] !== '-') deleted += Number(parts[1]) || 0;
+    for (const entry of diff.stdout.split('\0').filter(Boolean)) {
+      const t1 = entry.indexOf('\t');
+      const t2 = t1 >= 0 ? entry.indexOf('\t', t1 + 1) : -1;
+      if (t1 < 0 || t2 < 0) continue;
+      const addStr = entry.slice(0, t1);
+      const delStr = entry.slice(t1 + 1, t2);
+      const file = entry.slice(t2 + 1).replace(/\\/g, '/');
+      if (!file) continue;
+      files.add(file);
+      if (addStr !== '-') added += Number(addStr) || 0;
+      if (delStr !== '-') deleted += Number(delStr) || 0;
     }
   }
   const untracked = await git(['ls-files', '--others', '--exclude-standard', '-z'], { cwd: worktreeDir });
   if (untracked.ok) {
-    for (const file of untracked.stdout.split('\0').filter(Boolean)) {
+    for (const rawFile of untracked.stdout.split('\0').filter(Boolean)) {
+      const file = rawFile.replace(/\\/g, '/');
       files.add(file);
       try {
         const text = fs.readFileSync(path.join(worktreeDir, file), 'utf8');
@@ -198,7 +204,7 @@ async function diffStats(worktreeDir, baseSha) {
       }
     }
   }
-  return { files: [...files].sort(), added, deleted };
+  return { ok: diff.ok && untracked.ok, files: [...files].sort(), added, deleted };
 }
 
 async function createThrowawayWorktree(cfg, repo, baseSha, evalRunId) {
@@ -234,7 +240,7 @@ function copyFixture(caseObj, casesRoot, worktreeDir) {
   fs.cpSync(fixtureDir, worktreeDir, { recursive: true });
 }
 
-function applySeededDefects(caseObj, casesRoot, worktreeDir) {
+export function applySeededDefects(caseObj, casesRoot, worktreeDir) {
   for (const defect of caseObj.seededDefects || []) {
     const abs = path.join(worktreeDir, defect.file);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
@@ -246,30 +252,76 @@ function applySeededDefects(caseObj, casesRoot, worktreeDir) {
   }
 }
 
+/**
+ * Commit the seeded-defect modifications inside the detached throwaway worktree
+ * so `orch review --ref <sha>` reviews the seeded tree without touching `targetRepo`.
+ */
+export async function snapshotSeededWorktree(worktreeDir) {
+  const add = await git(['add', '-A'], { cwd: worktreeDir });
+  if (!add.ok) {
+    throw new OrchError(`git add failed in eval worktree: ${add.stderr.trim() || add.stdout.trim()}`, 'git-failed');
+  }
+  const commit = await git(
+    ['-c', 'user.name=orch-eval', '-c', 'user.email=orch-eval@example.invalid', 'commit', '--allow-empty', '--no-verify', '-m', 'eval: apply seeded defects'],
+    { cwd: worktreeDir },
+  );
+  if (!commit.ok) {
+    throw new OrchError(`git commit failed in eval worktree: ${commit.stderr.trim() || commit.stdout.trim()}`, 'git-failed');
+  }
+  const sha = await resolveCommit(worktreeDir, 'HEAD');
+  if (!sha) throw new OrchError('failed to resolve seeded eval commit SHA', 'git-failed');
+  return sha;
+}
+
+/** Best-effort cancel of a live worker run via `orch cancel`. Never throws. */
+export async function cancelOrchRun(cfg, runId, runCli = runOrchCli) {
+  try {
+    const out = await runCli(cfg, ['cancel', runId, '--state-root', cfg.stateRoot, '--json'], { timeoutMs: 30000 });
+    const parsed = parseJsonOutput(out.stdout);
+    if (parsed && parsed.cancel_state === 'unconfirmed-no-identity') {
+      const kOut = await runCli(cfg, ['cancel', '--keeper', runId, '--state-root', cfg.stateRoot, '--json'], { timeoutMs: 30000 });
+      const kParsed = parseJsonOutput(kOut.stdout);
+      return { ok: kOut.code === 0, cancel_state: (kParsed && kParsed.cancel_state) || parsed.cancel_state };
+    }
+    return { ok: out.code === 0, cancel_state: (parsed && parsed.cancel_state) || null };
+  } catch {
+    return { ok: false, cancel_state: null };
+  }
+}
+
 /* ------------------------------------------- default executor (real CLI) -- */
 
 /** `orch run` through the real CLI; waits for the run to reach a terminal state. */
-async function runImplementer(ctx) {
+export async function runImplementer(ctx) {
+  const runCli = ctx._runCli || runOrchCli;
+  const waitTerminal = ctx._waitRunTerminal || waitRunTerminal;
   const started = Date.now();
+  const makeUsage = () => normalizeUsage({ wall_s: (Date.now() - started) / 1000 }, 'orch-run');
   const argv = [
     'run', '--cli', ctx.route.cli, '--model', ctx.route.model,
     '--dir', ctx.worktreeDir, '--handoff', ctx.handoffPath,
     '--state-root', ctx.cfg.stateRoot, '--json',
   ];
   if (ctx.effort) argv.push('--effort', ctx.effort);
-  const out = await runOrchCli(ctx.cfg, argv, { timeoutMs: Math.max(60000, ctx.timeoutS * 1000) });
+  const out = await runCli(ctx.cfg, argv, { timeoutMs: Math.max(60000, ctx.timeoutS * 1000) });
   const parsed = parseJsonOutput(out.stdout);
-  const wallS = (Date.now() - started) / 1000;
-  const usage = normalizeUsage({ wall_s: wallS }, 'orch-run');
   if (!parsed || !parsed.id) {
-    return { completed: false, usage, error: `orch run produced no run id (exit ${out.code}): ${(out.stderr || out.stdout).trim().slice(0, 500)}` };
+    return { completed: false, usage: makeUsage(), error: `orch run produced no run id (exit ${out.code}): ${(out.stderr || out.stdout).trim().slice(0, 500)}` };
   }
   if (parsed.admission && parsed.admission !== 'acquired') {
-    return { completed: false, usage, implRunId: parsed.id, error: `orch run admission ${parsed.admission}: ${parsed.reason || parsed.holder_text || ''}`.trim() };
+    return { completed: false, usage: makeUsage(), implRunId: parsed.id, error: `orch run admission ${parsed.admission}: ${parsed.reason || parsed.holder_text || ''}`.trim() };
   }
-  const rec = await waitRunTerminal(ctx.cfg, parsed.id, ctx.timeoutS * 1000);
-  if (!rec) {
-    return { completed: false, usage, implRunId: parsed.id, error: `run ${parsed.id} did not finish within ${ctx.timeoutS}s` };
+  if (ctx._trackRunId) ctx._trackRunId(parsed.id);
+  const rec = await waitTerminal(ctx.cfg, parsed.id, ctx.timeoutS * 1000);
+  const usage = makeUsage();
+  if (!rec || !TERMINAL.has(rec.status)) {
+    return {
+      completed: false,
+      timedOut: true,
+      usage,
+      implRunId: parsed.id,
+      error: `run ${parsed.id} did not finish within ${ctx.timeoutS}s${rec ? ` (status: ${rec.status})` : ''}`,
+    };
   }
   return {
     completed: rec.status === 'completed',
@@ -280,33 +332,74 @@ async function runImplementer(ctx) {
 }
 
 /** `orch review` through the real CLI; returns the reviewer's text for scoring. */
-async function runReviewer(ctx, implRunId) {
+export async function runReviewer(ctx, implRunId, reviewRef = ctx.baseSha) {
   if (!ctx.reviewRoute) {
     throw new OrchError('a reviewer-canary case needs --review-route <cli:model> different from --route', 'missing-arg');
   }
   if (modelIdentity(ctx.reviewRoute.model) === modelIdentity(ctx.route.model)) {
     throw new OrchError(`refused: reviewer model ${ctx.reviewRoute.model} is the implementer's model; a reviewer must be a different model`, 'same-model');
   }
+  const runCli = ctx._runCli || runOrchCli;
+  const waitTerminal = ctx._waitRunTerminal || waitRunTerminal;
+  const cancelRun = ctx._cancelRun || cancelOrchRun;
   const started = Date.now();
+  const deadline = started + ctx.timeoutS * 1000;
+  const makeUsage = () => normalizeUsage({ wall_s: (Date.now() - started) / 1000 }, 'orch-review');
   const argv = [
-    'review', '--run', implRunId, '--ref', ctx.baseSha,
+    'review', '--run', implRunId, '--ref', reviewRef,
     '--reviewer', ctx.reviewRoute.cli, '--model', ctx.reviewRoute.model,
     '--prompt', ctx.reviewPromptPath, '--by', 'eval',
     '--state-root', ctx.cfg.stateRoot, '--wait-timeout', String(ctx.timeoutS), '--json',
   ];
-  const out = await runOrchCli(ctx.cfg, argv, { timeoutMs: Math.max(60000, (ctx.timeoutS + 120) * 1000) });
+  const out = await runCli(ctx.cfg, argv, { timeoutMs: Math.max(60000, (ctx.timeoutS + 120) * 1000) });
   const parsed = parseJsonOutput(out.stdout);
-  const wallS = (Date.now() - started) / 1000;
-  const usage = normalizeUsage({ wall_s: wallS }, 'orch-review');
   // The review record prints its own shape: `id` is the review id, `run_id` the
   // reviewer's run (some callers also use `review_id`; accept either).
   const reviewId = parsed && (parsed.review_id || parsed.id);
   const reviewerRunId = parsed && parsed.run_id;
-  if (!parsed || !reviewId || !reviewerRunId) {
-    return { completed: false, usage, error: `orch review produced no review (exit ${out.code}): ${(out.stderr || out.stdout).trim().slice(0, 500)}` };
+  if (!parsed || !reviewId) {
+    return { completed: false, usage: makeUsage(), error: `orch review produced no review (exit ${out.code}): ${(out.stderr || out.stdout).trim().slice(0, 500)}` };
   }
-  if (parsed.outcome && parsed.outcome !== 'reviewed') {
-    return { completed: false, usage, reviewId, error: `review outcome ${parsed.outcome}` };
+  if (reviewerRunId && ctx._trackRunId) ctx._trackRunId(reviewerRunId);
+
+  let finalParsed = parsed;
+  if (finalParsed.status === 'still-running' || finalParsed.status === 'running') {
+    if (reviewerRunId && Date.now() < deadline) {
+      const rec = await waitTerminal(ctx.cfg, reviewerRunId, Math.max(0, deadline - Date.now()));
+      if (rec && TERMINAL.has(rec.status)) {
+        const finOut = await runCli(
+          ctx.cfg,
+          ['review', '--finish', reviewId, '--by', 'eval', '--state-root', ctx.cfg.stateRoot, '--json'],
+          { timeoutMs: 60000 },
+        );
+        const finParsed = parseJsonOutput(finOut.stdout);
+        if (finParsed) finalParsed = finParsed;
+      }
+    }
+    if (finalParsed.status !== 'finished') {
+      if (reviewerRunId) await cancelRun(ctx.cfg, reviewerRunId, runCli);
+      return {
+        completed: false,
+        timedOut: true,
+        usage: makeUsage(),
+        reviewId,
+        reviewerRunId: reviewerRunId || null,
+        error: `review ${reviewId} did not finish (${finalParsed.status || 'still-running'})`,
+      };
+    }
+  }
+
+  if (finalParsed.status !== 'finished' || finalParsed.outcome !== 'reviewed') {
+    return {
+      completed: false,
+      usage: makeUsage(),
+      reviewId,
+      reviewerRunId: reviewerRunId || null,
+      error: `review status ${finalParsed.status || 'unknown'}, outcome ${finalParsed.outcome || 'unknown'}`,
+    };
+  }
+  if (!reviewerRunId) {
+    return { completed: false, usage: makeUsage(), reviewId, error: 'orch review finished without a reviewer run id' };
   }
   let reviewText = '';
   try {
@@ -314,16 +407,20 @@ async function runReviewer(ctx, implRunId) {
   } catch {
     reviewText = '';
   }
-  return { completed: true, usage, reviewId, reviewText };
+  return { completed: true, usage: makeUsage(), reviewId, reviewerRunId, reviewText };
 }
 
-/** The default executor: implement (and, for canary cases, review) via the real CLI. */
+/**
+ * The default executor: implement (and, for canary cases, review) via the real CLI.
+ * @returns {Promise<{completed: boolean, usage: any, implRunId?: string, reviewId?: string, reviewerRunId?: string|null, reviewText?: string, timedOut?: boolean, error?: string|null}>}
+ */
 export async function defaultExecutor(ctx) {
   const impl = await runImplementer(ctx);
   if (ctx.caseObj.kind !== 'reviewer-canary') return impl;
   if (!impl.completed) return impl;
   applySeededDefects(ctx.caseObj, ctx.casesRoot, ctx.worktreeDir);
-  const review = await runReviewer(ctx, impl.implRunId);
+  const seededSha = await snapshotSeededWorktree(ctx.worktreeDir);
+  const review = await runReviewer(ctx, impl.implRunId, seededSha);
   return { ...review, implRunId: impl.implRunId };
 }
 
@@ -332,9 +429,9 @@ export async function defaultExecutor(ctx) {
 /**
  * Run one case `repeats` times. Returns `{ case_id, route, repeats, records }`.
  * Every repeat saves a record, including failed and aborted ones.
- * @param {{stateRoot?: string, caseId?: string, route?: string, reviewRoute?: string, effort?: string, repeats?: number, repo?: string, executor?: Function, casesRoot?: string, timeoutS?: number}} opts
+ * @param {{stateRoot?: string, caseId?: string, route?: string, reviewRoute?: string, effort?: string, repeats?: number, repo?: string, executor?: Function, casesRoot?: string, timeoutS?: number, _cancelRun?: Function}} opts
  */
-export async function runEval({ stateRoot, caseId, route, reviewRoute = null, effort = null, repeats = 1, repo = null, executor = null, casesRoot = null, timeoutS = 3600 } = {}) {
+export async function runEval({ stateRoot, caseId, route, reviewRoute = null, effort = null, repeats = 1, repo = null, executor = null, casesRoot = null, timeoutS = 3600, _cancelRun = null } = {}) {
   if (!caseId) throw new OrchError('--case <id|all> is required', 'missing-arg');
   const parsedRoute = parseRoute(route);
   const parsedReviewRoute = reviewRoute ? parseRoute(reviewRoute) : null;
@@ -352,6 +449,7 @@ export async function runEval({ stateRoot, caseId, route, reviewRoute = null, ef
     throw new OrchError('a reviewer-canary case needs --review-route <cli:model> different from --route', 'missing-arg');
   }
   const run = executor || defaultExecutor;
+  const cancelFn = _cancelRun || cancelOrchRun;
   const records = [];
   const runsDir = evalRunsDir(cfg);
   fs.mkdirSync(runsDir, { recursive: true });
@@ -378,6 +476,7 @@ export async function runEval({ stateRoot, caseId, route, reviewRoute = null, ef
       repo: targetRepo,
       base: baseSha,
       status: 'aborted',
+      scope_ok: null,
       started_at: startedAt,
       ended_at: null,
       wall_s: null,
@@ -392,13 +491,14 @@ export async function runEval({ stateRoot, caseId, route, reviewRoute = null, ef
       error: null,
     };
     let worktreeDir = null;
+    const activeRunIds = new Set();
+    let outcome = null;
+    let executorThrew = false;
     try {
       worktreeDir = await createThrowawayWorktree(cfg, targetRepo, baseSha, evalRunId);
       copyFixture(caseObj, casesRoot, worktreeDir);
       fs.writeFileSync(handoffPath, handoffText(caseObj));
       if (caseObj.kind === 'reviewer-canary') fs.writeFileSync(reviewPromptPath, REVIEW_PROMPT);
-      let outcome;
-      let executorThrew = false;
       try {
         outcome = await run({
           kind: caseObj.kind,
@@ -416,12 +516,16 @@ export async function runEval({ stateRoot, caseId, route, reviewRoute = null, ef
           baseSha,
           timeoutS,
           casesRoot,
+          _trackRunId: (id) => { if (id) activeRunIds.add(id); },
+          _cancelRun: cancelFn,
         });
-      } catch (e) {
+      } catch (/** @type {any} */ e) {
         // An executor that throws is an ABORTED run, never a skipped one: the
         // record still counts in every denominator and median.
         executorThrew = true;
-        outcome = { completed: false, usage: null, error: String((e && e.message) || e) };
+        if (e && typeof e === 'object' && e.implRunId) activeRunIds.add(e.implRunId);
+        if (e && typeof e === 'object' && e.reviewerRunId) activeRunIds.add(e.reviewerRunId);
+        outcome = { completed: false, usage: null, implRunId: (e && e.implRunId) || null, error: String((e && e.message) || e) };
       }
       const wallS = (Date.now() - startedMs) / 1000;
       record.wall_s = wallS;
@@ -432,33 +536,56 @@ export async function runEval({ stateRoot, caseId, route, reviewRoute = null, ef
       record.review_id = outcome.reviewId || null;
       record.error = outcome.error || null;
       const stats = await diffStats(worktreeDir, baseSha);
+      const outOfScope = stats.files.filter((f) => !allowlistCovers(caseObj.allowlist, f));
+      const scopeOk = stats.ok && outOfScope.length === 0;
       const referenceLines = referenceLineCount(caseObj);
+      record.scope_ok = scopeOk;
       record.diff = {
         files: stats.files,
         added: stats.added,
         deleted: stats.deleted,
         reference_lines: referenceLines,
         delta_vs_reference: referenceLines === null ? null : (stats.added + stats.deleted) - referenceLines,
+        out_of_scope: outOfScope,
+        scope_ok: scopeOk,
       };
       if (caseObj.kind === 'implement') {
         const acceptance = evaluateChecks(worktreeDir, caseObj.acceptance.checks);
         const hidden = evaluateChecks(worktreeDir, caseObj.hiddenChecks);
         record.checks = { acceptance, hidden };
         const allPassed = [...acceptance, ...hidden].every((c) => c.passed);
-        record.status = executorThrew ? 'aborted' : outcome.completed && allPassed ? 'pass' : 'fail';
+        record.status = executorThrew ? 'aborted' : outcome.completed && scopeOk && allPassed ? 'pass' : 'fail';
         if (!outcome.completed && !record.error) record.error = 'implementer run did not complete';
       } else {
         const findings = extractFindings(outcome.reviewText || '');
         const scored = scoreCanary(caseObj.seededDefects, findings);
         record.canary = { ...scored, findings };
-        record.status = executorThrew ? 'aborted' : outcome.completed && scored.missed.length === 0 && scored.false_alarms === 0 ? 'pass' : 'fail';
+        record.status = executorThrew ? 'aborted' : outcome.completed && scopeOk && scored.missed.length === 0 && scored.false_alarms === 0 ? 'pass' : 'fail';
         if (!outcome.completed && !record.error) record.error = 'review did not complete';
+      }
+      if (!scopeOk && !record.error) {
+        record.error = stats.ok
+          ? `out-of-scope changes outside allowlist: ${outOfScope.join(', ')}`
+          : 'failed to inspect worktree diff for allowlist enforcement';
       }
     } catch (e) {
       record.status = 'aborted';
       record.error = String((e && e.message) || e);
       if (record.wall_s === null) record.wall_s = (Date.now() - startedMs) / 1000;
     } finally {
+      if (outcome && outcome.implRunId && (!outcome.completed || outcome.timedOut || executorThrew)) {
+        activeRunIds.add(outcome.implRunId);
+      }
+      if (outcome && outcome.reviewerRunId && (!outcome.completed || outcome.timedOut || executorThrew)) {
+        activeRunIds.add(outcome.reviewerRunId);
+      }
+      for (const runId of activeRunIds) {
+        const liveRec = readRun(cfg, runId);
+        const needsCancel = liveRec ? !TERMINAL.has(liveRec.status) : Boolean(outcome && outcome.timedOut);
+        if (needsCancel) {
+          await cancelFn(cfg, runId);
+        }
+      }
       if (worktreeDir) record.worktree_removed = await removeThrowawayWorktree(targetRepo, worktreeDir);
       const afterStatus = await repoStatus(targetRepo);
       record.base_repo_clean = afterStatus !== null && afterStatus === beforeStatus;
