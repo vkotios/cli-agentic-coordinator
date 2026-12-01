@@ -22,13 +22,13 @@ export function adviceFacts({ repo, episode, assessment }) {
     changed.push({ path: m[3], added: Number(m[1]), removed: Number(m[2]) });
   }
   const regression = assessment.pre.acceptance.some(pre => pre.status === 'pass' && assessment.post.acceptance.some(post => post.index === pre.index && post.status !== 'pass'));
-  const named = new Set(episode.improvements.flatMap(i => [i.path, i.reuse].filter(Boolean)));
-  const outOfScope = changed.some(c => !named.has(c.path));
-  const defects = new Set((episode.defectPaths || []));
   const responses = assessment.responses?.responses;
   if (!responses) return null;
   const selected = assessment.improvementIds ? episode.improvements.filter(i => assessment.improvementIds.includes(i.id)) : episode.improvements;
   if (!selected.length || (assessment.improvementIds && selected.length !== assessment.improvementIds.length)) return null;
+  const named = new Set(selected.flatMap(i => [i.path, i.reuse].filter(Boolean)));
+  const outOfScope = changed.some(c => !named.has(c.path));
+  const defects = new Set((episode.defectPaths || []));
   const improvements = selected.map(i => {
     const response = responses[i.id];
     if (!response) return null;

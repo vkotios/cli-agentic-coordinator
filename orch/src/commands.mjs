@@ -281,7 +281,10 @@ async function runLocked(args, io, opts) {
   if (scope.permit > 0) rec.lane_permit = scope.permit;
   Object.assign(rec, pre.extra || {});
   Object.assign(rec, opts.recordExtra || {});
-  if (continuation) rec.continued_from = opts.resumeRun;
+  if (continuation) {
+    rec.continued_from = opts.resumeRun;
+    rec.session_identity = continuation;
+  }
   if (quota) rec.quota = quota;
   if (routing) rec.routing = routing;
   writeJsonAtomic(P.record, rec);

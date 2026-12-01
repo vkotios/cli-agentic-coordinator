@@ -146,7 +146,13 @@ export async function startGui(options = {}) {
   route('POST', '/api/foreman/review-settings', async ({ body, session }) => store.tx(() => {
     if (!passwordSet) throw new OrchError('review settings require an authenticated operator session', 'foreman-operator-required');
     need(Number.isInteger(body.version) && body.version === store.getSetting('foreman').version, 'settings changed; reload before saving', 409);
-    saveSettings(store, { review: body.review }, `gui:${session.id}`);
+    try { saveSettings(store, { review: body.review }, `gui:${session.id}`); }
+    catch (error) {
+      if (error instanceof Error && /^(?:invalid review settings:|unknown Foreman setting:|purgeIgnored must be)/.test(error.message)) {
+        throw new HttpError(400, error.message);
+      }
+      throw error;
+    }
     audit(session, 'review-settings', {}, true);
     return { review: readSettings(store).review, version: store.getSetting('foreman').version };
   }));

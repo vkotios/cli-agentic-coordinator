@@ -11,7 +11,11 @@ export async function operatorRouteResolver(store, id, stateRoot) {
     const original = run?.run_id && readRun(cfg, run.run_id), raw = original?.routing?.task;
     if (!item || !run || !raw || !item.spec.class || !item.capability) return () => null;
     const task = validateTask(raw);
-    if (Number(task.class[1]) < Number(item.spec.class[1]) || task.size !== item.size || task.capability !== item.capability) return () => null;
+    const sameSet = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+    if (Number(task.class[1]) < Number(item.spec.class[1]) || task.size !== item.size || task.capability !== item.capability ||
+        (item.spec.task && (task.type !== item.spec.task.type || task.contextTokens !== item.spec.task.contextTokens ||
+          (item.spec.task.risk === 'critical' && task.risk !== 'critical') ||
+          !sameSet(task.tools, item.spec.task.tools) || !sameSet(task.modalities, item.spec.task.modalities)))) return () => null;
     const selections = {};
     const rulesKey = `routing-rules:${item.project}`;
     const savedRules = store.kvGet(rulesKey);

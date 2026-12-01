@@ -39,6 +39,10 @@ export function readSettings(store) {
 // Until a qualification provider exists, activation fails closed.
 export function loadReviewFacts(store, review) {
   const routes = Object.values(review?.tiers ?? {}).some(t => t?.reviewers?.length || t?.implementers?.length);
+  if (!review?.enabled) {
+    return { projects: store.listProjects().map(p => p.id), roster: routes ? loadRoster().models : [],
+      quota: { enabled: false }, routing: { enabled: false } };
+  }
   const quota = loadQuotaPolicy();
   const file = setting('ORCH_ROUTING_POLICY', 'routingPolicy', null, { isPath: true });
   let routing = null;
@@ -50,6 +54,14 @@ export function loadReviewFacts(store, review) {
   return { projects: store.listProjects().map(p => p.id), roster: routes ? loadRoster().models : [],
     quota: quota ? { enabled: true, routes: [...quota.routes, ...quota.localRoutes] } : { enabled: false },
     routing: routing ? { enabled: true, profiles: routing.profiles } : { enabled: false } };
+}
+
+function isDisableOnlyReviewPatch(patchReview, currentReview) {
+  if (!patchReview || typeof patchReview !== 'object' || Array.isArray(patchReview) || patchReview.enabled !== false) return false;
+  const keys = Object.keys(patchReview);
+  if (keys.length === 1) return true;
+  if (!currentReview || typeof currentReview !== 'object') return false;
+  return JSON.stringify({ ...currentReview, enabled: false }) === JSON.stringify({ ...patchReview, enabled: false });
 }
 
 /** @param {{loadFacts: (store: any, review: any) => any, qualified?: (project: string, review: any) => boolean}} [trusted] */
@@ -65,10 +77,16 @@ export function saveSettings(store, patch, actor, trusted = { loadFacts: loadRev
     const current = store.getSetting('foreman', {}).value || {};
     const next = { ...current, ...patch };
     if (Object.hasOwn(patch, 'review')) {
-      const review = validateReviewSettings(next.review, trusted.loadFacts(store, next.review));
-      if (review.enabled && review.projects.some(project => trusted.qualified?.(project, review) !== true))
-        throw new Error('invalid review settings: project qualification unavailable or stale');
-      next.review = review;
+      if (isDisableOnlyReviewPatch(patch.review, current.review)) {
+        next.review = current.review && typeof current.review === 'object'
+          ? { ...structuredClone(current.review), enabled: false }
+          : validateReviewSettings({ enabled: false });
+      } else {
+        const review = validateReviewSettings(next.review, trusted.loadFacts(store, next.review));
+        if (review.enabled && review.projects.some(project => trusted.qualified?.(project, review) !== true))
+          throw new Error('invalid review settings: project qualification unavailable or stale');
+        next.review = review;
+      }
     }
     return store.setSetting('foreman', next, actor);
   });

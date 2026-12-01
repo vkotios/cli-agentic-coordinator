@@ -527,7 +527,12 @@ async function finishReview(cfg, reviewId, args, io, opts = {}) {
   });
 }
 
-async function finishReviewLocked(cfg, reviewId, args, io, file, rv, opts = {}) {
+async function finishReviewLocked(cfg, reviewId, args, io, file, initialRv, opts = {}) {
+  const rv = readEvidence(cfg, 'review', reviewId)?.record;
+  if (!rv) throw new OrchError(`no such review: ${reviewId}`, 'no-such-review');
+  if (rv.wp !== initialRv.wp || rv.run_id !== initialRv.run_id) {
+    throw new OrchError(`review ${reviewId} changed while acquiring finish locks`, 'review-stale');
+  }
   if (rv.finished_at) {
     if (opts.inspectOnly) throw new OrchError('review was already finalized; original session context is unavailable', 'review-context-unavailable');
     const r = readResource(cfg, rv.id);

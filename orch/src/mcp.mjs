@@ -336,7 +336,7 @@ export const TOOLS = {
   },
   enqueue: {
     cmd: 'enqueue',
-    description: 'Add one work item to the Foreman queue. The item is a JSON object (project, title, handoff, allowlist, acceptance, structured routing task, and optional goal_ref, priority, latency, depends_on, route). The Foreman runs an item only when its goal is approved. Nothing starts from this call.',
+    description: 'Add one work item to the Foreman queue. The item is a JSON object (project, title, handoff, allowlist, acceptance with at least one check, and structured routing task in the task field; optional goal_ref, priority, latency, depends_on, route). It is refused, with every problem listed, when it has no acceptance check. The Foreman runs an item only when its goal is approved. Nothing starts from this call.',
     opts: { item: S('the work item as a JSON object, passed as a string'), by: S('--by <who is adding it>') },
     required: ['item'],
   },

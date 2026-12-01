@@ -55,6 +55,10 @@ export async function cmdWorktree(cfg, args, io, opts = {}) {
   if (sub === 'remove') {
     const rec = readJson(wtFile(cfg, (args._ || [])[1] || ''), null);
     return withWpOperation(cfg, rec && rec.wp, () => {
+      if (opts.expectedClaimToken !== undefined) {
+        if (!rec?.wp) throw new OrchError('expected claim requires a work package', 'claim-changed');
+        requireClaim(cfg, rec.wp, args.by, opts.expectedClaimToken);
+      }
       if (opts.guard && opts.guard() !== true) throw new OrchError('worktree cleanup identity changed', 'worktree-stale');
       return worktreeRemove(cfg, args, io);
     });

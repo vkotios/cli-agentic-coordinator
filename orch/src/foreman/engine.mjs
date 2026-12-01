@@ -21,6 +21,7 @@ export function makeCall(stateRoot) {
       const args = parseArgs(rest);
       args.json = true;
       if (stateRoot && !args['state-root']) args['state-root'] = stateRoot;
+      if (cmd !== 'pick' && (Object.hasOwn(args, 'advice') || args['advice-policy'])) throw new OrchError('Advice options are supported by pick only', 'bad-adviser-selection');
       if (options.expectedClaimToken !== undefined && !['review', 'worktree', 'run'].includes(cmd)) throw new Error('claim binding is not supported for this command');
       if (options.inspectOnly && (cmd !== 'review' || !args.finish || options.expectedClaimToken === undefined)) throw new Error('review inspection requires a bound review finish');
       const value = options.expectedClaimToken === undefined

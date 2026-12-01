@@ -383,6 +383,7 @@ async function main() {
         if (post) {
           next.model_actual = post.actual_model ?? null;
           for (const k of ['actual_model_source', 'codex_effort_reported', 'codex_sandbox_reported', 'agy_model_resolved_via', 'agy_model_label', 'agy_model_evidence', 'agy_model_claimed', 'codex_rollout', 'session_identity']) {
+            if (k === 'session_identity' && next.continued_from && next.session_identity && post[k] == null && !post.model_mismatch) continue;
             if (post[k] !== undefined) next[k === 'actual_model_source' ? 'model_actual_source' : k] = post[k];
           }
           next.model_actual_alias = post.actual_model_alias ?? null;

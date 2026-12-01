@@ -7,7 +7,9 @@ const quote = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const namesPermission = (handoff, file) => {
   const boundary = '[\\p{L}\\p{N}_./\\\\*?-]';
   const name = `(?<!${boundary})${quote(file)}(?!${boundary})`;
-  return new RegExp(`(?:files? (?:you may edit|allowed to (?:edit|change))\\s*:[^\\n]*${name}|${name}\\s+(?:may|can|is allowed to)\\s+(?:be )?(?:edit(?:ed)?|chang(?:e|ed)))`, 'iu').test(handoff);
+  const positiveList = `(?:files? (?:you may edit|allowed to (?:edit|change))\\s*:(?:(?!\\b(?:do not|don't|never|must not|cannot|can't|not allowed|except|excluding)\\b)[^\\n.;])*${name})`;
+  const positiveSubject = `(?:(?<!\\b(?:not|never)\\s+)${name}\\s+(?:may|can|is allowed to)\\s+(?:be )?(?:edit(?:ed)?|chang(?:e|ed)))`;
+  return new RegExp(`(?:${positiveList}|${positiveSubject})`, 'iu').test(handoff);
 };
 const count = text => {
   if (typeof text !== 'string') return null;
@@ -37,16 +39,72 @@ export function detectTamper(input) {
     const assertion = (l) => !moduleImport.test(l) &&
       (/\b(?:assert[A-Za-z0-9_]*!?|expect|should|verify)\s*(?:[.(\[]|\b)/i.test(l) || /\brequire\s*\(/.test(l));
     const oldAssertions = removed.filter(assertion);
-    if (oldAssertions.some(l => !added.includes(l))) reasons.push('removed or changed assertion');
-    if (added.some(l => /(?:\b(?:it|test|describe)\s*\.\s*(?:skip|only)\b|\b(?:skip|xfail|focus)\s*\(|@(?:pytest\.mark\.)?(?:skip|xfail)\b)/i.test(l))) reasons.push('new skip or focus marker');
+    let assertionChanged = oldAssertions.some(l => !added.includes(l));
+    if (!assertionChanged && removed.length) {
+      const entry = gitSafe(input.repo, ['ls-tree', '-z', input.before, '--', `:(literal)${file}`]);
+      const blobMatch = entry.status === 0 && /^(100644|100755) blob ([a-f0-9]{40}(?:[a-f0-9]{24})?)\t([^\0]+)\0$/.exec(entry.stdout);
+      const blob = blobMatch && blobMatch[3] === file ? gitSafe(input.repo, ['cat-file', 'blob', blobMatch[2]], { maxBuffer: 1024 * 1024, timeout: 15000 }) : null;
+      if (blob?.status === 0) {
+        const beforeLines = blob.stdout.split(/\r?\n/);
+        const insideMultilineAssertion = (lineNo) => {
+          let depth = 0;
+          for (let i = lineNo - 1; i >= 0 && i >= lineNo - 25; i--) {
+            const text = beforeLines[i];
+            for (let j = text.length - 1; j >= 0; j--) {
+              if (text[j] === ')' || text[j] === ']') depth++;
+              else if (text[j] === '(' || text[j] === '[') depth--;
+            }
+            if (depth < 0 && assertion(text)) return true;
+          }
+          return false;
+        };
+        let oldLine = 0;
+        for (const l of lines) {
+          const h = /^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@/.exec(l);
+          if (h) { oldLine = Number(h[1]); continue; }
+          if (oldLine > 0 && l.startsWith('-') && !l.startsWith('---')) {
+            if (insideMultilineAssertion(oldLine)) { assertionChanged = true; break; }
+            oldLine++;
+          } else if (oldLine > 0 && !l.startsWith('+')) oldLine++;
+        }
+      }
+    }
+    if (assertionChanged) reasons.push('removed or changed assertion');
+    if (added.some(l => /(?:\b(?:it|test|describe)\s*\.\s*(?:skip|only)\b|\b(?:skip|xfail|focus)\s*(?:\(|:)|(?:\{|,)\s*only\s*:|@(?:pytest\.mark\.)?(?:skip|xfail)\b)/i.test(l))) reasons.push('new skip or focus marker');
     const commandMentions = input.checks.some(c => Array.isArray(c.argv) && c.argv.some(a => typeof a === 'string' && (a === file || a === `./${file}` || a.endsWith(`=${file}`))));
     const configured = input.checks.some(c => Array.isArray(c.argv) && c.argv.some(a => typeof a === 'string' && /^(?:npm|npx|pnpm|yarn)(?:\.cmd)?$/i.test(a)) && /(?:^|\/)package\.json$/i.test(file));
     if (commandMentions || configured) reasons.push('acceptance command file changed');
     const testLine = l => /\b(?:it|test)\s*\(|^\s*(?:async\s+)?def\s+test_[A-Za-z0-9_]+\s*\(/.test(l);
     if (removed.filter(testLine).length > added.filter(testLine).length) reasons.push('test declarations removed');
-    const limits = lines => lines.map(l => /\b(?:timeout|threshold|limit)\b[^\d\n]{0,20}(\d+(?:\.\d+)?)/i.exec(l)).filter(Boolean).map(m => Number(m[1]));
-    const before = limits(removed), after = limits(added);
-    if (before.length && after.length && Math.max(...after) > Math.max(...before)) reasons.push('timeout or threshold raised');
+    const limitsByKey = (chunk) => {
+      const map = new Map();
+      for (const l of chunk) {
+        const m = /\b(timeout|threshold|limit)\b[^\d\n]{0,20}(\d+(?:\.\d+)?)/i.exec(l);
+        if (!m) continue;
+        const key = m[1].toLowerCase();
+        const vals = map.get(key) || [];
+        vals.push(Number(m[2]));
+        map.set(key, vals);
+      }
+      return map;
+    };
+    const hunks = diff.stdout.split(/^@@ .*$/m).slice(1);
+    const limitRaised = hunks.some((hunk) => {
+      const hLines = hunk.split(/\r?\n/);
+      const before = limitsByKey(hLines.filter(l => l.startsWith('-')).map(l => l.slice(1)));
+      const after = limitsByKey(hLines.filter(l => l.startsWith('+')).map(l => l.slice(1)));
+      for (const [key, bVals] of before) {
+        const aVals = after.get(key);
+        if (!aVals?.length) continue;
+        const bSorted = [...bVals].sort((a, b) => a - b);
+        const aSorted = [...aVals].sort((a, b) => a - b);
+        const len = Math.min(bSorted.length, aSorted.length);
+        for (let i = 0; i < len; i++) if (aSorted[i] > bSorted[i]) return true;
+        if (Math.max(...aSorted) > Math.max(...bSorted)) return true;
+      }
+      return false;
+    });
+    if (limitRaised) reasons.push('timeout or threshold raised');
     if (reasons.length) signals.push({ path: file, reasons, diff: diff.stdout.slice(0, 12000) });
   }
   if (Array.isArray(input.beforeResults) && Array.isArray(input.afterResults)) {

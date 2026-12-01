@@ -1,5 +1,5 @@
 // Pure review policy validation. All registry and policy data is supplied by the caller.
-import { canonicalId } from '../models.mjs';
+import { canonicalId, modelIdentity } from '../models.mjs';
 import { isProjectId } from './schema.mjs';
 
 export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
@@ -37,7 +37,7 @@ export function validateReviewSettings(raw = undefined, facts = {}) {
   if (out.projects.length && (!Array.isArray(facts.projects) || out.projects.some(p => !facts.projects.includes(p)))) fail('projects must be registered');
   keys(out.riskPaths, Object.keys(out.riskPaths ?? {}), 'riskPaths');
   for (const [project, paths] of Object.entries(out.riskPaths)) {
-    if (!isProjectId(project) || !Array.isArray(paths) || !Array.isArray(facts.projects) || !facts.projects.includes(project)) fail('riskPaths requires registered project ids and lists');
+    if (!isProjectId(project) || !Array.isArray(paths) || paths.length > 32 || !Array.isArray(facts.projects) || !facts.projects.includes(project)) fail('riskPaths requires registered project ids and bounded lists');
     for (const entry of paths) {
       keys(entry, ['pattern', 'reason', 'lenses'], 'risk path');
       if (!nonempty(entry.pattern) || !nonempty(entry.reason) || !Array.isArray(entry.lenses) || new Set(entry.lenses).size !== entry.lenses.length || entry.lenses.some(l => !lenses.includes(l))) fail('invalid risk path');
@@ -47,6 +47,7 @@ export function validateReviewSettings(raw = undefined, facts = {}) {
   keys(out.tiers, tiers, 'tiers');
   // Partial tier objects retain empty defaults, but malformed or unknown values never do.
   const assigned = new Set();
+  let totalReviewers = 0;
   for (const tier of tiers) {
     const spec = Object.hasOwn(out.tiers, tier) ? out.tiers[tier] : { reviewers: [], implementers: [] };
     keys(spec, ['reviewers', 'implementers'], tier);
@@ -54,6 +55,10 @@ export function validateReviewSettings(raw = undefined, facts = {}) {
     for (const [field, role] of [['reviewers', 'review'], ['implementers', 'implement']]) {
       const routes = out.tiers[tier][field];
       if (!Array.isArray(routes)) fail(`${tier}.${field} must be a list`);
+      if (field === 'reviewers') {
+        totalReviewers += routes.length;
+        if (totalReviewers > 128) fail('too many reviewer routes');
+      }
       const seen = new Set();
       for (const route of routes) {
         keys(route, ['cli', 'model', 'profile', 'maxTurns', 'maxPrice', 'printTimeout'], 'route');
@@ -88,10 +93,10 @@ export function validateReviewSettings(raw = undefined, facts = {}) {
     for (const tier of tiers) {
       const { reviewers, implementers } = out.tiers[tier];
       const required = tier === 'T1' ? 1 : 2;
-      if (!implementers.length || new Set(reviewers.map(r => canonicalId(r.model))).size < required || new Set(reviewers.map(family)).size < required) fail(`${tier} lacks implementers or independent reviewer families`);
+      if (!implementers.length || new Set(reviewers.map(r => modelIdentity(r.model))).size < required || new Set(reviewers.map(family)).size < required) fail(`${tier} lacks implementers or independent reviewer families`);
     }
     for (const route of out.tiers.T3.implementers)
-      if (!out.tiers.T3.reviewers.some(r => canonicalId(r.model) !== canonicalId(route.model) && family(r) !== family(route))) fail('T3 implementer needs an independent T3 reviewer');
+      if (!out.tiers.T3.reviewers.some(r => modelIdentity(r.model) !== modelIdentity(route.model) && family(r) !== family(route))) fail('T3 implementer needs an independent T3 reviewer');
   }
   return out;
 }

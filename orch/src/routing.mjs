@@ -97,7 +97,7 @@ export function selectRouting({policy,task,role,candidates,roster=[],implementer
   eligible.sort((a,b)=>(!!a.same_family===!!b.same_family?0:a.same_family?1:-1)||(policy.preference==='rotation'?0:policy.profiles[a.index][policy.preference+'Rank']-policy.profiles[b.index][policy.preference+'Rank'])||(a.candidate.runs??0)-(b.candidate.runs??0)||a.rotationIndex-b.rotationIndex);
   if(!eligible.length)return {...out,status:out.profiles.some(p=>p.unknown)?'availability-unknown':'no-eligible-route',reason:'No execution profile satisfies the task, qualification and availability requirements'};
   let best=eligible[0];
-  if(quota.enabled&&checkHeadroom&&eligible.some(p=>policy.profiles[p.index].billing==='subscription')){
+  if(quota.enabled&&checkHeadroom){
     out.quota=evaluateQuota({policy:quota.policy,usage:quota.usage,leases:quota.leases,stateError:quota.stateError,candidates:eligible.map(p=>({...p.candidate,same_family:p.same_family})),role,size:task.size,capability:task.capability,purpose,now});
     if(!out.quota.pick)return {...out,status:'quota-deferred',reason:out.quota.reason};
     best=eligible.find(p=>p.cli===out.quota.pick.cli&&p.model===out.quota.pick.model);

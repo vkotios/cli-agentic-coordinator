@@ -150,6 +150,7 @@ export function validateItem(raw) {
   if (raw.task !== undefined) {
     try {
       task = validateTask(raw.task);
+      if (task.class === 'C0') errors.push('task: C0 requires a deterministic action route');
       if (task.size !== size || (raw.class !== undefined && task.class !== raw.class) || (raw.capability !== undefined && task.capability !== raw.capability)) errors.push('task: size, class and capability must match the corresponding item fields');
     } catch (e) { errors.push(`task: ${e.message}`); }
   }

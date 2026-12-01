@@ -8,6 +8,7 @@ import { foremanHolder } from './lock.mjs';
 import { readSettings, saveSettings } from './settings.mjs';
 import { loadConfig } from '../config.mjs';
 import { operatorRouteResolver } from './operator-route.mjs';
+import { compileSafePattern } from './task-routing.mjs';
 
 function actorOf(args) {
   const by = args.by;
@@ -148,7 +149,7 @@ export async function cmdForeman(args, io = console) {
               if (!Array.isArray(rules) || rules.length > 100) throw new Error();
               for (const r of rules) {
                 if (!r || Object.keys(r).some(k => !['pattern', 'minClass', 'cloud', 'minBand'].includes(k)) || typeof r.pattern !== 'string' || r.pattern.length > 200 || !/^C[1-4]$/.test(r.minClass) || typeof r.cloud !== 'boolean' || (r.minBand != null && !['A', 'B', 'C', 'D'].includes(r.minBand))) throw new Error();
-                new RegExp(r.pattern);
+                compileSafePattern(r.pattern);
               }
             } catch { throw new OrchError('rules must be a JSON array of {pattern,minClass,cloud}', 'foreman-bad-routing-rules'); }
             store.tx(() => { store.kvSet(`routing-rules:${a2}`, JSON.stringify(rules)); store.event('routing-rules', { actor, data: { project: a2, rules } }); });

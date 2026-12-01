@@ -29,7 +29,7 @@ async function cloudFixture(t, c) {
   fs.writeFileSync(routing, JSON.stringify({ version: 1, catalogVersion: 'fixture', availabilityMaxAgeMinutes: 60, preference: 'rotation', profiles: [profile('flash', local, 'local', 'local'), profile('cloud', cloud, 'subscription', 'a')] }));
   fs.writeFileSync(values, JSON.stringify({ remaining: 80 }));
   fs.writeFileSync(usage, JSON.stringify({ version: 1, pools: [{ id: 'a', provider: 'fixture', account: 'personal', workspace: 'default', billing: 'subscription', collector: { kind: 'json', command: process.execPath, args: [path.resolve('test/fixtures/quota-helper.mjs'), values], version: '1', source: 'json', accountFingerprint: 'a'.repeat(64) } }], bindings: [{ id: 'worker', role: 'worker', harness: cloud.cli, model: cloud.model, pool: 'a' }] }));
-  fs.writeFileSync(quota, JSON.stringify({ version: 1, usageConfig: 'usage.json', stateRoot: 'shared-quota', pools: [{ id: 'a', windows: [{ id: 'session', unit: 'percent', controller: 5, review: 10, retry: 5, warn: 25 }] }], routes: [{ binding: 'worker', capability: 'code', costs: { session: { XS: 5, S: 10, M: 20 } } }] }));
+  fs.writeFileSync(quota, JSON.stringify({ version: 1, usageConfig: 'usage.json', stateRoot: 'shared-quota', pools: [{ id: 'a', windows: [{ id: 'session', unit: 'percent', controller: 5, review: 10, retry: 5, warn: 25 }] }], localRoutes: [{ cli: local.cli, model: local.model, role: 'worker', capability: 'code' }], routes: [{ binding: 'worker', capability: 'code', costs: { session: { XS: 5, S: 10, M: 20 } } }] }));
   await getUsage({ stateRoot: path.join(c.base, 'shared-quota'), configFile: usage, refresh: true });
   return { local, cloud };
 }

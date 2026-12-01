@@ -1,7 +1,7 @@
 # Foreman review queue
 
 Inspect an item with `foreman_review_show` or `orch foreman review show <item> --json`.
-Use the displayed round and snapshot as `version` in each review request. `foreman_review_diff`
+Use `start_version` (`{attempt,snapshot}`) for manual Start; use `{round,snapshot}` as `version` for findings validation, advice skip, diff, and overrides. `foreman_review_diff`
 and `orch foreman review diff <item> --request '<JSON>'` read a bounded diff of the recorded
 snapshot. An unavailable diff is not evidence of an empty change. Quota status describes recorded
 deferral, not a fresh admission decision.

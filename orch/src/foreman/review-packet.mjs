@@ -26,10 +26,10 @@ export function buildReviewPacket(input) {
       input.successfulCheckIds.some(id => !/^\S{1,128}$/u.test(id) || /[\p{Cc}\p{Cf}]/u.test(id))) fail();
   const sections = [
     ['HANDOFF', clean(input.handoff, 20000)],
-    ['ALLOWLIST', input.allowlist.map(s => clean(s, 1000)).join('\n')],
+    ['ALLOWLIST (JSON array)', JSON.stringify(input.allowlist.map(s => clean(s, 1000)))],
     ['RUBRICS (zero-based indices)', input.rubrics.map((s, i) => `${i}: ${clean(s, 4000)}`).join('\n')],
     ['ACCEPTANCE OUTPUT', clean(input.acceptance, 20000)],
-    ['OUT OF SCOPE', (input.outOfScope ?? []).map(s => clean(s, 2000)).join('\n')],
+    ['OUT OF SCOPE (JSON array)', JSON.stringify((input.outOfScope ?? []).map(s => clean(s, 2000)))],
   ];
   const body = sections.map(([, s]) => s).join('\n');
   let marker;

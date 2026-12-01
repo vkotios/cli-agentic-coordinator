@@ -15,10 +15,21 @@ export function acceptanceFingerprint(argv, output, testName = '') {
       typeof output !== 'string' || typeof testName !== 'string') throw new Error('Invalid command evidence');
   const lines = output.split(/\r?\n/).map(clean).filter(Boolean);
   const failureLines = lines.filter((line) => /\b([a-z]*(?:error|exception)|failed|failure|assertion|expected|actual|not ok)\b/i.test(line));
-  // Prefer a detail line (assertion message, error class) over a bare summary
-  // like "1 failed in 0.12s", whose duration-stripped form cannot distinguish failures.
-  const detailLine = [...failureLines].reverse().find((line) => /\b([a-z]*(?:error|exception)|assertion|expected|actual)\b/i.test(line));
-  const error = detailLine ? stripDetailRunnerTiming(detailLine) : stripSummaryDurations(failureLines.at(-1) || lines.at(-1) || '');
+  const detailRe = /\b([a-z]*(?:error|exception)|assertion|expected|actual)\b/i;
+  let detailIdx = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (detailRe.test(lines[i])) { detailIdx = i; break; }
+  }
+  let error;
+  if (detailIdx >= 0) {
+    let start = detailIdx;
+    if (/\b(?:expected|actual)\b/i.test(lines[detailIdx])) {
+      while (start > 0 && detailRe.test(lines[start - 1])) start--;
+    }
+    error = lines.slice(start, detailIdx + 1).map(stripDetailRunnerTiming).join('\n');
+  } else {
+    error = stripSummaryDurations(failureLines.at(-1) || lines.at(-1) || '');
+  }
   const test = clean(testName) || [...lines].reverse().find((line) => /^(?:not ok\s+\d+\s*[-:]|(?:FAIL|FAILED)\s+)/i.test(line)) || '';
   return hash([argv, error, test]);
 }
@@ -54,12 +65,23 @@ export function decideAttempt(attempt, history = [], maxFailedAttempts = 3) {
       return { record: { outcome, qualityFailure: false, fingerprint, baseline: true }, action: 'park-baseline' };
     }
   }
+  let unchangedTree = false;
   if (attempt.snapshot != null) {
     if (typeof attempt.snapshot.tree !== 'string' || !attempt.snapshot.tree ||
         typeof attempt.snapshot.carriedTree !== 'string' || !attempt.snapshot.carriedTree) return invalid();
-    if (attempt.snapshot.tree === attempt.snapshot.carriedTree && ['defect', 'check-failed', 'no-change'].includes(outcome)) outcome = 'no-change';
+    unchangedTree = attempt.snapshot.tree === attempt.snapshot.carriedTree;
   } else if (outcome === 'no-change') return invalid();
-  if (outcome === 'no-change' && attempt.snapshot.tree !== attempt.snapshot.carriedTree) return invalid();
+  if (outcome === 'no-change' && !unchangedTree) return invalid();
+
+  // No-op rounds do not erase the last substantive failure or reviewed findings.
+  // Run repeat detection against the actual failure identity before downgrading to no-change.
+  const previous = [...history].reverse().find((r) => r.qualityFailure && r.outcome !== 'no-change');
+  const repeatedCheck = outcome === 'check-failed' && previous?.outcome === 'check-failed' && previous.fingerprint === fingerprint;
+  const repeatedFinding = outcome === 'defect' && previous?.outcome === 'defect' && Array.isArray(previous.findings) &&
+    attempt.findings.some((f) => !f.substantiveEdit && previous.findings.some((p) => p.key === f.key));
+  if (!repeatedCheck && !repeatedFinding && unchangedTree && ['defect', 'check-failed', 'no-change'].includes(outcome)) {
+    outcome = 'no-change';
+  }
 
   /** @type {any} */
   const record = { outcome, qualityFailure: ['defect', 'check-failed', 'no-change'].includes(outcome) };
@@ -69,12 +91,6 @@ export function decideAttempt(attempt, history = [], maxFailedAttempts = 3) {
   }
   if (outcome === 'timeout') return { record, action: 'park-timeout' };
   if (!record.qualityFailure) return { record, action: 'continue' };
-
-  // No-op rounds do not erase the last substantive failure or reviewed findings.
-  const previous = [...history].reverse().find((r) => r.qualityFailure && r.outcome !== 'no-change');
-  const repeatedCheck = outcome === 'check-failed' && previous?.outcome === 'check-failed' && previous.fingerprint === fingerprint;
-  const repeatedFinding = outcome === 'defect' && previous?.outcome === 'defect' && Array.isArray(previous.findings) &&
-    record.findings.some((f) => !f.substantiveEdit && previous.findings.some((p) => p.key === f.key));
   if (repeatedCheck || repeatedFinding) return { record, action: 'validate', reason: repeatedCheck ? 'repeated-check' : 'repeated-finding' };
 
   const failures = [...history, record].filter((r) => r.qualityFailure);

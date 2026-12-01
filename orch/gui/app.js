@@ -176,6 +176,8 @@ async function overview() {
     try {
       const tiers = JSON.parse(editor.value), route = { cli: model.cli, model: model.model };
       if (routeProfile.value.trim()) route.profile = routeProfile.value.trim();
+      tiers[tierPicker.value] ??= { reviewers: [], implementers: [] };
+      tiers[tierPicker.value][rolePicker.value] ??= [];
       tiers[tierPicker.value][rolePicker.value].push(route);
       editor.value = JSON.stringify(tiers, null, 2);
     } catch { notice('Fix the tier JSON before adding a route.'); }
