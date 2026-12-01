@@ -83,7 +83,7 @@ export function parseReviewReport(message, context) {
         !['high', 'medium', 'low'].includes(f.severity.toLowerCase()) || typeof f.in_scope !== 'boolean' ||
         !repoPath(f.path) || !(f.line === null || (Number.isSafeInteger(f.line) && f.line >= 1)) ||
         !nonempty(f.claim) || !nonempty(f.evidence) || !nonempty(f.expected) ||
-        !(f.spec_ref === null || typeof f.spec_ref === 'string')) return fail('Invalid finding');
+        !(f.spec_ref === null || typeof f.spec_ref === 'string')) return { ...fail('Invalid finding'), repairFields: [nonempty(f?.id) ? `finding:${f.id}` : 'finding fields'] };
     ids.add(f.id);
     const severity = f.severity.toLowerCase();
     if (f.kind === 'defect' && (!DEFECT_CATEGORIES.includes(f.category) ||
@@ -106,10 +106,10 @@ export function parseReviewReport(message, context) {
     if (!r || typeof r !== 'object' || !Number.isSafeInteger(r.index) || r.index < 0 ||
         r.index >= context.rubricCount || rubricIds.has(r.index) ||
         !['met', 'unmet', 'insufficient-evidence'].includes(r.met) || !nonempty(r.reason) ||
-        (r.met === 'met' && !evidence(r.reason, context))) return fail('Invalid rubric');
+        (r.met === 'met' && !evidence(r.reason, context))) return { ...fail('Invalid rubric'), repairFields: [Number.isSafeInteger(r?.index) && r.index >= 0 && r.index < context.rubricCount ? `rubric:${r.index}` : 'rubric index and fields'] };
     rubricIds.add(r.index);
   }
-  if (rubricIds.size !== context.rubricCount) return fail('Missing rubric');
+  if (rubricIds.size !== context.rubricCount) return { ...fail('Missing rubric'), repairFields: Array.from({ length: context.rubricCount }, (_, i) => i).filter(i => !rubricIds.has(i)).map(i => `rubric:${i}`) };
   const failedRubrics = report.rubrics.filter((r) => r.met !== 'met');
   const verdict = blocking.length || needsValidation.length || failedRubrics.length ? 'changes-required' : advice.length ? 'advised' : 'pass';
   if (verdict !== 'changes-required' && !report.coverage.length) return fail('Proceeding requires coverage');

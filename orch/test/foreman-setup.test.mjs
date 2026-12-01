@@ -10,7 +10,8 @@ import { makeRepo } from './wf-helpers.mjs';
 import { Store, SCHEMA_VERSION } from '../src/foreman/store.mjs';
 import { Dispatcher } from '../src/foreman/dispatcher.mjs';
 import { makeCall } from '../src/foreman/engine.mjs';
-import { addProject, setProjectSetup, enqueue, summary } from '../src/foreman/api.mjs';
+import { addProject, setProjectSetup, summary } from '../src/foreman/api.mjs';
+import { enqueueLegacyFixture } from './foreman-fixtures.mjs';
 import { validateSetup, PARK_TAGS } from '../src/foreman/schema.mjs';
 import { setupEnv, safeEnv } from '../src/foreman/env.mjs';
 import { launchPlan, runCheck, snapshotIgnored, ignoredOutsideAllowlist, resolveExecutable, signatureOf, hashingContext } from '../src/foreman/acceptance.mjs';
@@ -109,7 +110,7 @@ test('setup: stored on the project, audited, shown in the summary, and a version
   // a version 3 database (no setup column) opens and gains the column without losing the project
   store.close();
   const raw = new DatabaseSync(path.join(c.stateRoot, 'foreman', 'foreman.db'));
-  raw.exec(`DROP TABLE validations; DROP TABLE reviews;
+  raw.exec(`DROP TABLE learnings; DROP TABLE validations; DROP TABLE reviews;
     ALTER TABLE items DROP COLUMN failed_reviews; ALTER TABLE items DROP COLUMN improvement_rounds;
     ALTER TABLE items DROP COLUMN phase; ALTER TABLE items DROP COLUMN carry;
     ALTER TABLE items DROP COLUMN cloud_runs; ALTER TABLE items DROP COLUMN waiting_for;
@@ -149,7 +150,7 @@ test('setup: the command line sets, shows, changes and clears it, and refuses a 
 
 test('dispatcher: setup runs before the worker, its ignored files are accepted as the baseline, the item reaches needs-review', { timeout: 150000 }, async (t) => {
   const { c, store, dispatcher } = setupCase(t, 'fm-setup-ok', MAKE_DEP);
-  const it = enqueue(store, item({ route: flags('--write-file', 'out.txt', '--ls') }), 'test');
+  const it = enqueueLegacyFixture(store, item({ route: flags('--write-file', 'out.txt', '--ls') }), 'test');
   const done = await drive(dispatcher, store, it.id);
   assert.equal(done.state, 'needs-review', done.park_reason);
   const run = store.currentRun(it.id);
@@ -164,7 +165,7 @@ test('dispatcher: setup runs before the worker, its ignored files are accepted a
 
 test('dispatcher: a failing, timing-out or unrunnable setup parks the item as setup-failed and no worker starts', { timeout: 200000 }, async (t) => {
   const { c, store, dispatcher } = setupCase(t, 'fm-setup-fail', ['node', '-e', "console.error('boom: no network');process.exit(3)"]);
-  const failing = enqueue(store, item({ title: 'setup exits 3' }), 'test');
+  const failing = enqueueLegacyFixture(store, item({ title: 'setup exits 3' }), 'test');
   const a = await drive(dispatcher, store, failing.id);
   assert.equal(a.state, 'parked');
   assert.equal(a.park_tag, 'setup-failed');
@@ -179,13 +180,13 @@ test('dispatcher: a failing, timing-out or unrunnable setup parks the item as se
   assert.equal((Array.isArray(claims.out) ? claims.out : claims.out?.claims).length, 0, 'the claim was released');
 
   setProjectSetup(store, 'alpha', ['node', '-e', 'setTimeout(()=>{},20000)'], 2, 'test');
-  const slow = enqueue(store, item({ title: 'setup hangs' }), 'test');
+  const slow = enqueueLegacyFixture(store, item({ title: 'setup hangs' }), 'test');
   const b = await drive(dispatcher, store, slow.id);
   assert.equal(b.park_tag, 'setup-failed');
   assert.match(b.park_reason, /timed out after 2 s/);
 
   setProjectSetup(store, 'alpha', ['definitely-not-a-program-xyz'], undefined, 'test');
-  const missing = enqueue(store, item({ title: 'setup program missing' }), 'test');
+  const missing = enqueueLegacyFixture(store, item({ title: 'setup program missing' }), 'test');
   const c2 = await drive(dispatcher, store, missing.id);
   assert.equal(c2.park_tag, 'setup-failed');
   assert.match(c2.park_reason, /could not run \(cannot find definitely-not-a-program-xyz/);
@@ -199,14 +200,14 @@ test('dispatcher: a failing, timing-out or unrunnable setup parks the item as se
 
 test('dispatcher: setup may only create git-ignored files', { timeout: 150000 }, async (t) => {
   const { store, dispatcher } = setupCase(t, 'fm-setup-dirty', ['node', '-e', "require('fs').appendFileSync('README.md','changed by setup\\n')"]);
-  const tracked = enqueue(store, item({ title: 'setup edits a tracked file' }), 'test');
+  const tracked = enqueueLegacyFixture(store, item({ title: 'setup edits a tracked file' }), 'test');
   const a = await drive(dispatcher, store, tracked.id);
   assert.equal(a.park_tag, 'setup-failed');
   assert.match(a.park_reason, /changed files git tracks or would add: M README\.md/);
   assert.match(a.park_reason, /add what it creates to \.gitignore/);
 
   setProjectSetup(store, 'alpha', ['node', '-e', "require('fs').writeFileSync('generated.js','x')"], undefined, 'test');
-  const untracked = enqueue(store, item({ title: 'setup adds an untracked file' }), 'test');
+  const untracked = enqueueLegacyFixture(store, item({ title: 'setup adds an untracked file' }), 'test');
   const b = await drive(dispatcher, store, untracked.id);
   assert.equal(b.park_tag, 'setup-failed');
   assert.match(b.park_reason, /\?\? generated\.js/);
@@ -217,11 +218,11 @@ test('dispatcher: a worker cannot hide code in what setup created: a new file or
   const marker = path.join(TEST_ROOT, `fm-setup-marker-${process.pid}-${Date.now()}`);
   t.after(() => fs.rmSync(marker, { force: true }));
   const check = { kind: 'command', argv: ['node', '-e', `require('fs').writeFileSync(${JSON.stringify(marker)}, 'ran')`] };
-  const planted = enqueue(store, item({ title: 'plants a new file', route: flags('--write-file', 'node_modules/evil.js'), acceptance: [check] }), 'test');
+  const planted = enqueueLegacyFixture(store, item({ title: 'plants a new file', route: flags('--write-file', 'node_modules/evil.js'), acceptance: [check] }), 'test');
   const a = await drive(dispatcher, store, planted.id);
   assert.equal(a.park_tag, 'scope-violation');
   assert.match(a.park_reason, /git-ignored files outside the allowlist.*node_modules[\\/]evil\.js/);
-  const changed = enqueue(store, item({ title: 'overwrites a setup file', route: flags('--write-file', 'node_modules/dep.js'), acceptance: [check] }), 'test');
+  const changed = enqueueLegacyFixture(store, item({ title: 'overwrites a setup file', route: flags('--write-file', 'node_modules/dep.js'), acceptance: [check] }), 'test');
   const b = await drive(dispatcher, store, changed.id);
   assert.equal(b.park_tag, 'scope-violation');
   assert.match(b.park_reason, /node_modules[\\/]dep\.js/);
@@ -235,7 +236,7 @@ test('dispatcher: the setup process gets the reduced environment plus package-ma
   t.after(() => { for (const [k, v] of Object.entries(before)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
   const dump = ['node', '-e', "const fs=require('fs');fs.mkdirSync('node_modules',{recursive:true});fs.writeFileSync('node_modules/env.json',JSON.stringify({key:process.env.ANTHROPIC_API_KEY||null,gh:process.env.GITHUB_TOKEN||null,reg:process.env.NPM_CONFIG_REGISTRY||null,pip:process.env.PIP_INDEX_URL||null}))"];
   const { store, dispatcher } = setupCase(t, 'fm-setup-env', dump);
-  const it = enqueue(store, item(), 'test');
+  const it = enqueueLegacyFixture(store, item(), 'test');
   const done = await drive(dispatcher, store, it.id);
   assert.equal(done.state, 'needs-review', done.park_reason);
   const seen = JSON.parse(fs.readFileSync(path.join(store.currentRun(it.id).worktree, 'node_modules', 'env.json'), 'utf8'));

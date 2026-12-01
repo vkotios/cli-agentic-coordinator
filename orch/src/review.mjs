@@ -36,7 +36,7 @@ import { git, gitOk, splitZ, resolveCommit, worktreeList, samePath, isInside, to
 import { requireClaim } from './claims.mjs';
 import { paths, readRun, keeperFacts, TERMINAL } from './store.mjs';
 import { getAdapter } from './adapters/index.mjs';
-import { canonicalId, familyOf, loadRoster } from './models.mjs';
+import { familyOf, loadRoster, modelIdentity } from './models.mjs';
 import { prepareRoutingLaunch } from './routing.mjs';
 import { normalizeRepoPath, sha256File } from './scope.mjs';
 import { cmdRun } from './commands.mjs';
@@ -252,8 +252,8 @@ async function reviewLocked(args, io, cfg, opts) {
   // 1. reviewer != implementer, by canonical model id.
   const implModels = [impl.model_requested, impl.model_actual].filter(Boolean);
   await prepareRoutingLaunch({args,cfg,cli:reviewerCli,model,role:'reviewer',implementerModels:implModels});
-  const implCanon = [...new Set(implModels.map(canonicalId))];
-  const revCanon = canonicalId(model);
+  const implCanon = [...new Set(implModels.map(modelIdentity))];
+  const revCanon = modelIdentity(model);
   if (implCanon.includes(revCanon)) {
     throw new OrchError(
       `refused: reviewer model ${model} is the implementer's model (canonical "${revCanon}"; implementer ran ${implModels.join(' / ')}). A reviewer must be a different model.`,
@@ -523,12 +523,13 @@ async function finishReview(cfg, reviewId, args, io, opts = {}) {
       if (!rv.wp) throw new OrchError('expected claim requires a work package', 'claim-changed');
       requireClaim(cfg, rv.wp, String(args.by || ''), opts.expectedClaimToken);
     }
-    return rv.run_id ? withRunOperation(cfg, rv.run_id, () => finishReviewLocked(cfg, reviewId, args, io, file, rv)) : finishReviewLocked(cfg, reviewId, args, io, file, rv);
+    return rv.run_id ? withRunOperation(cfg, rv.run_id, () => finishReviewLocked(cfg, reviewId, args, io, file, rv, opts)) : finishReviewLocked(cfg, reviewId, args, io, file, rv, opts);
   });
 }
 
-async function finishReviewLocked(cfg, reviewId, args, io, file, rv) {
+async function finishReviewLocked(cfg, reviewId, args, io, file, rv, opts = {}) {
   if (rv.finished_at) {
+    if (opts.inspectOnly) throw new OrchError('review was already finalized; original session context is unavailable', 'review-context-unavailable');
     const r = readResource(cfg, rv.id);
     if (r && r.state !== 'removed') {
       if (rv.wp) cleanupAuthority(cfg, rv.wp, args.by);
@@ -565,7 +566,7 @@ async function finishReviewLocked(cfg, reviewId, args, io, file, rv) {
     throw e;
   }
   try {
-    return await doFinish(cfg, rv, file, args, io);
+    return await doFinish(cfg, rv, file, args, io, opts);
   } finally {
     try {
       fs.unlinkSync(lock); // our own lock
@@ -575,7 +576,7 @@ async function finishReviewLocked(cfg, reviewId, args, io, file, rv) {
   }
 }
 
-async function doFinish(cfg, rv, file, args, io) {
+async function doFinish(cfg, rv, file, args, io, opts = {}) {
   const wt = rv.worktree;
   const breaches = [];
   const unknown = [];
@@ -672,6 +673,17 @@ async function doFinish(cfg, rv, file, args, io) {
   if (rv.status === 'not-launched' || !rv.run_id) outcome = 'not-launched';
   else if (!runRec || runRec.status !== 'completed') outcome = 'not-reviewed';
   else outcome = 'reviewed';
+
+  // Foreman can inspect containment before deciding whether the same review
+  // session needs a format repair. No durable finish or cleanup occurs here;
+  // finalization repeats the containment inspection before removing anything.
+  if (opts.inspectOnly) {
+    const out = { ...rv, status: 'finished', outcome, containment, breaches, unknown, evidence,
+      reviewer_run_status: runRec?.status ?? null, reviewer_model_actual: runRec?.model_actual ?? null };
+    delete out.pre;
+    emit(args, io, out, reviewText(out));
+    return { ...out, exitCode: exitFor(out) };
+  }
 
   Object.assign(rv, {
     status: 'finished',

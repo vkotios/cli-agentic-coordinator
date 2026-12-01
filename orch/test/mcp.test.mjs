@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 import { makeCase, orch, ORCH_BIN, waitForStatus, readRunRecord } from './helpers.mjs';
 import { makeRepo, commitAll } from './wf-helpers.mjs';
+import { fixtureTask } from './foreman-fixtures.mjs';
 import { toArgv, TOOLS, WAIT_LANE_DEFAULT_S, WAIT_LANE_MAX_S, callTool, waitLaneSeconds } from '../src/mcp.mjs';
 import { Store } from '../src/foreman/store.mjs';
 
@@ -24,7 +25,10 @@ const TOOL_NAMES = [
   'setup_controller_run',
   'setup_repository_smoke','setup_repository_start','setup_repository_run','setup_repository_qualify','setup_repository_qualification','setup_repository_close',
   'setup_task_smoke','setup_task_start','setup_task_step','setup_task_qualify','setup_task_qualification','setup_task_close',
-  'enqueue','foreman_status','foreman_items','foreman_checks','foreman_verdict','foreman_accept',
+  'enqueue','foreman_status','foreman_items','foreman_checks','foreman_verdict','foreman_accept','foreman_review_show',
+  'foreman_review_start','foreman_review_validate','foreman_review_skip_advice','foreman_review_diff',
+  'foreman_review_override_pass','foreman_review_override_changes','foreman_superseded_list','foreman_superseded_cleanup',
+  'foreman_learning_add','foreman_learning_list','foreman_learning_promote','foreman_settings',
 ];
 
 async function setupConversation(dir,repo,call){
@@ -294,7 +298,7 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   const fmProject = await cliJson(['foreman', 'project', 'add', '--id', 'alpha', '--repo', repo], c.env);
   assert.equal(fmProject.code, 0, JSON.stringify(fmProject));
   const enq = await srv.call('enqueue', {
-    item: JSON.stringify({ project: 'alpha', title: 'tool item', goal_ref: 'g1', handoff: 'TASK: x', allowlist: ['src/a.js'], acceptance: [{ kind: 'command', argv: ['node', '--version'] }] }),
+    item: JSON.stringify({ project: 'alpha', title: 'tool item', goal_ref: 'g1', handoff: 'TASK: x', allowlist: ['src/a.js'], task: fixtureTask(), acceptance: [{ kind: 'command', argv: ['node', '--version'] }] }),
     by: 'claude-code',
   });
   assert.equal(enq.isError, false, text(enq));
@@ -312,6 +316,35 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   const accepted = await srv.call('foreman_accept', { item: 'alpha-0001', note: 'verified and merged', by: 'claude-code' });
   assert.equal(accepted.isError, false, text(accepted));
   assert.equal(accepted.structuredContent.output.state, 'done');
+
+  const item = 'alpha-0001', project = 'alpha', snapshot = 'a'.repeat(40);
+  const reviewVersion = { round: 1, snapshot };
+  const request = (version, extra = {}) => ({ item, request: JSON.stringify({ version, ...extra }) });
+  await equalCli('foreman_review_show', await srv.call('foreman_review_show', { item }), ['foreman', 'review', 'show', item]);
+  await equalCli('foreman_settings', await srv.call('foreman_settings'), ['foreman', 'settings']);
+  await equalCli('foreman_learning_list', await srv.call('foreman_learning_list', { project }), ['foreman', 'learning', 'list', project]);
+  await equalCli('foreman_superseded_list', await srv.call('foreman_superseded_list', { item }), ['foreman', 'superseded', 'list', item]);
+  const rejectedActions = [
+    ['foreman_review_start', request({ attempt: 1, snapshot }), 'qualification-required'],
+    ['foreman_review_validate', request(reviewVersion, { answers: [] }), 'stale'],
+    ['foreman_review_skip_advice', request(reviewVersion), 'stale'],
+    ['foreman_review_diff', request(reviewVersion), 'stale'],
+    ['foreman_review_override_pass', request(reviewVersion, { reason: 'stale review' }), 'stale'],
+    ['foreman_review_override_changes', request(reviewVersion, { reason: 'stale review', findings: [{ kind: 'defect' }] }), 'stale'],
+    ['foreman_superseded_cleanup', { item, request: JSON.stringify({ currentRunId: 2, runId: 1, resourceId: 'wt-stale', confirm: true }) }, 'stale'],
+  ];
+  for (const [name, args, status] of rejectedActions) {
+    const response = await srv.call(name, args);
+    assert.equal(response.structuredContent.output?.status, status, text(response));
+    assert.equal(response.structuredContent.exit_code, 2, text(response));
+  }
+  for (const [name, args] of [
+    ['foreman_learning_add', { item, request: JSON.stringify({ trigger: 'test', lesson: 'test', guard: 'none-yet' }) }],
+    ['foreman_learning_promote', { project, request: JSON.stringify({ id: 1, guard: 'test' }) }],
+  ]) {
+    const response = await srv.call(name, args);
+    assert.equal(response.structuredContent.error, 'foreman-operator-required', text(response));
+  }
 
   // worktree + run (fake implementer)
   const wtc = await srv.call('worktree_create', { repo, wp: 'WP-M', slice: 's1', by: 'claude-code' });

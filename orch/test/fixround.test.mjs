@@ -9,6 +9,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { KIT, makeCase, waitForStatus } from './helpers.mjs';
 import { g, makeRepo, commitAll, craftFinishedRun, repoFingerprint } from './wf-helpers.mjs';
+import { makeCall } from '../src/foreman/engine.mjs';
+import { readClaim } from '../src/claims.mjs';
+import { loadConfig } from '../src/config.mjs';
 
 const FIX = path.join(KIT, 'test', 'fixtures');
 const json = (r) => {
@@ -108,10 +111,18 @@ test('c3: review --finish of a WP review needs --by holding the claim NOW', { ti
   assert.match(other.stderr, /held by codex/);
   const wtPath = JSON.parse(fs.readFileSync(path.join(c.stateRoot, 'reviews', `${id}.json`), 'utf8')).worktree;
   assert.ok(fs.existsSync(wtPath), 'a refused finish removes nothing');
+  const claim = readClaim(loadConfig(c.stateRoot), 'WP-F');
+  assert.equal(claim.state, 'ok');
+  const inspected = await makeCall(c.stateRoot)(['review', '--finish', id, '--by', 'codex'], { expectedClaimToken: claim.value.token, inspectOnly: true });
+  assert.equal(inspected.out.containment, 'clean');
+  assert.ok(fs.existsSync(wtPath), 'inspection retains the review context');
+  assert.ok(JSON.parse(fs.readFileSync(path.join(c.stateRoot, 'reviews', `${id}.json`), 'utf8')).pre, 'inspection preserves the containment baseline');
+  fs.writeFileSync(path.join(wtPath, 'after-inspection.txt'), 'changed');
   const ok = await orch(['review', '--finish', id, '--by', 'codex', '--json'], c.env);
-  assert.equal(ok.code, 0, ok.stdout + ok.stderr);
+  assert.equal(ok.code, 5, ok.stdout + ok.stderr);
   assert.equal(json(ok).outcome, 'reviewed');
-  assert.ok(!fs.existsSync(wtPath));
+  assert.equal(json(ok).containment, 'containment-breach', 'finalization rechecks containment after inspection');
+  assert.equal(json(ok).worktree_removed, false, 'changed review context is retained for investigation');
 });
 
 /* ------------------------------------------------------------------ c4 ---- */
@@ -236,6 +247,8 @@ test('F1: codex model-used from THIS run\'s session rollout (recorded --json rev
     fs.writeFileSync(path.join(day, 'rollout-2026-09-23T17-18-29-00000000-0000-7000-8000-000000000007.jsonl'), '{"type":"session_meta","payload":{"id":"00000000-0000-7000-8000-000000000007","cwd":"C:\\\\x"}}\n{"type":"turn_context","payload":{"model":"gpt-6-astra"}}\n');
     const got = mod.codexModelFromRollout({ events, dir: DIR, startedAtMs: START, sessionsDir: sessions });
     assert.deepEqual([got.model, got.effort, got.source], ['gpt-5.6-terra', 'medium', 'codex-rollout'], got.reason);
+    assert.equal(mod.codexSessionFromRollout({ events, dir: DIR, startedAtMs: START, sessionsDir: sessions }).id, THREAD);
+    assert.equal(mod.codexSessionFromRollout({ events, dir: 'C:\\somewhere\\else', startedAtMs: START, sessionsDir: sessions }), null);
     assert.equal(mod.codexModelFromRollout({ events, dir: 'C:\\somewhere\\else', startedAtMs: START, sessionsDir: sessions }).model, null, 'a different --dir is not this run');
     assert.equal(mod.codexModelFromRollout({ events: [], dir: DIR, startedAtMs: START, sessionsDir: sessions }).model, null, 'no thread id -> unknown');
     // postExit wires it (through ORCH_CODEX_SESSIONS)
@@ -248,6 +261,7 @@ test('F1: codex model-used from THIS run\'s session rollout (recorded --json rev
       assert.equal(post.actual_model, 'gpt-5.6-terra');
       assert.equal(post.actual_model_source, 'codex-rollout');
       assert.equal(post.model_mismatch, false);
+      assert.equal(post.session_identity.id, THREAD);
     } finally {
       delete process.env.ORCH_CODEX_SESSIONS;
       fs.rmSync(rd, { recursive: true, force: true });

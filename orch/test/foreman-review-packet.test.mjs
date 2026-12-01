@@ -45,6 +45,9 @@ test('argv preserves opaque arguments and only includes supplied bounds and quot
   assert.deepEqual(buildReviewArgv({ ...args, maxTurns: 3, maxPrice: 1.5, printTimeout: '3m', capability: 'review', size: 'S', quotaPurpose: 'retry' }).slice(-12),
     ['--max-turns', '3', '--max-price', '1.5', '--print-timeout', '3m', '--capability', 'review', '--size', 'S', '--quota-purpose', 'retry']);
   for (const size of ['XS', 'S', 'M']) assert.deepEqual(buildReviewArgv({ ...args, size }).slice(-2), ['--size', size]);
+  const selected = buildReviewArgv({ ...args, actor: 'operator-a', profile: 'review-profile', size: 'M' });
+  assert.equal(selected[selected.indexOf('--by') + 1], 'operator-a');
+  assert.equal(selected[selected.indexOf('--profile') + 1], 'review-profile');
   for (const override of [{ maxTurns: 0 }, { maxPrice: Infinity }, { printTimeout: '0s' }, { size: 'small' }, { quotaPurpose: 'other' }, { snapshot: 'HEAD' }])
     assert.throws(() => buildReviewArgv({ ...args, ...override }));
   assert.throws(() => buildReviewPacket({ ...packet(), riskLenses: ['custom instructions'] }));

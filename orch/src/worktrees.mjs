@@ -54,7 +54,10 @@ export async function cmdWorktree(cfg, args, io, opts = {}) {
   if (sub === 'list') return worktreeListCmd(cfg, args, io);
   if (sub === 'remove') {
     const rec = readJson(wtFile(cfg, (args._ || [])[1] || ''), null);
-    return withWpOperation(cfg, rec && rec.wp, () => worktreeRemove(cfg, args, io));
+    return withWpOperation(cfg, rec && rec.wp, () => {
+      if (opts.guard && opts.guard() !== true) throw new OrchError('worktree cleanup identity changed', 'worktree-stale');
+      return worktreeRemove(cfg, args, io);
+    });
   }
   throw new OrchError('usage: orch worktree create|list|remove ...', 'missing-arg');
 }

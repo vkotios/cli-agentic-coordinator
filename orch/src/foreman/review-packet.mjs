@@ -49,7 +49,7 @@ export function buildReviewPacket(input) {
 }
 
 /** Build argv only; this function never executes it. Optional route bounds and quota facts are passed only when supplied.
- * @param {{run:string, reviewer:string, model:string, prompt:string, snapshot:string, maxTurns?:number, maxPrice?:number, printTimeout?:string, capability?:string, size?:string, quotaPurpose?:string}} input
+ * @param {{run:string, reviewer:string, model:string, prompt:string, snapshot:string, actor?:string, profile?:string, maxTurns?:number, maxPrice?:number, printTimeout?:string, capability?:string, size?:string, quotaPurpose?:string}} input
  */
 export function buildReviewArgv(input) {
   if (!input || ![input.run, input.reviewer, input.model, input.prompt].every(text) ||
@@ -58,12 +58,13 @@ export function buildReviewArgv(input) {
       (input.maxPrice != null && (typeof input.maxPrice !== 'number' || !Number.isFinite(input.maxPrice) || input.maxPrice <= 0 || input.maxPrice > 1000000)) ||
       (input.printTimeout != null && (typeof input.printTimeout !== 'string' || !/^[1-9]\d*(ms|s|m|h)$/.test(input.printTimeout))) ||
       (input.capability != null && !text(input.capability)) ||
+      (input.actor != null && !text(input.actor)) || (input.profile != null && !text(input.profile)) ||
       (input.size != null && !['XS', 'S', 'M'].includes(input.size)) ||
       (input.quotaPurpose != null && !['normal', 'retry'].includes(input.quotaPurpose))) fail();
   const argv = ['review', '--run', input.run, '--reviewer', input.reviewer, '--model', input.model,
-    '--prompt', input.prompt, '--ref', input.snapshot, '--by', 'foreman', '--no-wait', '--no-window', '--json'];
+    '--prompt', input.prompt, '--ref', input.snapshot, '--by', input.actor ?? 'foreman', '--no-wait', '--no-window', '--json'];
   for (const [flag, value] of [['--max-turns', input.maxTurns], ['--max-price', input.maxPrice],
-    ['--print-timeout', input.printTimeout], ['--capability', input.capability], ['--size', input.size], ['--quota-purpose', input.quotaPurpose]]) {
+    ['--print-timeout', input.printTimeout], ['--capability', input.capability], ['--size', input.size], ['--quota-purpose', input.quotaPurpose], ['--profile', input.profile]]) {
     if (value != null) argv.push(String(flag), String(value));
   }
   return argv;

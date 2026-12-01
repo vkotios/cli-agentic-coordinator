@@ -73,7 +73,9 @@ export function collectReviewEvidence({ item, run, review, events, message, igno
       if (['command', 'validator'].includes(check.kind) && r.status === 'pass' && r.exit_code === 0 &&
           Array.isArray(check.argv) && check.argv.length && check.argv.every((a) => typeof a === 'string' && a.trim())) {
         out.successfulCheckIds.push(String(i + 1));
-        out.acceptanceResults.push({ kind: check.kind, status: 'pass', exit_code: 0, argv: [...check.argv] });
+        out.acceptanceResults.push({ index: i + 1, kind: check.kind, status: 'pass', exit_code: 0, argv: [...check.argv] });
+      } else if (['command', 'validator'].includes(check.kind) && ['fail', 'timeout', 'error'].includes(r.status)) {
+        out.acceptanceResults.push({ index: i + 1, kind: check.kind, status: r.status, exit_code: r.exit_code ?? null, argv: [...check.argv] });
       } else if (check.kind !== 'rubric') unknown(`acceptance check ${i + 1}`);
     }
   }

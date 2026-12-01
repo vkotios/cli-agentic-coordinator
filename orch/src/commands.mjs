@@ -31,6 +31,7 @@ import { beginRunArtifacts, confirmRunArtifacts, transcriptEvidence, transcriptE
 import { readArchived, readArchivedAsync, evidenceIdsAsync, evidencePath, assertLive, digest, stamp, safe } from './archive.mjs';
 import { withQuotaAdmission } from './quota.mjs';
 import { prepareRoutingLaunch } from './routing.mjs';
+import { codexSessionFromRollout } from './adapters/codex.mjs';
 
 export const KEEPER = path.resolve(fileURLToPath(new URL('./keeper.mjs', import.meta.url)));
 export const MONITOR = path.resolve(fileURLToPath(new URL('./monitor.mjs', import.meta.url)));
@@ -46,13 +47,21 @@ const HELLO_DEADLINE_MS = Number(process.env.ORCH_HELLO_DEADLINE_MS || 2000);
 // each), the 15 s reap wait, the viewer's 3 s read and 3 s kill, plus 10 s margin for
 // process start-up and timer slack.
 const CANCEL_LOCK_WAIT_MS = 3 * IDENTITY_QUERY_MS + 15000 + 2 * 3000 + 10000;
+const policyString = value => value == null ? null : String(value);
+const continuationPolicy = (args, opts) => ({ flags: (args.flag || []).map(String), effort: args.effort || null, profile: args.profile || null,
+  maxTurns: policyString(args['max-turns']), maxPrice: policyString(args['max-price']), printTimeout: policyString(args['print-timeout']),
+  routingPolicy: args['routing-policy'] || null, routingMode: args['routing-mode'] || null,
+  quotaPolicy: args['quota-policy'] || null, quotaPurpose: args['quota-purpose'] || null, roster: args.roster || null,
+  task: args.task || null, capability: args.capability || null, ledger: args.ledger || null, size: args.size || null,
+  agent: args.agent || null, allowNonAscii: !!args['allow-non-ascii'],
+  ownerApprovedModel: !!args['owner-approved-model'], implementerModels: opts.routingImplementerModels || [] });
 
 /* ------------------------------------------------------------------ run ---- */
 
 /**
  * @param {any} args
  * @param {{log:(s:string)=>void}} [io]
- * @param {{role?:string, recordExtra?:any, routingImplementerModels?:string[], expectedClaimToken?:string}} [opts] used by `orch review` to launch a
+ * @param {{role?:string, recordExtra?:any, routingImplementerModels?:string[], expectedClaimToken?:string, resumeRun?:string}} [opts] used by `orch review` to launch a
  *   reviewer through this exact machinery and link the record to the implementer run.
  */
 export async function cmdRun(args, io = console, opts = {}) {
@@ -102,6 +111,20 @@ async function runLocked(args, io, opts) {
   // the allowlist + baseline the scope guard will check. Checked BEFORE anything exists.
   if (args.role && args.role !== 'implement') throw new OrchError('run fixes the implementer role; use orch review for a reviewer', 'bad-role');
   const role = opts.role || 'implement';
+  let continuation = null;
+  if (opts.resumeRun !== undefined) {
+    const original = readRun(cfg, opts.resumeRun);
+    if (!opts.expectedClaimToken || !original || original.status !== 'completed' || original.cli !== 'codex' || cliName !== original.cli ||
+        original.role !== role || original.model_requested !== model || original.wp !== (args.wp || opts.recordExtra?.wp) ||
+        (role === 'review' && original.review_id !== opts.recordExtra?.review_id) || !original.session_identity || !original.continuation_policy ||
+        JSON.stringify(original.continuation_policy) !== JSON.stringify(continuationPolicy(args, opts)) ||
+        fs.realpathSync.native(dir) !== fs.realpathSync.native(original.dir)) throw new OrchError('original session binding is unavailable', 'resume-unavailable');
+    let events;
+    try { events = adapter.parseProtocol(fs.readFileSync(paths(cfg, original.id).stdout, 'utf8')); } catch { throw new OrchError('original session transcript unavailable', 'resume-unavailable'); }
+    const identity = codexSessionFromRollout({ events, dir: original.dir, startedAtMs: Date.parse(original.started_at || original.created_at) });
+    if (!identity || JSON.stringify(identity) !== JSON.stringify(original.session_identity)) throw new OrchError('original session identity changed', 'resume-unavailable');
+    continuation = identity;
+  }
   const routing = await prepareRoutingLaunch({args,cfg,cli:cliName,model,role:role==='review'?'reviewer':'worker',implementerModels:opts.routingImplementerModels??[]});
   const workflow = await runWorkflowFields(cfg, args, dir, handoff);
   const handoffBuf = fs.readFileSync(handoff);
@@ -161,6 +184,7 @@ async function runLocked(args, io, opts) {
       runDir: P.dir,
       allow: workflow.scope ? workflow.scope.allow : null,
       allowBase: workflow.scope ? workflow.scope.repo_top : null,
+      resumeSession: continuation?.id,
     });
   } catch (e) {
     // The run folder already exists. Leave a terminal record, not a folder without run.json
@@ -191,6 +215,7 @@ async function runLocked(args, io, opts) {
     dir_real: dirReal,
     agent: args.agent || null,
     flags: args.flag || [],
+    continuation_policy: continuationPolicy(args, opts),
     max_turns: args['max-turns'] != null ? Number(args['max-turns']) : null,
     max_price: args['max-price'] != null ? String(args['max-price']) : null,
     allow_non_ascii: !!args['allow-non-ascii'],
@@ -256,6 +281,7 @@ async function runLocked(args, io, opts) {
   if (scope.permit > 0) rec.lane_permit = scope.permit;
   Object.assign(rec, pre.extra || {});
   Object.assign(rec, opts.recordExtra || {});
+  if (continuation) rec.continued_from = opts.resumeRun;
   if (quota) rec.quota = quota;
   if (routing) rec.routing = routing;
   writeJsonAtomic(P.record, rec);

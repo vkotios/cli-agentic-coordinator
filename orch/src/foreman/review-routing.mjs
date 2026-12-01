@@ -1,4 +1,4 @@
-import { canonicalId } from '../models.mjs';
+import { canonicalId, modelIdentity } from '../models.mjs';
 import { normalizeRepoPath } from '../scope.mjs';
 
 const lensesAllowed = new Set(['security', 'silent-failure', 'tests', 'performance']);
@@ -58,7 +58,7 @@ export function selectReviewRoute(input) {
   const familyMap = new Map();
   for (const m of [...identities, ...input.routes]) {
     if (!m || !name(m.model) || (m.family != null && !name(m.family))) return fail('model identity');
-    const id = canonicalId(m.model);
+    const id = modelIdentity(m.model);
     if (!id) return fail('model identity');
     if (m.family) {
       const family = m.family.toLowerCase();
@@ -66,10 +66,10 @@ export function selectReviewRoute(input) {
       familyMap.set(id, family);
     }
   }
-  const familyFor = (m) => familyMap.get(canonicalId(m.model)) ?? null;
+  const familyFor = (m) => familyMap.get(modelIdentity(m.model)) ?? null;
   if (strict && models.some(m => !familyFor(m))) return fail('known families required');
   if (first && !familyFor(first)) return fail('second review needs first reviewer identity');
-  const excluded = new Set(identities.map(m => canonicalId(m.model)));
+  const excluded = new Set(identities.map(m => modelIdentity(m.model)));
   const implementerFamilies = new Set(models.map(familyFor).filter(Boolean));
   const firstFamily = first ? familyFor(first) : null;
   const seen = new Set();
@@ -82,7 +82,7 @@ export function selectReviewRoute(input) {
     const family = familyFor(route);
     let reason = null;
     if (route.tier !== tier) reason = 'wrong tier';
-    else if (excluded.has(canonicalId(route.model))) reason = 'model already implemented or reviewed';
+    else if (excluded.has(modelIdentity(route.model))) reason = 'model already implemented or reviewed';
     else if (route.available === false || route.taskFit === false) reason = 'unavailable or task-incompatible';
     else if ((strict || first || hits.length) && !family) reason = 'family unknown';
     else if ((strict && implementerFamilies.has(family)) || (firstFamily && family === firstFamily)) reason = 'independent family required';

@@ -147,5 +147,10 @@ preserve existing owner instructions rather than shortening them to meet a line-
 Update only orch-owned regions; report edits inside them as conflicts. `/docs` matches the code as
 merged; `docs/CLI_GUIDE.md` is updated with every new CLI quirk the same day it is found.
 
+For Foreman review, inspect `orch foreman review show <item>` and the recorded snapshot diff,
+validate findings against the displayed round and snapshot, and investigate breaches. Advice may be
+skipped only while advice validation is current. A pass or skipped advice returns to ordinary
+`needs-review`; it is not acceptance or merge. See `docs/FOREMAN.md` for available actions and limits.
+
 ## 9. Stop and ask the owner
 Destructive or structural operations (plan → approval → execute once → read back); a guard blocks something you believe is needed; design-level review failure; anything spending money beyond a set cap.

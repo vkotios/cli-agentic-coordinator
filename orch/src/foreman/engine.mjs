@@ -10,7 +10,7 @@ import { loadConfig } from '../config.mjs';
 
 /**
  * @param {string|null} stateRoot
- * @returns {(argv: string[], options?: {expectedClaimToken?: string}) => Promise<{ok: boolean, exitCode: number, out: any, text: string, error: string|null, code: string|null}>}
+ * @returns {(argv: string[], options?: {expectedClaimToken?: string, inspectOnly?: boolean}) => Promise<{ok: boolean, exitCode: number, out: any, text: string, error: string|null, code: string|null}>}
  */
 export function makeCall(stateRoot) {
   return async function call(argv, options = {}) {
@@ -22,6 +22,7 @@ export function makeCall(stateRoot) {
       args.json = true;
       if (stateRoot && !args['state-root']) args['state-root'] = stateRoot;
       if (options.expectedClaimToken !== undefined && !['review', 'worktree', 'run'].includes(cmd)) throw new Error('claim binding is not supported for this command');
+      if (options.inspectOnly && (cmd !== 'review' || !args.finish || options.expectedClaimToken === undefined)) throw new Error('review inspection requires a bound review finish');
       const value = options.expectedClaimToken === undefined
         ? await runCommand(cmd, args, io)
         : cmd === 'review' ? await cmdReview(args, /** @type {any} */ (io), options)

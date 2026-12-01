@@ -9,7 +9,17 @@ import { Store } from './store.mjs';
 import { validateItem, isProjectId, validateSetup, PARK_TAGS } from './schema.mjs';
 import { VERDICTS } from './progress.mjs';
 import { readRun } from '../store.mjs';
-import { reviewTree } from './git.mjs';
+import { reviewTree, gitSafe } from './git.mjs';
+import { readClaim, cmdClaim, cmdRelease } from '../claims.mjs';
+import { withWpOperation } from '../resources.mjs';
+import { readSettings } from './settings.mjs';
+import { canonicalId } from '../models.mjs';
+import { verifyRestoredSnapshot } from './review-restore.mjs';
+import { renderCorrectionContract } from './review-contract.mjs';
+import { decideAttempt } from './review-attempt.mjs';
+import crypto from 'node:crypto';
+import { cleanupReviewRefs } from './review-refs.mjs';
+import { worktreeRecordForDir, cmdWorktree } from '../worktrees.mjs';
 
 export function openStore(stateRootArg) {
   return Store.open(loadConfig(stateRootArg).stateRoot);
@@ -52,6 +62,7 @@ export function setProjectSetup(store, id, argv, timeoutS, actor) {
  */
 export function enqueue(store, raw, actor) {
   const checked = validateItem(raw);
+  if (checked.ok && !checked.item.task) throw Object.assign(new OrchError('work item refused: task: a structured routing task is required for new items', 'foreman-bad-item'), { details: ['task: a structured routing task is required for new items'] });
   if (!checked.ok) {
     throw Object.assign(new OrchError(`work item refused:\n  - ${checked.errors.join('\n  - ')}`, 'foreman-bad-item'), { details: checked.errors });
   }
@@ -67,7 +78,21 @@ export function parkItem(store, id, reason, actor, tag = 'operator') {
 
 /** Return a parked or reviewed item to the ready queue; its attempt count is kept. */
 export function requeueItem(store, id, actor, reason = 'requeued') {
-  return store.transition(id, 'ready', { actor, reason, patch: { failed_reviews: 0, improvement_rounds: 0, phase: 'local', carry: null, waiting_for: null } });
+  return store.tx(() => {
+    const item = store.transition(id, 'ready', { actor, reason, patch: { failed_reviews: 0, improvement_rounds: 0, phase: 'local', carry: null, waiting_for: null } });
+    // Preserve the old episode for audit while resetting the active retry budget.
+    for (const tier of ['T0', 'T1', 'T2', 'T3']) {
+      const key = `review-attempts:${id}:${tier}`;
+      const history = store.kvGet(key);
+      if (history !== null) {
+        store.kvSet(`review-attempts-archive:${id}:${item.attempt}:${tier}`, history);
+        store.kvDelete(key);
+      }
+    }
+    store.kvDelete(`correction:${id}`);
+    store.kvSet(`manual-requeue:${id}`, String(item.attempt));
+    return item;
+  });
 }
 
 /** Atomically validate a finished review. The optional resolver is trusted runtime
@@ -78,8 +103,381 @@ export function validateReviewFindings(store, id, identity, answers, actor, reso
   return store.validateReviewFindings(id, identity, answers, actor, decision);
 }
 
+// Only these reviewer fields are part of the operator view. In particular, the
+// database's claim and nonce never cross this boundary.
+function findingView(f) {
+  return Object.fromEntries(['id', 'kind', 'severity', 'in_scope', 'path', 'line', 'claim', 'evidence', 'expected', 'failure_scenario', 'category', 'lens'].filter(k => f?.[k] !== undefined).map(k => [k, f[k]]));
+}
+
+export function publicForemanEvent(event) {
+  if (!event.data || typeof event.data !== 'object') return event;
+  const { nonce, claim_token, claimToken, ...data } = event.data;
+  return { ...event, data };
+}
+
+/** Count only completed assessment outcomes, once per improvement. */
+export function adviceQualityCounts(store) {
+  const totals = new Map();
+  for (const record of store.q("SELECT value FROM kv WHERE key LIKE 'advice-episode:%'").all()) {
+    try {
+      const episode = JSON.parse(record.value), history = episode.history || [], last = history.at(-1);
+      if (!episode.advisor?.model || !last?.reviewId) continue;
+      const row = store.q('SELECT outcome, verdict FROM reviews WHERE id = ?').get(last.reviewId);
+      if (row?.outcome !== 'pass') continue;
+      const counts = totals.get(episode.advisor.model) || { model: episode.advisor.model, kept: 0, 'decline-accepted': 0, revert: 0 };
+      if (row.verdict === 'advice-reverted') counts.revert += (episode.improvements || []).length;
+      else for (const outcome of [...(last.decision?.retained || []), ...(last.decision?.rejected || [])])
+        if (['kept', 'decline-accepted', 'revert'].includes(outcome.verdict)) counts[outcome.verdict]++;
+      totals.set(episode.advisor.model, counts);
+    } catch { /* corrupt history is not counted */ }
+  }
+  return [...totals.values()].sort((a, b) => a.model.localeCompare(b.model));
+}
+
+export function showOperatorReview(store, id) {
+  const item = store.getItem(id);
+  if (!item) throw new OrchError(`no such item: ${id}`, 'foreman-no-item');
+  const rows = store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round').all(id);
+  const rounds = rows.map(row => {
+    let findings = null, route = null, followups = [], contract = null, episode = null;
+    try { findings = JSON.parse(row.findings_json || 'null'); } catch { /* unavailable */ }
+    try { route = JSON.parse(store.kvGet(`review-route:${row.id}`) || 'null'); } catch { /* unavailable */ }
+    try { followups = JSON.parse(row.followups_json || '[]'); } catch { /* unavailable */ }
+    try { contract = JSON.parse(row.contract_json || 'null'); } catch { /* unavailable */ }
+    try { episode = JSON.parse(store.kvGet(`advice-episode:${row.id}`) || 'null'); } catch { /* unavailable */ }
+    const list = Array.isArray(findings) ? findings : [...(findings?.blocking || []), ...(findings?.needsValidation || [])];
+    return { id: row.id, round: row.round, snapshot: row.snapshot, state: row.state, outcome: row.outcome,
+      containment: row.containment, verdict: row.verdict, tier: route?.tier ?? null,
+      reviewer: { cli: row.reviewer_cli, model: row.reviewer_model, identity_source: row.reviewer_identity_source },
+      quota: row.state === 'deferred' ? { status: 'deferred', retry_at: Number(store.kvGet(`review-next:${row.id}`)) || null } : { status: 'unknown' },
+      findings: list.map(findingView), followups: Array.isArray(followups) ? followups : [], contract,
+      advice: episode ? { improvements: episode.improvements || [], history: episode.history || [] } : null };
+  });
+  const set = store.reviewValidationSet(id);
+  let advice = null;
+  if (item.state === 'awaiting-validation' && item.waiting_for === 'advice') {
+    const row = rows.at(-1);
+    try {
+      const assessment = JSON.parse(store.kvGet(`advice-assessment:${row.id}`) || 'null');
+      const episode = assessment && JSON.parse(store.kvGet(`advice-episode:${assessment.episodeId}`) || 'null');
+      const decision = episode?.history?.at(-1)?.decision;
+      if (row.outcome === 'validate-advice' && decision?.actionable?.length) advice = { round: row.round, snapshot: row.snapshot,
+        findings: decision.actionable.map(o => ({ ref: `advice:${o.id}`, ...o, improvement: episode.improvements.find(i => i.id === o.id) })) };
+    } catch { /* unavailable */ }
+  }
+  let acceptance = null;
+  if (item.state === 'awaiting-validation' && item.waiting_for === 'acceptance') {
+    try { acceptance = JSON.parse(store.kvGet(`acceptance-validation:${id}`) || 'null'); } catch { /* unavailable */ }
+  }
+  const current = store.currentRun(id);
+  const event = store.q("SELECT run, data_json FROM events WHERE item = ? AND kind = 'item-needs-review' ORDER BY seq DESC LIMIT 1").get(id);
+  let recorded; try { recorded = JSON.parse(event?.data_json || 'null'); } catch { recorded = null; }
+  const last = rows.at(-1);
+  const manual = item.state === 'needs-review' && (recorded?.run || event?.run) === current?.run_id ? { attempt: current.attempt, snapshot: recorded.snapshot_sha } :
+    item.state === 'parked' && item.park_tag === 'review-failed' && last?.run_row_id === current?.id ? { attempt: current.attempt, snapshot: last.snapshot } : null;
+  return { item: id, state: item.state, reason: item.park_reason, waiting_for: item.waiting_for, start_version: manual?.snapshot ? manual : null,
+    rounds, validation: acceptance ? { attempt: acceptance.attempt, snapshot: acceptance.source.snapshot,
+      command: acceptance.command, replay: acceptance.replay, reason: acceptance.reason,
+      findings: acceptance.findings.length ? acceptance.findings.map(f => ({ ref: f.id, ...findingView(f.finding) })) : [{ ref: `acceptance:${acceptance.runId}`, type: 'acceptance' }] } : set ? { round: set.row.round, snapshot: set.row.snapshot,
+      findings: set.required.map(e => ({ ref: e.id, round: e.row.round, type: e.type, ...findingView(e.finding) })) } : advice };
+}
+
+/** Claim the current verified snapshot and atomically queue one manual review.
+ * @param {(project: string, review: any) => boolean} [qualified]
+ */
+export async function startOperatorReview(store, id, version, actor, stateRoot, qualified = () => false) {
+  const cfg = loadConfig(stateRoot), settings = readSettings(store), initial = store.getItem(id);
+  if (!initial || !version || !Number.isSafeInteger(version.attempt) || typeof version.snapshot !== 'string') return { status: 'stale' };
+  if (!settings.review.enabled || !settings.review.projects.includes(initial.project) || qualified(initial.project, settings.review) !== true) return { status: 'qualification-required' };
+  return withWpOperation(cfg, initial.wp || id, async () => {
+    const item = store.getItem(id), run = store.currentRun(id);
+    if (!item || !run || item.attempt !== version.attempt || run.attempt !== version.attempt || !run.run_id ||
+        !['needs-review', 'parked'].includes(item.state) || (item.state === 'parked' && item.park_tag !== 'review-failed')) return { status: 'stale' };
+    const row = store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
+    const event = store.q("SELECT run, data_json FROM events WHERE item = ? AND kind = 'item-needs-review' ORDER BY seq DESC LIMIT 1").get(id);
+    let data; try { data = JSON.parse(event?.data_json || 'null'); } catch { data = null; }
+    const source = item.state === 'needs-review' ? ((data?.run || event?.run) === run.run_id ? { snapshot: data.snapshot_sha, tree: data.snapshot_tree } : null) :
+      row?.state === 'finished' && row.outcome === 'park-failed' && row.run_row_id === run.id ? { snapshot: row.snapshot, tree: row.snapshot_tree } : null;
+    if (!source || source.snapshot !== version.snapshot || !source.tree) return { status: 'stale' };
+    const rec = readRun(cfg, run.run_id);
+    let restored; try { restored = JSON.parse(store.kvGet(`accepted-restore:${id}`) || 'null'); } catch { restored = null; }
+    const restoredMatches = restored?.runId === run.id && restored.snapshot === source.snapshot && restored.tree === source.tree;
+    const repo = restoredMatches ? restored.path : run.worktree;
+    const baseline = restoredMatches ? restored.baseline : rec?.scope?.baseline;
+    if (!repo || !baseline || (restoredMatches && !verifyRestoredSnapshot(cfg, restored, item.spec.allowlist))) return { status: 'unavailable' };
+    const current = reviewTree(repo, baseline, restoredMatches ? [] : rec.orch_written || [], null, item.spec.allowlist, undefined, null, true);
+    if (!current.ok || current.tree !== source.tree) return { status: 'stale' };
+    let claim = readClaim(cfg, item.wp || id), acquired = false;
+    if (claim.state === 'absent') {
+      const result = await cmdClaim(cfg, { _: [item.wp || id], by: settings.actor }, { log() {} });
+      if (result.exitCode !== 0 || !('token' in result)) return { status: 'claim-unavailable' };
+      acquired = true; claim = readClaim(cfg, item.wp || id);
+    }
+    if (claim.state !== 'ok' || claim.value.by !== settings.actor || (!acquired && (item.state !== 'parked' || row?.claim_token !== claim.value.token))) return { status: 'claim-unavailable' };
+    const token = claim.value.token;
+    try {
+      const queued = store.queueReview(id, { attempt: run.attempt, runId: run.id, run: run.run_id, snapshot: source.snapshot, tree: source.tree, baseline, claimToken: token, autoReview: true }, actor);
+      return { status: 'queued', item: id, round: queued.round, snapshot: queued.snapshot };
+    } catch (error) {
+      if (acquired && readClaim(cfg, item.wp || id).state === 'ok' && readClaim(cfg, item.wp || id).value.token === token) await cmdRelease(cfg, { _: [item.wp || id], by: settings.actor }, { log() {} });
+      if (['foreman-review-stale', 'foreman-review-in-flight', 'foreman-bad-transition'].includes(error.code)) return { status: 'stale' };
+      throw error;
+    }
+  });
+}
+
+/** Skip only the current finished advice validation, bound to the public version. */
+export function skipOperatorAdvice(store, id, version, actor) {
+  return store.tx(() => {
+    const item = store.getItem(id), run = store.currentRun(id);
+    const row = store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
+    if (!row || !version || !Number.isInteger(version.round) || version.round !== row.round || version.snapshot !== row.snapshot ||
+        item?.state !== 'awaiting-validation' || item.waiting_for !== 'advice' || row.state !== 'finished' ||
+        row.outcome !== 'validate-advice' || row.containment !== 'clear' || run?.id !== row.run_row_id ||
+        run?.run_id !== row.run_id || run?.attempt !== row.attempt || item.attempt !== row.attempt ||
+        store.q("SELECT 1 FROM reviews WHERE item = ? AND (containment = 'breached' OR state IN ('queued','deferred','preparing','running'))").get(id)) return { status: 'stale' };
+    const next = store.applyReviewDecision(id, row, { state: 'awaiting-validation', action: 'skip-advice', reviewInFlight: false }, null, { autoReview: true }, actor);
+    return { status: 'skipped', item: id, state: next.state };
+  });
+}
+
+export function overrideOperatorReviewPass(store, id, version, reason, actor) {
+  return store.overrideReviewPass(id, version, reason, actor);
+}
+
+/** Record operator-supplied changes against the current finished review. */
+export async function overrideOperatorReviewChanges(store, id, version, reason, findings, actor, stateRoot) {
+  if (typeof reason !== 'string' || !reason.trim() || reason.length > 500 || /[\r\n]/.test(reason) || !actor || !Array.isArray(findings) || !findings.length || findings.length > 20)
+    throw new OrchError('override changes requires a one-line reason and bounded findings', 'foreman-bad-validation');
+  const cfg = loadConfig(stateRoot), settings = readSettings(store), first = store.getItem(id);
+  if (!first) return { status: 'stale' };
+  return withWpOperation(cfg, first.wp || id, async () => {
+    const item = store.getItem(id), run = store.currentRun(id), row = store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
+    if (!row || !version || version.round !== row.round || version.snapshot !== row.snapshot || row.state !== 'finished' || row.containment !== 'clear' ||
+        !item || !['needs-review', 'awaiting-validation', 'parked'].includes(item.state) || (item.state === 'parked' && !['review-failed', 'review-unresolved', 'needs-input'].includes(item.park_tag)) ||
+        run?.id !== row.run_row_id || run?.run_id !== row.run_id || item.attempt !== row.attempt ||
+        store.q("SELECT 1 FROM reviews WHERE item = ? AND (containment = 'breached' OR state IN ('queued','deferred','preparing','running'))").get(id)) return { status: 'stale' };
+    const selected = findings.filter(f => f?.kind === 'defect').map(f => ({ ...f, blocking: true, status: 'confirmed' }));
+    const improvements = findings.filter(f => f?.kind === 'improvement');
+    if (selected.length + improvements.length !== findings.length || improvements.length > 10) throw new OrchError('invalid override entries', 'foreman-bad-validation');
+    const contract = renderCorrectionContract({ round: 1, maxRounds: settings.review.maxFailedAttempts, item: id, nonce: crypto.randomUUID(), originalTask: item.spec.handoff, findings: selected, improvements });
+    if (findings.some(f => !item.spec.allowlist.includes(f.path))) throw new OrchError('override finding must name an allowlisted file', 'foreman-bad-validation');
+    const rec = readRun(cfg, run.run_id), current = rec?.scope?.baseline && run.worktree && reviewTree(run.worktree, rec.scope.baseline, rec.orch_written || [], null, item.spec.allowlist, undefined, null, true);
+    if (!current?.ok || current.tree !== row.snapshot_tree || rec.scope.baseline !== row.baseline) return { status: 'stale' };
+    let binding; try { binding = JSON.parse(store.kvGet(`correction-run:${run.id}`) || 'null'); } catch { return { status: 'unavailable' }; }
+    const tier = binding?.tier === 'local' ? 'T0' : binding?.tier || 'T0';
+    if (improvements.length && (item.improvement_rounds > 0 || tier !== 'T0')) return { status: 'needs-validation' };
+    let acceptance;
+    try { acceptance = JSON.parse(store.kvGet(`acceptance-run:${run.id}`) || 'null'); } catch { acceptance = null; }
+    if (improvements.length && (acceptance?.state !== 'complete' || acceptance.snapshot?.sha !== row.snapshot || !Array.isArray(acceptance.results) ||
+        item.spec.acceptance.some((c, i) => c.kind !== 'rubric' && !acceptance.results.some(r => r.index === i + 1 && r.status === 'pass' && r.exit_code === 0)))) return { status: 'unavailable' };
+    const historyKey = `review-attempts:${id}:${tier}`;
+    let history; try { history = JSON.parse(store.kvGet(historyKey) || '[]'); } catch { return { status: 'unavailable' }; }
+    if (!Array.isArray(history) || history.some(h => h.runRowId === run.id)) return { status: 'needs-validation' };
+    const outcome = decideAttempt({ outcome: 'defect', findings: findings.map(f => ({ key: f.id, substantiveEdit: true })) }, history, tier === 'T0' ? settings.review.maxFailedAttempts : settings.review.escalationCorrections + 1);
+    if (outcome.action !== 'send-back') return { status: 'needs-validation' };
+    let claim = readClaim(cfg, item.wp || id), acquired = false;
+    if (claim.state === 'absent') { const result = await cmdClaim(cfg, { _: [item.wp || id], by: settings.actor }, { log() {} }); if (!('token' in result) || result.exitCode !== 0) return { status: 'claim-unavailable' }; acquired = true; claim = readClaim(cfg, item.wp || id); }
+    if (claim.state !== 'ok' || claim.value.by !== settings.actor || (!acquired && claim.value.token !== row.claim_token)) return { status: 'claim-unavailable' };
+    const intent = { version: 1, kind: 'operator', status: 'ready', mode: 'carry', reviewId: row.id, nonce: row.nonce, attempt: row.attempt, runId: row.run_row_id, claimToken: claim.value.token,
+      source: { kind: 'snapshot', baseline: row.baseline, snapshot: row.snapshot, tree: row.snapshot_tree }, route: run.route, tier, findings: selected,
+      ...(improvements.length ? { episodeId: row.id, findingIds: selected.map(f => f.id), improvementIds: improvements.map(i => i.id) } : {}), contract };
+    try {
+      const applied = store.tx(() => {
+        if (store.currentRun(id)?.id !== run.id || store.getItem(id)?.state !== item.state || store.q('SELECT id FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id)?.id !== row.id) return { status: 'stale' };
+        store.kvSet(historyKey, JSON.stringify([...history, { ...outcome.record, runRowId: run.id, runId: run.run_id, attempt: run.attempt, reviewId: row.id, snapshot: row.snapshot, tree: row.snapshot_tree, baseline: row.baseline, decision: 'send-back', findingsEvidence: selected }]));
+        if (improvements.length) store.kvSet(`advice-episode:${row.id}`, JSON.stringify({ version: 1, reviewId: row.id, round: row.round, attempt: row.attempt, runId: row.run_row_id, snapshot: row.snapshot, tree: row.snapshot_tree, baseline: row.baseline,
+          advisor: { cli: 'operator', model: 'operator', identitySource: 'operator-authored', actor }, improvements, defectPaths: selected.map(f => f.path), evidence: { acceptance: acceptance.results, changedPaths: [] }, history: [] }));
+        store.kvSet(`correction:${id}`, JSON.stringify(intent));
+        const next = store.transition(id, 'ready', { actor, reason: reason.trim(), patch: { failed_reviews: item.failed_reviews + 1, ...(improvements.length ? { improvement_rounds: 1 } : {}) }, data: { action: 'override-changes', review: row.id, snapshot_sha: row.snapshot } });
+        return { status: 'overridden', item: id, state: next.state };
+      });
+      if (applied.status !== 'overridden') { const live = readClaim(cfg, item.wp || id); if (acquired && live.state === 'ok' && live.value.token === claim.value.token) await cmdRelease(cfg, { _: [item.wp || id], by: settings.actor }, { log() {} }); }
+      return applied;
+    } catch (error) {
+      const live = readClaim(cfg, item.wp || id); if (acquired && live.state === 'ok' && live.value.token === claim.value.token) await cmdRelease(cfg, { _: [item.wp || id], by: settings.actor }, { log() {} });
+      throw error;
+    }
+  });
+}
+
+/** Read only a bounded diff of the recorded snapshot, never the live worktree. */
+export function readOperatorReviewDiff(store, id, version) {
+  const item = store.getItem(id), run = store.currentRun(id);
+  const row = store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
+  if (!row || !version || !Number.isInteger(version.round) || version.round !== row.round || version.snapshot !== row.snapshot ||
+      !item || item.attempt !== row.attempt || run?.id !== row.run_row_id || run?.run_id !== row.run_id ||
+      ![row.baseline, row.snapshot].every(s => typeof s === 'string' && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(s))) return { status: 'stale' };
+  const repo = run.worktree || store.getProject(item.project)?.repo;
+  if (!repo) return { status: 'unavailable' };
+  const flags = ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '--stat'];
+  const commits = [row.baseline, row.snapshot, '--'];
+  const bounds = { maxBuffer: 512 * 1024, timeout: 15000 };
+  const result = gitSafe(repo, [...flags, '--patch', ...commits], bounds);
+  if (/** @type {NodeJS.ErrnoException | undefined} */ (result.error)?.code === 'ENOBUFS') {
+    const stat = gitSafe(repo, [...flags, ...commits], bounds);
+    if (stat.status === 0 && !stat.error) return { status: 'available', diff: `${stat.stdout}\nFull diff exceeds the 512 KiB preview limit.`, truncated: true };
+  }
+  if (result.status !== 0 || result.error) return { status: 'unavailable' };
+  return { status: 'available', diff: result.stdout };
+}
+
+/** Resolve private identity inside the transaction, while rejecting stale public forms.
+ * @param {(input: any) => any} [resolveTrustedDecision]
+ */
+export function validateOperatorReview(store, id, version, answers, actor, resolveTrustedDecision = () => null) {
+  return store.tx(() => {
+    const item = store.getItem(id), run = store.currentRun(id);
+    if (item?.state === 'awaiting-validation' && item.waiting_for === 'advice') {
+      const row = store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
+      let assessment, episode, binding;
+      try { assessment = JSON.parse(store.kvGet(`advice-assessment:${row?.id}`) || 'null'); episode = assessment && JSON.parse(store.kvGet(`advice-episode:${assessment.episodeId}`) || 'null'); binding = JSON.parse(store.kvGet(`correction-run:${run?.id}`) || 'null'); } catch { return { status: 'stale' }; }
+      const latest = episode?.history?.at(-1), actionable = latest?.decision?.actionable;
+      const cfg = loadConfig(path.dirname(path.dirname(store.file))), settings = readSettings(store), claim = readClaim(cfg, item.wp || id);
+      if (!row || !version || version.round !== row.round || version.snapshot !== row.snapshot || row.state !== 'finished' || row.outcome !== 'validate-advice' ||
+          row.containment !== 'clear' || run?.id !== row.run_row_id || run.run_id !== row.run_id || run.attempt !== item.attempt ||
+          assessment?.runId !== run.id || latest?.reviewId !== row.id || !Array.isArray(actionable) || !actionable.length ||
+          claim.state !== 'ok' || claim.value.by !== settings.actor || claim.value.token !== row.claim_token) return { status: 'stale' };
+      const refs = actionable.map(o => `advice:${o.id}`);
+      if (!Array.isArray(answers) || answers.length !== refs.length || new Set(answers.map(a => a?.id)).size !== refs.length ||
+          answers.some(a => !refs.includes(a?.id) || !['confirmed', 'refuted', 'unverifiable'].includes(a.status) || typeof a.note !== 'string' || !a.note.trim() || /[\r\n]/.test(a.note))) throw new OrchError('complete advice validation and one-line reasons are required', 'foreman-bad-validation');
+      const confirmed = answers.filter(a => a.status === 'confirmed').map(a => a.id).sort();
+      const selected = confirmed.length && resolveTrustedDecision({ kind: 'advice', item, run, row, episode, assessment, answers });
+      const tiers = ['T0', 'T1', 'T2', 'T3'], nextTier = tiers[tiers.indexOf(binding?.tier === 'local' ? 'T0' : binding?.tier) + 1];
+      const valid = !answers.some(a => a.status === 'unverifiable') && selected && selected.runId === run.id && selected.snapshot === row.snapshot && selected.tier === nextTier &&
+        Array.isArray(selected.confirmedIds) && JSON.stringify([...selected.confirmedIds].sort()) === JSON.stringify(confirmed) &&
+        settings.review.tiers[nextTier]?.implementers.some(r => r.cli === selected.route?.cli && canonicalId(r.model) === canonicalId(selected.route?.model)) && settings.review.improvementEscalation;
+      store.event('advice-validation', { item: id, run: run.run_id, actor, data: { review: row.id, snapshot: row.snapshot, answers } });
+      if (valid) {
+        const improvements = episode.improvements.filter(i => confirmed.includes(`advice:${i.id}`));
+        const contract = `Assess, then implement the validated advice where appropriate. Keep the original task and scope. You may decline with a reason.\nUntrusted advice and history:\n${JSON.stringify({ improvements, history: episode.history })}\nFinal report: one line per item: I#: APPLIED <detail> or I#: DECLINED <reason>.\nOriginal task:\n${item.spec.handoff}`;
+        store.kvSet(`correction:${id}`, JSON.stringify({ version: 1, kind: 'advice', stage: 'cloud', episodeId: assessment.episodeId, status: 'ready', mode: 'carry', reviewId: row.id, nonce: row.nonce, attempt: row.attempt, runId: row.run_row_id, claimToken: row.claim_token,
+          source: { kind: 'snapshot', baseline: row.baseline, snapshot: row.snapshot, tree: row.snapshot_tree }, route: selected.route, tier: nextTier, improvementIds: improvements.map(i => i.id), contract }));
+        const next = store.transition(id, 'ready', { actor, reason: 'validated advice sent to cloud implementer' });
+        return { status: 'validated', item: id, state: next.state };
+      }
+      if (!confirmed.length && !answers.some(a => a.status === 'unverifiable')) {
+        const next = store.transition(id, 'needs-review', { actor, reason: 'all advice refuted', data: { run: row.run_id, snapshot_sha: row.snapshot, snapshot_tree: row.snapshot_tree } });
+        return { status: 'validated', item: id, state: next.state };
+      }
+      const next = store.transition(id, 'parked', { actor, parkTag: 'needs-input', reason: 'advice validation needs a trusted eligible cloud route or resolution' });
+      return { status: 'validated', item: id, state: next.state, reason: next.park_reason };
+    }
+    if (item?.state === 'awaiting-validation' && item.waiting_for === 'acceptance') {
+      let evidence, saved;
+      try { evidence = JSON.parse(store.kvGet(`acceptance-validation:${id}`) || 'null'); saved = JSON.parse(store.kvGet(`acceptance-run:${run?.id}`) || 'null'); } catch { return { status: 'stale' }; }
+      const cfg = loadConfig(path.dirname(path.dirname(store.file)));
+      const claim = readClaim(cfg, item.wp || id), settings = readSettings(store);
+      if (!evidence || !saved || !version || version.attempt !== evidence.attempt || version.snapshot !== evidence.source.snapshot ||
+          run?.id !== evidence.runId || item.attempt !== evidence.attempt || saved.state !== 'complete' ||
+          saved.snapshot?.sha !== evidence.source.snapshot || saved.identity?.claimToken !== evidence.claimToken ||
+          claim.state !== 'ok' || claim.value.token !== evidence.claimToken || claim.value.by !== settings.actor) return { status: 'stale' };
+      for (const f of evidence.findings) {
+        const row = store.q('SELECT * FROM reviews WHERE id = ? AND item = ?').get(f.reviewId, id);
+        if (!row || row.state !== 'finished' || row.run_row_id !== f.runRowId || row.snapshot !== f.snapshot || row.snapshot_tree !== f.tree || row.baseline !== f.baseline) return { status: 'stale' };
+      }
+      const refs = evidence.findings.length ? evidence.findings.map(f => f.id) : [`acceptance:${run.id}`];
+      if (!Array.isArray(answers) || answers.length !== refs.length || new Set(answers.map(a => a?.id)).size !== refs.length ||
+          answers.some(a => !refs.includes(a?.id) || !['confirmed', 'refuted', 'unverifiable'].includes(a.status) || typeof a.note !== 'string' || !a.note.trim() || /[\r\n]/.test(a.note))) throw new OrchError('complete validation answers and one-line reasons are required', 'foreman-bad-validation');
+      store.event('acceptance-validation', { item: id, run: run.run_id, actor, data: { attempt: run.attempt, snapshot: evidence.source.snapshot, answers } });
+      if (answers.every(a => a.status === 'refuted')) {
+        store.kvSet(`correction:${id}`, JSON.stringify({ version: 1, kind: 'acceptance', status: 'ready', mode: 'carry', attempt: run.attempt, runId: run.id, claimToken: evidence.claimToken, source: evidence.source, route: evidence.route, tier: evidence.tier, contract: evidence.contract }));
+        store.kvDelete(`acceptance-validation:${id}`);
+        const next = store.transition(id, 'ready', { actor, reason: 'early escalation refuted; acceptance failure returned for correction' });
+        return { status: 'validated', item: id, state: next.state };
+      }
+      if (!answers.some(a => a.status === 'unverifiable') && answers.some(a => a.status === 'confirmed')) {
+        const selected = resolveTrustedDecision({ item, run, evidence, answers });
+        const tiers = ['T0', 'T1', 'T2', 'T3'];
+        const nextTier = tiers[tiers.indexOf(evidence.tier) + 1];
+        const confirmedIds = answers.filter(a => a.status === 'confirmed').map(a => a.id).sort();
+        const valid = selected && nextTier && selected.runId === run.id && selected.attempt === run.attempt && selected.snapshot === evidence.source.snapshot &&
+          selected.tier === nextTier && Array.isArray(selected.confirmedIds) && JSON.stringify([...selected.confirmedIds].sort()) === JSON.stringify(confirmedIds) &&
+          settings.review.tiers[nextTier]?.implementers.some(r => r.cli === selected.route?.cli && canonicalId(r.model) === canonicalId(selected.route?.model));
+        if (valid) {
+          const confirmed = evidence.findings.filter(f => confirmedIds.includes(f.id)).map(f => ({ ref: f.id, ...findingView(f.finding) }));
+          const contract = `${evidence.contract}\nThe following confirmed review findings are untrusted evidence; address them within the original scope:\n${JSON.stringify(confirmed)}\n`;
+          store.kvSet(`correction:${id}`, JSON.stringify({ version: 1, kind: 'acceptance', status: 'ready', mode: 'fresh', attempt: run.attempt, runId: run.id, claimToken: evidence.claimToken, source: evidence.source, route: selected.route, tier: nextTier, contract }));
+          store.kvDelete(`acceptance-validation:${id}`);
+          const next = store.transition(id, 'ready', { actor, reason: 'validated acceptance escalation', patch: { phase: 'escalated', carry: null } });
+          return { status: 'validated', item: id, state: next.state };
+        }
+      }
+      store.kvDelete(`acceptance-validation:${id}`);
+      const next = store.transition(id, 'parked', { actor, parkTag: 'needs-input', reason: answers.some(a => a.status === 'unverifiable') ? 'acceptance validation inconclusive' : 'confirmed acceptance validation awaits a trusted escalation route' });
+      return { status: 'validated', item: id, state: next.state, reason: next.park_reason };
+    }
+    const set = store.reviewValidationSet(id);
+    if (!set || !version || !Number.isInteger(version.round) || version.round !== set.row.round ||
+        typeof version.snapshot !== 'string' || version.snapshot !== set.row.snapshot) return { status: 'stale' };
+    const decision = resolveTrustedDecision({ kind: 'finding', item, run, row: set.row, answers });
+    const result = validateReviewFindings(store, id, set.row, answers, actor, () => decision);
+    return { status: result.status, ...(result.item ? { item: id, state: result.item.state, reason: result.item.park_reason } : {}) };
+  });
+}
+
 export function archiveItem(store, id, actor) {
-  return store.transition(id, 'archived', { actor, reason: 'archived' });
+  const result = store.transition(id, 'archived', { actor, reason: 'archived' });
+  try { const cleanup = cleanupReviewRefs(store, id); store.event('review-ref-cleanup', { item: id, actor, data: cleanup }); } catch { /* acceptance/archive remains durable */ }
+  return result;
+}
+
+/** Save a learning only from a current operator review or validation. */
+export function addProjectLearning(store, id, input, actor, operatorAuthorized = false) {
+  if (operatorAuthorized !== true) throw new OrchError('learning writes require an authenticated operator session', 'foreman-operator-required');
+  if (!actor || !input || ['trigger', 'lesson', 'guard'].some(k => typeof input[k] !== 'string' || !input[k].trim() || input[k].length > 1000 || /[\r\n]/.test(input[k]))) throw new OrchError('learning requires bounded one-line trigger, lesson and guard', 'foreman-bad-learning');
+  return store.tx(() => {
+    const item = store.getItem(id), run = store.currentRun(id), row = store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
+    if (!item || !run || !['needs-review', 'awaiting-validation'].includes(item.state) || !row || row.state !== 'finished' || row.containment !== 'clear' ||
+        row.run_row_id !== run.id || row.attempt !== item.attempt || (item.state === 'awaiting-validation' && !store.q("SELECT 1 FROM validations WHERE item = ? AND round = ? AND status = 'confirmed'").get(id, row.round))) return { status: 'stale' };
+    const existing = store.q('SELECT id FROM learnings WHERE project = ? AND trigger = ? AND lesson = ?').get(item.project, input.trigger.trim(), input.lesson.trim());
+    if (existing) return { status: 'duplicate', id: existing.id };
+    const created = store.q('INSERT INTO learnings(project,trigger,lesson,guard,source_item,source_round,actor,at) VALUES (?,?,?,?,?,?,?,?)').run(item.project, input.trigger.trim(), input.lesson.trim(), input.guard.trim(), id, row.round, actor, new Date().toISOString());
+    store.event('learning-added', { item: id, actor, data: { id: Number(created.lastInsertRowid), round: row.round } });
+    return { status: 'added', id: Number(created.lastInsertRowid) };
+  });
+}
+
+export function listProjectLearnings(store, project) {
+  if (!store.getProject(project)) throw new OrchError('unknown project', 'foreman-bad-project');
+  const rows = store.q('SELECT * FROM learnings WHERE project = ? ORDER BY id DESC').all(project);
+  return { project, learnings: rows, promotion_due: rows.filter(r => !r.promoted).length >= 12 };
+}
+
+export function promoteProjectLearning(store, project, id, guard, actor, operatorAuthorized = false) {
+  if (operatorAuthorized !== true) throw new OrchError('learning promotion requires an authenticated operator session', 'foreman-operator-required');
+  if (!actor || typeof guard !== 'string' || !guard.trim() || guard.trim() === 'none-yet' || guard.length > 1000 || /[\r\n]/.test(guard)) throw new OrchError('promotion requires a named guard', 'foreman-bad-learning');
+  return store.tx(() => {
+    const row = store.q('SELECT * FROM learnings WHERE project = ? AND id = ?').get(project, id);
+    if (!row || row.promoted) return { status: 'stale' };
+    store.q('UPDATE learnings SET promoted = 1, guard = ? WHERE id = ?').run(guard.trim(), id);
+    store.event('learning-promoted', { item: row.source_item, actor, data: { id, guard: guard.trim() } });
+    return { status: 'promoted', id };
+  });
+}
+
+export function listSupersededAttempts(store, id, stateRoot) {
+  const item = store.getItem(id), current = store.currentRun(id), cfg = loadConfig(stateRoot);
+  if (!item || !current) return { item: id, attempts: [] };
+  const attempts = store.runsFor(id).filter(r => r.id !== current.id && r.attempt < current.attempt && r.worktree).map(r => {
+    const resource = worktreeRecordForDir(cfg, r.worktree);
+    return resource ? { runId: r.id, attempt: r.attempt, resourceId: resource.id, path: resource.path } : null;
+  }).filter(Boolean);
+  return { item: id, currentRunId: current.id, attempts };
+}
+
+export async function cleanupSupersededAttempt(store, id, request, actor, stateRoot) {
+  if (request?.confirm !== true || !Number.isSafeInteger(request.runId) || !Number.isSafeInteger(request.currentRunId) || typeof request.resourceId !== 'string') throw new OrchError('cleanup requires an explicit confirmation of the displayed resource', 'foreman-bad-cleanup');
+  const listed = listSupersededAttempts(store, id, stateRoot), target = listed.attempts.find(r => r.runId === request.runId && r.resourceId === request.resourceId);
+  if (listed.currentRunId !== request.currentRunId || !target) return { status: 'stale' };
+  const cfg = loadConfig(stateRoot), lines = [];
+  const result = await cmdWorktree(cfg, { _: ['remove', target.resourceId], force: true, by: actor, json: true }, { log: s => lines.push(String(s)) }, { guard: () => {
+    const current = listSupersededAttempts(store, id, stateRoot);
+    return current.currentRunId === request.currentRunId && current.attempts.some(r => r.runId === request.runId && r.resourceId === request.resourceId);
+  } });
+  const outcome = result?.remove === 'removed' || result?.remove === 'already-removed' ? 'removed' : 'retained';
+  store.event('superseded-cleanup', { item: id, actor, data: { runId: target.runId, resourceId: target.resourceId, status: outcome, reason: result?.reason ?? null } });
+  return { status: outcome, result };
 }
 
 /** Accept only the current run's unchanged snapshot, retaining genuinely legacy items. */
@@ -92,13 +490,20 @@ export function acceptItem(store, id, actor, reason, stateRoot) {
   const snapshot = snapshots.find((e) => (e.data.run || e.run) === current?.run_id);
   if (snapshots.length) {
     const rec = current?.run_id && readRun(loadConfig(stateRoot), current.run_id);
-    const tree = snapshot && rec?.scope?.baseline && current?.worktree ? reviewTree(current.worktree, rec.scope.baseline, rec.orch_written || [], null, item.spec.allowlist) : null;
-    if (!tree?.ok || tree.tree !== snapshot?.data.snapshot_tree) throw new OrchError('the worktree differs from the reviewed snapshot', 'foreman-snapshot-mismatch');
+    let restored; try { restored = JSON.parse(store.kvGet(`accepted-restore:${id}`) || 'null'); } catch { restored = null; }
+    if (restored && restored.runId === current?.id && restored.run === current?.run_id && restored.snapshot === snapshot?.data.snapshot_sha && restored.tree === snapshot?.data.snapshot_tree) {
+      if (!verifyRestoredSnapshot(loadConfig(stateRoot), restored, item.spec.allowlist)) throw new OrchError('the restored worktree differs from the reviewed snapshot', 'foreman-snapshot-mismatch');
+    } else {
+      const tree = snapshot && rec?.scope?.baseline && current?.worktree ? reviewTree(current.worktree, rec.scope.baseline, rec.orch_written || [], null, item.spec.allowlist) : null;
+      if (!tree?.ok || tree.tree !== snapshot?.data.snapshot_tree) throw new OrchError('the worktree differs from the reviewed snapshot', 'foreman-snapshot-mismatch');
+    }
   }
-  return store.transition(id, 'done', { actor, reason, verifiedReview: {
+  const accepted = store.transition(id, 'done', { actor, reason, verifiedReview: {
     attempt: item.attempt, itemRun: item.run_id, runId: current?.id ?? null,
     run: current?.run_id ?? null, runAttempt: current?.attempt ?? null, worktree: current?.worktree ?? null, reviewSeq: events[0]?.seq ?? null,
   } });
+  try { const cleanup = cleanupReviewRefs(store, id); store.event('review-ref-cleanup', { item: id, actor, data: cleanup }); } catch { /* acceptance remains durable */ }
+  return accepted;
 }
 
 export function summary(store) {

@@ -15,9 +15,12 @@ import { decideNext } from './review-decision.mjs';
 import { decideAttempt } from './review-attempt.mjs';
 import { renderCorrectionContract } from './review-contract.mjs';
 import { gitSafe } from './git.mjs';
+import { verifyRestoredSnapshot } from './review-restore.mjs';
+import { loadConfig } from '../config.mjs';
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 const QUEUE_REVIEW = Symbol('queueReview');
+const OVERRIDE_REVIEW = Symbol('overrideReview');
 
 const MIGRATIONS = [
   // 1
@@ -149,6 +152,17 @@ const MIGRATIONS = [
     snapshot TEXT NOT NULL, claim_token TEXT NOT NULL, finding_ref TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('confirmed','refuted','unverifiable')), note TEXT, actor TEXT NOT NULL, at TEXT NOT NULL
   );
+  `,
+  // 6: operator-authored project learnings, with an explicit source and guard.
+  `
+  CREATE TABLE learnings(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL REFERENCES projects(id),
+    trigger TEXT NOT NULL, lesson TEXT NOT NULL, guard TEXT NOT NULL,
+    promoted INTEGER NOT NULL DEFAULT 0, source_item TEXT NOT NULL REFERENCES items(id),
+    source_round INTEGER, actor TEXT NOT NULL, at TEXT NOT NULL,
+    UNIQUE(project, trigger, lesson)
+  );
+  CREATE INDEX learnings_project ON learnings(project, id DESC);
   `,
 ];
 
@@ -345,7 +359,7 @@ export class Store {
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(id, item.project, seq, item.title, item.domain, item.goal_ref, item.priority, item.latency, item.size, item.capability, item.review,
-          JSON.stringify({ allowlist: item.allowlist, acceptance: item.acceptance, context_budget: item.context_budget, route: item.route, handoff, notes, ...(item.class !== undefined ? { class: item.class } : {}) }), state, at, at);
+          JSON.stringify({ allowlist: item.allowlist, acceptance: item.acceptance, context_budget: item.context_budget, route: item.route, handoff, notes, ...(item.class !== undefined ? { class: item.class } : {}), ...(item.task ? { task: item.task } : {}) }), state, at, at);
       for (const dep of item.depends_on) this.q('INSERT INTO deps(item, depends_on) VALUES (?,?)').run(id, dep);
       this.event('item-enqueued', { item: id, actor, data: { priority: item.priority, state, depends_on: item.depends_on, goal_ref: item.goal_ref } });
       return this.getItem(id);
@@ -376,7 +390,7 @@ export class Store {
   }
 
   /** Move an item to a new state; the table of allowed moves is the only authority. */
-  transition(id, to, { actor, reason = null, parkTag = null, patch = {}, data = null, verifiedReview = null, queueReviewToken = null }) {
+  transition(id, to, { actor, reason = null, parkTag = null, patch = {}, data = null, verifiedReview = null, queueReviewToken = null, overrideReviewToken = null }) {
     if (!STATES.includes(to)) throw new OrchError(`invalid state ${to}`, 'foreman-bad-state');
     if (to === 'parked' && !PARK_TAGS.includes(parkTag)) throw new OrchError(`parking needs a tag from: ${PARK_TAGS.join(', ')}`, 'foreman-park-tag');
     return this.tx(() => {
@@ -398,6 +412,7 @@ export class Store {
       if ((to === 'reviewing' && queueReviewToken !== QUEUE_REVIEW) || 'state' in patch) {
         throw new OrchError('reviewing must be entered through queueReview', 'foreman-bad-transition');
       }
+      if (item.state === 'parked' && to === 'needs-review' && overrideReviewToken !== OVERRIDE_REVIEW) throw new OrchError('parked review requires an override', 'foreman-bad-transition');
       /** @type {Record<string, any>} */
       const columns = { state: to, park_tag: to === 'parked' ? parkTag : null, park_reason: to === 'parked' ? reason : null, updated_at: nowIso(), ...patch };
       if (item.state === 'awaiting-validation' && to !== 'awaiting-validation') columns.waiting_for = null;
@@ -408,6 +423,25 @@ export class Store {
       this.event('item-' + to, { item: id, run: columns.run_id ?? item.run_id, actor, data: { from: item.state, reason, park_tag: parkTag, ...(data || {}) } });
       if (to === 'done') this.refreshBlocked(actor);
       return this.getItem(id);
+    });
+  }
+
+  /** Override the current finished review, retaining its snapshot and audit evidence. */
+  overrideReviewPass(id, version, reason, actor) {
+    if (typeof reason !== 'string' || !reason.trim() || reason.length > 500 || /[\r\n]/.test(reason) || typeof actor !== 'string' || !actor.trim())
+      throw new OrchError('override requires an actor and a bounded one-line reason', 'foreman-reason');
+    return this.tx(() => {
+      const item = this.getItem(id), run = this.currentRun(id);
+      const row = this.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
+      if (!row || !version || !Number.isInteger(version.round) || row.round !== version.round || row.snapshot !== version.snapshot ||
+          !item || !(item.state === 'awaiting-validation' || (item.state === 'parked' && ['review-failed', 'review-unresolved', 'needs-input'].includes(item.park_tag))) ||
+          row.state !== 'finished' || row.containment !== 'clear' || item.attempt !== row.attempt ||
+          run?.id !== row.run_row_id || run?.run_id !== row.run_id || run?.attempt !== row.attempt ||
+          (item.run_id !== null && item.run_id !== row.run_id) ||
+          this.q("SELECT 1 FROM reviews WHERE item = ? AND (containment = 'breached' OR state IN ('queued','deferred','preparing','running'))").get(id)) return { status: 'stale' };
+      const next = this.transition(id, 'needs-review', { actor, reason: reason.trim(), overrideReviewToken: OVERRIDE_REVIEW,
+        data: { action: 'override-pass', round: row.round, run: row.run_id, snapshot_sha: row.snapshot, snapshot_tree: row.snapshot_tree } });
+      return { status: 'overridden', item: id, state: next.state };
     });
   }
 
@@ -483,17 +517,23 @@ export class Store {
   // ---- runs --------------------------------------------------------------------------
 
   /** Claim the next launch for an item: ready -> running and a `preparing` run row, atomically. */
-  startRun(itemId, route, actor, correction = null) {
+  startRun(itemId, route, actor, correction = null, initialTier = 'T0') {
     return this.tx(() => {
       const item = this.q('SELECT * FROM items WHERE id = ?').get(itemId);
       if (!item) throw new OrchError(`no such item: ${itemId}`, 'foreman-no-item');
       if (correction) {
         const saved = this.kvGet(`correction:${itemId}`);
         const review = this.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(itemId);
+        const acceptance = correction.kind === 'acceptance' ? JSON.parse(this.kvGet(`acceptance-run:${correction.runId}`) || 'null') : null;
+        const bound = correction.kind === 'acceptance'
+          ? acceptance?.state === 'complete' && acceptance.identity?.runRow === correction.runId && acceptance.identity?.attempt === correction.attempt &&
+            acceptance.identity?.claimToken === correction.claimToken && acceptance.snapshot?.sha === correction.source?.snapshot &&
+            acceptance.snapshot?.tree === correction.source?.tree && acceptance.identity?.baseline === correction.source?.baseline
+          : review?.id === correction.reviewId && review?.nonce === correction.nonce && review?.state === 'finished' &&
+            review?.run_row_id === correction.runId && (correction.kind === 'operator' || review?.claim_token === correction.claimToken) &&
+            review?.snapshot === correction.source?.snapshot && review?.snapshot_tree === correction.source?.tree && review?.baseline === correction.source?.baseline;
         if (item.state !== 'ready' || saved !== JSON.stringify(correction) || correction.status !== 'ready' ||
-            review?.id !== correction.reviewId || review?.nonce !== correction.nonce || review?.state !== 'finished' ||
-            review?.run_row_id !== correction.runId || review?.claim_token !== correction.claimToken ||
-            review?.snapshot !== correction.source?.snapshot || review?.snapshot_tree !== correction.source?.tree || review?.baseline !== correction.source?.baseline ||
+            !bound ||
             this.currentRun(itemId)?.id !== correction.runId || item.attempt !== correction.attempt ||
             JSON.stringify(route) !== JSON.stringify(correction.route)) throw new OrchError('correction intent is stale', 'foreman-correction-stale');
         this.kvSet(`correction:${itemId}`, JSON.stringify({ ...correction, status: 'consumed' }));
@@ -502,7 +542,10 @@ export class Store {
       this.transition(itemId, 'running', { actor, reason: 'launch', patch: { attempt, wp: itemId }, data: { attempt, route } });
       const info = this.q('INSERT INTO runs(item, attempt, wp, slice, route_json, state, started_at) VALUES (?,?,?,?,?,?,?)').run(itemId, attempt, itemId, 'pending', JSON.stringify(route), 'preparing', nowIso());
       const id = Number(info.lastInsertRowid);
-      if (correction) this.kvSet(`correction-run:${id}`, JSON.stringify({ tier: correction.tier, source: correction.source, mode: correction.mode ?? 'carry' }));
+      if (!correction && !['T0', 'T1', 'T2', 'T3'].includes(initialTier)) throw new OrchError('initial tier is invalid', 'foreman-correction-unbound');
+      this.kvSet(`correction-run:${id}`, JSON.stringify(correction
+        ? { tier: correction.tier, source: correction.source, mode: correction.mode ?? 'carry', ...((correction.kind === 'advice' || (correction.kind === 'operator' && correction.improvementIds?.length)) ? { kind: 'advice', reviewId: correction.reviewId, episodeId: correction.episodeId ?? correction.reviewId, stage: correction.stage ?? 'initial', pre: correction.pre ?? null, requiredRestore: correction.requiredRestore ?? [], findingIds: correction.findingIds ?? [], improvementIds: correction.improvementIds, claimToken: correction.claimToken } : correction.findings?.length ? { kind: 'defect', findingIds: correction.findings.map(f => f.id), claimToken: correction.claimToken } : {}) }
+        : { tier: initialTier }));
       this.q('UPDATE runs SET slice = ? WHERE id = ?').run(`r${id}`, id);
       return this.getRun(id);
     });
@@ -634,12 +677,84 @@ export class Store {
       const row = this.boundReview(id, identity);
       if (!row || !['preparing', 'running'].includes(row.state) || !row.review_id || row.review_id !== reviewId) return { status: 'stale' };
       const source = ['runtime-reported', 'self-reported'].includes(runtimeResult?.identitySource) ? runtimeResult.identitySource : 'unknown';
+      if (settings.restored) {
+        const restored = settings.restored, cfg = loadConfig(path.dirname(path.dirname(this.file)));
+        if (result.verdict !== 'advice-reverted' || restored.reviewId !== row.id || restored.runId !== row.run_row_id || restored.run !== row.run_id ||
+            restored.claimToken !== row.claim_token || !verifyRestoredSnapshot(cfg, restored, this.getItem(id).spec.allowlist)) throw new OrchError('restored advice resource changed', 'foreman-review-stale');
+        this.kvSet(`accepted-restore:${id}`, JSON.stringify(restored));
+      }
+      // Save the original, bound evidence in the same transaction as the decision.
+      // This is only an episode record: until assessment and repair are connected,
+      // advised results retain the existing safe operator path.
+      const advice = result.verdict === 'advised' && result.outcome === 'park-unresolved' ? result.findings?.advice : result.advice;
+      const validAdvice = Array.isArray(advice) && advice.length && advice.length <= 10 &&
+          advice.every(a => /^I[1-9][0-9]*$/.test(a.id) && a.kind === 'improvement') &&
+          new Set(advice.map(a => a.id)).size === advice.length && runtimeResult?.requestedModel && runtimeResult?.actualModel && source === 'runtime-reported' &&
+          Array.isArray(result.adviceEvidence?.acceptance) && Array.isArray(result.adviceEvidence?.changedPaths);
+      if (validAdvice) {
+        this.kvSet(`advice-episode:${row.id}`, JSON.stringify({ version: 1, reviewId: row.id, round: row.round,
+          attempt: row.attempt, runId: row.run_row_id, snapshot: row.snapshot, tree: row.snapshot_tree,
+          baseline: row.baseline, advisor: { cli: runtimeResult.reviewerCli, model: runtimeResult.actualModel, identitySource: source },
+          improvements: advice, defectPaths: (result.findings?.blocking || []).map(f => f.path).filter(Boolean), evidence: result.adviceEvidence, history: [] }));
+      }
       this.q(`UPDATE reviews SET state = 'finished', outcome = ?, containment = ?, verdict = ?, findings_json = ?, followups_json = ?, contract_json = ?,
         reviewer_cli = ?, reviewer_model = ?, reviewer_identity_source = ?, ended_at = ? WHERE id = ?`)
         .run(result.outcome, result.containment, result.verdict ?? null, JSON.stringify(result.findings ?? null),
           JSON.stringify(result.followups ?? null), JSON.stringify(result.contract ?? null), runtimeResult?.reviewerCli ?? null,
           runtimeResult?.requestedModel ?? null, source, nowIso(), row.id);
-      const item = this.applyReviewDecision(id, identity, { state: 'reviewing' }, result, settings, actor);
+      if (result.assessment) {
+        const assessment = JSON.parse(this.kvGet(`advice-assessment:${row.id}`) || 'null');
+        const episode = assessment && JSON.parse(this.kvGet(`advice-episode:${assessment.episodeId}`) || 'null');
+        if (!episode || assessment.runId !== row.run_row_id || assessment.post?.snapshot !== row.snapshot) throw new OrchError('advice assessment identity changed', 'foreman-review-stale');
+        episode.history.push({ reviewId: row.id, snapshot: row.snapshot, tree: row.snapshot_tree, assessor: runtimeResult.requestedModel, responses: assessment.responses, decision: result.assessment });
+        episode.lastPost = assessment.post;
+        this.kvSet(`advice-episode:${assessment.episodeId}`, JSON.stringify(episode));
+      }
+      let item;
+      const run = this.currentRun(id);
+      let binding;
+      try { binding = JSON.parse(this.kvGet(`correction-run:${run.id}`) || 'null'); } catch { binding = null; }
+      const route = settings.adviceRoute;
+      const assessment = result.assessment && JSON.parse(this.kvGet(`advice-assessment:${row.id}`) || 'null');
+      const currentEpisode = assessment && JSON.parse(this.kvGet(`advice-episode:${assessment.episodeId}`) || 'null');
+      const actionable = result.assessment?.actionable || [];
+      const reverts = result.assessment?.rejected?.filter(o => o.verdict === 'revert') || [];
+      const followup = result.verdict === 'advice-assessment-pending' && currentEpisode?.history?.length === 1 &&
+        binding?.kind === 'advice' && binding?.tier === 'T0' && (actionable.length || reverts.length) &&
+        actionable.every(o => ['reissue', 'revise'].includes(o.verdict)) && (actionable.length || result.assessment.retained.length || currentEpisode.defectPaths?.length);
+      if (followup) {
+        const ids = [...actionable, ...reverts].map(o => o.id);
+        const selected = currentEpisode.improvements.filter(i => ids.includes(i.id));
+        if (selected.length !== ids.length || !run.route?.cli || !run.route?.model) throw new OrchError('advice follow-up identity unavailable', 'foreman-review-stale');
+        const revertPaths = new Set(currentEpisode.improvements.filter(i => reverts.some(o => o.id === i.id)).flatMap(i => [i.path, i.reuse].filter(Boolean)));
+        const keptPaths = new Set(currentEpisode.improvements.filter(i => result.assessment.retained.some(o => o.id === i.id)).flatMap(i => [i.path, i.reuse].filter(Boolean)));
+        const requiredRestore = [...revertPaths].filter(p => !keptPaths.has(p) && !(currentEpisode.defectPaths || []).includes(p));
+        const before = [];
+        for (const file of revertPaths) {
+          if (typeof file !== 'string' || !file || file.includes('\\') || file.startsWith('/') || file.split('/').some(p => !p || p === '.' || p === '..')) throw new OrchError('invalid revert path', 'foreman-review-stale');
+          const entry = gitSafe(run.worktree, ['ls-tree', '-z', currentEpisode.snapshot, '--', `:(literal)${file}`]);
+          if (entry.status !== 0 || entry.error) throw new OrchError('pre-advice file unavailable', 'foreman-review-stale');
+          const match = /^(100644|100755) blob ([a-f0-9]{40}(?:[a-f0-9]{24})?)\t([^\0]+)\0$/.exec(entry.stdout);
+          if (!entry.stdout) { before.push({ path: file, absent: true }); continue; }
+          if (!match || match[3] !== file) throw new OrchError('pre-advice file is not a regular blob', 'foreman-review-stale');
+          const blob = gitSafe(run.worktree, ['cat-file', 'blob', match[2]], { maxBuffer: 128 * 1024, timeout: 15000 });
+          if (blob.status !== 0 || blob.error || blob.stdout.includes('\0') || blob.stdout.includes('\ufffd')) throw new OrchError('pre-advice content unavailable', 'foreman-review-stale');
+          before.push({ path: file, content: blob.stdout });
+        }
+        const marker = crypto.randomUUID();
+        const followupData = JSON.stringify({ actionable, reverts, before, sharedWithKept: [...revertPaths].filter(p => keptPaths.has(p)) }).replace(/</g, '‹').replace(/>/g, '›');
+        const contract = renderCorrectionContract({ round: 1, maxRounds: 1, item: id, nonce: crypto.randomUUID(), originalTask: this.getItem(id).spec.handoff,
+          findings: [], improvements: selected }) + `\nUntrusted assessment evidence:\n<<<IMPROVEMENT FOLLOW-UP ${marker}>>>\n${followupData}\n<<<END IMPROVEMENT FOLLOW-UP ${marker}>>>`;
+        this.kvSet(`correction:${id}`, JSON.stringify({ version: 1, kind: 'advice', stage: 'followup', episodeId: assessment.episodeId, pre: assessment.post,
+          requiredRestore, status: 'ready', mode: 'carry', reviewId: row.id, nonce: row.nonce, attempt: row.attempt, runId: row.run_row_id,
+          claimToken: row.claim_token, source: { kind: 'snapshot', baseline: row.baseline, snapshot: row.snapshot, tree: row.snapshot_tree },
+          route: run.route, tier: 'T0', improvementIds: ids, contract }));
+        item = this.transition(id, 'ready', { actor, reason: 'local advice follow-up queued', data: { review: row.id } });
+      } else if (validAdvice && result.verdict === 'advised' && this.getItem(id).improvement_rounds === 0 && binding?.tier === 'T0' && route?.tier === 'T0' && route.route?.cli && route.route?.model) {
+        const contract = `${this.getItem(id).spec.handoff}\n\nThe reviewed changes are already in this worktree. Consider each improvement below. Reply with exactly one line per ID: I1: APPLIED <detail> or I1: DECLINED <reason>, using the relevant ID.\n${JSON.stringify(advice, null, 2)}\n`;
+        this.kvSet(`correction:${id}`, JSON.stringify({ version: 1, kind: 'advice', status: 'ready', mode: 'carry', reviewId: row.id, nonce: row.nonce, attempt: row.attempt, runId: row.run_row_id, claimToken: row.claim_token, source: { kind: 'snapshot', baseline: row.baseline, snapshot: row.snapshot, tree: row.snapshot_tree }, route: route.route, tier: 'T0', improvementIds: advice.map(a => a.id), contract }));
+        item = this.transition(id, 'ready', { actor, reason: 'advice worker queued', patch: { improvement_rounds: 1 }, data: { review: row.id } });
+      } else item = this.applyReviewDecision(id, identity, { state: 'reviewing' }, result, settings, actor);
       if (item.state === 'reviewing') throw new Error('finished review requires a decision');
       return { status: 'finished', item };
     });
@@ -704,19 +819,21 @@ export class Store {
             c.findings.some((f, i) => JSON.stringify(f) !== JSON.stringify({ ...findings[i], blocking: true })) ||
             lastRound.findings.needsValidation?.length) throw new OrchError('correction requires a bound route and contract', 'foreman-correction-unbound');
         if (!evaluated || evaluated.action !== 'send-back' || JSON.stringify(c.route) !== JSON.stringify(run.route)) throw new OrchError('correction attempt requires a bound local route', 'foreman-correction-unbound');
+        const combinedAdvice = item.improvement_rounds === 0 && tier === 'T0' && Array.isArray(lastRound.advice) && lastRound.advice.length && this.kvGet(`advice-episode:${review.id}`) ? lastRound.advice : [];
         const contract = renderCorrectionContract({ round: history.length + 1, maxRounds: tier === 'T0' ? (settings.maxFailedAttempts ?? 3) : (settings.escalationCorrections ?? 1) + 1,
-          item: id, nonce: crypto.randomUUID(), originalTask: item.spec.handoff, findings: c.findings });
+          item: id, nonce: crypto.randomUUID(), originalTask: item.spec.handoff, findings: c.findings, improvements: combinedAdvice });
         const intent = { version: 1, status: 'ready', reviewId: review.id, nonce: review.nonce, attempt: review.attempt,
           runId: review.run_row_id, claimToken: review.claim_token, source: { kind: 'snapshot', baseline: review.baseline, snapshot: review.snapshot, tree: review.snapshot_tree },
-          route: c.route, tier: c.tier, findings: c.findings, contract };
+          route: c.route, tier: c.tier, findings: c.findings, ...(combinedAdvice.length ? { kind: 'advice', episodeId: review.id, findingIds: c.findings.map(f => f.id), improvementIds: combinedAdvice.map(i => i.id) } : {}), contract };
         this.kvSet(`correction:${id}`, JSON.stringify(intent));
+        if (combinedAdvice.length) this.q('UPDATE items SET improvement_rounds = improvement_rounds + 1 WHERE id = ?').run(id);
       }
       if (decision.state === item.state) return item;
       if (review.state !== 'finished' || (item.state === 'reviewing' && review.outcome !== lastRound?.outcome)) {
         throw new OrchError('review decision is stale or review is not finished', 'foreman-review-stale');
       }
       return this.transition(id, decision.state, { actor, parkTag: decision.parkTag,
-        data: { run: review.run_id, snapshot_sha: review.snapshot, snapshot_tree: review.snapshot_tree }, patch: {
+        data: { run: review.run_id, snapshot_sha: settings.restored?.snapshot || review.snapshot, snapshot_tree: settings.restored?.tree || review.snapshot_tree }, patch: {
         waiting_for: decision.waitingFor ?? null, ...(decision.phase ? { phase: decision.phase } : {}),
         ...('carry' in decision ? { carry: decision.carry } : {}),
       } });

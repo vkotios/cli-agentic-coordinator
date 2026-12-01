@@ -7,7 +7,8 @@ import { execFileSync } from 'node:child_process';
 import { collectReviewEvidence } from '../src/foreman/review-evidence.mjs';
 import { parseReviewReport } from '../src/foreman/review-report.mjs';
 import { Store } from '../src/foreman/store.mjs';
-import { addProject, enqueue, requeueItem } from '../src/foreman/api.mjs';
+import { addProject, requeueItem } from '../src/foreman/api.mjs';
+import { enqueueLegacyFixture } from './foreman-fixtures.mjs';
 
 test('evidence comes from the recorded snapshot and literal cited files', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-review-evidence-'));
@@ -78,7 +79,7 @@ test('evidence comes from the recorded snapshot and literal cited files', (t) =>
 
   store = Store.open(path.join(dir, 'state'));
   addProject(store, { id: 'alpha', repo: dir }, 'test');
-  const persistedItem = enqueue(store, { project: 'alpha', title: 'Review evidence', handoff: 'Inspect changes', allowlist: ['other.txt'],
+  const persistedItem = enqueueLegacyFixture(store, { project: 'alpha', title: 'Review evidence', handoff: 'Inspect changes', allowlist: ['other.txt'],
     acceptance: [{ kind: 'command', argv: ['node', 'check'] }] }, 'test');
   const started = store.startRun(persistedItem.id, {}, 'test');
   store.updateRun(started.id, { run_id: 'worker-1', worktree: dir, state: 'running' });

@@ -167,6 +167,15 @@ export function codexModelFromRollout({ events, dir, startedAtMs, sessionsDir = 
   return { model: [...models][0], effort: efforts.size === 1 ? [...efforts][0] : null, source: 'codex-rollout', reason: 'bound by thread id, session id and cwd', file };
 }
 
+/** Return a continuation identity only after binding stdout to one matching rollout and cwd. */
+export function codexSessionFromRollout(input) {
+  const evidence = codexModelFromRollout(input);
+  if (!evidence.model || !evidence.file) return null;
+  const ids = [...new Set((input.events || []).filter(e => e?.type === 'thread.started').map(e => String(e.thread_id || '')))];
+  if (ids.length !== 1 || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ids[0])) return null;
+  return { provider: 'codex', id: ids[0], cwd: input.dir, model: evidence.model, rollout: evidence.file };
+}
+
 function parseJsonl(text) {
   const events = [];
   for (const line of String(text).split(/\r?\n/)) {
@@ -216,6 +225,7 @@ export default {
       if (FORBIDDEN_FLAGS.test(String(f))) throw new OrchError(`--flag ${f} is set by orch for codex and may not be overridden`, 'forbidden-flag');
     }
     const mcpNames = disabledMcpNames(ctx, exe);
+    if (ctx.resumeSession != null && (typeof ctx.resumeSession !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ctx.resumeSession))) throw new OrchError('resume needs an exact recorded session UUID', 'bad-session');
     const lastMessage = path.join(ctx.runDir || path.dirname(ctx.promptPath), 'last-message.txt');
     const args = [
       'exec',
@@ -229,6 +239,7 @@ export default {
       ...mcpNames.flatMap(name => ['-c', `mcp_servers.${name}.enabled=false`]),
       '--output-last-message', lastMessage,
       ...(ctx.flags || []).map(String),
+      ...(ctx.resumeSession ? ['resume', ctx.resumeSession] : []),
       '-', // prompt on stdin (the keeper's fd 0 is the prompt file)
     ];
     return {
@@ -264,6 +275,7 @@ export default {
     let got = extractCodexModel(stderr, events);
     const warnings = [];
     let rollout = null;
+    const session = codexSessionFromRollout({ events, dir: ctx.dir, startedAtMs: ctx.startedAtMs });
     if (!got.model) {
       // --json suppresses the header (measured): read this run's own session rollout.
       rollout = codexModelFromRollout({ events, dir: ctx.dir, startedAtMs: ctx.startedAtMs });
@@ -278,6 +290,7 @@ export default {
       codex_effort_reported: got.effort,
       codex_sandbox_reported: got.sandbox,
       codex_rollout: rollout ? { file: rollout.file, reason: rollout.reason } : undefined,
+      session_identity: session && canonicalId(session.model) === canonicalId(ctx.requestedCanonical) ? session : null,
       model_mismatch: mismatch,
       warnings,
     };

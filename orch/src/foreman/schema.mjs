@@ -5,6 +5,8 @@
 // refused: the Foreman only runs work that can be checked mechanically or is explicitly
 // marked for review.
 
+import { validateTask } from '../routing.mjs';
+
 export const STATES = ['ready', 'blocked', 'running', 'verifying', 'reviewing', 'awaiting-validation', 'needs-review', 'parked', 'done', 'archived'];
 export const DOMAINS = ['code', 'academic', 'work'];
 export const SIZES = ['XS', 'S', 'M'];
@@ -25,11 +27,11 @@ export const TRANSITIONS = {
   ready: ['running', 'blocked', 'parked', 'archived'],
   blocked: ['ready', 'parked', 'archived'],
   running: ['verifying', 'parked', 'ready'],
-  verifying: ['needs-review', 'reviewing', 'done', 'parked'],
+  verifying: ['needs-review', 'reviewing', 'done', 'parked', 'ready', 'awaiting-validation'],
   reviewing: ['needs-review', 'ready', 'parked', 'awaiting-validation'],
   'awaiting-validation': ['needs-review', 'ready', 'parked'],
   'needs-review': ['done', 'parked', 'ready', 'archived', 'reviewing'],
-  parked: ['ready', 'archived', 'reviewing'],
+  parked: ['ready', 'archived', 'reviewing', 'needs-review'],
   done: ['archived'],
   archived: [],
 };
@@ -120,14 +122,14 @@ export function validateItem(raw) {
   const errors = [];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, item: null, errors: ['the item must be a JSON object'] };
   const known = new Set(['project', 'title', 'domain', 'goal_ref', 'allowlist', 'acceptance', 'context_budget', 'size', 'capability', 'latency',
-    'priority', 'depends_on', 'review', 'handoff', 'route', 'notes', 'class']);
+    'priority', 'depends_on', 'review', 'handoff', 'route', 'notes', 'class', 'task']);
   for (const key of Object.keys(raw)) if (!known.has(key)) errors.push(`${key}: unknown field`);
 
   if (!isProjectId(raw.project)) errors.push('project: a registered project id (lowercase letters, digits, hyphen; at most 31 characters)');
   if (!isString(raw.title, 200)) errors.push('title: required, at most 200 characters');
   const domain = raw.domain ?? 'code';
   if (!DOMAINS.includes(domain)) errors.push(`domain: one of ${DOMAINS.join(', ')}`);
-  const size = raw.size ?? 'S';
+  const size = raw.size ?? raw.task?.size ?? 'S';
   if (!SIZES.includes(size)) errors.push(`size: one of ${SIZES.join(', ')}`);
   const latency = raw.latency ?? 'whenever';
   if (!LATENCIES.includes(latency)) errors.push(`latency: one of ${LATENCIES.join(', ')}`);
@@ -144,6 +146,13 @@ export function validateItem(raw) {
   const contextBudget = raw.context_budget ?? 32000;
   if (!Number.isInteger(contextBudget) || contextBudget < 1000 || contextBudget > 262144) errors.push('context_budget: a whole number of tokens from 1000 to 262144');
   if (raw.capability !== undefined && !isString(raw.capability, 80)) errors.push('capability: at most 80 characters');
+  let task = null;
+  if (raw.task !== undefined) {
+    try {
+      task = validateTask(raw.task);
+      if (task.size !== size || (raw.class !== undefined && task.class !== raw.class) || (raw.capability !== undefined && task.capability !== raw.capability)) errors.push('task: size, class and capability must match the corresponding item fields');
+    } catch (e) { errors.push(`task: ${e.message}`); }
+  }
 
   let allowlist = [];
   if (!Array.isArray(raw.allowlist) || raw.allowlist.length === 0) errors.push('allowlist: the files the worker may change (the scope guard input); at least one path');
@@ -191,6 +200,7 @@ export function validateItem(raw) {
       depends_on: dependsOn,
       review,
       ...(raw.class !== undefined ? { class: raw.class } : {}),
+      ...(task ? { task, class: task.class, capability: task.capability } : {}),
       handoff: raw.handoff,
       route,
       notes: raw.notes ?? null,

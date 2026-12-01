@@ -17,6 +17,15 @@ test('canonical aliases excluded and known different family preferred with deter
   assert.equal(selectReviewRoute(x).candidates[0].reason, 'model already implemented or reviewed');
 });
 
+test('Neon efforts are distinct routes for one model and cannot review each other', () => {
+  const input = base();
+  input.implementerModels = [{ model: 'agy/Gemini-4-Neon-Medium', family: 'gemini' }];
+  input.routes = [route('gemini-4-neon-medium', 'gemini'), route('gemini-4-neon-high', 'gemini')];
+  const result = selectReviewRoute(input);
+  assert.equal(result.status, 'no-eligible-route');
+  assert.deepEqual(result.candidates.map(candidate => candidate.reason), ['model already implemented or reviewed', 'model already implemented or reviewed']);
+});
+
 test('strict independence for critical, second and T3 reviews', () => {
   const x = base(); x.risk = 'critical'; x.routes = [route('other', 'alpha')];
   assert.equal(selectReviewRoute(x).status, 'no-eligible-route');

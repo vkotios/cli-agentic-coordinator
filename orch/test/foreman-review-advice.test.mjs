@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { decideAdvice } from '../src/foreman/review-advice.mjs';
+import { decideAdvice, parseAdviceAssessment } from '../src/foreman/review-advice.mjs';
 
 const facts = (changes = {}) => ({ regression: false, revisionJustified: false, outOfScope: false,
   grew: false, overlapsDefectFix: false, ...changes });
@@ -22,6 +22,7 @@ test('regression defaults to revert or revises on trusted implementation evidenc
   assert.equal(outcome(fixture('kept', 'APPLIED', facts({ regression: true }))).verdict, 'revert');
   assert.equal(outcome(fixture('kept', 'APPLIED', facts({ regression: true, revisionJustified: true }))).verdict, 'revise');
   assert.equal(outcome(fixture('revert', 'APPLIED', facts({ regression: true, revisionJustified: true }))).verdict, 'revert');
+  assert.equal(outcome(fixture('revise', 'APPLIED', facts({ regression: true }))).verdict, 'revise');
   assert.equal(outcome(fixture('kept', 'APPLIED', facts({ regression: true, outOfScope: true }))).verdict, 'revise');
 });
 test('scope and unjustified growth require revision; justified growth may be kept', () => {
@@ -61,4 +62,23 @@ test('reject missing, duplicate, unexpected and contradictory facts', () => {
     (x) => { x.responses[0].status = 'DECLINED'; x.assessments[0].verdict = 'reissue'; x.improvements[0].signals.grew = true; },
   ];
   for (const change of variants) { const input = fixture(); change(input); assert.throws(() => decideAdvice(input), /Invalid/); }
+});
+
+test('assessment report binds nonce and explicit outcomes to trusted signals', () => {
+  const input = fixture();
+  const { assessments, ...facts } = input;
+  const context = { ...facts, nonce: 'assessment-nonce' };
+  const block = (body) => '```orch-assessment\n' + JSON.stringify(body) + '\n```';
+  const report = block({ nonce: context.nonce, assessments });
+  assert.equal(parseAdviceAssessment(report, context).status, 'clean');
+  assert.equal(parseAdviceAssessment(report, { ...context, nonce: 'other' }).status, 'invalid');
+  assert.equal(parseAdviceAssessment(report + '\ntext', context).status, 'invalid');
+  assert.equal(parseAdviceAssessment(report + '\n```orch-assessment invalid', context).status, 'invalid');
+  assert.equal(parseAdviceAssessment(block({ nonce: context.nonce, assessments: [] }), context).status, 'invalid');
+  assert.equal(parseAdviceAssessment(report, { ...context, reviewerModel: 'advisor' }).status, 'invalid');
+  const regression = structuredClone(context);
+  regression.improvements[0].signals.regression = true;
+  const result = parseAdviceAssessment(report, regression);
+  assert.equal(result.status, 'unresolved');
+  assert.equal(result.decision.rejected[0].verdict, 'revert');
 });

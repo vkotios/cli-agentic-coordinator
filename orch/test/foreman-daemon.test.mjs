@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { makeCase, orch, waitFor, ORCH_BIN } from './helpers.mjs';
 import { makeRepo } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
+import { enqueueLegacyFixture } from './foreman-fixtures.mjs';
 
 function start(c, extra = []) {
   const child = spawn(process.execPath, [ORCH_BIN, 'foreman', 'start', '--tick', '1', ...extra], { env: c.env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -25,13 +26,12 @@ test('daemon: starts once per state root, runs an item to needs-review, pauses a
   makeRepo(repo, { 'README.md': 'r\n' });
   assert.equal((await orch(['foreman', 'project', 'add', '--id', 'alpha', '--repo', repo], c.env)).code, 0);
   assert.equal((await orch(['foreman', 'goal', 'approve', 'g1', '--project', 'alpha'], c.env)).code, 2, 'a goal that was never proposed cannot be approved');
-  const file = path.join(c.base, 'item.json');
-  fs.writeFileSync(file, JSON.stringify({
+  const seedStore = Store.open(c.stateRoot);
+  try { enqueueLegacyFixture(seedStore, {
     project: 'alpha', title: 'daemon item', goal_ref: 'g1', handoff: 'TASK: write out.txt', allowlist: ['out.txt'], size: 'XS',
     acceptance: [{ kind: 'command', argv: ['node', '-e', "process.exit(require('fs').existsSync('out.txt') ? 0 : 1)"] }],
     route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt', '--echo-env', 'ORCH_RUN_ID'] },
-  }));
-  assert.equal((await orch(['enqueue', '--file', file], c.env)).code, 0);
+  }, 'fixture'); } finally { seedStore.close(); }
 
   const first = start(c);
   await waitFor(async () => (JSON.parse((await orch(['foreman', 'status', '--json'], c.env)).stdout)).running === true, { what: 'the daemon to hold the lock', timeoutMs: 30000 });
