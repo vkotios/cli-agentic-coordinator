@@ -251,6 +251,17 @@
       "inputs": [
         "hooks/**"
       ]
+    },
+    "eval": {
+      "stage": "integration",
+      "execution": "serial",
+      "files": [
+        "orch/test/eval-harness.test.mjs"
+      ],
+      "inputs": [
+        "orch/src/eval/**",
+        "orch/eval/**"
+      ]
     }
   }
 }
