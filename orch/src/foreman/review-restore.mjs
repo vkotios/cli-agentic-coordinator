@@ -29,8 +29,17 @@ export function defectPreservingSnapshot(dir, resource, episode, allowlist, ref)
       const commit = run(['cat-file', '-p', snapshot]).split('\n');
       if (commit[0] !== `tree ${tree}` || commit[1] !== `parent ${episode.baseline}` || commit[2]?.startsWith('parent ')) throw new Error('source snapshot identity changed');
     }
+    // The defect fix may have touched secondary files beyond the finding-named paths.
+    // Preserve every allowlisted file the advice implementation changed that is not an
+    // advice path; advice-owned changed paths revert with the advice, and a changed
+    // path outside the allowlist cannot be preserved safely, so fail closed on those.
+    const changed = run(['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', episode.snapshot, post]).split('\0').filter(Boolean);
+    const invalidPath = p => !p || !allowlist.includes(p) || p.startsWith('/') || p.includes('\\') || p.split('/').some(x => !x || x === '.' || x === '..');
+    const secondary = changed.filter(p => !advicePaths.has(p));
+    if (secondary.some(invalidPath)) throw new Error('defect and advice paths overlap or are unbound');
+    const preserved = [...new Set([...defectPaths, ...secondary])];
     run(['read-tree', episode.snapshot]);
-    for (const file of defectPaths) {
+    for (const file of preserved) {
       const entry = run(['ls-tree', '-z', post, '--', `:(literal)${file}`]);
       if (!entry) { run(['update-index', '--force-remove', '--', file]); continue; }
       const match = /^(100644|100755|120000) blob ([a-f0-9]{40}(?:[a-f0-9]{24})?)\t([^\0]+)\0$/.exec(entry);

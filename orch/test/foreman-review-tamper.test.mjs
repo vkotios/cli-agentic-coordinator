@@ -25,6 +25,26 @@ test('D8 derives signals from snapshots and respects explicit file permission', 
   }
 });
 
+test('D8 assertion detection covers assert variants and skips CommonJS module imports', t => {
+  const c = makeCase('tamper-assertions'); t.after(() => c.cleanup());
+  const git = (...args) => execFileSync('git', args, { cwd: c.work, encoding: 'utf8', windowsHide: true }).trim();
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid');
+  const reasonsFor = (before, after) => {
+    fs.writeFileSync(path.join(c.work, 'check.js'), before);
+    git('add', '.'); git('commit', '-qm', 'before'); const b = git('rev-parse', 'HEAD');
+    fs.writeFileSync(path.join(c.work, 'check.js'), after);
+    git('add', '.'); git('commit', '-qm', 'after'); const a = git('rev-parse', 'HEAD');
+    const result = detectTamper({ repo: c.work, before: b, after: a, handoff: 'Implement the feature', checks: [] });
+    assert.equal(result.ok, true);
+    return result.signals.filter(s => s.path === 'check.js').flatMap(s => s.reasons);
+  };
+  for (const removed of ['self.assertEqual(x, 1);\n', 'assert_eq!(x, 1);\n', 'assertThat(x, is(1));\n', 'expect(x).toBe(1);\n', "require('node:assert').strictEqual(x, 1);\n"]) {
+    assert.ok(reasonsFor(removed, 'x = 1;\n').includes('removed or changed assertion'), removed);
+  }
+  assert.deepEqual(reasonsFor("const fs = require('node:fs');\n", '\n'), []);
+  assert.deepEqual(reasonsFor("const { join } = require('node:path');\n", '\n'), []);
+});
+
 test('advice evidence binds both snapshots and derives regression and growth', t => {
   const c = makeCase('advice-facts'); t.after(() => c.cleanup());
   const git = (...args) => execFileSync('git', args, { cwd: c.work, encoding: 'utf8', windowsHide: true }).trim();

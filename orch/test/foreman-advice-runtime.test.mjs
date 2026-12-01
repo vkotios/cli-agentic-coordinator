@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { makeCase } from './helpers.mjs';
 import { craftFinishedRun } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
-import { addProject, acceptItem } from '../src/foreman/api.mjs';
+import { addProject, acceptItem, skipOperatorAdvice } from '../src/foreman/api.mjs';
 import { enqueueLegacyFixture } from './foreman-fixtures.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { cmdClaim } from '../src/claims.mjs';
@@ -59,4 +59,59 @@ for (const verdict of ['kept', 'revert', 'fallback']) test(`independent advice a
     assert.equal(fs.readFileSync(path.join(restored.path, 'file.txt'), 'utf8').replace(/\r\n/g, '\n'), 'implementation\n');
     assert.equal(acceptItem(store, item.id, 'operator', 'accept', c.stateRoot).state, 'done');
   }
+});
+
+test('a follow-up assessment with no actionable items stays parked instead of entering validate-advice', async t => {
+  const c = makeCase('advice-runtime-noactionable'), store = Store.open(c.stateRoot);
+  t.after(() => { store.close(); c.cleanup(); });
+  const git = (...args) => execFileSync('git', args, { cwd: c.work, encoding: 'utf8', windowsHide: true }).trim();
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid');
+  fs.writeFileSync(path.join(c.work, 'file.txt'), 'original\n'); git('add', '.'); git('commit', '-qm', 'baseline');
+  const baseline = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(c.work, 'file.txt'), 'implementation\n'); git('add', '.'); git('commit', '-qm', 'before advice');
+  const beforeTree = git('rev-parse', 'HEAD^{tree}'), before = git('commit-tree', beforeTree, '-p', baseline, '-m', 'before snapshot');
+  fs.writeFileSync(path.join(c.work, 'file.txt'), 'implementation clearer\n'); git('add', '.'); git('commit', '-qm', 'after advice');
+  const tree = git('rev-parse', 'HEAD^{tree}'), snapshot = git('commit-tree', tree, '-p', baseline, '-m', 'after snapshot');
+  addProject(store, { id: 'alpha', repo: c.work }, 'test');
+  const item = enqueueLegacyFixture(store, { project: 'alpha', title: 'advice', goal_ref: 'g', handoff: 'change file', allowlist: ['file.txt'], acceptance: [{ kind: 'command', argv: ['node', '-v'] }], review: 'full' }, 'test');
+  const cfg = loadConfig(c.stateRoot), claim = await cmdClaim(cfg, { _: [item.id], by: 'foreman', json: true }, { log() {} }); assert.ok('token' in claim);
+  const run = store.startRun(item.id, { cli: 'fake', model: 'worker' }, 'foreman');
+  const worker = craftFinishedRun(c.stateRoot, { dir: c.work, baseline, allow: ['file.txt'], wp: item.id, extra: { model_actual: 'worker' } });
+  store.updateRun(run.id, { run_id: worker, worktree: c.work, state: 'finished' });
+  store.event('launched', { item: item.id, run: worker, actor: 'foreman', data: { attempt: run.attempt } });
+  store.event('acceptance', { item: item.id, run: worker, actor: 'foreman', data: { results: [{ index: 1, kind: 'command', status: 'pass', exit_code: 0 }] } });
+  store.transition(item.id, 'verifying', { actor: 'foreman' });
+  const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: worker, snapshot, tree, baseline, claimToken: claim.token, autoReview: true }, 'foreman');
+  const improvements = [
+    { id: 'I1', kind: 'improvement', category: 'clarity', path: 'file.txt', claim: 'clarify' },
+    { id: 'I2', kind: 'improvement', category: 'clarity', path: 'file.txt', claim: 'rename' },
+  ];
+  const pre = { snapshot: before, tree: beforeTree, baseline, acceptance: [{ index: 1, status: 'pass' }] };
+  // A follow-up episode: one earlier round already exists, so a kept + revert split
+  // with an empty actionable list must not enter the validate-advice operator path.
+  store.kvSet('advice-episode:100', JSON.stringify({ snapshot: before, tree: beforeTree, baseline, advisor: { model: 'advisor', identitySource: 'runtime-reported' }, improvements, evidence: { acceptance: [{ index: 1, kind: 'command', status: 'pass', exit_code: 0 }] }, history: [{ snapshot, tree, reviewId: 'previous-round', decision: { retained: [] } }] }));
+  store.kvSet(`advice-assessment:${row.id}`, JSON.stringify({ episodeId: 100, runId: run.id, workerRun: worker, implementer: 'worker', actualImplementer: 'worker', responses: { responses: { I1: { status: 'APPLIED', detail: 'clearer' }, I2: { status: 'APPLIED', detail: 'renamed' } } }, pre, post: { snapshot, tree, baseline, acceptance: [{ index: 1, status: 'pass' }] } }));
+  const review = { ...structuredClone(DEFAULT_REVIEW_SETTINGS), enabled: true, projects: ['alpha'], riskPaths: { alpha: [] } };
+  review.tiers.T1.reviewers = [{ cli: 'fake', model: 'assessor' }]; store.setSetting('foreman', { review }, 'foreman');
+  let launches = 0;
+  const call = async (argv, opts) => {
+    if (argv[0] === 'review' && !argv.includes('--finish')) { launches++; return { out: { review_id: 'rv-1', run_id: 'assessor-run', status: 'running' } }; }
+    if (argv[0] === 'review') return { out: { id: 'rv-1', status: 'finished', implementer_run: worker, ref: snapshot, commit: snapshot, run_id: 'assessor-run', reviewer_cli: 'fake', reviewer_model: 'assessor', reviewer_model_actual: 'assessor', containment: 'clean', outcome: 'reviewed' } };
+    if (argv[0] === 'result') return { ok: true, out: { id: 'assessor-run', status: 'completed', model_requested: 'assessor', final_message: '```orch-review\n' + JSON.stringify({ nonce: row.nonce, findings: [], rubrics: [], coverage: ['checked'], limitations: [] }) + '\n```\n```orch-assessment\n' + JSON.stringify({ nonce: row.nonce, assessments: [{ id: 'I1', verdict: 'kept', reason: 'assessed', evidence: 'diff' }, { id: 'I2', verdict: 'revert', reason: 'undo it', evidence: 'diff' }] }) + '\n```' } };
+    if (argv[0] === 'worktree') return (await import('../src/foreman/engine.mjs')).makeCall(c.stateRoot)(argv, opts);
+    throw new Error(`unexpected ${argv[0]}`);
+  };
+  const d = new Dispatcher({ store, stateRoot: c.stateRoot, call, reviewQualified: () => true,
+    reviewRouteFacts: () => ({ risk: 'standard', implementerModels: [{ model: 'worker', family: 'worker' }], routes: [{ cli: 'fake', model: 'assessor', family: 'assessor', available: true, taskFit: true, quota: 'eligible' }] }) });
+  await d.tick(); assert.equal(launches, 1);
+  await d.tick();
+  const saved = store.q('SELECT outcome, verdict FROM reviews WHERE id = ?').get(row.id);
+  assert.equal(saved.outcome, 'park-unresolved');
+  assert.notEqual(saved.outcome, 'validate-advice');
+  assert.equal(saved.verdict, 'advice-assessment-pending');
+  assert.equal(store.getItem(item.id).state, 'parked');
+  assert.equal(store.getItem(item.id).park_tag, 'review-unresolved');
+  const episode = JSON.parse(store.kvGet('advice-episode:100'));
+  assert.equal(episode.history.length, 2);
+  assert.equal(skipOperatorAdvice(store, item.id, { round: row.round, snapshot: row.snapshot }, 'operator').status, 'stale');
 });

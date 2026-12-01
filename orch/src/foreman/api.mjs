@@ -73,13 +73,23 @@ export function enqueue(store, raw, actor) {
 export function parkItem(store, id, reason, actor, tag = 'operator') {
   if (!reason || !String(reason).trim()) throw new OrchError('parking needs a reason', 'foreman-reason');
   if (!PARK_TAGS.includes(tag)) throw new OrchError(`unknown park tag ${tag}`, 'foreman-park-tag');
-  return store.transition(id, 'parked', { actor, reason: String(reason).trim(), parkTag: tag });
+  return store.tx(() => {
+    const before = store.getItem(id);
+    const result = store.transition(id, 'parked', { actor, reason: String(reason).trim(), parkTag: tag });
+    // A manual park out of `reviewing` must abandon leftover non-terminal review rows,
+    // or every later queueReview refuses with foreman-review-in-flight forever.
+    if (before?.state === 'reviewing') store.q("UPDATE reviews SET state = 'abandoned', ended_at = ? WHERE item = ? AND state IN ('queued','deferred','preparing','running')").run(new Date().toISOString(), id);
+    return result;
+  });
 }
 
 /** Return a parked or reviewed item to the ready queue; its attempt count is kept. */
 export function requeueItem(store, id, actor, reason = 'requeued') {
   return store.tx(() => {
     const item = store.transition(id, 'ready', { actor, reason, patch: { failed_reviews: 0, improvement_rounds: 0, phase: 'local', carry: null, waiting_for: null } });
+    // Abandon any leftover non-terminal review rows so queueReview never deadlocks
+    // after a manual requeue out of an interrupted review.
+    store.q("UPDATE reviews SET state = 'abandoned', ended_at = ? WHERE item = ? AND state IN ('queued','deferred','preparing','running')").run(new Date().toISOString(), id);
     // Preserve the old episode for audit while resetting the active retry budget.
     for (const tier of ['T0', 'T1', 'T2', 'T3']) {
       const key = `review-attempts:${id}:${tier}`;
@@ -236,6 +246,19 @@ export function skipOperatorAdvice(store, id, version, actor) {
         row.outcome !== 'validate-advice' || row.containment !== 'clear' || run?.id !== row.run_row_id ||
         run?.run_id !== row.run_id || run?.attempt !== row.attempt || item.attempt !== row.attempt ||
         store.q("SELECT 1 FROM reviews WHERE item = ? AND (containment = 'breached' OR state IN ('queued','deferred','preparing','running'))").get(id)) return { status: 'stale' };
+    // Skipping forwards the reviewed work straight to needs-review, so refuse when the
+    // assessment has no actionable items or leaves a reverted verdict unperformed.
+    let assessment = null, episode = null;
+    try {
+      assessment = JSON.parse(store.kvGet(`advice-assessment:${row.id}`) || 'null');
+      episode = assessment && JSON.parse(store.kvGet(`advice-episode:${assessment.episodeId}`) || 'null');
+    } catch { assessment = null; }
+    if (assessment) {
+      const last = episode?.history?.at(-1);
+      const decision = last?.reviewId === row.id ? last.decision : null;
+      if (!decision || !Array.isArray(decision.actionable) || !decision.actionable.length ||
+          [...(decision.rejected || []), ...(decision.actionable || [])].some(o => o?.verdict === 'revert')) return { status: 'stale' };
+    }
     const next = store.applyReviewDecision(id, row, { state: 'awaiting-validation', action: 'skip-advice', reviewInFlight: false }, null, { autoReview: true }, actor);
     return { status: 'skipped', item: id, state: next.state };
   });

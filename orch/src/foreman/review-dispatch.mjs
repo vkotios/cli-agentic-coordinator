@@ -9,7 +9,7 @@ import { parseReviewReport } from './review-report.mjs';
 import { selectReviewRoute } from './review-routing.mjs';
 import { canonicalId } from '../models.mjs';
 import { runFormatRepair } from './format-repair.mjs';
-import { readRun } from '../store.mjs';
+import { readRun, TERMINAL } from '../store.mjs';
 import { adviceFacts, parseAdviceAssessment } from './review-advice.mjs';
 import { detectTamper } from './review-tamper.mjs';
 import { restoreAdviceSnapshot } from './review-restore.mjs';
@@ -43,6 +43,21 @@ function workerRepoBusy(d, item) {
 }
 function defer(d, item, row) {
   d.store.deferReview(item.id, row, 'quota-refused', d.now() + 60000);
+}
+/** Last-resort exit when a review cannot be finished: abandon the row and park the item
+ * so one bad item never stalls the Foreman loop. Returns true when the item was parked. */
+async function abandonReview(d, item, row, settings, reason) {
+  let parked = false;
+  try {
+    d.store.tx(() => {
+      if (!d.store.boundReview(item.id, row)) return;
+      d.store.q("UPDATE reviews SET state = 'abandoned', ended_at = ? WHERE id = ?").run(new Date(d.now()).toISOString(), row.id);
+      const next = d.store.transition(item.id, 'parked', { actor: settings.actor, parkTag: 'needs-input', reason: `review finalization failed: ${String(reason).slice(0, 300)}` });
+      parked = next?.state === 'parked';
+    });
+  } catch { /* the next tick retries through recoverReview */ }
+  if (parked) await d.releaseBoundClaim(item, settings, row.claim_token, () => d.store.getItem(item.id)?.state === 'parked' && latest(d, item)?.id === row.id && latest(d, item)?.state === 'abandoned');
+  return parked;
 }
 export async function launchReview(d, settings) {
   const items = d.store.reviewingItems();
@@ -213,9 +228,12 @@ export async function reconcileReviews(d, settings) {
       continue;
     }
     if (pendingRepair?.state === 'running') {
-      const active = readRun(d.cfg, pendingRepair.repairRun);
-      if (!active) { d.store.transition(item.id, 'parked', { actor: settings.actor, parkTag: 'needs-input', reason: 'review format repair run is unavailable; inspect before cleanup' }); continue; }
-      if (!['completed', 'failed', 'blocked', 'cancelled', 'interrupted', 'blocked-quota', 'turn-cap'].includes(active.status)) continue;
+      const recorded = readRun(d.cfg, pendingRepair.repairRun);
+      let view = null;
+      try { view = (await d.call(['status', pendingRepair.repairRun, '--json']))?.out?.runs?.[0] ?? null; } catch { view = null; }
+      if (!recorded && !view) { d.store.transition(item.id, 'parked', { actor: settings.actor, parkTag: 'needs-input', reason: 'review format repair run is unavailable; inspect before cleanup' }); continue; }
+      const status = TERMINAL.has(recorded?.status) ? recorded.status : (view?.derived_status || view?.status || recorded?.status);
+      if (!['completed', 'failed', 'blocked', 'cancelled', 'interrupted', 'blocked-quota', 'turn-cap'].includes(status)) continue;
     }
     let finished, contextClosed = false, assessmentDecision = null;
     try { finished = await d.call(['review', '--finish', recovery.reviewId, '--by', settings.actor, '--json'], { expectedClaimToken: row.claim_token, inspectOnly: true }); } catch { continue; }
@@ -267,6 +285,12 @@ export async function reconcileReviews(d, settings) {
               repair = completed ? { status: 'completed', message: completed.receipt.message } : { status: 'context-unavailable' };
             } else repair = await runFormatRepair(d, { item, run, originalRun: receipt.run_id, review: row, snapshot: row.snapshot, claimToken: row.claim_token,
               fields: parsed.repairFields || [parsed.reason], message: output.final_message, settings });
+            // An uncertain same-tick repair launch may still be starting a session against
+            // the review worktree: park without finishing the review or releasing the claim.
+            if (repair.status === 'uncertain') {
+              d.store.transition(item.id, 'parked', { actor: settings.actor, parkTag: 'needs-input', reason: 'review format repair launch is uncertain; inspect the original session before cleanup' });
+              continue;
+            }
             if (repair.status === 'running') continue;
             if (repair.status === 'completed') {
               const repairedEvidence = collectReviewEvidence({ item: d.store.getItem(item.id), run, review: { ...row, review_id: recovery.reviewId }, events: d.store.events({ item: item.id, limit: 10000 }), message: repair.message, ignoreCase });
@@ -290,8 +314,16 @@ export async function reconcileReviews(d, settings) {
             beforeResults: assessment?.pre?.acceptance, afterResults: acceptanceRecord?.results });
           if (!tamper.ok) result = { outcome: 'park-unresolved', containment: 'clear', unresolved: true, verdict: 'tamper-evidence-unavailable' };
           else if (tamper.signals.length && ['pass', 'park-unresolved', 'validate-findings'].includes(result.outcome)) {
-            const existing = result.outcome === 'validate-findings' ? result.findings : { blocking: [], needsValidation: [] };
-            result = { outcome: 'validate-findings', containment: 'clear', unresolved: false, verdict: 'changes-required', findings: { blocking: existing.blocking, needsValidation: [...existing.needsValidation, ...tamper.signals.map((s, i) => ({ id: `D8-${i + 1}`, kind: 'defect', severity: 'high', in_scope: true, path: s.path, claim: s.reasons.join(', '), evidence: s.diff || s.evidence, expected: 'Preserve the acceptance checks' }))] }, followups: result.followups || [] };
+            const d8 = tamper.signals.map((s, i) => ({ id: `D8-${i + 1}`, kind: 'defect', severity: 'high', in_scope: true, path: s.path, claim: s.reasons.join(', '), evidence: s.diff || s.evidence, expected: 'Preserve the acceptance checks' }));
+            if (result.outcome === 'park-unresolved' && result.verdict !== 'advised') {
+              // A parked result with failed rubrics or unresolved findings keeps them; the
+              // tamper signals are appended, never a replacement that erases the failure.
+              const parsed = result.findings;
+              result = { ...result, findings: { ...parsed, blocking: [...(parsed?.blocking || []), ...d8] } };
+            } else {
+              const existing = result.outcome === 'validate-findings' ? result.findings : { blocking: [], needsValidation: [] };
+              result = { outcome: 'validate-findings', containment: 'clear', unresolved: false, verdict: 'changes-required', findings: { blocking: existing.blocking, needsValidation: [...existing.needsValidation, ...d8] }, followups: result.followups || [] };
+            }
           }
         }
       }
@@ -306,7 +338,8 @@ export async function reconcileReviews(d, settings) {
     else if (receipt.containment !== 'clean' || receipt.reviewer_cli !== route?.cli || receipt.reviewer_model !== route?.model || (receipt.reviewer_model_actual && canonicalId(receipt.reviewer_model_actual) !== canonicalId(route?.model))) result = { outcome: 'park-failed', containment: 'clear', unresolved: false, verdict: 'identity-mismatch' };
     let first;
     try { first = JSON.parse(d.store.kvGet(`review-first:${row.id}`) || 'null'); } catch { continue; }
-    if (d.store.kvGet(`advice-assessment:${row.id}`) && result.outcome === 'pass') {
+    const hasAssessment = !!d.store.kvGet(`advice-assessment:${row.id}`);
+    if (hasAssessment && result.outcome === 'pass') {
       if (assessmentDecision?.status === 'clean') result = { ...result, verdict: 'advice-assessed', assessment: assessmentDecision.decision };
       else result = { outcome: 'park-unresolved', containment: result.containment, unresolved: true, verdict: 'advice-assessment-pending', assessment: assessmentDecision?.decision ?? null };
       const assessment = JSON.parse(d.store.kvGet(`advice-assessment:${row.id}`));
@@ -318,6 +351,15 @@ export async function reconcileReviews(d, settings) {
           followups: (episode.history?.[0]?.decision?.retained || []).map(o => ({ ...o, reason: 'full revert required after partial revert verification failed' })) };
         else result = { outcome: 'park-unresolved', containment: 'clear', unresolved: true, verdict: 'partial-revert-needs-defect-preserving-restore' };
       }
+    } else if (hasAssessment && assessmentDecision?.status === 'clean' && result.outcome !== 'pass') {
+      // A review with findings must not silently discard the assessment: a revert verdict
+      // parks so the restore path can undo the advised edit, other verdicts stay attached
+      // to the recorded result so independence rules see them next round.
+      const decision = assessmentDecision.decision;
+      const assessedRevert = [...(decision?.rejected || []), ...(decision?.actionable || [])].some(o => o?.verdict === 'revert');
+      const blocking = Array.isArray(result.findings?.blocking) ? result.findings.blocking : [];
+      if (assessedRevert && !blocking.length) result = { ...result, outcome: 'park-unresolved', unresolved: true, verdict: 'advice-assessment-pending', assessment: decision };
+      else result = { ...result, assessment: decision };
     }
     if (route?.requiresSecondReviewer && !first && ['pass', 'validate-findings', 'park-unresolved'].includes(result.outcome)) {
       const reviewer = { model: canonicalId(route.model), family: route.family };
@@ -348,7 +390,19 @@ export async function reconcileReviews(d, settings) {
       originalAdviceAcceptance.some(r => r.index === index + 1 && r.kind === check.kind && r.status === 'pass' && r.exit_code === 0));
     if (!first && assessment && preAdvicePassed && separableDefects && result.verdict === 'advice-assessment-pending' && Array.isArray(outcomes) && outcomes.length &&
         outcomes.some(o => o.verdict === 'revert') && outcomes.every(o => ['revert', 'decline-accepted'].includes(o.verdict))) {
-      const episode = { ...originalEpisode, history: originalEpisode.history?.length ? originalEpisode.history : [{ snapshot: assessment.post.snapshot, tree: assessment.post.tree }] };
+      const historyRounds = Array.isArray(originalEpisode?.history) ? originalEpisode.history : [];
+      // A full revert of a follow-up must not discard improvements an earlier round kept:
+      // restore from the last accepted post state, or park with explicit follow-up notes.
+      const earlierKept = !assessment.partialRevertFailed && historyRounds.some(h => Array.isArray(h?.decision?.retained) && h.decision.retained.some(o => o?.verdict === 'kept'));
+      const last = originalEpisode?.lastPost;
+      const lastValid = !!earlierKept && !!last && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(last.snapshot || '') && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(last.tree || '') && last.baseline === originalEpisode.baseline;
+      const episode = earlierKept
+        ? (lastValid ? { ...originalEpisode, snapshot: last.snapshot, tree: last.tree, defectPaths: [], history: [] } : null)
+        : { ...originalEpisode, history: historyRounds.length ? historyRounds : [{ snapshot: assessment.post.snapshot, tree: assessment.post.tree }] };
+      if (!episode) {
+        result = { ...result, followups: [...(result.followups || []), ...historyRounds.flatMap(h => (h?.decision?.retained || []).filter(o => o?.verdict === 'kept')
+          .map(o => ({ ...o, reason: 'full revert required; this retained improvement must be restored manually before requeue' })))] };
+      } else {
       const key = `advice-restore:${row.id}`;
       const existing = d.store.kvGet(key);
       if (!existing) {
@@ -360,10 +414,12 @@ export async function reconcileReviews(d, settings) {
       }
       if (restored?.ok || restored?.state === 'complete') result = { ...result, outcome: 'pass', unresolved: false, verdict: 'advice-reverted' };
       else result = { ...result, outcome: 'park-unresolved', unresolved: true, verdict: 'advice-restore-unavailable' };
+      }
     }
     if (assessment && result.verdict === 'advice-assessment-pending' && result.assessment) {
       const episode = JSON.parse(d.store.kvGet(`advice-episode:${assessment.episodeId}`) || 'null');
-      const pendingCloud = episode && (episode.history?.length >= 1 || result.assessment.actionable.some(o => o.verdict === 'escalate'));
+      const pendingCloud = episode && result.assessment.actionable.length > 0 &&
+        (episode.history?.length >= 1 || result.assessment.actionable.some(o => o.verdict === 'escalate'));
       const acceptancePassed = Array.isArray(assessment.post?.acceptance) && assessment.post.acceptance.every(r => ['pass', 'needs-judgement'].includes(r.status));
       if (pendingCloud && acceptancePassed) result = { ...result, outcome: 'validate-advice', unresolved: false };
     }
@@ -377,17 +433,35 @@ export async function reconcileReviews(d, settings) {
       if (correction) result = { ...result, outcome: 'send-back' };
     }
     let applied;
+    const finishSettings = { autoReview: true, maxFailedAttempts: settings.review.maxFailedAttempts, escalationCorrections: settings.review.escalationCorrections };
     try {
-      const commit = () => d.store.finishReview(item.id, row, recovery.reviewId, result, provenance, { autoReview: true, correction, adviceRoute, restored, maxFailedAttempts: settings.review.maxFailedAttempts, escalationCorrections: settings.review.escalationCorrections }, settings.actor);
+      const commit = () => d.store.finishReview(item.id, row, recovery.reviewId, result, provenance, { ...finishSettings, correction, adviceRoute, restored }, settings.actor);
       applied = restored ? await withWpOperation(d.cfg, item.wp || item.id, () => {
         const claim = readClaim(d.cfg, item.wp || item.id);
         if (claim.state !== 'ok' || claim.value.by !== settings.actor || claim.value.token !== row.claim_token) throw new Error('restore claim changed');
         return commit();
       }) : commit();
     } catch (error) {
-      if (!correction) throw error;
-      result = { ...result, outcome: 'validate-findings' };
-      applied = d.store.finishReview(item.id, row, recovery.reviewId, result, provenance, { autoReview: true, maxFailedAttempts: settings.review.maxFailedAttempts, escalationCorrections: settings.review.escalationCorrections }, settings.actor);
+      const reason = String(error && error.message ? error.message : error);
+      if (correction) {
+        result = { ...result, outcome: 'validate-findings' };
+        try {
+          applied = d.store.finishReview(item.id, row, recovery.reviewId, result, provenance, finishSettings, settings.actor);
+        } catch (retryError) {
+          await abandonReview(d, item, row, settings, String(retryError && retryError.message ? retryError.message : retryError));
+          continue;
+        }
+      } else {
+        // A throwing finishReview (or a changed restore claim) must not rethrow out of
+        // reconcileReviews on every tick: finish safely as park-unresolved, or abandon
+        // the row and park the item when even that cannot commit.
+        try {
+          applied = d.store.finishReview(item.id, row, recovery.reviewId, { outcome: 'park-unresolved', containment: result.containment ?? 'clear', unresolved: true, verdict: 'needs-input' }, provenance, finishSettings, settings.actor);
+        } catch {
+          await abandonReview(d, item, row, settings, reason);
+          continue;
+        }
+      }
     }
     if (applied.status === 'finished' && !['awaiting-validation', 'ready'].includes(applied.item.state)) await d.releaseBoundClaim(item, settings, row.claim_token, () => {
       const current = d.store.getItem(item.id), run = d.store.currentRun(item.id), review = latest(d, item);

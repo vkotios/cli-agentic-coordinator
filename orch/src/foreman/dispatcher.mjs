@@ -248,9 +248,12 @@ export class Dispatcher {
     try { pendingRepair = repairRows.map(r => JSON.parse(r.value)).find(r => ['started', 'running'].includes(r.state)); } catch { pendingRepair = { state: 'started' }; }
     if (pendingRepair?.state === 'started') { await park({ actor, parkTag: 'needs-input', reason: 'worker format repair launch is uncertain; inspect the original session' }, false); return; }
     if (pendingRepair?.state === 'running') {
-      const active = readRun(this.cfg, pendingRepair.repairRun);
-      if (!active) { await park({ actor, parkTag: 'needs-input', reason: 'worker format repair run is unavailable; inspect before retry' }, false); return; }
-      if (!TERMINAL_RUN.has(active.status)) return;
+      const recorded = readRun(this.cfg, pendingRepair.repairRun);
+      let view = null;
+      try { view = (await this.call(['status', pendingRepair.repairRun, '--json']))?.out?.runs?.[0] ?? null; } catch { view = null; }
+      if (!recorded && !view) { await park({ actor, parkTag: 'needs-input', reason: 'worker format repair run is unavailable; inspect before retry' }, false); return; }
+      const status = TERMINAL_RUN.has(recorded?.status) ? recorded.status : (view?.derived_status || view?.status || recorded?.status);
+      if (!TERMINAL_RUN.has(status)) return;
     }
     const scope = await this.call(['scope', run.run_id]);
     this.store.event('scope', { item: item.id, run: run.run_id, actor, data: { exit_code: scope.exitCode, result: scope.out?.result ?? null, offending: scope.out?.offending ?? [] } });
@@ -364,7 +367,11 @@ export class Dispatcher {
       }
       workerReport = { result, responses };
     }
-    if (binding?.kind === 'advice' && (!failed || failed.status === 'fail')) {
+    // An advice-bound run whose acceptance failed and whose worker declined every
+    // improvement carries no regression signal for the assessment queue: fall through to
+    // normal baseline attribution and attempt accounting instead of queueing an assessment.
+    const adviceApplied = Object.values(workerReport?.responses?.responses || {}).some(r => r?.status === 'APPLIED');
+    if (binding?.kind === 'advice' && (!failed || failed.status === 'fail') && (!failed || adviceApplied)) {
       const claim = readClaim(this.cfg, item.wp || item.id);
       const episode = JSON.parse(this.store.kvGet(`advice-episode:${binding.episodeId ?? binding.reviewId}`) || 'null');
       const result = workerReport?.result;
@@ -387,7 +394,10 @@ export class Dispatcher {
         return;
       }
       const rec = readRun(this.cfg, run.run_id);
-      const snapshot = rec?.scope?.baseline ? reviewTree(run.worktree, rec.scope.baseline, rec.orch_written || [], `refs/orch/review/${item.id}/a${run.attempt}`, item.spec.allowlist, undefined, resource) : { ok: false, error: 'run has no baseline' };
+      // Reuse the accepted snapshot when it exists and was verified against this worktree;
+      // a second reviewTree call could land on the other side of a second-boundary or a
+      // format repair and record a different commit for the same accepted content.
+      const snapshot = acceptedSnapshot || (rec?.scope?.baseline ? reviewTree(run.worktree, rec.scope.baseline, rec.orch_written || [], `refs/orch/review/${item.id}/a${run.attempt}`, item.spec.allowlist, undefined, resource) : { ok: false, error: 'run has no baseline' });
       if (!snapshot.ok) { await park({ actor, parkTag: snapshot.scope ? 'scope-violation' : 'needs-input', reason: `advice snapshot failed: ${snapshot.error}` }); return; }
       let partialRevertFailed = false;
       for (const file of binding.requiredRestore || []) {

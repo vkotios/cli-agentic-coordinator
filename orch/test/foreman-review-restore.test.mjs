@@ -98,8 +98,7 @@ test('partial revert follow-up quotes pre-advice bytes and binds exclusive resto
   assert.deepEqual(intent.improvementIds, ['I1']);
 });
 
-test('fallback restores advice while retaining separable defect fix through acceptance', async t => {
-  const c = makeCase('defect-preserving-restore'), store = Store.open(c.stateRoot);
+test('fallback restores advice while retaining separable defect fix through acceptance', async t => {  const c = makeCase('defect-preserving-restore'), store = Store.open(c.stateRoot);
   t.after(() => { store.close(); c.cleanup(); });
   const repo = path.join(c.base, 'repo'); makeRepo(repo, { 'defect.txt': 'broken\n', 'advice.txt': 'original\n' });
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true }).trim();
@@ -124,4 +123,54 @@ test('fallback restores advice while retaining separable defect fix through acce
   const decision = { retained: [], actionable: [], rejected: [{ id: 'I1', verdict: 'revert' }] };
   assert.equal(store.finishReview(item.id, review, 'rv-assessor', { outcome: 'pass', containment: 'clear', unresolved: false, verdict: 'advice-reverted', assessment: decision }, {}, { autoReview: true, restored }, 'foreman').item.state, 'needs-review');
   assert.equal(acceptItem(store, item.id, 'operator', 'accepted', c.stateRoot).state, 'done');
+});
+
+test('defect-preserving restore keeps secondary defect-fix files and reverts advice paths', async t => {
+  const c = makeCase('defect-secondary'), store = Store.open(c.stateRoot);
+  t.after(() => { store.close(); c.cleanup(); });
+  const repo = path.join(c.base, 'repo');
+  makeRepo(repo, { 'defect.txt': 'broken\n', 'helper.txt': 'orig helper\n', 'advice.txt': 'original\n' });
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true }).trim();
+  const baseline = git('rev-parse', 'HEAD'), beforeTree = git('rev-parse', 'HEAD^{tree}');
+  const preSnapshot = git('commit-tree', beforeTree, '-p', baseline, '-m', 'pre-correction snapshot');
+  fs.writeFileSync(path.join(repo, 'defect.txt'), 'fixed\n');
+  fs.writeFileSync(path.join(repo, 'helper.txt'), 'helper updated\n');
+  fs.writeFileSync(path.join(repo, 'advice.txt'), 'bad improvement\n');
+  git('add', '.'); git('commit', '-qm', 'defect fix and advice');
+  const tree = git('rev-parse', 'HEAD^{tree}'), snapshot = git('commit-tree', tree, '-p', baseline, '-m', 'post snapshot');
+  addProject(store, { id: 'alpha', repo }, 'test');
+  const item = enqueueLegacyFixture(store, { project: 'alpha', title: 'secondary', goal_ref: 'g', handoff: 'fix', allowlist: ['defect.txt', 'helper.txt', 'advice.txt'], acceptance: [{ kind: 'command', argv: ['node', '-v'] }], review: 'full' }, 'test');
+  const cfg = loadConfig(c.stateRoot), claim = await cmdClaim(cfg, { _: [item.id], by: 'foreman', json: true }, { log() {} }); assert.ok('token' in claim);
+  const run = store.startRun(item.id, { cli: 'fake', model: 'worker' }, 'foreman'); store.updateRun(run.id, { run_id: 'worker-run' }); store.transition(item.id, 'verifying', { actor: 'foreman' });
+  const review = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'worker-run', snapshot, tree, baseline, claimToken: claim.token, autoReview: true }, 'foreman');
+  const episode = { baseline, snapshot: preSnapshot, tree: beforeTree, defectPaths: ['defect.txt'], improvements: [{ id: 'I1', path: 'advice.txt' }], history: [{ snapshot, tree }] };
+  const restored = await restoreAdviceSnapshot({ store, cfg, call: makeCall(c.stateRoot) }, { item: store.getItem(item.id), run: store.currentRun(item.id), review, episode, settings: { actor: 'foreman' } });
+  assert.equal(restored.ok, true, restored.reason);
+  assert.equal(fs.readFileSync(path.join(restored.path, 'defect.txt'), 'utf8').replace(/\r\n/g, '\n'), 'fixed\n');
+  assert.equal(fs.readFileSync(path.join(restored.path, 'helper.txt'), 'utf8').replace(/\r\n/g, '\n'), 'helper updated\n', 'secondary defect-fix file is preserved');
+  assert.equal(fs.readFileSync(path.join(restored.path, 'advice.txt'), 'utf8').replace(/\r\n/g, '\n'), 'original\n', 'advice path reverts to the pre-advice content');
+});
+
+test('defect-preserving restore fails closed on a changed path outside the allowlist', async t => {
+  const c = makeCase('defect-unallowlisted'), store = Store.open(c.stateRoot);
+  t.after(() => { store.close(); c.cleanup(); });
+  const repo = path.join(c.base, 'repo');
+  makeRepo(repo, { 'defect.txt': 'broken\n', 'advice.txt': 'original\n' });
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true }).trim();
+  const baseline = git('rev-parse', 'HEAD'), beforeTree = git('rev-parse', 'HEAD^{tree}');
+  const preSnapshot = git('commit-tree', beforeTree, '-p', baseline, '-m', 'pre-correction snapshot');
+  fs.writeFileSync(path.join(repo, 'defect.txt'), 'fixed\n');
+  fs.writeFileSync(path.join(repo, 'advice.txt'), 'bad improvement\n');
+  fs.writeFileSync(path.join(repo, 'extra.txt'), 'outside\n');
+  git('add', '.'); git('commit', '-qm', 'fix, advice and an outside file');
+  const tree = git('rev-parse', 'HEAD^{tree}'), snapshot = git('commit-tree', tree, '-p', baseline, '-m', 'post snapshot');
+  addProject(store, { id: 'alpha', repo }, 'test');
+  const item = enqueueLegacyFixture(store, { project: 'alpha', title: 'outside', goal_ref: 'g', handoff: 'fix', allowlist: ['defect.txt', 'advice.txt'], acceptance: [{ kind: 'command', argv: ['node', '-v'] }], review: 'full' }, 'test');
+  const cfg = loadConfig(c.stateRoot), claim = await cmdClaim(cfg, { _: [item.id], by: 'foreman', json: true }, { log() {} }); assert.ok('token' in claim);
+  const run = store.startRun(item.id, { cli: 'fake', model: 'worker' }, 'foreman'); store.updateRun(run.id, { run_id: 'worker-run' }); store.transition(item.id, 'verifying', { actor: 'foreman' });
+  const review = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'worker-run', snapshot, tree, baseline, claimToken: claim.token, autoReview: true }, 'foreman');
+  const episode = { baseline, snapshot: preSnapshot, tree: beforeTree, defectPaths: ['defect.txt'], improvements: [{ id: 'I1', path: 'advice.txt' }], history: [{ snapshot, tree }] };
+  const restored = await restoreAdviceSnapshot({ store, cfg, call: makeCall(c.stateRoot) }, { item: store.getItem(item.id), run: store.currentRun(item.id), review, episode, settings: { actor: 'foreman' } });
+  assert.equal(restored.ok, false);
+  assert.match(restored.reason, /defect-preserving restore failed/);
 });

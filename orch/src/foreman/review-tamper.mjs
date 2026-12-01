@@ -28,8 +28,12 @@ export function detectTamper(input) {
     if (diff.status !== 0 || diff.error) return invalid();
     const lines = diff.stdout.split(/\r?\n/), removed = lines.filter(l => l.startsWith('-') && !l.startsWith('---')).map(l => l.slice(1)), added = lines.filter(l => l.startsWith('+') && !l.startsWith('+++')).map(l => l.slice(1));
     const reasons = [];
-    const assertion = /\b(?:assert(?:ion)?|expect|should|verify|require)\s*(?:[.(\[]|\b)/i;
-    const oldAssertions = removed.filter(l => assertion.test(l));
+    // A CommonJS module import (`const x = require('...')`) is not an assertion; a
+    // require call in any other position (e.g. `require('assert').equal(...)`) still is.
+    const moduleImport = /\b(?:const|let|var)\s+[\w$.,\s{}():[\]]*?=\s*require\s*\(\s*['"]/i;
+    const assertion = (l) => /\b(?:assert[A-Za-z0-9_]*!?|expect|should|verify)\s*(?:[.(\[]|\b)/i.test(l) ||
+      (/\brequire\s*\(/.test(l) && !moduleImport.test(l));
+    const oldAssertions = removed.filter(assertion);
     if (oldAssertions.some(l => !added.includes(l))) reasons.push('removed or changed assertion');
     if (added.some(l => /(?:\b(?:it|test|describe)\s*\.\s*(?:skip|only)\b|\b(?:skip|xfail|focus)\s*\(|@(?:pytest\.mark\.)?(?:skip|xfail)\b)/i.test(l))) reasons.push('new skip or focus marker');
     const commandMentions = input.checks.some(c => Array.isArray(c.argv) && c.argv.some(a => typeof a === 'string' && (a === file || a === `./${file}` || a.endsWith(`=${file}`))));

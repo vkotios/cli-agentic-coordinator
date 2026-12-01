@@ -832,3 +832,57 @@ test('cli and mcp: register a project, enqueue by file and by tool, and see a re
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('requeue and park out of reviewing abandon leftover review rows so queueReview cannot deadlock', () => {
+  const { store, done } = fresh('requeue-abandons-reviews');
+  try {
+    const item = enqueueLegacyFixture(store, good(), 'test');
+    const run = store.startRun(item.id, {}, 'test');
+    store.updateRun(run.id, { run_id: 'run-1' });
+    store.transition(item.id, 'verifying', { actor: 'test' });
+    const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true }, 'test');
+    assert.equal(store.getItem(item.id).state, 'reviewing');
+    assert.equal(row.state, 'queued');
+    requeueItem(store, item.id, 'test', 'manual requeue');
+    assert.equal(store.getItem(item.id).state, 'ready');
+    assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row.id).state, 'abandoned');
+    // The abandoned row no longer blocks a fresh review for the next attempt.
+    const run2 = store.startRun(item.id, {}, 'test');
+    store.updateRun(run2.id, { run_id: 'run-2' });
+    store.transition(item.id, 'verifying', { actor: 'test' });
+    const row2 = store.queueReview(item.id, { attempt: run2.attempt, runId: run2.id, run: 'run-2', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim2', autoReview: true }, 'test');
+    assert.equal(row2.round, 2);
+    assert.equal(store.getItem(item.id).state, 'reviewing');
+    parkItem(store, item.id, 'operator parked it', 'test', 'needs-input');
+    assert.equal(store.getItem(item.id).state, 'parked');
+    assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row2.id).state, 'abandoned');
+  } finally { done(); }
+});
+
+test('advice skip refuses an assessment with no actionable items or an unperformed revert', () => {
+  const { store, done } = fresh('public-skip-assessment');
+  try {
+    const item = enqueueLegacyFixture(store, good(), 'test');
+    const run = store.startRun(item.id, {}, 'test');
+    store.updateRun(run.id, { run_id: 'run-1' });
+    store.transition(item.id, 'verifying', { actor: 'test' });
+    const row = store.queueReview(item.id, { attempt: 1, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'private', autoReview: true }, 'test');
+    store.q("UPDATE reviews SET state = 'finished', outcome = 'validate-advice', containment = 'clear' WHERE id = ?").run(row.id);
+    store.applyReviewDecision(item.id, row, { state: 'reviewing' }, { outcome: 'validate-advice', containment: 'clear', unresolved: false }, { autoReview: true }, 'test');
+    const version = { round: row.round, snapshot: row.snapshot };
+    const episode = { improvements: [{ id: 'I1', kind: 'improvement', path: 'test/parser.test.mjs' }], history: [] };
+    store.kvSet('advice-episode:7', JSON.stringify(episode));
+    store.kvSet(`advice-assessment:${row.id}`, JSON.stringify({ episodeId: 7, responses: { responses: { I1: { status: 'APPLIED' } } } }));
+    // No recorded decision for this review: the assessment outcome is unknown.
+    assert.equal(skipOperatorAdvice(store, item.id, version, 'alice').status, 'stale');
+    episode.history.push({ reviewId: row.id, decision: { retained: [{ id: 'I1', verdict: 'kept' }], rejected: [], actionable: [] } });
+    store.kvSet('advice-episode:7', JSON.stringify(episode));
+    assert.equal(skipOperatorAdvice(store, item.id, version, 'alice').status, 'stale');
+    episode.history[0].decision = { retained: [], rejected: [{ id: 'I1', verdict: 'revert' }], actionable: [] };
+    store.kvSet('advice-episode:7', JSON.stringify(episode));
+    assert.equal(skipOperatorAdvice(store, item.id, version, 'alice').status, 'stale');
+    episode.history[0].decision = { retained: [], rejected: [], actionable: [{ id: 'I1', verdict: 'revise', reason: 'r', evidence: 'e' }] };
+    store.kvSet('advice-episode:7', JSON.stringify(episode));
+    assert.equal(skipOperatorAdvice(store, item.id, version, 'alice').status, 'skipped');
+  } finally { done(); }
+});

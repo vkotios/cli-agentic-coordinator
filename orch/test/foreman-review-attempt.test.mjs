@@ -69,6 +69,19 @@ test('repeated acceptance failure survives a no-op but different failures break 
   assert.equal(decideAttempt(check(), [first, different], 4).action, 'send-back');
 });
 
+test('failure fingerprints ignore durations but keep failure details', () => {
+  const a = acceptanceFingerprint(['npm', 'test'], 'not ok 1 - case\nAssertionError: expected 4 got 5\n1 failed in 0.12s');
+  assert.equal(a, acceptanceFingerprint(['npm', 'test'], 'not ok 1 - case\nAssertionError: expected 4 got 5\n1 failed in 3.45s'));
+  assert.equal(a, acceptanceFingerprint(['npm', 'test'], 'not ok 1 - case\r\nAssertionError: expected 4 got 5\r\n1 failed in 0.12s'));
+  assert.equal(acceptanceFingerprint(['npm', 'test'], 'Error: boom (1200 ms)'), acceptanceFingerprint(['npm', 'test'], 'Error: boom (3400 ms)'));
+  assert.equal(acceptanceFingerprint(['npm', 'test'], 'Error: boom (1200 ms)'), acceptanceFingerprint(['npm', 'test'], 'Error: boom (1.2 s)'));
+  assert.notEqual(a, acceptanceFingerprint(['npm', 'test'], 'not ok 1 - case\nAssertionError: expected 4 got 6\n1 failed in 0.12s'));
+  assert.notEqual(a, acceptanceFingerprint(['npm', 'test'], 'not ok 2 - case\nAssertionError: expected 4 got 5\n1 failed in 0.12s'));
+  // A duration-only change still counts as the same repeated failure.
+  const first = decideAttempt(check('Error: expected 4 got 5\n1 failed in 0.12s')).record;
+  assert.equal(decideAttempt(check('Error: expected 4 got 5\n1 failed in 9.99s'), [first]).reason, 'repeated-check');
+});
+
 test('repeated blocking finding requires no substantive edit and survives no-op', () => {
   const first = decideAttempt(defect('file:issue')).record;
   const middle = decideAttempt(noop(), [first]).record;

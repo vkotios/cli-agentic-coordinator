@@ -16,6 +16,129 @@ import { Dispatcher } from '../src/foreman/dispatcher.mjs';
 import { reconcileReviews } from '../src/foreman/review-dispatch.mjs';
 import { readClaim } from '../src/claims.mjs';
 import { craftFinishedRun } from './wf-helpers.mjs';
+import { DEFAULT_REVIEW_SETTINGS } from '../src/foreman/review-settings.mjs';
+import { requeueItem } from '../src/foreman/api.mjs';
+
+/** Shared single-reviewer setup: a claimed item whose worker run finished and whose
+ * review is queued, with one T1 reviewer and no risk paths. */
+async function setupReviewedItem(t, name, { handoff, acceptance, baselineContent, snapshotContent, reviewer = { cli: 'fake', model: 'model-a' } }) {
+  const c = makeCase(name);
+  const git = (...args) => execFileSync('git', args, { cwd: c.work, encoding: 'utf8', windowsHide: true }).trim();
+  git('init', '-q');
+  git('config', 'user.email', 'test@example.invalid');
+  git('config', 'user.name', 'Test');
+  fs.writeFileSync(path.join(c.work, 'file.txt'), baselineContent);
+  git('add', 'file.txt'); git('commit', '-qm', 'baseline');
+  const baseline = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(c.work, 'file.txt'), snapshotContent);
+  git('add', 'file.txt'); git('commit', '-qm', 'snapshot');
+  const snapshot = git('rev-parse', 'HEAD'), tree = git('rev-parse', 'HEAD^{tree}');
+  const store = Store.open(c.stateRoot);
+  t.after(() => { store.close(); c.cleanup(); });
+  addProject(store, { id: 'alpha', repo: c.work }, 'foreman');
+  const item = enqueueLegacyFixture(store, { project: 'alpha', title: 'Review fixture', goal_ref: 'g1', handoff, allowlist: ['file.txt'], acceptance, review: 'full' }, 'foreman');
+  const claim = /** @type {any} */ (await cmdClaim(loadConfig(c.stateRoot), { _: [item.id], by: 'foreman', json: true }, { log() {} }));
+  const run = store.startRun(item.id, { cli: 'fake', model: 'worker' }, 'foreman', null, 'T1');
+  store.updateRun(run.id, { run_id: 'worker-1', worktree: c.work, state: 'finished' });
+  store.event('launched', { item: item.id, run: 'worker-1', actor: 'foreman', data: { attempt: run.attempt } });
+  store.event('acceptance', { item: item.id, run: 'worker-1', actor: 'foreman', data: { results: [{ index: 1, kind: 'command', status: 'pass', exit_code: 0 }] } });
+  store.transition(item.id, 'verifying', { actor: 'foreman' });
+  const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'worker-1', snapshot, tree, baseline, claimToken: claim.token, autoReview: true }, 'foreman');
+  const review = { ...structuredClone(DEFAULT_REVIEW_SETTINGS), enabled: true, projects: ['alpha'], riskPaths: { alpha: [] },
+    tiers: { T1: { implementers: [{ cli: 'fake', model: 'worker' }], reviewers: [] }, T2: { implementers: [], reviewers: [reviewer] }, T3: { implementers: [], reviewers: [] } } };
+  store.setSetting('foreman', { review }, 'foreman');
+  const options = (call) => ({ stateRoot: c.stateRoot, call, reviewQualified: () => true, store,
+    reviewRouteFacts: () => ({ risk: 'standard', implementerModels: [{ model: 'worker', family: 'worker' }], routes: [
+      { cli: 'codex', model: 'model-a', family: 'a', available: true, taskFit: true, quota: 'eligible' },
+      { cli: 'fake', model: 'model-a', family: 'a', available: true, taskFit: true, quota: 'eligible' }] }) });
+  return { c, store, item, run, row, claim, baseline, snapshot, tree, options };
+}
+
+test('D8 tamper signals append to a parked review with failed rubrics instead of erasing them', async (t) => {
+  const { store, item, row, snapshot, options } = await setupReviewedItem(t, 'review-d8-rubric', {
+    handoff: 'Review the change to file.txt',
+    acceptance: [{ kind: 'command', argv: ['node', '-v'] }, { kind: 'rubric', text: 'acceptance assertions stay intact' }],
+    baselineContent: 'assert.equal(x, 1);\n',
+    snapshotContent: 'x = 1;\n',
+  });
+  const call = async (argv) => {
+    if (argv[0] === 'review' && !argv.includes('--finish')) return { out: { review_id: 'rv-1', run_id: 'reviewer-1', status: 'running' } };
+    if (argv[0] === 'review') return { out: { id: 'rv-1', status: 'finished', implementer_run: 'worker-1', ref: snapshot, commit: snapshot, run_id: 'reviewer-1', reviewer_cli: 'fake', reviewer_model: 'model-a', containment: 'clean', outcome: 'reviewed' } };
+    if (argv[0] === 'result') return { ok: true, out: { id: 'reviewer-1', status: 'completed', model_requested: 'model-a', final_message: '```orch-review\n' + JSON.stringify({ nonce: row.nonce, findings: [], rubrics: [{ index: 0, met: 'unmet', reason: 'the acceptance assertion was removed' }], coverage: ['reviewed'], limitations: [] }) + '\n```' } };
+    throw new Error(`unexpected call ${argv[0]}`);
+  };
+  const dispatcher = new Dispatcher(options(call));
+  await dispatcher.tick();
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  assert.equal(store.getItem(item.id).state, 'parked');
+  assert.equal(store.getItem(item.id).park_tag, 'review-unresolved');
+  const saved = store.q('SELECT state, outcome, findings_json FROM reviews WHERE id = ?').get(row.id);
+  assert.equal(saved.state, 'finished');
+  assert.equal(saved.outcome, 'park-unresolved');
+  const findings = JSON.parse(saved.findings_json);
+  assert.equal(findings.failedRubrics.length, 1, 'failed rubrics survive the tamper signal');
+  assert.equal(findings.blocking[0].id, 'D8-1');
+});
+
+test('a throwing finishReview parks the item instead of stalling reconcileReviews', async (t) => {
+  const { c, store, item, row, snapshot, options } = await setupReviewedItem(t, 'review-finish-throw', {
+    handoff: 'Review file',
+    acceptance: [{ kind: 'command', argv: ['node', '-v'] }],
+    baselineContent: 'baseline\n',
+    snapshotContent: 'changed\n',
+  });
+  const call = async (argv) => {
+    if (argv[0] === 'review' && !argv.includes('--finish')) return { out: { review_id: 'rv-1', run_id: 'reviewer-1', status: 'running' } };
+    if (argv[0] === 'review') return { out: { id: 'rv-1', status: 'finished', implementer_run: 'worker-1', ref: snapshot, commit: snapshot, run_id: 'reviewer-1', reviewer_cli: 'fake', reviewer_model: 'model-a', containment: 'clean', outcome: 'reviewed' } };
+    if (argv[0] === 'result') return { ok: true, out: { id: 'reviewer-1', status: 'completed', model_requested: 'model-a', final_message: '```orch-review\n' + JSON.stringify({ nonce: row.nonce, findings: [], rubrics: [], coverage: ['reviewed'], limitations: [] }) + '\n```' } };
+    throw new Error(`unexpected call ${argv[0]}`);
+  };
+  const dispatcher = new Dispatcher(options(call));
+  await dispatcher.tick();
+  const realFinish = store.finishReview.bind(store);
+  let finishCalls = 0;
+  store.finishReview = (...args) => { finishCalls++; if (finishCalls === 1) throw new Error('simulated finish failure'); return realFinish(...args); };
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  assert.ok(finishCalls >= 2, 'the safe fallback finish ran after the failure');
+  assert.equal(store.getItem(item.id).state, 'parked');
+  assert.equal(store.getItem(item.id).park_tag, 'review-unresolved');
+  assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row.id).state, 'finished');
+  assert.equal(readClaim(loadConfig(c.stateRoot), item.id).state, 'absent');
+});
+
+test('an uncertain format repair launch parks the review without finishing it or releasing the claim', async (t) => {
+  const { c, store, item, row, baseline, snapshot, options } = await setupReviewedItem(t, 'review-repair-uncertain', {
+    handoff: 'Review file',
+    acceptance: [{ kind: 'command', argv: ['node', '-v'] }],
+    baselineContent: 'baseline\n',
+    snapshotContent: 'changed\n',
+    reviewer: { cli: 'codex', model: 'model-a' },
+  });
+  const session = '00000000-0000-7000-8000-000000000003';
+  const original = craftFinishedRun(c.stateRoot, { dir: c.work, baseline, allow: ['file.txt'], wp: item.id, slice: 's1', extra: { cli: 'codex', model_requested: 'model-a', role: 'review', review_id: 'rv-1', continuation_policy: { flags: [] }, session_identity: { provider: 'codex', id: session } } });
+  let finishingCalls = 0;
+  const call = async (argv) => {
+    if (argv[0] === 'run') throw new Error('repair launch exploded');
+    if (argv[0] === 'review' && !argv.includes('--finish')) return { out: { review_id: 'rv-1', run_id: original, status: 'running' } };
+    if (argv[0] === 'review') { finishingCalls++; return { out: { id: 'rv-1', status: 'finished', implementer_run: 'worker-1', ref: snapshot, commit: snapshot, run_id: original, reviewer_cli: 'codex', reviewer_model: 'model-a', containment: 'clean', outcome: 'reviewed' } }; }
+    if (argv[0] === 'result') return { ok: true, out: { id: original, status: 'completed', model_requested: 'model-a', final_message: 'invalid' } };
+    throw new Error(`unexpected call ${argv[0]}`);
+  };
+  const dispatcher = new Dispatcher(options(call));
+  await dispatcher.tick();
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  assert.equal(finishingCalls, 1, 'only the inspect-only finish ran; the review stays open');
+  assert.equal(store.getItem(item.id).state, 'parked');
+  assert.equal(store.getItem(item.id).park_tag, 'needs-input');
+  assert.match(store.getItem(item.id).park_reason, /format repair launch is uncertain/);
+  assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row.id).state, 'running');
+  assert.notEqual(readClaim(loadConfig(c.stateRoot), item.id).state, 'absent');
+  // Requeuing out of the interrupted review must abandon the leftover row so the
+  // next queueReview never deadlocks on foreman-review-in-flight.
+  requeueItem(store, item.id, 'foreman', 'manual requeue');
+  assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row.id).state, 'abandoned');
+  assert.equal(store.getItem(item.id).state, 'ready');
+});
 
 for (const scenario of ['clean', 'first-finding', 'second-breach', 'mismatched-breach', 'second-failed', 'advice', 'unknown-advice', 'repair', 'no eligible route']) test(`queued review runtime: ${scenario}`, async (t) => {
   const c = makeCase('review-queue-runtime');

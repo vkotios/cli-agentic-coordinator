@@ -1173,3 +1173,45 @@ test('manual requeue releases the stale retained claim before the next launch', 
   assert.equal(store.getItem(it.id).state, 'running', store.getItem(it.id).park_reason);
   assert.equal(store.getItem(it.id).attempt, run.attempt + 1);
 });
+
+test('a declined advice correction with failing acceptance skips the advice-assessment queue', { timeout: 150000 }, async (t) => {
+  const { c, store, call, make } = setup(t, 'fm-advice-declined-failed');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  const first = make.review();
+  const reviewed = await drive(first, store, it.id, ['reviewing', 'parked']);
+  assert.equal(reviewed.state, 'reviewing', reviewed.park_reason);
+  const row = store.q('SELECT * FROM reviews WHERE item = ?').get(it.id);
+  store.prepareReview(it.id, row); store.attachReview(it.id, row, 'rv-advice');
+  const route = { cli: 'fake', model: 'local-advice' };
+  const result = { outcome: 'park-unresolved', containment: 'clear', unresolved: true, verdict: 'advised', findings: { advice: [{ id: 'I1', kind: 'improvement', claim: 'Simplify' }] }, adviceEvidence: { acceptance: [], changedPaths: ['out.txt'] } };
+  const finished = store.finishReview(it.id, row, 'rv-advice', result, { reviewerCli: 'fake', requestedModel: 'advisor', actualModel: 'advisor', identitySource: 'runtime-reported' }, { autoReview: true, adviceRoute: { tier: 'T0', route } }, 'foreman');
+  assert.equal(finished.item.state, 'ready');
+  let ran = false;
+  const d = make({ occupancy: async () => ({ serial: false, free: 1 }), call: async (argv, options) => {
+    if (argv[0] === 'run') {
+      ran = true;
+      assert.equal(options.expectedClaimToken, row.claim_token);
+      const wt = argv[argv.indexOf('--dir') + 1];
+      assert.equal(fs.readFileSync(path.join(wt, 'out.txt'), 'utf8').replace(/\r\n/g, '\n'), fs.readFileSync(path.join(store.getRun(row.run_row_id).worktree, 'out.txt'), 'utf8').replace(/\r\n/g, '\n'));
+      assert.match(fs.readFileSync(argv[argv.indexOf('--handoff') + 1], 'utf8'), /I1: APPLIED/);
+      // The worker declines the advice but its run breaks acceptance: no regression
+      // signal exists, so the run must fall through to baseline attribution.
+      fs.rmSync(path.join(wt, 'out.txt'));
+      const id = craftFinishedRun(c.stateRoot, { dir: wt, baseline: row.baseline, allow: ['out.txt'], wp: it.id, slice: argv[argv.indexOf('--slice') + 1], extra: {} });
+      return { ok: true, out: { id, admission: 'acquired' } };
+    }
+    if (argv[0] === 'scope') return { ok: true, exitCode: 0, out: { result: 'clean' } };
+    if (argv[0] === 'result') return { ok: true, out: { id: argv[1], status: 'completed', model_requested: route.model, model_actual: route.model, final_message: 'I1: DECLINED not an improvement' } };
+    return call(argv, options);
+  } });
+  await d.launchNext(d.settings);
+  assert.equal(ran, true, store.getItem(it.id).park_reason);
+  store.transition(it.id, 'verifying', { actor: 'foreman' });
+  await d.verify(store.getItem(it.id), store.currentRun(it.id), d.settings);
+  assert.equal(store.q('SELECT COUNT(*) AS n FROM reviews WHERE item = ?').get(it.id).n, 1, 'no assessment review round was queued');
+  assert.equal(store.q("SELECT COUNT(*) AS n FROM kv WHERE key LIKE 'advice-assessment:%'").get().n, 0, 'no advice assessment was recorded');
+  const current = store.getItem(it.id);
+  assert.ok(['parked', 'ready'].includes(current.state), `item went through baseline attribution: ${current.state} ${current.park_reason}`);
+  assert.notEqual(current.waiting_for, 'advice');
+  if (current.state === 'parked') assert.equal(current.park_tag, 'check-failed');
+});
