@@ -66,6 +66,15 @@ export function providerFor(model) {
   return s.includes('/') ? s.split('/')[0] : 'mistral';
 }
 
+function parseTomlAssignment(line) {
+  const m = /^\s*(?:"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)'|([A-Za-z0-9_-]+))\s*=\s*(.*)$/.exec(line);
+  if (!m) return null;
+  const key = m[1] || m[2] || m[3];
+  const rest = m[4].trim();
+  const strMatch = /^(?:"([^"]*)"|'([^']*)')/.exec(rest);
+  return { key, rest, stringValue: strMatch ? (strMatch[1] ?? strMatch[2]) : null };
+}
+
 /**
  * Merge our model declaration into an existing .vibe/config.toml without losing
  * anything else in it. Top-level `active_model` must precede any table, and any
@@ -75,7 +84,7 @@ export function mergeVibeConfig(existing, { alias, name, provider, thinking = nu
   const lines = String(existing || '').split(/\r?\n/);
   const firstSection = lines.findIndex((l) => /^\s*\[/.test(l));
   const preambleEnd = firstSection < 0 ? lines.length : firstSection;
-  const preamble = lines.slice(0, preambleEnd).filter((l) => !/^\s*active_model\s*=/.test(l));
+  const preamble = lines.slice(0, preambleEnd).filter((l) => parseTomlAssignment(l)?.key !== 'active_model');
   const body = lines.slice(preambleEnd);
 
   // Take over the [[models]] block that declares the same alias or name - but KEEP every
@@ -91,17 +100,29 @@ export function mergeVibeConfig(existing, { alias, name, provider, thinking = nu
       let j = i + 1;
       while (j < body.length && !/^\s*\[/.test(body[j])) j++;
       const blockLines = body.slice(i + 1, j);
-      const block = blockLines.join('\n');
-      const sameAlias = new RegExp(`alias\\s*=\\s*"${escapeRe(alias)}"`).test(block);
-      const sameName = new RegExp(`name\\s*=\\s*"${escapeRe(name)}"`).test(block);
-      if (sameAlias || sameName) {
-        for (const line of blockLines) {
-          const key = /^\s*([A-Za-z0-9_-]+)\s*=/.exec(line);
-          if (!key) {
+      const parsed = blockLines.map((line) => ({ line, assign: parseTomlAssignment(line) }));
+      const sameModel = parsed.some(({ assign }) => assign && ((assign.key === 'alias' && assign.stringValue === alias) || (assign.key === 'name' && assign.stringValue === name)));
+      if (sameModel) {
+        let skipTriple = null;
+        for (const { line, assign } of parsed) {
+          if (skipTriple) {
+            if (line.includes(skipTriple)) skipTriple = null;
+            continue;
+          }
+          if (!assign) {
             if (line.trim()) carried.push(line); // comments and anything else stay
             continue;
           }
-          if (!OURS.has(key[1])) carried.push(line.trim());
+          if (OURS.has(assign.key)) {
+            for (const delim of ['"""', "'''"]) {
+              if (assign.rest.startsWith(delim) && !assign.rest.slice(3).includes(delim)) {
+                skipTriple = delim;
+                break;
+              }
+            }
+            continue;
+          }
+          carried.push(line.trim());
         }
       } else {
         kept.push(...body.slice(i, j));

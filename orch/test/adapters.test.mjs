@@ -317,19 +317,19 @@ test('vibe: effort maps to config.toml thinking level without duplicating or clo
   assert.match(initial, /^active_model = "mistrallargelatest"/m);
   assert.match(initial, /^thinking = "high"/m);
 
-  // Explicit thinking replaces prior thinking while preserving unrelated keys like temperature.
-  const replaced = mergeVibeConfig(`${initial}\ntemperature = 0.2\n`, {
+  // Explicit thinking replaces prior thinking (including quoted TOML keys) while preserving unrelated keys like temperature.
+  const quoted = mergeVibeConfig('active_model = "old"\n\n[[models]]\n"name" = "mistral-large-latest"\n\'provider\' = "mistral"\n"alias" = "mistrallargelatest"\n"thinking" = "low"\ntemperature = 0.2\n', {
     alias: 'mistrallargelatest',
     name: 'mistral-large-latest',
     provider: 'mistral',
-    thinking: 'low',
+    thinking: 'high',
   });
-  assert.equal((replaced.match(/^thinking\s*=/gm) || []).length, 1);
-  assert.match(replaced, /^thinking = "low"/m);
-  assert.match(replaced, /^temperature = 0\.2/m);
+  assert.equal((quoted.match(/(?:thinking|"thinking"|'thinking')\s*=/g) || []).length, 1);
+  assert.match(quoted, /^thinking = "high"/m);
+  assert.match(quoted, /^temperature = 0\.2/m);
 
   // Omitting thinking preserves an owner's manually configured thinking level.
-  const preserved = mergeVibeConfig(replaced, { alias: 'mistrallargelatest', name: 'mistral-large-latest', provider: 'mistral' });
+  const preserved = mergeVibeConfig(quoted.replace('thinking = "high"', 'thinking = "low"'), { alias: 'mistrallargelatest', name: 'mistral-large-latest', provider: 'mistral' });
   assert.equal((preserved.match(/^thinking\s*=/gm) || []).length, 1);
   assert.match(preserved, /^thinking = "low"/m);
 
@@ -339,4 +339,19 @@ test('vibe: effort maps to config.toml thinking level without duplicating or clo
   const toml = fs.readFileSync(path.join(dir, '.vibe', 'config.toml'), 'utf8');
   assert.match(toml, /^thinking = "high"/m);
   assert.ok(pre.notes.some((n) => n.includes('thinking="high"')));
+
+  assert.throws(
+    () => vibe.preLaunch({ model: 'mistral-large-latest', effort: 'xhigh', dir, promptBuffer: Buffer.from('pure ascii\n') }),
+    /Invalid reasoning effort for Vibe/,
+  );
+  const prevExe = process.env.ORCH_VIBE_EXE;
+  process.env.ORCH_VIBE_EXE = path.join(TMP, 'fake-bin', 'vibe.exe');
+  try {
+    assert.throws(
+      () => vibe.build({ model: 'mistral-large-latest', effort: 'xhigh', dir, flags: [] }),
+      /Invalid reasoning effort for Vibe/,
+    );
+  } finally {
+    if (prevExe === undefined) delete process.env.ORCH_VIBE_EXE; else process.env.ORCH_VIBE_EXE = prevExe;
+  }
 });
