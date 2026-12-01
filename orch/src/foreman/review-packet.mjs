@@ -49,7 +49,7 @@ export function buildReviewPacket(input) {
 }
 
 /** Build argv only; this function never executes it. Optional route bounds and quota facts are passed only when supplied.
- * @param {{run:string, reviewer:string, model:string, prompt:string, snapshot:string, actor?:string, profile?:string, maxTurns?:number, maxPrice?:number, printTimeout?:string, capability?:string, size?:string, quotaPurpose?:string}} input
+ * @param {{run:string, reviewer:string, model:string, prompt:string, snapshot:string, actor?:string, profile?:string, maxTurns?:number, maxPrice?:number, printTimeout?:string, capability?:string, size?:string, quotaPurpose?:string, taskFile?:string, agent?:string, effort?:string, flags?:string[]}} input
  */
 export function buildReviewArgv(input) {
   if (!input || ![input.run, input.reviewer, input.model, input.prompt].every(text) ||
@@ -60,12 +60,18 @@ export function buildReviewArgv(input) {
       (input.capability != null && !text(input.capability)) ||
       (input.actor != null && !text(input.actor)) || (input.profile != null && !text(input.profile)) ||
       (input.size != null && !['XS', 'S', 'M'].includes(input.size)) ||
-      (input.quotaPurpose != null && !['normal', 'retry'].includes(input.quotaPurpose))) fail();
+      (input.quotaPurpose != null && !['normal', 'retry'].includes(input.quotaPurpose)) ||
+      (input.taskFile != null && !text(input.taskFile)) ||
+      (input.agent != null && (typeof input.agent !== 'string' || !input.agent.trim() || input.agent.length > 64)) ||
+      (input.effort != null && (typeof input.effort !== 'string' || !input.effort.trim() || input.effort.length > 64)) ||
+      (input.flags != null && (!Array.isArray(input.flags) || input.flags.length > 16 || input.flags.some(f => typeof f !== 'string' || !f.trim() || f.length > 256)))) fail();
   const argv = ['review', '--run', input.run, '--reviewer', input.reviewer, '--model', input.model,
     '--prompt', input.prompt, '--ref', input.snapshot, '--by', input.actor ?? 'foreman', '--no-wait', '--no-window', '--json'];
   for (const [flag, value] of [['--max-turns', input.maxTurns], ['--max-price', input.maxPrice],
-    ['--print-timeout', input.printTimeout], ['--capability', input.capability], ['--size', input.size], ['--quota-purpose', input.quotaPurpose], ['--profile', input.profile]]) {
+    ['--print-timeout', input.printTimeout], ['--capability', input.capability], ['--size', input.size], ['--quota-purpose', input.quotaPurpose], ['--profile', input.profile],
+    ['--task', input.taskFile], ['--agent', input.agent], ['--effort', input.effort]]) {
     if (value != null) argv.push(String(flag), String(value));
   }
+  for (const flag of input.flags ?? []) argv.push('--flag', flag);
   return argv;
 }

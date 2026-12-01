@@ -171,3 +171,70 @@ test('attributable acceptance failure escalates local work to qualified cloud wi
   assert.deepEqual(store.currentRun(item.id).route.task, task);
   assert.equal(JSON.parse(store.kvGet(`review-attempts:${item.id}:T0`))[0].decision, 'escalate');
 });
+
+test('foreman review launch binds the effective routing task and the profile launch selectors', { timeout: 150000 }, async t => {
+  const c = makeCase('foreman-review-routing'), repo = path.join(c.base, 'repo');
+  makeRepo(repo, { 'README.md': 'r\n' });
+  const store = Store.open(c.stateRoot), routing = path.join(c.base, 'routing.json'), roster = path.join(c.base, 'roster.json');
+  const saved = { ORCH_ROUTING_POLICY: process.env.ORCH_ROUTING_POLICY, ORCH_ROSTER: process.env.ORCH_ROSTER };
+  process.env.ORCH_ROUTING_POLICY = routing; process.env.ORCH_ROSTER = roster;
+  t.after(() => { store.close(); c.cleanup(); for (const [k, v] of Object.entries(saved)) v === undefined ? delete process.env[k] : process.env[k] = v; });
+  const model = 'localai/qwen-3.8-flash-next', reviewerModel = 'cloud/reviewer-neon';
+  const common = { harnessVersion: '1', account: 'local', billing: 'local', enabled: true,
+    availability: { status: 'available', checkedAt: new Date().toISOString() }, qualification: { status: 'qualified', evidence: 'fixture' },
+    capability: 'code', supports: { types: ['helper'], classes: ['C2'], risks: ['standard'], tools: [], modalities: ['text'], contextTokens: 1000 }, costRank: 0, latencyRank: 0 };
+  fs.writeFileSync(roster, JSON.stringify({ models: [
+    { cli: 'opencode', model, lane: 'local', family: 'qwen', workloads: ['implement'] },
+    { cli: 'codex', model: reviewerModel, lane: 'cloud', family: 'revfam', workloads: ['review'] }] }));
+  fs.writeFileSync(routing, JSON.stringify({ version: 1, catalogVersion: 'fixture', availabilityMaxAgeMinutes: 60, preference: 'rotation', profiles: [
+    { ...common, id: 'flash', cli: 'opencode', model, role: 'worker', launch: { agent: null, effort: null, flags: [] } },
+    { ...common, id: 'rev-high', cli: 'codex', model: reviewerModel, role: 'reviewer', billing: 'subscription', account: 'a', launch: { agent: 'reviewer-agent', effort: 'high', flags: ['--strict', '--blind'] } },
+  ] }));
+  addProject(store, { id: 'demo', repo }, 'test');
+  store.ensureGoal('demo', 'g1', 'test'); store.setGoalStatus('demo', 'g1', 'approved', 'test');
+  /** @type {any} */ const review = structuredClone(DEFAULT_REVIEW_SETTINGS);
+  review.enabled = true; review.projects = ['demo']; review.riskPaths = { demo: [] };
+  review.tiers.T1.reviewers = [{ cli: 'codex', model: reviewerModel, profile: 'rev-high' }];
+  store.setSetting('foreman', { defaultRoute: { cli: 'opencode', model }, review }, 'test');
+  const item = enqueue(store, { project: 'demo', goal_ref: 'g1', title: 'Test', allowlist: ['out.txt'],
+    acceptance: [{ kind: 'command', argv: ['node', '-v'] }], handoff: 'Do work', task }, 'test');
+  const realCall = makeCall(c.stateRoot);
+  /** @type {any} */ let reviewArgv = null;
+  const d = new Dispatcher({ store, stateRoot: c.stateRoot, reviewQualified: () => true,
+    reviewRouteFacts: () => ({ risk: 'standard', implementerModels: [{ model, family: 'qwen' }],
+      routes: [{ cli: 'codex', model: reviewerModel, family: 'revfam', available: true, taskFit: true, quota: 'eligible' }] }),
+    call: async (argv, options) => {
+      if (argv[0] === 'run') {
+        const dir = argv[argv.indexOf('--dir') + 1];
+        const baseline = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+        fs.writeFileSync(path.join(dir, 'out.txt'), 'implementation\n');
+        const id = craftFinishedRun(c.stateRoot, { dir, baseline, allow: ['out.txt'], wp: item.id, slice: argv[argv.indexOf('--slice') + 1],
+          extra: { routing: { profile: 'flash', cli: 'opencode', model, task, billing: 'local' } } });
+        fs.writeFileSync(path.join(c.stateRoot, 'runs', id, 'stdout.log'), 'Completed fixture work.\n');
+        return { ok: true, out: { id, admission: 'acquired' } };
+      }
+      if (argv[0] === 'review' && argv.includes('--prompt')) {
+        reviewArgv = argv;
+        return { ok: true, out: { review_id: 'rv-routing', status: 'running', run_id: 'review-run-1' } };
+      }
+      return realCall(argv, options);
+    }, occupancy: async () => ({ serial: false, free: 1 }) });
+  await waitFor(async () => {
+    await d.tick();
+    return reviewArgv || store.getItem(item.id).state === 'parked';
+  }, { timeoutMs: 90000, intervalMs: 300, what: 'the routed review launch' });
+  assert.ok(reviewArgv, store.getItem(item.id).park_reason || store.getItem(item.id).state);
+  assert.equal(reviewArgv[0], 'review');
+  assert.equal(reviewArgv[reviewArgv.indexOf('--reviewer') + 1], 'codex');
+  assert.equal(reviewArgv[reviewArgv.indexOf('--model') + 1], reviewerModel);
+  assert.equal(reviewArgv[reviewArgv.indexOf('--profile') + 1], 'rev-high');
+  const taskPath = reviewArgv[reviewArgv.indexOf('--task') + 1];
+  assert.ok(taskPath.includes('review-packets') && taskPath.endsWith('-task.json'), taskPath);
+  assert.deepEqual(JSON.parse(fs.readFileSync(taskPath, 'utf8')), task);
+  assert.equal(reviewArgv[reviewArgv.indexOf('--agent') + 1], 'reviewer-agent');
+  assert.equal(reviewArgv[reviewArgv.indexOf('--effort') + 1], 'high');
+  assert.deepEqual(reviewArgv.map((a, i) => a === '--flag' ? reviewArgv[i + 1] : null).filter(Boolean), ['--strict', '--blind']);
+  const row = store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(item.id);
+  assert.equal(row.state, 'running');
+  assert.equal(row.review_id, 'rv-routing');
+});

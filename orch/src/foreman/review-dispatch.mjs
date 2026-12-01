@@ -16,6 +16,8 @@ import { restoreAdviceSnapshot } from './review-restore.mjs';
 import { withWpOperation } from '../resources.mjs';
 import { readClaim } from '../claims.mjs';
 import { effectiveTask } from './task-routing.mjs';
+import { validateRoutingPolicy, validateTask } from '../routing.mjs';
+import { setting } from '../config.mjs';
 
 const latest = (d, item) => d.store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(item.id);
 const key = p => process.platform === 'win32' ? p.toLowerCase() : p;
@@ -135,9 +137,33 @@ export async function launchReview(d, settings) {
     const prompt = path.join(dir, `${item.id}-r${row.round}-${crypto.randomUUID()}.txt`);
     fs.writeFileSync(prompt, packet, { flag: 'wx' });
     const route = decision.selected;
+    // An enabled routing policy binds the reviewer launch to the effective task file and
+    // the selected profile's declared launch selectors; review.mjs revalidates both.
+    let taskFile = null, agent = null, effort = null, routeFlags = null;
+    const policyFile = setting('ORCH_ROUTING_POLICY', 'routingPolicy', null, { isPath: true });
+    if (policyFile && (route.profile != null || run.route?.task != null || item.spec.task != null)) {
+      try {
+        const policy = validateRoutingPolicy(JSON.parse(fs.readFileSync(policyFile, 'utf8').replace(/^\uFEFF/, '')));
+        const profiles = route.profile != null ? policy.profiles.filter(p => p.id === route.profile && p.cli === route.cli &&
+          canonicalId(p.model) === canonicalId(route.model) && p.role === 'reviewer') : [];
+        if (route.profile != null && profiles.length !== 1) throw new Error('the selected reviewer route does not match a unique reviewer profile');
+        const task = item.spec.task
+          ? effectiveTask(item.spec.task, evidence.changedPaths, JSON.parse(d.store.kvGet(`routing-rules:${item.project}`) || '[]')).task
+          : validateTask(run.route?.task);
+        taskFile = path.join(dir, `${item.id}-r${row.round}-${crypto.randomUUID()}-task.json`);
+        fs.writeFileSync(taskFile, JSON.stringify(task), { flag: 'wx' });
+        agent = profiles[0]?.launch.agent ?? null;
+        effort = profiles[0]?.launch.effort ?? null;
+        routeFlags = profiles[0]?.launch.flags ?? null;
+      } catch {
+        d.store.tx(() => { if (!d.store.boundReview(item.id, row)) return; d.store.q("UPDATE reviews SET state = 'abandoned', ended_at = ? WHERE id = ?").run(new Date(d.now()).toISOString(), row.id); d.store.transition(item.id, 'parked', { actor: settings.actor, parkTag: 'needs-input', reason: 'review routing task or profile is unavailable under the enabled routing policy' }); });
+        continue;
+      }
+    }
     const argv = buildReviewArgv({ run: row.run_id, reviewer: route.cli, model: route.model, prompt, snapshot: row.snapshot,
       maxTurns: route.maxTurns, maxPrice: route.maxPrice, printTimeout: route.printTimeout,
-      capability: settings.review.capability, size: item.size, quotaPurpose: decision.quotaPurpose, actor: settings.actor, profile: route.profile });
+      capability: settings.review.capability, size: item.size, quotaPurpose: decision.quotaPurpose, actor: settings.actor, profile: route.profile,
+      ...(taskFile ? { taskFile, agent, effort, flags: routeFlags } : {}) });
     const prepared = d.store.tx(() => {
       if (d.store.prepareReview(item.id, row).status !== 'preparing') return false;
       d.store.kvSet(`review-route:${row.id}`, JSON.stringify({ ...route, tier: decision.tier, role: first ? 'second' : 'first', riskHits: decision.riskHits, lenses: decision.lenses, requiresSecondReviewer: decision.requiresSecondReviewer }));

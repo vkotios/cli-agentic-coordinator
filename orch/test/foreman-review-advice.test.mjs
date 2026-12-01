@@ -64,6 +64,20 @@ test('reject missing, duplicate, unexpected and contradictory facts', () => {
   for (const change of variants) { const input = fixture(); change(input); assert.throws(() => decideAdvice(input), /Invalid/); }
 });
 
+test('effort variants of one model identity cannot review or assess each other', () => {
+  const reviewer = fixture();
+  reviewer.reviewerModel = 'gemini-4-neon-high';
+  reviewer.implementerModel = 'gemini-4-neon-medium';
+  assert.throws(() => decideAdvice(reviewer), /Invalid/);
+  const advisor = fixture();
+  advisor.reviewerModel = 'gemini-4-neon-high';
+  advisor.improvements[0].advisorModel = 'gemini-4-neon-medium';
+  assert.throws(() => decideAdvice(advisor), /Invalid/);
+  const distinct = fixture();
+  distinct.reviewerModel = 'gemini-4-neon-high';
+  assert.equal(decideAdvice(distinct).retained[0].verdict, 'kept');
+});
+
 test('assessment report binds nonce and explicit outcomes to trusted signals', () => {
   const input = fixture();
   const { assessments, ...facts } = input;

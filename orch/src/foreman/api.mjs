@@ -253,7 +253,11 @@ export async function overrideOperatorReviewChanges(store, id, version, reason, 
   if (!first) return { status: 'stale' };
   return withWpOperation(cfg, first.wp || id, async () => {
     const item = store.getItem(id), run = store.currentRun(id), row = store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
-    if (!row || !version || version.round !== row.round || version.snapshot !== row.snapshot || row.state !== 'finished' || row.containment !== 'clear' ||
+    let restored; try { restored = JSON.parse(store.kvGet(`accepted-restore:${id}`) || 'null'); } catch { restored = null; }
+    // After an advice revert the accepted worktree holds the restored snapshot while the
+    // reviews row keeps the pre-revert evidence; the restore record is the binding authority.
+    const restoredMatches = restored?.runId === run?.id && restored?.run === run?.run_id && restored?.reviewId === row?.id;
+    if (!row || !version || version.round !== row.round || version.snapshot !== (restoredMatches ? restored.snapshot : row.snapshot) || row.state !== 'finished' || row.containment !== 'clear' ||
         !item || !['needs-review', 'awaiting-validation', 'parked'].includes(item.state) || (item.state === 'parked' && !['review-failed', 'review-unresolved', 'needs-input'].includes(item.park_tag)) ||
         run?.id !== row.run_row_id || run?.run_id !== row.run_id || item.attempt !== row.attempt ||
         store.q("SELECT 1 FROM reviews WHERE item = ? AND (containment = 'breached' OR state IN ('queued','deferred','preparing','running'))").get(id)) return { status: 'stale' };
@@ -262,8 +266,14 @@ export async function overrideOperatorReviewChanges(store, id, version, reason, 
     if (selected.length + improvements.length !== findings.length || improvements.length > 10) throw new OrchError('invalid override entries', 'foreman-bad-validation');
     const contract = renderCorrectionContract({ round: 1, maxRounds: settings.review.maxFailedAttempts, item: id, nonce: crypto.randomUUID(), originalTask: item.spec.handoff, findings: selected, improvements });
     if (findings.some(f => !item.spec.allowlist.includes(f.path))) throw new OrchError('override finding must name an allowlisted file', 'foreman-bad-validation');
-    const rec = readRun(cfg, run.run_id), current = rec?.scope?.baseline && run.worktree && reviewTree(run.worktree, rec.scope.baseline, rec.orch_written || [], null, item.spec.allowlist, undefined, null, true);
-    if (!current?.ok || current.tree !== row.snapshot_tree || rec.scope.baseline !== row.baseline) return { status: 'stale' };
+    if (restoredMatches) {
+      // The advice revert moved the accepted worktree to the restored snapshot; validate and
+      // carry the restored tree so reverted advice edits are never resurrected.
+      if (!verifyRestoredSnapshot(cfg, restored, item.spec.allowlist)) return { status: 'unavailable' };
+    } else {
+      const rec = readRun(cfg, run.run_id), current = rec?.scope?.baseline && run.worktree && reviewTree(run.worktree, rec.scope.baseline, rec.orch_written || [], null, item.spec.allowlist, undefined, null, true);
+      if (!current?.ok || current.tree !== row.snapshot_tree || rec.scope.baseline !== row.baseline) return { status: 'stale' };
+    }
     let binding; try { binding = JSON.parse(store.kvGet(`correction-run:${run.id}`) || 'null'); } catch { return { status: 'unavailable' }; }
     const tier = binding?.tier === 'local' ? 'T0' : binding?.tier || 'T0';
     if (improvements.length && (item.improvement_rounds > 0 || tier !== 'T0')) return { status: 'needs-validation' };
@@ -279,17 +289,18 @@ export async function overrideOperatorReviewChanges(store, id, version, reason, 
     let claim = readClaim(cfg, item.wp || id), acquired = false;
     if (claim.state === 'absent') { const result = await cmdClaim(cfg, { _: [item.wp || id], by: settings.actor }, { log() {} }); if (!('token' in result) || result.exitCode !== 0) return { status: 'claim-unavailable' }; acquired = true; claim = readClaim(cfg, item.wp || id); }
     if (claim.state !== 'ok' || claim.value.by !== settings.actor || (!acquired && claim.value.token !== row.claim_token)) return { status: 'claim-unavailable' };
+    const source = restoredMatches ? { kind: 'snapshot', baseline: restored.baseline, snapshot: restored.snapshot, tree: restored.tree } : { kind: 'snapshot', baseline: row.baseline, snapshot: row.snapshot, tree: row.snapshot_tree };
     const intent = { version: 1, kind: 'operator', status: 'ready', mode: 'carry', reviewId: row.id, nonce: row.nonce, attempt: row.attempt, runId: row.run_row_id, claimToken: claim.value.token,
-      source: { kind: 'snapshot', baseline: row.baseline, snapshot: row.snapshot, tree: row.snapshot_tree }, route: run.route, tier, findings: selected,
+      source, route: run.route, tier, findings: selected,
       ...(improvements.length ? { episodeId: row.id, findingIds: selected.map(f => f.id), improvementIds: improvements.map(i => i.id) } : {}), contract };
     try {
       const applied = store.tx(() => {
         if (store.currentRun(id)?.id !== run.id || store.getItem(id)?.state !== item.state || store.q('SELECT id FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id)?.id !== row.id) return { status: 'stale' };
         store.kvSet(historyKey, JSON.stringify([...history, { ...outcome.record, runRowId: run.id, runId: run.run_id, attempt: run.attempt, reviewId: row.id, snapshot: row.snapshot, tree: row.snapshot_tree, baseline: row.baseline, decision: 'send-back', findingsEvidence: selected }]));
-        if (improvements.length) store.kvSet(`advice-episode:${row.id}`, JSON.stringify({ version: 1, reviewId: row.id, round: row.round, attempt: row.attempt, runId: row.run_row_id, snapshot: row.snapshot, tree: row.snapshot_tree, baseline: row.baseline,
+        if (improvements.length) store.kvSet(`advice-episode:${row.id}`, JSON.stringify({ version: 1, reviewId: row.id, round: row.round, attempt: row.attempt, runId: row.run_row_id, snapshot: source.snapshot, tree: source.tree, baseline: source.baseline,
           advisor: { cli: 'operator', model: 'operator', identitySource: 'operator-authored', actor }, improvements, defectPaths: selected.map(f => f.path), evidence: { acceptance: acceptance.results, changedPaths: [] }, history: [] }));
         store.kvSet(`correction:${id}`, JSON.stringify(intent));
-        const next = store.transition(id, 'ready', { actor, reason: reason.trim(), patch: { failed_reviews: item.failed_reviews + 1, ...(improvements.length ? { improvement_rounds: 1 } : {}) }, data: { action: 'override-changes', review: row.id, snapshot_sha: row.snapshot } });
+        const next = store.transition(id, 'ready', { actor, reason: reason.trim(), patch: { failed_reviews: item.failed_reviews + 1, ...(improvements.length ? { improvement_rounds: 1 } : {}) }, data: { action: 'override-changes', review: row.id, snapshot_sha: source.snapshot } });
         return { status: 'overridden', item: id, state: next.state };
       });
       if (applied.status !== 'overridden') { const live = readClaim(cfg, item.wp || id); if (acquired && live.state === 'ok' && live.value.token === claim.value.token) await cmdRelease(cfg, { _: [item.wp || id], by: settings.actor }, { log() {} }); }

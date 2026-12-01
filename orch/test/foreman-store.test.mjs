@@ -10,7 +10,7 @@ import { TEST_ROOT, orch } from './helpers.mjs';
 import { validateItem } from '../src/foreman/schema.mjs';
 import { Store, SCHEMA_VERSION } from '../src/foreman/store.mjs';
 import { acquireForemanLock, foremanHolder } from '../src/foreman/lock.mjs';
-import { addProject, parkItem, requeueItem, showOperatorReview, validateOperatorReview, skipOperatorAdvice, readOperatorReviewDiff, overrideOperatorReviewPass, addProjectLearning, listProjectLearnings, promoteProjectLearning } from '../src/foreman/api.mjs';
+import { addProject, parkItem, requeueItem, showOperatorReview, validateOperatorReview, skipOperatorAdvice, readOperatorReviewDiff, overrideOperatorReviewPass, acceptItem, addProjectLearning, listProjectLearnings, promoteProjectLearning } from '../src/foreman/api.mjs';
 import { enqueueLegacyFixture, fixtureTask } from './foreman-fixtures.mjs';
 import { callTool } from '../src/mcp.mjs';
 import { prepareFormatRepair, markFormatRepairStarted, attachFormatRepairRun, finishFormatRepair } from '../src/foreman/format-repair.mjs';
@@ -622,6 +622,34 @@ test('finding validation is complete, atomic and bound to the finished review', 
       [{ ...answers[0], status: 'confirmed' }, answers[1]], 'test',
       { identity: unbound.identity, confirmedIds: ['blocking:F1'], tier: 'T1', route: { cli: 'fake', model: 'worker' } }).item.state, 'parked');
     assert.equal(store.kvGet(`correction:${staleDecision.item.id}`), null);
+  } finally { store.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an all-refuted validation keeps the needs-review event bound to the reviewed snapshot', () => {
+  const { root, store } = fresh('review-all-refuted-binding');
+  try {
+    const item = enqueueLegacyFixture(store, good(), 'test');
+    const run = store.startRun(item.id, {}, 'test');
+    store.updateRun(run.id, { run_id: `run-${item.id}` });
+    store.transition(item.id, 'verifying', { actor: 'test' });
+    const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: `run-${item.id}`,
+      snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true }, 'test');
+    store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
+    store.finishReview(item.id, row, 'rv-1', { outcome: 'validate-findings', containment: 'clear', unresolved: false,
+      findings: { blocking: [{ id: 'F1' }], needsValidation: [{ id: 'F2' }] } }, {}, { autoReview: true }, 'test');
+    const view = showOperatorReview(store, item.id);
+    const version = { round: view.validation.round, snapshot: view.validation.snapshot };
+    const answers = [{ id: 'blocking:F1', status: 'refuted', note: 'code differs' },
+      { id: 'needs-validation:F2', status: 'refuted', note: 'not reproducible' }];
+    assert.equal(validateOperatorReview(store, item.id, version, answers, 'test').state, 'needs-review');
+    const event = store.q("SELECT run, data_json FROM events WHERE item = ? AND kind = 'item-needs-review' ORDER BY seq DESC LIMIT 1").get(item.id);
+    const data = JSON.parse(event.data_json);
+    assert.equal(data.run, `run-${item.id}`);
+    assert.equal(data.snapshot_sha, 'a'.repeat(40));
+    assert.equal(data.snapshot_tree, 'b'.repeat(40));
+    assert.equal(data.baseline, 'c'.repeat(40));
+    assert.equal(showOperatorReview(store, item.id).start_version.snapshot, 'a'.repeat(40));
+    assert.throws(() => acceptItem(store, item.id, 'operator', 'accept', root), /the worktree differs from the reviewed snapshot/);
   } finally { store.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 

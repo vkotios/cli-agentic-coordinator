@@ -117,7 +117,7 @@ export async function cmdForeman(args, io = console) {
           const resolver = a1 === 'validate' ? await operatorRouteResolver(store, a2, args['state-root']) : undefined;
           const result = a1 === 'start' ? await startOperatorReview(store, a2, request.version, actor, args['state-root']) : a1 === 'override-changes' ? await overrideOperatorReviewChanges(store, a2, request.version, request.reason, request.findings, actor, args['state-root']) : a1 === 'validate' ? validateOperatorReview(store, a2, request.version, request.answers, actor, resolver) : a1 === 'skip-advice' ? skipOperatorAdvice(store, a2, request.version, actor) : a1 === 'override-pass' ? overrideOperatorReviewPass(store, a2, request.version, request.reason, actor) : readOperatorReviewDiff(store, a2, request.version);
           out(args, io, result, JSON.stringify(result, null, 2));
-          return { ...result, exitCode: ['stale', 'qualification-required', 'claim-unavailable', 'unavailable'].includes(result.status) ? 2 : 0 };
+          return { ...result, exitCode: ['stale', 'qualification-required', 'claim-unavailable', 'unavailable', 'needs-validation'].includes(result.status) ? 2 : 0 };
         }
         throw new OrchError('usage: orch foreman review show <item> | start|validate|skip-advice|diff|override-pass|override-changes <item> --request <json>', 'missing-arg');
       }

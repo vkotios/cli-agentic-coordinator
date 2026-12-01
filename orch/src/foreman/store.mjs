@@ -525,13 +525,20 @@ export class Store {
         const saved = this.kvGet(`correction:${itemId}`);
         const review = this.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(itemId);
         const acceptance = correction.kind === 'acceptance' ? JSON.parse(this.kvGet(`acceptance-run:${correction.runId}`) || 'null') : null;
+        let restored = null;
+        try { restored = JSON.parse(this.kvGet(`accepted-restore:${itemId}`) || 'null'); } catch { restored = null; }
+        // An advice revert binds the correction to the restored snapshot while the reviews
+        // row keeps the pre-revert evidence; the restore record is the binding authority.
+        const restoredSource = restored?.reviewId === correction.reviewId && restored?.runId === correction.runId &&
+          restored?.claimToken === review?.claim_token &&
+          restored?.snapshot === correction.source?.snapshot && restored?.tree === correction.source?.tree && restored?.baseline === correction.source?.baseline;
         const bound = correction.kind === 'acceptance'
           ? acceptance?.state === 'complete' && acceptance.identity?.runRow === correction.runId && acceptance.identity?.attempt === correction.attempt &&
             acceptance.identity?.claimToken === correction.claimToken && acceptance.snapshot?.sha === correction.source?.snapshot &&
             acceptance.snapshot?.tree === correction.source?.tree && acceptance.identity?.baseline === correction.source?.baseline
           : review?.id === correction.reviewId && review?.nonce === correction.nonce && review?.state === 'finished' &&
             review?.run_row_id === correction.runId && (correction.kind === 'operator' || review?.claim_token === correction.claimToken) &&
-            review?.snapshot === correction.source?.snapshot && review?.snapshot_tree === correction.source?.tree && review?.baseline === correction.source?.baseline;
+            (restoredSource || (review?.snapshot === correction.source?.snapshot && review?.snapshot_tree === correction.source?.tree && review?.baseline === correction.source?.baseline));
         if (item.state !== 'ready' || saved !== JSON.stringify(correction) || correction.status !== 'ready' ||
             !bound ||
             this.currentRun(itemId)?.id !== correction.runId || item.attempt !== correction.attempt ||
@@ -922,7 +929,7 @@ export class Store {
       const to = allRefuted ? 'needs-review' : validDecision ? 'ready' : 'parked';
       const next = this.transition(id, to, { actor, ...(to !== 'parked' ? {} : { parkTag: 'needs-input',
         reason: confirmed.length ? 'confirmed findings await a bound correction route and contract' : 'findings require human resolution' }),
-        data: { review_id: row.review_id, snapshot_sha: row.snapshot }, ...(validDecision ? { patch: { phase: 'escalated', carry: null } } : {}) });
+        data: { review_id: row.review_id, snapshot_sha: row.snapshot, ...(to === 'needs-review' ? { run: row.run_id, snapshot_tree: row.snapshot_tree, baseline: row.baseline } : {}) }, ...(validDecision ? { patch: { phase: 'escalated', carry: null } } : {}) });
       return { status: 'validated', item: next };
     });
   }

@@ -1,4 +1,4 @@
-import { canonicalId } from '../models.mjs';
+import { modelIdentity } from '../models.mjs';
 import { gitSafe } from './git.mjs';
 
 /** Build trusted before/after facts from the recorded snapshots. */
@@ -56,7 +56,7 @@ export function adviceFacts({ repo, episode, assessment }) {
 export function decideAdvice(input) {
   const invalid = () => { throw new Error('Invalid or contradictory advice assessment'); };
   const nonempty = (v) => typeof v === 'string' && v.trim().length > 0;
-  const model = (v) => nonempty(v) ? canonicalId(v) : null;
+  const model = (v) => nonempty(v) ? modelIdentity(v) : null;
   if (!input || !model(input.reviewerModel) || !model(input.implementerModel) ||
       model(input.reviewerModel) === model(input.implementerModel) ||
       !Array.isArray(input.improvements) || !input.improvements.length ||

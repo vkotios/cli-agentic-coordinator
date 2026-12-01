@@ -171,7 +171,7 @@ export class Dispatcher {
       if (!run.run_id) {
         this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString() });
         this.store.transition(item.id, 'parked', { actor: settings.actor, parkTag: 'needs-input', reason: 'launch interrupted before the run id was recorded; inspect the worktree and orch runs, then requeue' });
-        await this.releaseClaim(item, settings);
+        await this.releaseRunClaim(item, run, settings);
         return;
       }
     }
@@ -215,7 +215,7 @@ export class Dispatcher {
       }
       this.store.transition(item.id, 'parked', { actor: settings.actor, parkTag: tag, reason: override ? `${override.reason} (run ${run.run_id} ${derived})` : `run ${run.run_id} ended ${derived}` });
       if (override && this.store.q("SELECT 1 FROM events WHERE run = ? AND kind IN ('ledger-recorded','ledger-uncertain')").get(run.run_id)) this.store.kvDelete(`park-run:${run.run_id}`);
-      await this.releaseClaim(item, settings);
+      await this.releaseRunClaim(item, run, settings);
       return;
     }
     if (!this.store.transitionVerification(item.id, run, 'verifying', { actor: settings.actor, reason: 'worker finished', data: { run: run.run_id } }, 'running')) return;
@@ -562,6 +562,25 @@ export class Dispatcher {
     }
   }
 
+  /** The claim token recorded for the run's worktree resource, when the worktree exists. */
+  runClaimToken(run) {
+    try {
+      const registration = worktreeRecordForDir(this.cfg, run?.worktree);
+      const resource = registration && readResource(this.cfg, registration.id);
+      return resource?.claim_token ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Release the run's own claim when its token is known; a run without a worktree
+   * resource holds the item's only claim, which cannot be a replacement token. */
+  async releaseRunClaim(item, run, settings) {
+    const token = this.runClaimToken(run);
+    if (token) await this.releaseBoundClaim(item, settings, token);
+    else await this.releaseClaim(item, settings);
+  }
+
   async returnLaneBusy(item, run, settings) {
     const binding = this.store.kvGet(`correction-run:${run.id}`);
     let correction = false;
@@ -575,7 +594,7 @@ export class Dispatcher {
     // The correction's original claim remains bound to its retained intent. In particular,
     // never release a replacement claim after a restart or intervening claim change.
     if (correction) return;
-    await this.releaseClaim(item, settings);
+    await this.releaseRunClaim(item, run, settings);
   }
 
   // ---- starting ------------------------------------------------------------------------
@@ -597,6 +616,12 @@ export class Dispatcher {
     const actor = settings.actor;
     let correction = null;
     try { correction = JSON.parse(this.store.kvGet(`correction:${item.id}`) || 'null'); } catch { correction = { status: 'invalid' }; }
+    // A manual requeue supersedes an attempt that may still hold its claim (a lane-busy
+    // correction retains its claim); release that stale claim so the fresh launch is not refused.
+    if (!correction && this.store.kvGet(`manual-requeue:${item.id}`) === String(item.attempt)) {
+      const stale = readClaim(this.cfg, item.wp || item.id);
+      if (stale.state === 'ok' && stale.value.by === actor) await this.releaseBoundClaim(item, settings, stale.value.token);
+    }
     const lastReview = this.store.q('SELECT outcome, attempt FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(item.id);
     if (!correction && lastReview?.attempt === item.attempt && lastReview?.outcome === 'send-back' && this.store.kvGet(`manual-requeue:${item.id}`) !== String(item.attempt)) correction = { status: 'missing' };
     let route = correction ? (correction.status === 'ready' ? correction.route : null) : this.resolveRoute(item, settings);
@@ -747,13 +772,20 @@ export class Dispatcher {
       const claim = readClaim(this.cfg, wp);
       const review = this.store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(item.id);
       const acceptance = correction?.kind === 'acceptance' ? JSON.parse(this.store.kvGet(`acceptance-run:${correction.runId}`) || 'null') : null;
+      let restored = null;
+      try { restored = JSON.parse(this.store.kvGet(`accepted-restore:${item.id}`) || 'null'); } catch { restored = null; }
+      // An advice revert binds the correction to the restored snapshot while the reviews
+      // row keeps the pre-revert evidence; the restore record is the binding authority.
+      const restoredSource = restored?.reviewId === correction?.reviewId && restored?.runId === correction?.runId &&
+        restored?.claimToken === review?.claim_token &&
+        restored?.snapshot === correction?.source?.snapshot && restored?.tree === correction?.source?.tree && restored?.baseline === correction?.source?.baseline;
       const bound = correction?.kind === 'acceptance'
         ? acceptance?.state === 'complete' && acceptance.identity?.runRow === correction.runId && acceptance.identity?.attempt === correction.attempt &&
           acceptance.identity?.claimToken === correction.claimToken && acceptance.snapshot?.sha === correction.source?.snapshot &&
           acceptance.snapshot?.tree === correction.source?.tree && acceptance.identity?.baseline === correction.source?.baseline
         : review?.id === correction?.reviewId && review?.nonce === correction?.nonce && review?.state === 'finished' &&
           review?.run_row_id === correction?.runId && (correction?.kind === 'operator' || review?.claim_token === correction?.claimToken) &&
-          review?.snapshot === correction?.source?.snapshot && review?.snapshot_tree === correction?.source?.tree && review?.baseline === correction?.source?.baseline;
+          (restoredSource || (review?.snapshot === correction?.source?.snapshot && review?.snapshot_tree === correction?.source?.tree && review?.baseline === correction?.source?.baseline));
       if (!correction || JSON.stringify(saved) !== JSON.stringify({ ...correction, status: 'consumed' }) ||
           !bound ||
           this.store.currentRun(item.id)?.id !== run.id || this.store.getItem(item.id)?.state !== 'running' ||

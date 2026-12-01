@@ -53,3 +53,18 @@ test('argv preserves opaque arguments and only includes supplied bounds and quot
   assert.throws(() => buildReviewPacket({ ...packet(), riskLenses: ['custom instructions'] }));
   assert.throws(() => buildReviewPacket({ ...packet(), nonce: undefined }));
 });
+
+test('argv passes the routing task and profile launch selectors only when supplied', () => {
+  const args = { run: 'run-1', reviewer: 'cli', model: 'model', prompt: 'a path/$(bad);x', snapshot: sha };
+  const base = buildReviewArgv(args);
+  assert.deepEqual(buildReviewArgv({ ...args, flags: [] }), base);
+  const routed = buildReviewArgv({ ...args, profile: 'p1', taskFile: 'review-packets/task.json',
+    agent: 'implementer', effort: 'high', flags: ['--flag-a', '--flag-b'] });
+  assert.deepEqual(routed.slice(0, 16), base);
+  assert.deepEqual(routed.slice(16), ['--profile', 'p1', '--task', 'review-packets/task.json',
+    '--agent', 'implementer', '--effort', 'high', '--flag', '--flag-a', '--flag', '--flag-b']);
+  for (const override of [{ taskFile: ' ' }, { taskFile: '' }, { agent: 'x'.repeat(65) }, { agent: '  ' },
+    { agent: 5 }, { effort: 'x'.repeat(65) }, { effort: ' ' }, { flags: 'flag' },
+    { flags: Array.from({ length: 17 }, () => '--f') }, { flags: ['x'.repeat(257)] }, { flags: ['  '] }, { flags: [5] }])
+    assert.throws(() => buildReviewArgv(/** @type {any} */ ({ ...args, ...override })));
+});

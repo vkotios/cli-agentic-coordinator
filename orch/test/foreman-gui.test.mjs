@@ -135,6 +135,22 @@ test('gui review routes bind validation and settings to displayed versions', asy
   assert.equal((await b.post('/api/foreman/review-settings', settings)).status, 409);
 });
 
+test('review settings writes refuse passwordless sessions and accept authenticated ones', async (t) => {
+  const open = await withGui(t, 'review-settings-open', { password: false });
+  const { token, session } = open.gui.sessions.create('127.0.0.1');
+  const shown = await (await fetch(`${open.base}/api/foreman/review-settings`, { headers: { cookie: `orch_session=${token}` } })).json();
+  const refused = await fetch(`${open.base}/api/foreman/review-settings`, { method: 'POST',
+    headers: { cookie: `orch_session=${token}`, 'x-csrf-token': session.csrf, 'content-type': 'application/json' },
+    body: JSON.stringify(shown) });
+  assert.equal(refused.status, 409);
+  assert.equal((await refused.json()).code, 'foreman-operator-required');
+  const authed = await withGui(t, 'review-settings-authed', { password: true });
+  const b = browser(authed.base);
+  await b.login();
+  const settings = (await b.get('/api/foreman/review-settings')).json;
+  assert.equal((await b.post('/api/foreman/review-settings', settings)).status, 200);
+});
+
 test('gui: a LAN address is never served without a password, loopback may be', async (t) => {
   const root = stateDir('lan');
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
