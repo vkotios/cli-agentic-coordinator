@@ -12,6 +12,9 @@ import { buildDigest, formatDigestText } from './digest.mjs';
 /** Hard timeout for a notification channel child process (command and toast). */
 export const NOTIFY_TIMEOUT_MS = 10000;
 
+/** Total per-tick execution budget for notification delivery so slow hooks cannot stall the daemon tick. */
+export const DEFAULT_NOTIFY_TICK_BUDGET_MS = 15000;
+
 const STRICT_TIME = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const STRICT_TIME_RANGE = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/;
 
@@ -140,6 +143,43 @@ const POWERSHELL_TOAST_SCRIPT = [
   "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Foreman').Show($toast)",
 ].join('\n');
 
+// Fixed AppleScript toast script. Payload values travel only through environment variables;
+// nothing is ever interpolated into this script, so a hostile title cannot inject code.
+const MACOS_TOAST_SCRIPT = [
+  'set notifTitle to system attribute "ORCH_NOTIFY_TITLE"',
+  'set notifBody to system attribute "ORCH_NOTIFY_BODY"',
+  'display notification notifBody with title notifTitle',
+].join('\n');
+
+/**
+ * Build the platform-specific toast process invocation (argv + optional env).
+ * @param {any} payload
+ * @param {string} [platform]
+ * @returns {{argv: string[], env: Record<string, string|undefined>|null, platform: string}}
+ */
+export function toastProcessSpec(payload, platform = process.platform) {
+  const { title, body } = toastText(payload);
+  if (platform === 'win32') {
+    return {
+      platform,
+      argv: ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', POWERSHELL_TOAST_SCRIPT],
+      env: { ...process.env, ORCH_NOTIFY_TITLE: title, ORCH_NOTIFY_BODY: body },
+    };
+  }
+  if (platform === 'darwin') {
+    return {
+      platform,
+      argv: ['osascript', '-e', MACOS_TOAST_SCRIPT],
+      env: { ...process.env, ORCH_NOTIFY_TITLE: title, ORCH_NOTIFY_BODY: body },
+    };
+  }
+  return {
+    platform,
+    argv: ['notify-send', title, body],
+    env: null,
+  };
+}
+
 /**
  * Run a child process with argv only (never a shell string), no stdin unless `input` is set,
  * and a hard timeout that kills the child. Rejects on spawn failure, non-zero exit, or timeout.
@@ -198,17 +238,15 @@ function runProcess(argv, { input = null, env = null, timeoutMs = NOTIFY_TIMEOUT
   });
 }
 
-/** Default toast channel: Windows PowerShell toast, otherwise Linux notify-send when present. */
-async function defaultToast(payload) {
-  const { title, body } = toastText(payload);
-  if (process.platform === 'win32') {
-    await runProcess(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', POWERSHELL_TOAST_SCRIPT], {
-      env: { ...process.env, ORCH_NOTIFY_TITLE: title, ORCH_NOTIFY_BODY: body },
-    });
+/** Default toast channel: Windows PowerShell toast, macOS osascript, otherwise Linux notify-send. */
+export async function defaultToast(payload, { timeoutMs = NOTIFY_TIMEOUT_MS, platform = process.platform, run = runProcess } = {}) {
+  const spec = toastProcessSpec(payload, platform);
+  if (spec.platform === 'win32' || spec.platform === 'darwin') {
+    await run(spec.argv, { env: spec.env, timeoutMs });
     return;
   }
   try {
-    await runProcess(['notify-send', title, body]);
+    await run(spec.argv, { timeoutMs });
   } catch (error) {
     if (error && error.code === 'ENOENT') throw new Error('notify-send is not installed');
     throw error;
@@ -216,8 +254,8 @@ async function defaultToast(payload) {
 }
 
 /** Default command channel: argv spawn (shell: false), payload JSON on stdin, hard timeout. */
-async function defaultCommand(payload, command) {
-  await runProcess(command, { input: `${JSON.stringify(payload)}\n`, timeoutMs: NOTIFY_TIMEOUT_MS });
+async function defaultCommand(payload, command, timeoutMs = NOTIFY_TIMEOUT_MS) {
+  await runProcess(command, { input: `${JSON.stringify(payload)}\n`, timeoutMs });
 }
 
 function logNotifyError(store, actor, channel, error) {
@@ -239,15 +277,18 @@ function logNotifyError(store, actor, channel, error) {
  * @param {any} attention resolved attention settings
  * @param {any} payload
  * @param {any} opts
+ * @param {number} [budgetMs]
  * @returns {Promise<boolean>}
  */
-async function deliverPayload(store, actor, attention, payload, opts) {
+async function deliverPayload(store, actor, attention, payload, opts, budgetMs = NOTIFY_TIMEOUT_MS) {
   let attempted = false;
+  const callDeadline = Date.now() + Math.max(1, budgetMs);
   if (attention.notify.toast) {
     attempted = true;
     try {
+      const timeoutMs = Math.min(NOTIFY_TIMEOUT_MS, Math.max(1, callDeadline - Date.now()));
       if (opts.runToast) await opts.runToast(payload);
-      else await defaultToast(payload);
+      else await defaultToast(payload, { timeoutMs });
     } catch (error) {
       logNotifyError(store, actor, 'toast', error);
     }
@@ -255,13 +296,95 @@ async function deliverPayload(store, actor, attention, payload, opts) {
   if (attention.notify.command) {
     attempted = true;
     try {
+      const timeoutMs = Math.min(NOTIFY_TIMEOUT_MS, Math.max(1, callDeadline - Date.now()));
       if (opts.runCommand) await opts.runCommand(payload, attention.notify.command);
-      else await defaultCommand(payload, attention.notify.command);
+      else await defaultCommand(payload, attention.notify.command, timeoutMs);
     } catch (error) {
       logNotifyError(store, actor, 'command', error);
     }
   }
   return attempted;
+}
+
+function latestEventSeq(store, itemId, kinds) {
+  if (!itemId || !kinds.length) return null;
+  const placeholders = kinds.map(() => '?').join(',');
+  const row = store
+    .q(`SELECT seq FROM events WHERE item = ? AND kind IN (${placeholders}) ORDER BY seq DESC LIMIT 1`)
+    .get(itemId, ...kinds);
+  return row && Number.isSafeInteger(row.seq) ? row.seq : null;
+}
+
+function eventKindsForEntry(entry) {
+  if (entry.reason === 'needs-review') return ['item-needs-review'];
+  if (entry.reason === 'plan-review') return ['item-plan-review', 'item-awaiting-validation'];
+  if (entry.reason === 'awaiting-validation' || entry.reason.startsWith('awaiting-validation:')) {
+    return ['item-awaiting-validation'];
+  }
+  if (entry.reason.startsWith('parked:')) return ['item-parked'];
+  if (entry.reason === 'integration-ci-failed') {
+    return ['integration-ci-failed', 'ci-failed', 'item-awaiting-validation', 'item-integration-pending'];
+  }
+  if (entry.reason === 'pr-feedback-limit') {
+    return ['pr-feedback-limit', 'item-parked', 'item-awaiting-validation', 'item-integration-pending'];
+  }
+  if (entry.reason.startsWith('review-deferred:')) return ['review-deferred'];
+  return [];
+}
+
+function entryOccurrence(store, entry) {
+  let seq = null;
+  if (entry.id === 'foreman' && entry.reason === 'foreman-stopped-unexpectedly') {
+    const row = store.q("SELECT seq FROM events WHERE kind = 'foreman-started' ORDER BY seq DESC LIMIT 1").get();
+    seq = row && Number.isSafeInteger(row.seq) ? row.seq : null;
+  } else if (entry.reason === 'pending-check' && Number.isSafeInteger(entry.checkId)) {
+    seq = entry.checkId;
+  } else if (entry.item) {
+    seq = latestEventSeq(store, entry.item, eventKindsForEntry(entry));
+    if (seq === null && entry.reason.startsWith('review-deferred:') && Number.isSafeInteger(entry.reviewId)) {
+      seq = entry.reviewId;
+    }
+  }
+  return { since: entry.since, seq };
+}
+
+function normalizeOccurrence(value) {
+  if (typeof value === 'string') return { since: value, seq: null };
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return {
+      since: typeof value.since === 'string' ? value.since : '',
+      seq: Number.isSafeInteger(value.seq) ? value.seq : null,
+    };
+  }
+  return null;
+}
+
+function isNewOccurrence(prevRaw, curr) {
+  const prev = normalizeOccurrence(prevRaw);
+  if (!prev) return true;
+  if (curr.seq !== null && prev.seq !== null && curr.seq > prev.seq) return true;
+  const prevMs = Date.parse(prev.since);
+  const nextMs = Date.parse(curr.since);
+  if (Number.isFinite(prevMs) && Number.isFinite(nextMs) && nextMs > prevMs) return true;
+  if (curr.seq !== null && prev.seq === null && curr.since !== prev.since) return true;
+  return false;
+}
+
+function sameOccurrence(held, activeOcc) {
+  if (!held || !activeOcc) return false;
+  if (typeof held.since !== 'string' || held.since !== activeOcc.since) return false;
+  const heldSeq = Number.isSafeInteger(held.seq) ? held.seq : null;
+  return heldSeq === activeOcc.seq;
+}
+
+function resolveDeadlineAt(startedAt, opts) {
+  if (Number.isFinite(opts.deadlineMs) && opts.deadlineMs >= 0) {
+    return opts.deadlineMs > 1e12 ? opts.deadlineMs : startedAt + opts.deadlineMs;
+  }
+  if (Number.isFinite(opts.budgetMs) && opts.budgetMs >= 0) {
+    return startedAt + opts.budgetMs;
+  }
+  return startedAt + DEFAULT_NOTIFY_TICK_BUDGET_MS;
 }
 
 /**
@@ -271,12 +394,14 @@ async function deliverPayload(store, actor, attention, payload, opts) {
  * @param {any} store
  * @param {any} cfg
  * @param {any} settings
- * @param {{now?: Date|number, runToast?: (payload: any) => any, runCommand?: (payload: any, command: string[]) => any}} [opts]
+ * @param {{now?: Date|number, deadlineMs?: number, budgetMs?: number, runToast?: (payload: any) => any, runCommand?: (payload: any, command: string[]) => any}} [opts]
  * @returns {Promise<{sent: number, queued: number, flushed: number, digestSent: boolean}>}
  */
 export async function notifyTick(store, cfg, settings, opts = {}) {
   const summary = { sent: 0, queued: 0, flushed: 0, digestSent: false };
   const actor = typeof settings?.actor === 'string' && settings.actor ? settings.actor : 'foreman';
+  const startedAt = Date.now();
+  const deadlineAt = resolveDeadlineAt(startedAt, opts);
   try {
     const attention = resolveAttention(settings);
     let nowMs = Date.now();
@@ -296,15 +421,18 @@ export async function notifyTick(store, cfg, settings, opts = {}) {
 
     // Active set, first entry wins per de-duplication key.
     const active = new Map();
+    const activeOcc = new Map();
     for (const entry of entries) {
       const key = attentionKey(entry);
-      if (!active.has(key)) active.set(key, entry);
+      if (!active.has(key)) {
+        active.set(key, entry);
+        activeOcc.set(key, entryOccurrence(store, entry));
+      }
     }
 
     // Prune keys that are no longer active, so clearing + re-parking notifies again.
-    // The stored value is the entry's `since` timestamp: a newer `since` for the same key
-    // (a fresh park/validation event after a clear) is a new occurrence even when no tick
-    // ran while the item was clear, so it notifies again too.
+    // Track monotonic SQLite event seq plus `since` per occurrence, so even a clear + re-park
+    // within the same millisecond triggers a fresh notification.
     const notified = readJsonObject(store.kvGet('attention:notified'));
     let changed = false;
     for (const key of Object.keys(notified)) {
@@ -320,73 +448,113 @@ export async function notifyTick(store, cfg, settings, opts = {}) {
 
     const fresh = [];
     for (const [key, entry] of active) {
-      if (!Object.hasOwn(notified, key)) {
-        fresh.push([key, entry]);
-        continue;
-      }
-      const prevMs = Date.parse(notified[key]);
-      const nextMs = Date.parse(entry.since);
-      if (Number.isFinite(prevMs) && Number.isFinite(nextMs) && nextMs > prevMs) fresh.push([key, entry]);
-    }
-
-    if (channelsOn && fresh.length) {
-      if (quiet) {
-        const queued = readJsonArray(store.kvGet('attention:queued'));
-        for (const [key, entry] of fresh) {
-          queued.push({ key, payload: toPayload(entry, at) });
-          seq += 1;
-          notified[key] = entry.since;
-        }
-        store.kvSet('attention:queued', JSON.stringify(queued));
-        summary.queued = fresh.length;
-        changed = true;
-      } else {
-        for (const [key, entry] of fresh) {
-          const payload = toPayload(entry, at);
-          if (await deliverPayload(store, actor, attention, payload, opts)) {
-            seq += 1;
-            notified[key] = entry.since;
-            summary.sent += 1;
-            changed = true;
-          }
-        }
+      const occ = activeOcc.get(key);
+      if (!Object.hasOwn(notified, key) || isNewOccurrence(notified[key], occ)) {
+        fresh.push([key, entry, occ]);
       }
     }
 
-    // Flush what quiet hours held back, once outside them. Payloads whose item resolved
-    // while queued are dropped silently; attempted payloads leave the queue even when a
-    // channel failed (the failure is logged, never retried in a loop).
+    if (channelsOn && quiet && fresh.length) {
+      const existing = readJsonArray(store.kvGet('attention:queued'));
+      const byKey = new Map();
+      for (const held of existing) {
+        if (held && typeof held === 'object' && typeof held.key === 'string' && held.payload) {
+          byKey.set(held.key, held);
+        }
+      }
+      for (const [key, entry, occ] of fresh) {
+        byKey.set(key, {
+          key,
+          since: occ.since,
+          seq: occ.seq,
+          payload: toPayload(entry, at),
+        });
+        seq += 1;
+        notified[key] = occ;
+        summary.queued += 1;
+      }
+      store.kvSet('attention:queued', JSON.stringify([...byKey.values()]));
+      changed = true;
+    }
+
+    // Flush what quiet hours held back, once outside them. Payloads whose item resolved or
+    // whose occurrence was superseded while queued are dropped silently; un-attempted entries
+    // stay queued if the per-tick deadline is reached.
     if (!quiet && channelsOn) {
       const queued = readJsonArray(store.kvGet('attention:queued'));
       if (queued.length) {
-        for (const held of queued) {
+        const remainingQueued = [];
+        for (let i = 0; i < queued.length; i++) {
+          const held = queued[i];
           if (!held || typeof held !== 'object' || typeof held.key !== 'string' || !held.payload) continue;
-          if (!active.has(held.key)) continue;
-          if (await deliverPayload(store, actor, attention, held.payload, opts)) summary.flushed += 1;
+          const occ = activeOcc.get(held.key);
+          if (!occ || !sameOccurrence(held, occ)) continue;
+          if (Date.now() >= deadlineAt) {
+            for (let j = i; j < queued.length; j++) {
+              const rem = queued[j];
+              if (!rem || typeof rem !== 'object' || typeof rem.key !== 'string' || !rem.payload) continue;
+              const remOcc = activeOcc.get(rem.key);
+              if (remOcc && sameOccurrence(rem, remOcc)) remainingQueued.push(rem);
+            }
+            break;
+          }
+          const remainingBudget = Math.max(1, deadlineAt - Date.now());
+          if (await deliverPayload(store, actor, attention, held.payload, opts, remainingBudget)) {
+            summary.flushed += 1;
+          }
         }
-        store.kvSet('attention:queued', '[]');
+        store.kvSet('attention:queued', JSON.stringify(remainingQueued));
+      }
+
+      for (const [key, entry, occ] of fresh) {
+        if (Date.now() >= deadlineAt) break;
+        const payload = toPayload(entry, at);
+        const remainingBudget = Math.max(1, deadlineAt - Date.now());
+        if (await deliverPayload(store, actor, attention, payload, opts, remainingBudget)) {
+          seq += 1;
+          notified[key] = occ;
+          summary.sent += 1;
+          changed = true;
+        }
       }
     }
 
     // Daily digest: once per local day, at or after digestTime, never during quiet hours.
-    if (channelsOn && attention.digestTime !== null && !quiet) {
+    // When digestTime comes due inside quiet hours, persist attention:pending-digest-date so it
+    // is delivered once quiet hours end (even after midnight on the next local day).
+    if (channelsOn && attention.digestTime !== null) {
       const digestMinutes = parseHHMM(attention.digestTime);
-      if (digestMinutes !== null && minutes >= digestMinutes && store.kvGet('attention:last-digest-date') !== date) {
-        try {
-          const digest = await buildDigest(store, cfg, { since: '24h', now: nowMs });
-          const payload = {
-            kind: 'digest',
-            digest,
-            summary: formatDigestText(digest),
-            guiUrl: attention.guiUrl ?? null,
-            at,
-          };
-          if (await deliverPayload(store, actor, attention, payload, opts)) {
-            store.kvSet('attention:last-digest-date', date);
-            summary.digestSent = true;
+      const lastDigestDate = store.kvGet('attention:last-digest-date');
+      const pendingDate = store.kvGet('attention:pending-digest-date');
+      const dueToday = digestMinutes !== null && minutes >= digestMinutes && lastDigestDate !== date;
+      if (quiet) {
+        if (dueToday && pendingDate !== date) {
+          store.kvSet('attention:pending-digest-date', date);
+        }
+      } else {
+        if (pendingDate && lastDigestDate === pendingDate) {
+          store.kvDelete('attention:pending-digest-date');
+        }
+        const duePending = Boolean(pendingDate) && lastDigestDate !== pendingDate;
+        if ((duePending || dueToday) && Date.now() < deadlineAt) {
+          try {
+            const digest = await buildDigest(store, cfg, { since: '24h', now: nowMs });
+            const payload = {
+              kind: 'digest',
+              digest,
+              summary: formatDigestText(digest),
+              guiUrl: attention.guiUrl ?? null,
+              at,
+            };
+            const remainingBudget = Math.max(1, deadlineAt - Date.now());
+            if (await deliverPayload(store, actor, attention, payload, opts, remainingBudget)) {
+              store.kvSet('attention:last-digest-date', dueToday ? date : pendingDate);
+              if (pendingDate) store.kvDelete('attention:pending-digest-date');
+              summary.digestSent = true;
+            }
+          } catch (error) {
+            logNotifyError(store, actor, 'digest', error);
           }
-        } catch (error) {
-          logNotifyError(store, actor, 'digest', error);
         }
       }
     }

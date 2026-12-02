@@ -275,7 +275,8 @@ export async function buildDigest(store, cfg = null, options = {}) {
   const items = store.q('SELECT id, state, park_tag, created_at, updated_at FROM items').all();
 
   /** @type {Record<string, number>} */
-  const countsByState = Object.fromEntries(STATES.map((s) => [s, 0]));
+  const countsByState = Object.create(null);
+  for (const s of STATES) countsByState[s] = 0;
   for (const item of items) {
     const state = typeof item.state === 'string' && item.state ? sanitizeUntrustedText(item.state, 40) : 'unknown';
     countsByState[state] = (countsByState[state] ?? 0) + 1;
@@ -293,7 +294,7 @@ export async function buildDigest(store, cfg = null, options = {}) {
   }
 
   /** @type {Record<string, number>} */
-  const parkedByTagRaw = {};
+  const parkedByTagRaw = Object.create(null);
   for (const item of items) {
     if (item.state !== 'parked') continue;
     const tag = typeof item.park_tag === 'string' && KNOWN_PARK_TAGS.has(item.park_tag) ? item.park_tag : 'unknown';
@@ -314,11 +315,11 @@ export async function buildDigest(store, cfg = null, options = {}) {
 
   let cloudTotal = 0;
   /** @type {Record<string, number>} */
-  const byCli = {};
+  const byCli = Object.create(null);
   /** @type {Record<string, number>} */
-  const byModel = {};
+  const byModel = Object.create(null);
   /** @type {Record<string, number>} */
-  const byPool = {};
+  const byPool = Object.create(null);
   for (const row of ledgerRows) {
     const ts = ledgerRowTimestamp(row);
     if (!Number.isFinite(ts) || ts < fromMs || ts > nowMs) continue;

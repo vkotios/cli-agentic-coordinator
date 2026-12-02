@@ -114,7 +114,7 @@ export function validateAttentionSettings(attention) {
       } catch {
         parsed = null;
       }
-      if (typeof guiUrl !== 'string' || !parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+      if (typeof guiUrl !== 'string' || /[\u0000-\u001f\u007f]/.test(guiUrl) || !parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
         throw new Error('attention.guiUrl must be null or an http:// or https:// URL');
       }
     }

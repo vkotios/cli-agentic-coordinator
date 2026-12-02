@@ -401,9 +401,9 @@ test('buildDigest matches fixture DB + ledger.jsonl counts, parkedByTag, complet
     assert.deepEqual(digest.parkedByTag, { 'needs-input': 1, timeout: 1 });
     assert.deepEqual(digest.cloudRuns, {
       total: 2,
-      byCli: { codex: 1, claude: 1 },
-      byModel: { 'gpt-5': 1, 'claude-sonnet': 1 },
-      byPool: { 'pool-a': 1, 'pool-b': 1 },
+      byCli: Object.assign(Object.create(null), { codex: 1, claude: 1 }),
+      byModel: Object.assign(Object.create(null), { 'gpt-5': 1, 'claude-sonnet': 1 }),
+      byPool: Object.assign(Object.create(null), { 'pool-a': 1, 'pool-b': 1 }),
       caps,
     });
 
@@ -467,6 +467,64 @@ test('invalid --since throws OrchError and CLI attention/digest subcommands beha
     assert.match(badRes.stderr, /invalid --since/);
   } finally {
     try { store.close(); } catch { /* already closed */ }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('deriveAttention replaces existing guiUrl fragment cleanly for item and system entries', async () => {
+  const { root, store } = fresh('gui-fragment');
+  try {
+    const parked = makeItem(store, 'Fragment task');
+    parkItem(store, parked.id, 'waiting', 'test', 'needs-input');
+    store.event('foreman-started', { actor: 'foreman', data: { pid: 99999 } });
+
+    const withFragment = await deriveAttention(store, {
+      stateRoot: root,
+      foremanRunning: false,
+      guiUrl: 'https://example.invalid/gui?tab=1#dashboard',
+    });
+    const sysEntry = withFragment.find((e) => e.id === 'foreman');
+    const itemEntry = withFragment.find((e) => e.item === parked.id);
+    assert.equal(sysEntry.guiUrl, 'https://example.invalid/gui?tab=1');
+    assert.equal(itemEntry.guiUrl, `https://example.invalid/gui?tab=1#item=${encodeURIComponent(parked.id)}`);
+
+    const rootFragment = await deriveAttention(store, {
+      stateRoot: root,
+      foremanRunning: false,
+      guiUrl: 'http://127.0.0.1:7842/#section',
+    });
+    assert.equal(rootFragment.find((e) => e.id === 'foreman').guiUrl, 'http://127.0.0.1:7842/');
+    assert.equal(rootFragment.find((e) => e.item === parked.id).guiUrl, `http://127.0.0.1:7842/#item=${parked.id}`);
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('buildDigest uses null-prototype maps for dynamic ledger keys like __proto__ and constructor', async () => {
+  const { root, store } = fresh('null-proto');
+  try {
+    const nowMs = Date.parse('2026-12-01T18:00:00.000Z');
+    const ledgerLines = [
+      { run_id: 'p1', recorded_at: '2026-12-01T12:00:00.000Z', lane: 'cloud', cli: '__proto__', model_canonical: 'constructor', pool: 'toString' },
+      { run_id: 'p2', recorded_at: '2026-12-01T13:00:00.000Z', lane: 'cloud', cli: 'constructor', model_canonical: '__proto__', pool: 'valueOf' },
+    ];
+    fs.writeFileSync(path.join(root, 'ledger.jsonl'), ledgerLines.map((r) => JSON.stringify(r)).join('\n') + '\n');
+
+    const digest = await buildDigest(store, { stateRoot: root }, { since: '24h', now: nowMs });
+    assert.equal(digest.cloudRuns.total, 2);
+    assert.equal(Object.getPrototypeOf(digest.cloudRuns.byCli), null);
+    assert.equal(Object.getPrototypeOf(digest.cloudRuns.byModel), null);
+    assert.equal(Object.getPrototypeOf(digest.cloudRuns.byPool), null);
+    assert.equal(digest.cloudRuns.byCli['__proto__'], 1);
+    assert.equal(digest.cloudRuns.byCli['constructor'], 1);
+    assert.equal(digest.cloudRuns.byModel['constructor'], 1);
+    assert.equal(digest.cloudRuns.byModel['__proto__'], 1);
+    assert.equal(digest.cloudRuns.byPool['toString'], 1);
+    assert.equal(digest.cloudRuns.byPool['valueOf'], 1);
+    assert.equal(({})['toString'], Object.prototype.toString);
+  } finally {
+    store.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

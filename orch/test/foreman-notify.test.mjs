@@ -5,12 +5,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { TEST_ROOT } from './helpers.mjs';
+import { TEST_ROOT, orch } from './helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
 import { addProject, parkItem, requeueItem } from '../src/foreman/api.mjs';
 import { enqueueLegacyFixture, fixtureTask } from './foreman-fixtures.mjs';
 import { DEFAULT_SETTINGS, readSettings, saveSettings } from '../src/foreman/settings.mjs';
-import { notifyTick, inQuietHours, NOTIFY_TIMEOUT_MS } from '../src/foreman/notify.mjs';
+import { notifyTick, inQuietHours, NOTIFY_TIMEOUT_MS, toastProcessSpec, defaultToast } from '../src/foreman/notify.mjs';
 import { runForeman } from '../src/foreman/daemon.mjs';
 
 const PAYLOAD_KEYS = ['kind', 'project', 'item', 'title', 'reason', 'action', 'guiUrl', 'at'];
@@ -541,6 +541,311 @@ test('daemon: runForeman --once notifies a parked item through the configured co
     } catch {
       // runForeman already closed it.
     }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('notifyTick detects clear + re-park within the same millisecond via SQLite event seq', async () => {
+  const { root, store } = fresh('same-ms-seq');
+  try {
+    const item = makeItem(store, 'Same ms task');
+    parkItem(store, item.id, 'first park', 'test', 'needs-input');
+    const fixedTs = '2026-12-01T10:00:00.000Z';
+    store.q('UPDATE events SET at = ? WHERE item = ? AND kind = ?').run(fixedTs, item.id, 'item-parked');
+    const settings = withAttention(store, { notify: { command: ['node', 'sink.mjs'] } });
+    const sent = [];
+    const runCommand = async (payload) => { sent.push(payload); };
+
+    const first = await notifyTick(store, { stateRoot: root }, settings, { runCommand });
+    assert.equal(first.sent, 1);
+    assert.equal(sent.length, 1);
+
+    // Clear and re-park without an intermediate tick, pinning the identical millisecond timestamp.
+    requeueItem(store, item.id, 'owner');
+    parkItem(store, item.id, 'second park', 'test', 'needs-input');
+    store.q('UPDATE events SET at = ? WHERE item = ? AND kind = ?').run(fixedTs, item.id, 'item-parked');
+
+    const second = await notifyTick(store, { stateRoot: root }, settings, { runCommand });
+    assert.equal(second.sent, 1);
+    assert.equal(sent.length, 2);
+    assert.equal(store.kvGet('attention:seq'), '2');
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('attention:queued stores since+seq, deduplicates by key, and drops superseded occurrences on flush', async () => {
+  const { root, store } = fresh('queued-occ');
+  try {
+    const item1 = makeItem(store, 'Superseded in quiet with tick');
+    const item2 = makeItem(store, 'Superseded in quiet without tick');
+    const item3 = makeItem(store, 'Still valid in quiet');
+    parkItem(store, item1.id, 'r1', 'test', 'needs-input');
+    parkItem(store, item2.id, 'r2', 'test', 'needs-input');
+    parkItem(store, item3.id, 'r3', 'test', 'needs-input');
+
+    const settings = withAttention(store, { notify: { command: ['node', 'sink.mjs'] }, quietHours: '22:00-07:00' });
+    const sent = [];
+    const runCommand = async (payload) => { sent.push(payload); };
+    const cfg = { stateRoot: root };
+
+    const q1 = await notifyTick(store, cfg, settings, { now: atLocal(2026, 12, 1, 23, 10), runCommand });
+    assert.equal(q1.queued, 3);
+    const held1 = JSON.parse(store.kvGet('attention:queued'));
+    assert.equal(held1.length, 3);
+    for (const h of held1) {
+      assert.equal(typeof h.since, 'string');
+      assert.equal(Number.isSafeInteger(h.seq), true);
+    }
+
+    // Re-park item1 and run a quiet-hours tick: queued entry for item1 is replaced (still 3 entries total).
+    requeueItem(store, item1.id, 'owner');
+    parkItem(store, item1.id, 'r1-again', 'test', 'needs-input');
+    const q2 = await notifyTick(store, cfg, settings, { now: atLocal(2026, 12, 1, 23, 20), runCommand });
+    assert.equal(q2.queued, 1);
+    const held2 = JSON.parse(store.kvGet('attention:queued'));
+    assert.equal(held2.length, 3);
+
+    // Re-park item2 without an intermediate quiet tick so its queued seq becomes stale before flush.
+    requeueItem(store, item2.id, 'owner');
+    parkItem(store, item2.id, 'r2-again', 'test', 'needs-input');
+
+    // Outside quiet hours: item1 and item3 flush (2), stale item2 queued entry is dropped, fresh item2 sends (1).
+    const flushed = await notifyTick(store, cfg, settings, { now: atLocal(2026, 12, 2, 7, 30), runCommand });
+    assert.equal(flushed.flushed, 2);
+    assert.equal(flushed.sent, 1);
+    assert.equal(sent.length, 3);
+    assert.deepEqual(
+      sent.map((p) => p.item).sort(),
+      [item1.id, item2.id, item3.id].sort(),
+    );
+    assert.equal(store.kvGet('attention:queued'), '[]');
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('digestTime inside overnight quietHours persists attention:pending-digest-date and delivers after quietHours end', async () => {
+  const { root, store } = fresh('digest-pending');
+  try {
+    const item = makeItem(store, 'Parked task');
+    parkItem(store, item.id, 'waiting on operator', 'test', 'needs-input');
+    const settings = withAttention(store, {
+      notify: { command: ['node', 'sink.mjs'] },
+      quietHours: '22:00-07:00',
+      digestTime: '23:00',
+    });
+    const sent = [];
+    const runCommand = async (payload) => { sent.push(payload); };
+    const cfg = { stateRoot: root };
+
+    // Before digestTime inside quietHours: nothing pending yet.
+    await notifyTick(store, cfg, settings, { now: atLocal(2026, 12, 1, 22, 30), runCommand });
+    assert.equal(store.kvGet('attention:pending-digest-date'), null);
+
+    // At 23:30 inside quietHours: digestTime is due, so pending-digest-date is recorded.
+    const held = await notifyTick(store, cfg, settings, { now: atLocal(2026, 12, 1, 23, 30), runCommand });
+    assert.equal(held.digestSent, false);
+    assert.equal(store.kvGet('attention:pending-digest-date'), '2026-12-01');
+    assert.equal(store.kvGet('attention:last-digest-date'), null);
+
+    // Next morning at 07:30 (outside quietHours, even though 07:30 < 23:00): pending digest is delivered.
+    const morning = await notifyTick(store, cfg, settings, { now: atLocal(2026, 12, 2, 7, 30), runCommand });
+    assert.equal(morning.digestSent, true);
+    assert.equal(sent.filter((p) => p.kind === 'digest').length, 1);
+    assert.equal(store.kvGet('attention:pending-digest-date'), null);
+    assert.equal(store.kvGet('attention:last-digest-date'), '2026-12-01');
+
+    // Later that morning: no duplicate digest.
+    const later = await notifyTick(store, cfg, settings, { now: atLocal(2026, 12, 2, 9, 0), runCommand });
+    assert.equal(later.digestSent, false);
+    assert.equal(sent.filter((p) => p.kind === 'digest').length, 1);
+
+    // That night at 23:30: next day's digest becomes pending.
+    await notifyTick(store, cfg, settings, { now: atLocal(2026, 12, 2, 23, 30), runCommand });
+    assert.equal(store.kvGet('attention:pending-digest-date'), '2026-12-02');
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('notifyTick bounds per-tick execution with deadlineMs and leaves un-attempted items for the next tick', async () => {
+  const { root, store } = fresh('deadline');
+  try {
+    const items = [
+      makeItem(store, 'Task 1'),
+      makeItem(store, 'Task 2'),
+      makeItem(store, 'Task 3'),
+    ];
+    for (const item of items) parkItem(store, item.id, 'waiting', 'test', 'needs-input');
+    const settings = withAttention(store, { notify: { command: ['node', 'sink.mjs'] } });
+    const sent = [];
+    const runCommand = async (payload) => {
+      await new Promise((r) => setTimeout(r, 40));
+      sent.push(payload.item);
+    };
+
+    const tick1 = await notifyTick(store, { stateRoot: root }, settings, { deadlineMs: 55, runCommand });
+    assert.ok(tick1.sent >= 1 && tick1.sent < 3, `expected partial delivery under tight deadline, got ${tick1.sent}`);
+
+    const tick2 = await notifyTick(store, { stateRoot: root }, settings, { deadlineMs: 5000, runCommand });
+    assert.equal(tick1.sent + tick2.sent, 3);
+    assert.deepEqual([...new Set(sent)].sort(), items.map((i) => i.id).sort());
+    assert.equal(sent.length, 3);
+
+    // Also verify queued flush preserves un-attempted items when deadlineMs is hit.
+    for (const item of items) {
+      requeueItem(store, item.id, 'owner');
+      parkItem(store, item.id, 'quiet again', 'test', 'needs-input');
+    }
+    const quietSettings = withAttention(store, { notify: { command: ['node', 'sink.mjs'] }, quietHours: '22:00-07:00' });
+    const qTick = await notifyTick(store, { stateRoot: root }, quietSettings, { now: atLocal(2026, 12, 1, 23, 30), runCommand });
+    assert.equal(qTick.queued, 3);
+    const flushedItems = [];
+    const slowFlush = async (payload) => {
+      await new Promise((r) => setTimeout(r, 40));
+      flushedItems.push(payload.item);
+    };
+    const f1 = await notifyTick(store, { stateRoot: root }, quietSettings, { now: atLocal(2026, 12, 2, 7, 30), deadlineMs: 55, runCommand: slowFlush });
+    assert.ok(f1.flushed >= 1 && f1.flushed < 3, `expected partial flush under tight deadline, got ${f1.flushed}`);
+    assert.equal(JSON.parse(store.kvGet('attention:queued')).length, 3 - f1.flushed);
+    const f2 = await notifyTick(store, { stateRoot: root }, quietSettings, { now: atLocal(2026, 12, 2, 7, 35), deadlineMs: 5000, runCommand: slowFlush });
+    assert.equal(f1.flushed + f2.flushed, 3);
+    assert.equal(store.kvGet('attention:queued'), '[]');
+    assert.deepEqual([...new Set(flushedItems)].sort(), items.map((i) => i.id).sort());
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('macOS toast uses osascript with env vars only and logs failures without retry loop', async () => {
+  const { root, store } = fresh('darwin-toast');
+  try {
+    const hostileTitle = 'Evil" & do shell script "whoami';
+    const item = makeItem(store, hostileTitle);
+    parkItem(store, item.id, 'waiting', 'test', 'needs-input');
+    const settings = withAttention(store, { notify: { toast: true } });
+
+    const spec = toastProcessSpec(
+      { kind: 'attention', title: hostileTitle, reason: 'parked:needs-input', action: 'requeue' },
+      'darwin',
+    );
+    assert.equal(spec.argv[0], 'osascript');
+    assert.equal(spec.argv[1], '-e');
+    assert.match(spec.argv[2], /system attribute "ORCH_NOTIFY_TITLE"/);
+    assert.match(spec.argv[2], /system attribute "ORCH_NOTIFY_BODY"/);
+    assert.equal(spec.argv[2].includes(hostileTitle), false);
+    assert.equal(spec.env.ORCH_NOTIFY_TITLE, hostileTitle);
+    assert.equal(spec.env.ORCH_NOTIFY_BODY, 'parked:needs-input (action: requeue)');
+
+    let attempts = 0;
+    const runToast = async (payload) => {
+      attempts += 1;
+      await defaultToast(payload, {
+        platform: 'darwin',
+        run: async () => {
+          throw new Error('osascript exited with code 1');
+        },
+      });
+    };
+
+    const first = await notifyTick(store, { stateRoot: root }, settings, { runToast });
+    assert.equal(first.sent, 1);
+    assert.equal(attempts, 1);
+    const errors = notifyErrors(store);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].channel, 'toast');
+    assert.match(errors[0].error, /osascript exited with code 1/);
+
+    // Next tick does not retry in a loop.
+    const second = await notifyTick(store, { stateRoot: root }, settings, { runToast });
+    assert.equal(second.sent, 0);
+    assert.equal(attempts, 1);
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('orch foreman settings configures and strictly validates attention via CLI flags', async () => {
+  const { root, store } = fresh('cli-settings');
+  store.close();
+  try {
+    const run = (...args) => orch(['foreman', 'settings', '--state-root', root, ...args]);
+
+    const jsonRes = await run(
+      '--attention',
+      JSON.stringify({ notify: { toast: true }, quietHours: '22:00-07:00' }),
+      '--json',
+    );
+    assert.equal(jsonRes.code, 0, jsonRes.stderr);
+    assert.deepEqual(JSON.parse(jsonRes.stdout).attention, {
+      notify: { toast: true, command: null },
+      quietHours: '22:00-07:00',
+      digestTime: null,
+      guiUrl: null,
+    });
+
+    const convRes = await run(
+      '--attention-command',
+      JSON.stringify(['node', 'sink.mjs']),
+      '--digest-time',
+      '08:30',
+      '--gui-url',
+      'https://example.invalid/gui#tab',
+      '--quiet-hours',
+      '23:00-06:00',
+      '--json',
+    );
+    assert.equal(convRes.code, 0, convRes.stderr);
+    const expected = {
+      notify: { toast: true, command: ['node', 'sink.mjs'] },
+      quietHours: '23:00-06:00',
+      digestTime: '08:30',
+      guiUrl: 'https://example.invalid/gui#tab',
+    };
+    assert.deepEqual(JSON.parse(convRes.stdout).attention, expected);
+
+    const badCases = [
+      ['--attention', '{not-json'],
+      ['--attention', '"nope"'],
+      ['--attention-toast', 'yes'],
+      ['--attention-command', '[]'],
+      ['--quiet-hours', '9:00-17:00'],
+      ['--digest-time', '8:00'],
+      ['--gui-url', 'ftp://example.invalid'],
+    ];
+    for (const args of badCases) {
+      const bad = await run(...args);
+      assert.notEqual(bad.code, 0, `expected failure for ${args.join(' ')}`);
+      assert.match(bad.stderr + bad.stdout, /attention/);
+    }
+
+    // Rejected CLI patches must leave the valid settings intact.
+    const afterBad = await run('--json');
+    assert.equal(afterBad.code, 0, afterBad.stderr);
+    assert.deepEqual(JSON.parse(afterBad.stdout).attention, expected);
+
+    const cleared = await run(
+      '--attention-toast',
+      'false',
+      '--attention-command',
+      'off',
+      '--quiet-hours',
+      'off',
+      '--digest-time',
+      'off',
+      '--gui-url',
+      'off',
+      '--json',
+    );
+    assert.equal(cleared.code, 0, cleared.stderr);
+    assert.deepEqual(JSON.parse(cleared.stdout).attention, DEFAULT_SETTINGS.attention);
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
