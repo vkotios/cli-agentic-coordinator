@@ -12,7 +12,7 @@ import { execFile } from 'node:child_process';
 import { KIT, makeCase, orch, idFrom, waitForStatus, readRunRecord, readRunFile, hostileHandoff } from './helpers.mjs';
 import codex, { extractCodexModel } from '../src/adapters/codex.mjs';
 import agy, { extractAgyModel, MAX_PROMPT_CHARS } from '../src/adapters/agy.mjs';
-import vibe from '../src/adapters/vibe.mjs';
+import vibe, { ALLOWED_EFFORTS as VIBE_ALLOWED_EFFORTS, mergeVibeConfig } from '../src/adapters/vibe.mjs';
 import { deriveStatus } from '../src/statusrules.mjs';
 
 const FIX = path.join(KIT, 'test', 'fixtures');
@@ -315,5 +315,106 @@ test('vibe: child env forces UTF-8 stdio (a cp1252 console crashed vibe on U+219
     assert.deepEqual(b.envSet, { PWD: wt, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' });
   } finally {
     if (prev === undefined) delete process.env.ORCH_VIBE_EXE; else process.env.ORCH_VIBE_EXE = prev;
+  }
+});
+
+test('vibe: effort maps to config.toml thinking level without duplicating or clobbering existing keys', () => {
+  assert.deepEqual(VIBE_ALLOWED_EFFORTS, ['off', 'low', 'medium', 'high', 'max']);
+  for (const effort of VIBE_ALLOWED_EFFORTS) {
+    assert.doesNotThrow(() => vibe.validateRequest({ model: 'mistral-large-latest', effort }));
+  }
+  assert.throws(() => vibe.validateRequest({ model: 'mistral-large-latest', effort: 'xhigh' }), /Invalid reasoning effort for Vibe/);
+
+  const initial = mergeVibeConfig('', { alias: 'mistrallargelatest', name: 'mistral-large-latest', provider: 'mistral', thinking: 'high' });
+  assert.match(initial, /^active_model = "mistrallargelatest"/m);
+  assert.match(initial, /^thinking = "high"/m);
+
+  // Explicit thinking replaces prior thinking (including quoted TOML keys) while preserving unrelated keys like temperature.
+  const quoted = mergeVibeConfig('active_model = "old"\n\n[[models]]\n"name" = "mistral-large-latest"\n\'provider\' = "mistral"\n"alias" = "mistrallargelatest"\n"thinking" = "low"\ntemperature = 0.2\n', {
+    alias: 'mistrallargelatest',
+    name: 'mistral-large-latest',
+    provider: 'mistral',
+    thinking: 'high',
+  });
+  assert.equal((quoted.match(/(?:thinking|"thinking"|'thinking')\s*=/g) || []).length, 1);
+  assert.match(quoted, /^thinking = "high"/m);
+  assert.match(quoted, /^temperature = 0\.2/m);
+
+  // Omitting thinking preserves an owner's manually configured thinking level.
+  const preserved = mergeVibeConfig(quoted.replace('thinking = "high"', 'thinking = "low"'), { alias: 'mistrallargelatest', name: 'mistral-large-latest', provider: 'mistral' });
+  assert.equal((preserved.match(/^thinking\s*=/gm) || []).length, 1);
+  assert.match(preserved, /^thinking = "low"/m);
+
+  // Escaped double-quoted keys (e.g. "think\u0069ng") must resolve cleanly without leaving duplicates,
+  // and unmanaged multiline strings containing `thinking = ...` must be preserved intact.
+  const escapedAndMultiline = mergeVibeConfig(
+    [
+      'active_model = "old"',
+      '',
+      '[[models]]',
+      'name = "mistral-large-latest"',
+      'provider = "mistral"',
+      'alias = "mistrallargelatest"',
+      '"think\\u0069ng" = "low"',
+      'description = """',
+      'thinking = "low"',
+      '"""',
+      '',
+    ].join('\n'),
+    {
+      alias: 'mistrallargelatest',
+      name: 'mistral-large-latest',
+      provider: 'mistral',
+      thinking: 'high',
+    },
+  );
+  assert.doesNotMatch(escapedAndMultiline, /"think\\u0069ng"/);
+  assert.match(escapedAndMultiline, /^thinking = "high"$/m);
+  assert.match(escapedAndMultiline, /^description = """\r?\nthinking = "low"\r?\n"""$/m);
+
+  // Managed multiline thinking value is replaced cleanly.
+  const managedMultiline = mergeVibeConfig(
+    [
+      '[[models]]',
+      'name = "mistral-large-latest"',
+      'provider = "mistral"',
+      'alias = "mistrallargelatest"',
+      'thinking = """',
+      'low',
+      '"""',
+      'temperature = 0.3',
+    ].join('\n'),
+    {
+      alias: 'mistrallargelatest',
+      name: 'mistral-large-latest',
+      provider: 'mistral',
+      thinking: 'max',
+    },
+  );
+  assert.equal((managedMultiline.match(/thinking\s*=/g) || []).length, 1);
+  assert.match(managedMultiline, /^thinking = "max"$/m);
+  assert.doesNotMatch(managedMultiline, /^low$/m);
+  assert.match(managedMultiline, /^temperature = 0\.3$/m);
+
+  const dir = fs.mkdtempSync(path.join(TMP, 'vibe-prelaunch-'));
+  const pre = vibe.preLaunch({ model: 'mistral-large-latest', effort: 'high', dir, promptBuffer: Buffer.from('pure ascii handoff\n') });
+  assert.equal(pre.extra.vibe_thinking, 'high');
+  const toml = fs.readFileSync(path.join(dir, '.vibe', 'config.toml'), 'utf8');
+  assert.match(toml, /^thinking = "high"/m);
+  assert.ok(pre.notes.some((n) => n.includes('thinking="high"')));
+
+  assert.throws(
+    () => vibe.preLaunch({ model: 'mistral-large-latest', effort: 'xhigh', dir, promptBuffer: Buffer.from('pure ascii\n') }),
+    /Invalid reasoning effort for Vibe/,
+  );
+  const prevExe = process.env.ORCH_VIBE_EXE;
+  process.env.ORCH_VIBE_EXE = path.join(TMP, 'fake-bin', 'vibe.exe');
+  try {
+    assert.throws(
+      () => vibe.build({ model: 'mistral-large-latest', effort: 'xhigh', dir, flags: [] }),
+      /Invalid reasoning effort for Vibe/,
+    );
+  } finally {
+    if (prevExe === undefined) delete process.env.ORCH_VIBE_EXE; else process.env.ORCH_VIBE_EXE = prevExe;
   }
 });
