@@ -404,14 +404,22 @@ export async function notifyTick(store, cfg, settings, opts = {}) {
   const deadlineAt = resolveDeadlineAt(startedAt, opts);
   try {
     const attention = resolveAttention(settings);
-    let nowMs = Date.now();
-    if (opts.now !== undefined && opts.now !== null) {
-      const parsed = opts.now instanceof Date ? opts.now.getTime() : Number(opts.now);
-      if (Number.isFinite(parsed)) nowMs = parsed;
-    }
-    const { minutes, date } = localParts(new Date(nowMs));
-    const at = new Date(nowMs).toISOString();
-    const quiet = attention.quietHours !== null && inQuietHours(minutes, attention.quietHours);
+    const parsedNow = opts.now !== undefined && opts.now !== null
+      ? (opts.now instanceof Date ? opts.now.getTime() : Number(opts.now))
+      : NaN;
+    const baseNowMs = Number.isFinite(parsedNow) ? parsedNow : Date.now();
+    const clock = () => {
+      const ms = Number.isFinite(parsedNow) ? baseNowMs + Math.max(0, Date.now() - startedAt) : Date.now();
+      const parts = localParts(new Date(ms));
+      return {
+        ms,
+        at: new Date(ms).toISOString(),
+        minutes: parts.minutes,
+        date: parts.date,
+        quiet: attention.quietHours !== null && inQuietHours(parts.minutes, attention.quietHours),
+      };
+    };
+    const { at, quiet } = clock();
     const channelsOn = attention.notify.toast === true || attention.notify.command !== null;
     if (!channelsOn && !store.kvGet('attention:notified')) {
       return summary;
@@ -458,7 +466,8 @@ export async function notifyTick(store, cfg, settings, opts = {}) {
       }
     }
 
-    if (channelsOn && quiet && fresh.length) {
+    const queueFreshEntries = (items, stampAt) => {
+      if (!items.length) return;
       const existing = readJsonArray(store.kvGet('attention:queued'));
       const byKey = new Map();
       for (const held of existing) {
@@ -466,12 +475,12 @@ export async function notifyTick(store, cfg, settings, opts = {}) {
           byKey.set(held.key, held);
         }
       }
-      for (const [key, entry, occ] of fresh) {
+      for (const [key, entry, occ] of items) {
         byKey.set(key, {
           key,
           since: occ.since,
           seq: occ.seq,
-          payload: toPayload(entry, at),
+          payload: toPayload(entry, stampAt),
         });
         seq += 1;
         notified[key] = occ;
@@ -479,11 +488,15 @@ export async function notifyTick(store, cfg, settings, opts = {}) {
       }
       store.kvSet('attention:queued', JSON.stringify([...byKey.values()]));
       changed = true;
+    };
+
+    if (channelsOn && quiet && fresh.length) {
+      queueFreshEntries(fresh, at);
     }
 
     // Flush what quiet hours held back, once outside them. Payloads whose item resolved or
     // whose occurrence was superseded while queued are dropped silently; un-attempted entries
-    // stay queued if the per-tick deadline is reached.
+    // stay queued if the per-tick deadline or quiet hours are reached.
     if (!quiet && channelsOn) {
       const queued = readJsonArray(store.kvGet('attention:queued'));
       if (queued.length) {
@@ -493,7 +506,7 @@ export async function notifyTick(store, cfg, settings, opts = {}) {
           if (!held || typeof held !== 'object' || typeof held.key !== 'string' || !held.payload) continue;
           const occ = activeOcc.get(held.key);
           if (!occ || !sameOccurrence(held, occ)) continue;
-          if (Date.now() >= deadlineAt) {
+          if (Date.now() >= deadlineAt || clock().quiet) {
             for (let j = i; j < queued.length; j++) {
               const rem = queued[j];
               if (!rem || typeof rem !== 'object' || typeof rem.key !== 'string' || !rem.payload) continue;
@@ -510,9 +523,15 @@ export async function notifyTick(store, cfg, settings, opts = {}) {
         store.kvSet('attention:queued', JSON.stringify(remainingQueued));
       }
 
-      for (const [key, entry, occ] of fresh) {
+      for (let i = 0; i < fresh.length; i++) {
+        const [key, entry, occ] = fresh[i];
         if (Date.now() >= deadlineAt) break;
-        const payload = toPayload(entry, at);
+        const nowTick = clock();
+        if (nowTick.quiet) {
+          queueFreshEntries(fresh.slice(i), nowTick.at);
+          break;
+        }
+        const payload = toPayload(entry, nowTick.at);
         const remainingBudget = Math.max(1, deadlineAt - Date.now());
         if (await deliverPayload(store, actor, attention, payload, opts, remainingBudget)) {
           seq += 1;
@@ -527,13 +546,14 @@ export async function notifyTick(store, cfg, settings, opts = {}) {
     // When digestTime comes due inside quiet hours, persist attention:pending-digest-date so it
     // is delivered once quiet hours end (even after midnight on the next local day).
     if (channelsOn && attention.digestTime !== null) {
+      const digestNow = clock();
       const digestMinutes = parseHHMM(attention.digestTime);
       const lastDigestDate = store.kvGet('attention:last-digest-date');
       const pendingDate = store.kvGet('attention:pending-digest-date');
-      const dueToday = digestMinutes !== null && minutes >= digestMinutes && lastDigestDate !== date;
-      if (quiet) {
-        if (dueToday && pendingDate !== date) {
-          store.kvSet('attention:pending-digest-date', date);
+      const dueToday = digestMinutes !== null && digestNow.minutes >= digestMinutes && lastDigestDate !== digestNow.date;
+      if (digestNow.quiet) {
+        if (dueToday && pendingDate !== digestNow.date) {
+          store.kvSet('attention:pending-digest-date', digestNow.date);
         }
       } else {
         if (pendingDate && lastDigestDate === pendingDate) {
@@ -542,17 +562,17 @@ export async function notifyTick(store, cfg, settings, opts = {}) {
         const duePending = Boolean(pendingDate) && lastDigestDate !== pendingDate;
         if ((duePending || dueToday) && Date.now() < deadlineAt) {
           try {
-            const digest = await buildDigest(store, cfg, { since: '24h', now: nowMs });
+            const digest = await buildDigest(store, cfg, { since: '24h', now: digestNow.ms });
             const payload = {
               kind: 'digest',
               digest,
               summary: formatDigestText(digest),
               guiUrl: attention.guiUrl ?? null,
-              at,
+              at: digestNow.at,
             };
             const remainingBudget = Math.max(1, deadlineAt - Date.now());
             if (await deliverPayload(store, actor, attention, payload, opts, remainingBudget)) {
-              store.kvSet('attention:last-digest-date', dueToday ? date : pendingDate);
+              store.kvSet('attention:last-digest-date', dueToday ? digestNow.date : pendingDate);
               if (pendingDate) store.kvDelete('attention:pending-digest-date');
               summary.digestSent = true;
             }

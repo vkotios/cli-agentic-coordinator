@@ -877,3 +877,38 @@ test('notifyTick honors foremanRunning=true to skip lock probe and short-circuit
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('notifyTick rechecks quiet hours before each delivery and queues remaining entries across boundary', async () => {
+  const { root, store } = fresh('quiet-boundary');
+  try {
+    const a = makeItem(store, 'First boundary item');
+    const b = makeItem(store, 'Second boundary item');
+    parkItem(store, a.id, 'question 1', 'foreman', 'needs-input');
+    parkItem(store, b.id, 'question 2', 'foreman', 'needs-input');
+    const settings = withAttention(store, {
+      notify: { command: ['node', 'sink.mjs'] },
+      quietHours: '22:00-06:00',
+      digestTime: '21:00',
+    });
+    const sent = [];
+    const boundary = new Date(2026, 11, 1, 21, 59, 59, 920);
+    const res = await notifyTick(store, { stateRoot: root }, settings, {
+      now: boundary,
+      foremanRunning: true,
+      runCommand: async (payload) => {
+        sent.push(payload);
+        if (sent.length === 1) await new Promise((r) => setTimeout(r, 120));
+      },
+    });
+    assert.equal(res.sent, 1);
+    assert.equal(res.queued, 1);
+    assert.equal(res.digestSent, false);
+    assert.equal(sent.length, 1);
+    const queued = JSON.parse(store.kvGet('attention:queued') || '[]');
+    assert.equal(queued.length, 1);
+    assert.equal(store.kvGet('attention:pending-digest-date'), '2026-12-01');
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
