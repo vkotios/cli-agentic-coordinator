@@ -6,6 +6,7 @@ import { loadRoster } from '../models.mjs';
 import { loadQuotaPolicy } from '../quota.mjs';
 import { validateRoutingPolicy } from '../routing.mjs';
 import { DEFAULT_REVIEW_SETTINGS, validateReviewSettings } from './review-settings.mjs';
+import { isProjectQualified } from './canary.mjs';
 
 export const DEFAULT_SETTINGS = {
   tickSeconds: 60,
@@ -123,7 +124,7 @@ export function validateAttentionSettings(attention) {
 }
 
 // The seam is supplied by trusted application code, never by the settings patch.
-// Until a qualification provider exists, activation fails closed.
+// By default, activation requires passing loop drills and project acceptance canary.
 export function loadReviewFacts(store, review) {
   const routes = Object.values(review?.tiers ?? {}).some(t => t?.reviewers?.length || t?.implementers?.length);
   if (!review?.enabled) {
@@ -151,8 +152,10 @@ function isDisableOnlyReviewPatch(patchReview, currentReview) {
   return JSON.stringify({ ...currentReview, enabled: false }) === JSON.stringify({ ...patchReview, enabled: false });
 }
 
-/** @param {{loadFacts: (store: any, review: any) => any, qualified?: (project: string, review: any) => boolean}} [trusted] */
-export function saveSettings(store, patch, actor, trusted = { loadFacts: loadReviewFacts, qualified: () => false }) {
+/** @param {{loadFacts?: (store: any, review: any) => any, qualified?: (project: string, review: any) => boolean}} [trusted] */
+export function saveSettings(store, patch, actor, trusted = {}) {
+  const loadFacts = trusted?.loadFacts ?? loadReviewFacts;
+  const qualified = trusted?.qualified ?? ((project, _review) => isProjectQualified(store, project, _review));
   for (const key of Object.keys(patch)) {
     if (!(key in DEFAULT_SETTINGS)) throw new Error(`unknown Foreman setting: ${key}`);
   }
@@ -182,8 +185,8 @@ export function saveSettings(store, patch, actor, trusted = { loadFacts: loadRev
           ? { ...structuredClone(current.review), enabled: false }
           : validateReviewSettings({ enabled: false });
       } else {
-        const review = validateReviewSettings(next.review, trusted.loadFacts(store, next.review));
-        if (review.enabled && review.projects.some(project => trusted.qualified?.(project, review) !== true))
+        const review = validateReviewSettings(next.review, loadFacts(store, next.review));
+        if (review.enabled && review.projects.some(project => qualified(project, review) !== true))
           throw new Error('invalid review settings: project qualification unavailable or stale');
         next.review = review;
       }

@@ -28,6 +28,7 @@ import { worktreeRecordForDir } from '../worktrees.mjs';
 import { readResource, withWpOperation } from '../resources.mjs';
 import { readClaim, cmdRelease } from '../claims.mjs';
 import { reconcileReviews, launchReview, reviewRepoBusy } from './review-dispatch.mjs';
+import { isProjectQualified } from './canary.mjs';
 import { parseCorrectionResponses } from './review-contract.mjs';
 import { decideAttempt } from './review-attempt.mjs';
 import { runFormatRepair } from './format-repair.mjs';
@@ -89,7 +90,7 @@ export class Dispatcher {
   /**
    * @param {{store: any, stateRoot: string, call: (argv: string[], options?: any) => Promise<any>, progress?: any, now?: () => number, occupancy?: (cfg: any, lane: string) => Promise<any>, reviewQualified?: (project: string, review: any) => boolean, reviewRouteFacts?: (input: any) => any, resolveCorrection?: (input: any) => any, resolveAdvice?: (input: any) => any}} o
    */
-  constructor({ store, stateRoot, call, progress = null, now = () => Date.now(), occupancy = laneOccupancy, reviewQualified = () => false, reviewRouteFacts = () => null, resolveCorrection = null, resolveAdvice = () => null }) {
+  constructor({ store, stateRoot, call, progress = null, now = () => Date.now(), occupancy = laneOccupancy, reviewQualified = (project, review) => isProjectQualified(store, project, review), reviewRouteFacts = () => null, resolveCorrection = null, resolveAdvice = () => null }) {
     this.store = store;
     this.stateRoot = stateRoot;
     this.call = call;

@@ -11,6 +11,8 @@ import { operatorRouteResolver } from './operator-route.mjs';
 import { compileSafePattern } from './task-routing.mjs';
 import { deriveAttention, formatAttentionText } from './attention.mjs';
 import { buildDigest, formatDigestText } from './digest.mjs';
+import { runLoopDrills } from './drill.mjs';
+import { runAcceptanceCanary } from './canary.mjs';
 
 function actorOf(args) {
   const by = args.by;
@@ -89,7 +91,12 @@ export async function cmdEnqueue(args, io = console) {
   }
 }
 
-export async function cmdForeman(args, io = console) {
+/**
+ * @param {any} args
+ * @param {{log:(s:any)=>any}} [io]
+ * @param {{drillOptions?: any, canaryOptions?: any}} [options]
+ */
+export async function cmdForeman(args, io = console, options = {}) {
   const [sub, a1, a2] = args._;
   const actor = actorOf(args);
   if (sub === 'start') {
@@ -128,6 +135,23 @@ export async function cmdForeman(args, io = console) {
         const digest = await buildDigest(store, cfg, { since, guiUrl: args['gui-url'] });
         out(args, io, digest, formatDigestText(digest));
         return { ...digest, exitCode: 0 };
+      }
+      case 'drill': {
+        const receipt = runLoopDrills(options?.drillOptions);
+        store.kvSet('foreman:drill-receipt', JSON.stringify(receipt));
+        out(args, io, receipt, `foreman drill: ${receipt.passed}/${receipt.total} passed (ok=${receipt.ok}, suiteHash=${receipt.suiteHash})`);
+        return { ...receipt, exitCode: receipt.ok ? 0 : 1 };
+      }
+      case 'canary': {
+        if (!a1) throw new OrchError('usage: orch foreman canary <project> [--target <file>] [--json]', 'missing-arg');
+        const cfg = loadConfig(args['state-root']);
+        const receipt = await runAcceptanceCanary(store, cfg, a1, {
+          targetFile: typeof args.target === 'string' ? args.target : undefined,
+          actor,
+          ...(options?.canaryOptions || {}),
+        });
+        out(args, io, receipt, `foreman canary ${receipt.project}: ok=${receipt.ok}, target=${receipt.targetFile || 'none'}, operator=${receipt.mutationOperator || 'none'}, baseSha=${receipt.baseSha || 'none'}`);
+        return { ...receipt, exitCode: receipt.ok ? 0 : 1 };
       }
       case 'pause':
       case 'resume': {
@@ -411,7 +435,7 @@ export async function cmdForeman(args, io = console) {
         return { ...item, exitCode: 0 };
       }
       default:
-        throw new OrchError('usage: orch foreman start [--once] [--tick <s>] | stop | pause | resume | settings | status | attention [--json] | digest [--since 24h] [--json] | checks | verdict <check-id> --verdict <v> --reason <r> | check-now <item> | project ... | goal ... | plan list | plan approve <plan> --sha <sha256> | items | item <id> | park <id> --reason <r> | accept <id> | requeue <id> | archive <id> | edit <id> --priority P1', 'missing-arg');
+        throw new OrchError('usage: orch foreman start [--once] [--tick <s>] | stop | pause | resume | settings | status | attention [--json] | digest [--since 24h] [--json] | drill [--json] | canary <project> [--target <file>] [--json] | checks | verdict <check-id> --verdict <v> --reason <r> | check-now <item> | project ... | goal ... | plan list | plan approve <plan> --sha <sha256> | items | item <id> | park <id> --reason <r> | accept <id> | requeue <id> | archive <id> | edit <id> --priority P1', 'missing-arg');
     }
   } finally {
     store.close();
