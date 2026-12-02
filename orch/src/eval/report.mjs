@@ -157,8 +157,9 @@ function num(value, suffix = '') {
 }
 
 function renderRow(row) {
+  const hashTag = row.case_hash ? ` #${String(row.case_hash).slice(0, 8)}` : '';
   const lines = [
-    `${row.case_id} (v${row.case_version || '?'}) [${row.kind}] via ${row.route}`,
+    `${row.case_id} (v${row.case_version || '?'}${hashTag}) [${row.kind}] via ${row.route}`,
     `  runs: ${row.runs} (pass ${row.passed}, fail ${row.failed}, aborted ${row.aborted})  pass rate: ${pct(row.pass_rate)}`,
     `  median wall: ${num(row.median_wall_s, 's')}  median diff delta vs reference: ${num(row.median_diff_delta, ' lines')}`,
     `  usage coverage: tokens_in ${pct(row.usage_coverage.tokens_in)}, tokens_out ${pct(row.usage_coverage.tokens_out)}, cost ${pct(row.usage_coverage.cost)}, wall_s ${pct(row.usage_coverage.wall_s)}`,

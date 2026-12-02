@@ -26,7 +26,7 @@ import {
   defaultExecutor,
   snapshotSeededWorktree,
 } from '../src/eval/runner.mjs';
-import { buildEvalReport, aggregateEvalRuns, listEvalRuns, median, evalRunsDir } from '../src/eval/report.mjs';
+import { buildEvalReport, aggregateEvalRuns, listEvalRuns, median, evalRunsDir, reportEvalCommand } from '../src/eval/report.mjs';
 import { runCommand, COMMANDS } from '../src/cli.mjs';
 import { writeJsonAtomic } from '../src/util.mjs';
 import { loadConfig } from '../src/config.mjs';
@@ -612,4 +612,55 @@ test('runReviewer handles still-running via finish or cancel and never treats un
     _runCli: async () => ({ code: 6, stdout: JSON.stringify({ id: reviewId, run_id: revRunId, status: 'finished', outcome: 'not-reviewed' }), stderr: '' }),
   }, 'impl-1');
   assert.equal(notReviewed.completed, false);
+});
+
+test('snapshotSeededWorktree skips repo hooks, sub-ms timeout_s clamps to >=1ms, and report headings show case_hash', async (t) => {
+  const repo = makeGitRepo(t);
+  const head = gitIn(repo, 'rev-parse', 'HEAD');
+  const hooksDir = tempDir(t, 'orch-eval-hooks-');
+  const marker = path.join(hooksDir, 'post-commit-ran');
+  fs.writeFileSync(path.join(hooksDir, 'post-commit'), `#!/bin/sh\necho ran > "${marker.replace(/\\/g, '/')}"\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(hooksDir, 'post-commit.cmd'), `@echo off\r\necho ran > "${marker}"\r\n`);
+  gitIn(repo, 'config', 'core.hooksPath', hooksDir);
+
+  const wt = tempDir(t, 'orch-eval-wt-hooks-');
+  const wtPath = path.join(wt, 'wt');
+  gitIn(repo, 'worktree', 'add', '--detach', wtPath, head);
+  t.after(() => { try { gitIn(repo, 'worktree', 'remove', '--force', wtPath); } catch { /* cleaned */ } });
+  fs.writeFileSync(path.join(wtPath, 'greet.mjs'), 'export function greet() { return "hookless"; }\n');
+  const seededSha = await snapshotSeededWorktree(wtPath);
+  assert.match(seededSha, /^[0-9a-f]{40,}$/);
+  assert.equal(fs.existsSync(marker), false);
+
+  // Positive sub-millisecond timeout_s clamps to 1ms (not 0 / infinite).
+  const checkOut = evaluateChecks(wtPath, [
+    { id: 'subms', type: 'command', argv: ['node', '-e', 'setTimeout(() => {}, 2000)'], timeout_s: 0.0001 },
+  ]);
+  assert.equal(checkOut[0].passed, false);
+
+  // Text report distinguishes rows with the same case_id/version but different case_hash.
+  const stateRoot = tempDir(t, 'orch-eval-report-');
+  const cfg = loadConfig(stateRoot);
+  fs.mkdirSync(evalRunsDir(cfg), { recursive: true });
+  const baseRec = {
+    version: 1,
+    case_id: 'dup-case',
+    case_version: 1,
+    kind: 'implementer',
+    route: 'codex:model-a',
+    repeat: 1,
+    base_sha: head,
+    status: 'pass',
+    acceptance_passed: true,
+    hidden_passed: true,
+    diff_delta_lines: 0,
+    usage: { tokens_in: null, tokens_out: null, cost: null, wall_s: 1, source: 'unknown' },
+  };
+  writeJsonAtomic(path.join(evalRunsDir(cfg), 'r1.json'), { ...baseRec, eval_run_id: 'r1', case_hash: 'aaaa1111bbbb2222' });
+  writeJsonAtomic(path.join(evalRunsDir(cfg), 'r2.json'), { ...baseRec, eval_run_id: 'r2', case_hash: 'cccc3333dddd4444' });
+  const lines = [];
+  await reportEvalCommand({ 'state-root': stateRoot }, /** @type {any} */ ({ log: (s) => lines.push(s) }));
+  const text = lines.join('\n');
+  assert.match(text, /dup-case \(v1 #aaaa1111\)/);
+  assert.match(text, /dup-case \(v1 #cccc3333\)/);
 });

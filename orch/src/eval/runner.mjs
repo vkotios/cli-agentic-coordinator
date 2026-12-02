@@ -261,8 +261,15 @@ export async function snapshotSeededWorktree(worktreeDir) {
   if (!add.ok) {
     throw new OrchError(`git add failed in eval worktree: ${add.stderr.trim() || add.stdout.trim()}`, 'git-failed');
   }
+  const noHooks = process.platform === 'win32' ? 'NUL' : '/dev/null';
   const commit = await git(
-    ['-c', 'user.name=orch-eval', '-c', 'user.email=orch-eval@example.invalid', 'commit', '--allow-empty', '--no-verify', '-m', 'eval: apply seeded defects'],
+    [
+      '-c', 'user.name=orch-eval',
+      '-c', 'user.email=orch-eval@example.invalid',
+      '-c', `core.hooksPath=${noHooks}`,
+      '-c', 'commit.gpgsign=false',
+      'commit', '--allow-empty', '--no-verify', '-m', 'eval: apply seeded defects',
+    ],
     { cwd: worktreeDir },
   );
   if (!commit.ok) {

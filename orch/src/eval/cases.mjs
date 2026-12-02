@@ -318,7 +318,7 @@ function runCommandCheck(worktreeDir, check) {
   const exe = check.argv[0] === 'node' ? process.execPath : check.argv[0];
   const args = check.argv.slice(1);
   const timeoutMs = typeof check.timeout_s === 'number' && Number.isFinite(check.timeout_s) && check.timeout_s > 0
-    ? Math.round(check.timeout_s * 1000)
+    ? Math.max(1, Math.round(check.timeout_s * 1000))
     : 30000;
   try {
     execFileSync(exe, args, {
