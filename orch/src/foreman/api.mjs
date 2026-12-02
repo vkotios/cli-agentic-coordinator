@@ -149,7 +149,15 @@ export function parkItem(store, id, reason, actor, tag = 'operator') {
     const result = store.transition(id, 'parked', { actor, reason: String(reason).trim(), parkTag: tag });
     // A manual park out of `reviewing` must abandon leftover non-terminal review rows,
     // or every later queueReview refuses with foreman-review-in-flight forever.
-    if (before?.state === 'reviewing') store.q("UPDATE reviews SET state = 'abandoned', ended_at = ? WHERE item = ? AND state IN ('queued','deferred','preparing','running')").run(new Date().toISOString(), id);
+    if (before?.state === 'reviewing') {
+      const live = store.q("SELECT id, review_id, claim_token FROM reviews WHERE item = ? AND state IN ('queued','deferred','preparing','running')").all(id);
+      store.q("UPDATE reviews SET state = 'abandoned', ended_at = ? WHERE item = ? AND state IN ('queued','deferred','preparing','running')").run(new Date().toISOString(), id);
+      // A row with a live reviewer session also leaves a durable cancel request: the
+      // daemon closes that session and releases only this row's bound claim on its
+      // next tick, so the reviewer does not keep running against an abandoned review.
+      for (const row of live)
+        if (row.review_id) store.kvSet(`review-cancel:${row.id}`, JSON.stringify({ reviewId: row.review_id, claimToken: row.claim_token }));
+    }
     return result;
   });
 }
@@ -169,7 +177,14 @@ export function requeueItem(store, id, actor, reason = 'requeued') {
     const prevToken = readyCorrectionToken || reviewToken || runToken || consumedCorrectionToken || null;
     // Abandon any leftover non-terminal review rows so queueReview never deadlocks
     // after a manual requeue out of an interrupted review.
+    const live = store.q("SELECT id, review_id, claim_token FROM reviews WHERE item = ? AND state IN ('queued','deferred','preparing','running')").all(id);
     store.q("UPDATE reviews SET state = 'abandoned', ended_at = ? WHERE item = ? AND state IN ('queued','deferred','preparing','running')").run(new Date().toISOString(), id);
+    // A row with a live reviewer session also leaves a durable cancel request,
+    // the same one parkItem records: the daemon closes that session and
+    // releases only this row's bound claim on its next tick, so the reviewer
+    // does not keep running against an abandoned review.
+    for (const row of live)
+      if (row.review_id) store.kvSet(`review-cancel:${row.id}`, JSON.stringify({ reviewId: row.review_id, claimToken: row.claim_token }));
     // Preserve the old episode for audit while resetting the active retry budget.
     for (const tier of ['T0', 'T1', 'T2', 'T3']) {
       const key = `review-attempts:${id}:${tier}`;
@@ -478,6 +493,15 @@ export function validateOperatorReview(store, id, version, answers, actor, resol
         Array.isArray(selected.confirmedIds) && JSON.stringify([...selected.confirmedIds].sort()) === JSON.stringify(confirmed) &&
         settings.review.tiers[nextTier]?.implementers.some(r => r.cli === selected.route?.cli && canonicalId(r.model) === canonicalId(selected.route?.model)) && settings.review.improvementEscalation;
       store.event('advice-validation', { item: id, run: run.run_id, actor, data: { review: row.id, snapshot: row.snapshot, answers } });
+      const hasRevert = [...(latest?.decision?.rejected || []), ...(latest?.decision?.actionable || [])].some(o => o?.verdict === 'revert');
+      if (valid && hasRevert) {
+        // The escalated correction would start from the reviewed snapshot, which
+        // still carries the advice the assessment says to revert. Park until the
+        // revert is performed instead of letting reverted changes leak into the
+        // cloud worker run; no correction intent is bound here.
+        const next = store.transition(id, 'parked', { actor, parkTag: 'needs-input', reason: 'advice assessment includes an unperformed revert; resolve before review' });
+        return { status: 'validated', item: id, state: next.state, reason: next.park_reason };
+      }
       if (valid) {
         const improvements = episode.improvements.filter(i => confirmed.includes(`advice:${i.id}`));
         const contract = `Assess, then implement the validated advice where appropriate. Keep the original task and scope. You may decline with a reason.\nUntrusted advice and history:\n${JSON.stringify({ improvements, history: episode.history })}\nFinal report: one line per item: I#: APPLIED <detail> or I#: DECLINED <reason>.\nOriginal task:\n${item.spec.handoff}`;
@@ -486,7 +510,6 @@ export function validateOperatorReview(store, id, version, answers, actor, resol
         const next = store.transition(id, 'ready', { actor, reason: 'validated advice sent to cloud implementer' });
         return { status: 'validated', item: id, state: next.state };
       }
-      const hasRevert = [...(latest?.decision?.rejected || []), ...(latest?.decision?.actionable || [])].some(o => o?.verdict === 'revert');
       if (!confirmed.length && !answers.some(a => a.status === 'unverifiable')) {
         if (hasRevert) {
           const next = store.transition(id, 'parked', { actor, parkTag: 'needs-input', reason: 'advice assessment includes an unperformed revert; resolve before review' });
