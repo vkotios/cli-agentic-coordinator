@@ -122,4 +122,7 @@ test('settings are read inside the save transaction for enabled and disabled pol
     saveSettings(store, { paused: true }, 'tester');
     assert.deepEqual(getSetting().value, { review, paused: true });
   }
+  assert.throws(() => validateReviewSettings({
+    riskPaths: { alpha: [{ pattern: '^(?:a*/)*$', reason: 'backtrack', lenses: ['security'] }] },
+  }, facts()), /invalid risk path regex/);
 });

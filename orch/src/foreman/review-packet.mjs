@@ -62,9 +62,9 @@ export function buildReviewArgv(input) {
       (input.size != null && !['XS', 'S', 'M'].includes(input.size)) ||
       (input.quotaPurpose != null && !['normal', 'retry'].includes(input.quotaPurpose)) ||
       (input.taskFile != null && !text(input.taskFile)) ||
-      (input.agent != null && (typeof input.agent !== 'string' || !input.agent.trim() || input.agent.length > 64)) ||
-      (input.effort != null && (typeof input.effort !== 'string' || !input.effort.trim() || input.effort.length > 64)) ||
-      (input.flags != null && (!Array.isArray(input.flags) || input.flags.length > 16 || input.flags.some(f => typeof f !== 'string' || !f.trim() || f.length > 256)))) fail();
+      (input.agent != null && (typeof input.agent !== 'string' || !input.agent.trim() || input.agent.includes('\0') || input.agent.length > 64)) ||
+      (input.effort != null && (typeof input.effort !== 'string' || !input.effort.trim() || input.effort.includes('\0') || input.effort.length > 64)) ||
+      (input.flags != null && (!Array.isArray(input.flags) || input.flags.length > 16 || input.flags.some(f => typeof f !== 'string' || !f.trim() || f.includes('\0') || f.length > 256)))) fail();
   const argv = ['review', '--run', input.run, '--reviewer', input.reviewer, '--model', input.model,
     '--prompt', input.prompt, '--ref', input.snapshot, '--by', input.actor ?? 'foreman', '--no-wait', '--no-window', '--json'];
   for (const [flag, value] of [['--max-turns', input.maxTurns], ['--max-price', input.maxPrice],

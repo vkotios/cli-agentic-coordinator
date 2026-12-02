@@ -11,7 +11,7 @@ orch foreman project add --id alpha --repo C:\path\to\repo
 orch foreman project update alpha --setup '["npm","ci"]'   # optional: install dependencies in each fresh worktree ("Project setup command")
 orch enqueue --file item.json            # or the `enqueue` MCP tool
 orch foreman goal approve g1 --project alpha
-orch foreman settings --defaultRoute "{\"cli\":\"opencode\",\"model\":\"igm-local/qwen3.8-flash-next-halogen-flash\"}"
+orch foreman settings --defaultRoute "{\"cli\":\"opencode\",\"model\":\"igm-local/qwen3.8-flash-next-halogen-flash\"}"   # for legacy items without `task`; items carrying `task` route through `routingPolicy` / `ORCH_ROUTING_POLICY`
 orch foreman start                        # runs until `orch foreman stop`
 orch foreman status
 ```

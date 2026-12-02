@@ -383,7 +383,7 @@ export async function reconcileReviews(d, settings) {
             } else result = { outcome: 'park-failed', containment: 'clear', unresolved: false, verdict: `format-repair-${repair.status}` };
           }
           if (parsed.verdict === 'pass') result = { outcome: 'pass', containment: 'clear', unresolved: false, verdict: parsed.verdict, findings: parsed.blocking, followups: parsed.followups };
-          else if (parsed.verdict === 'advised' && item.improvement_rounds > 0 && !assessment) result = { outcome: 'pass', containment: 'clear', unresolved: false, verdict: 'pass', findings: [], followups: [...parsed.followups, ...parsed.advice] };
+          else if (parsed.verdict === 'advised' && item.improvement_rounds >= (settings.review.improvementRounds ?? 1) && !assessment) result = { outcome: 'pass', containment: 'clear', unresolved: false, verdict: 'pass', findings: [], followups: [...parsed.followups, ...parsed.advice] };
           else if (parsed.verdict === 'advised' && !receipt.reviewer_model_actual && !assessment) result = { outcome: 'pass', containment: 'clear', unresolved: false, verdict: 'pass', findings: [], followups: [...parsed.followups, ...parsed.advice.map(i => ({ ...i, reason: 'advisor runtime identity unavailable; advice requires human review' }))] };
           else if (parsed.verdict === 'changes-required' && !parsed.failedRubrics.length && (parsed.blocking.length || parsed.needsValidation.length)) {
             result = { outcome: 'validate-findings', containment: 'clear', unresolved: false, verdict: parsed.verdict,

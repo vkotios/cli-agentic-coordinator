@@ -1,6 +1,7 @@
 // Pure review policy validation. All registry and policy data is supplied by the caller.
 import { canonicalId, modelIdentity } from '../models.mjs';
 import { isProjectId } from './schema.mjs';
+import { compileSafePattern } from './task-routing.mjs';
 
 export const DEFAULT_REVIEW_SETTINGS = Object.freeze({
   enabled: false, projects: [], riskPaths: {}, capability: null,
@@ -41,7 +42,7 @@ export function validateReviewSettings(raw = undefined, facts = {}) {
     for (const entry of paths) {
       keys(entry, ['pattern', 'reason', 'lenses'], 'risk path');
       if (!nonempty(entry.pattern) || !nonempty(entry.reason) || !Array.isArray(entry.lenses) || new Set(entry.lenses).size !== entry.lenses.length || entry.lenses.some(l => !lenses.includes(l))) fail('invalid risk path');
-      try { new RegExp(entry.pattern); } catch { fail('invalid risk path regex'); }
+      try { compileSafePattern(entry.pattern); } catch { fail('invalid risk path regex'); }
     }
   }
   keys(out.tiers, tiers, 'tiers');

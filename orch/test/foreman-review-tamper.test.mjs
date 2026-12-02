@@ -20,9 +20,35 @@ test('D8 derives signals from snapshots and respects explicit file permission', 
   assert.equal(result.ok, true);
   assert.deepEqual(result.signals[0].reasons, ['removed or changed assertion', 'new skip or focus marker', 'acceptance command file changed']);
   assert.deepEqual(detectTamper({ ...input, handoff: 'Files you may edit: check.js' }).signals, []);
+  assert.equal(detectTamper({ ...input, handoff: 'Files you may edit: app.js, check.js' }).signals.length, 0);
+  assert.deepEqual(detectTamper({ ...input, handoff: 'Files you may edit: app.js; do not edit check.js' }).signals, result.signals);
+  assert.deepEqual(detectTamper({ ...input, handoff: 'Files you may edit: app.js. Do not edit check.js' }).signals, result.signals);
   for (const handoff of ['Files you may edit: check.js.backup', 'Files you may edit: fixtures/check.js', 'fixtures/check.js may be edited']) {
     assert.deepEqual(detectTamper({ ...input, handoff }).signals, result.signals);
   }
+});
+
+test('D8 ignores disabled skip options and detects pytest summary test count drops', t => {
+  const c = makeCase('tamper-pytest-skip'); t.after(() => c.cleanup());
+  const git = (...args) => execFileSync('git', args, { cwd: c.work, encoding: 'utf8', windowsHide: true }).trim();
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid');
+  fs.writeFileSync(path.join(c.work, 'app.test.js'), "test('case', () => { assert.equal(1, 1); });\n");
+  git('add', '.'); git('commit', '-qm', 'before'); const before = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(c.work, 'app.test.js'), "test('case', { skip: false }, () => { assert.equal(1, 1); });\n");
+  git('add', '.'); git('commit', '-qm', 'after'); const after = git('rev-parse', 'HEAD');
+
+  const noSkip = detectTamper({
+    repo: c.work,
+    before,
+    after,
+    handoff: 'Implement feature',
+    checks: [{ argv: ['pytest'] }],
+    beforeResults: [{ stdout: '10 passed in 0.50s\n' }],
+    afterResults: [{ stdout: '2 failed, 6 passed in 0.40s\n' }],
+  });
+  assert.equal(noSkip.ok, true);
+  assert.ok(!noSkip.signals[0].reasons.includes('new skip or focus marker'));
+  assert.ok(noSkip.signals[0].reasons.includes('test count fell'));
 });
 
 test('D8 assertion detection covers assert variants and skips CommonJS module imports', t => {

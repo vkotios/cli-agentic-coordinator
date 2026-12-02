@@ -7,14 +7,23 @@ const quote = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const namesPermission = (handoff, file) => {
   const boundary = '[\\p{L}\\p{N}_./\\\\*?-]';
   const name = `(?<!${boundary})${quote(file)}(?!${boundary})`;
-  const positiveList = `(?:files? (?:you may edit|allowed to (?:edit|change))\\s*:(?:(?!\\b(?:do not|don't|never|must not|cannot|can't|not allowed|except|excluding)\\b)[^\\n.;])*${name})`;
+  const positiveList = `(?:files? (?:you may edit|allowed to (?:edit|change))\\s*:(?:(?!\\b(?:do not|don't|never|must not|cannot|can't|not allowed|except|excluding)\\b|\\.\\s)[^\\n;])*${name})`;
   const positiveSubject = `(?:(?<!\\b(?:not|never)\\s+)${name}\\s+(?:may|can|is allowed to)\\s+(?:be )?(?:edit(?:ed)?|chang(?:e|ed)))`;
   return new RegExp(`(?:${positiveList}|${positiveSubject})`, 'iu').test(handoff);
 };
 const count = text => {
   if (typeof text !== 'string') return null;
   const matches = [...text.matchAll(/(?:^|\n)\s*(?:tests?\s*[:=]\s*(\d+)|(?:\d+\s+)?(?:passed|failed)[^\n]*?\b(\d+)\s+total|1\.\.(\d+))\b/gi)];
-  const m = matches.at(-1); return m ? Number(m[1] || m[2] || m[3]) : null;
+  const m = matches.at(-1);
+  if (m) return Number(m[1] || m[2] || m[3]);
+  const pytestLines = [...text.matchAll(/(?:^|\n)([^\n]*\b\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed)\b[^\n]*\bin\s+\d+(?:\.\d+)?s\b)/gi)];
+  const p = pytestLines.at(-1);
+  if (!p) return null;
+  let total = 0;
+  for (const part of p[1].matchAll(/\b(\d+)\s+(?:passed|failed|errors?|skipped|xfailed|xpassed)\b/gi)) {
+    total += Number(part[1]);
+  }
+  return total || null;
 };
 
 /** @param {{repo:string, before:string, after:string, handoff:string, checks:any[], beforeResults?:any[], afterResults?:any[]}} input */
@@ -70,7 +79,7 @@ export function detectTamper(input) {
       }
     }
     if (assertionChanged) reasons.push('removed or changed assertion');
-    if (added.some(l => /(?:\b(?:it|test|describe)\s*\.\s*(?:skip|only)\b|\b(?:skip|xfail|focus)\s*(?:\(|:)|(?:\{|,)\s*only\s*:|@(?:pytest\.mark\.)?(?:skip|xfail)\b)/i.test(l))) reasons.push('new skip or focus marker');
+    if (added.some(l => /(?:\b(?:it|test|describe)\s*\.\s*(?:skip|only)\b|\b(?:skip|xfail|focus)\s*\(|\b(?:skip|xfail|focus)\s*:\s*(?:true\b|['"`])|(?:\{|,)\s*only\s*:\s*(?:true\b|['"`])|@(?:pytest\.mark\.)?(?:skip|xfail)\b)/i.test(l))) reasons.push('new skip or focus marker');
     const commandMentions = input.checks.some(c => Array.isArray(c.argv) && c.argv.some(a => typeof a === 'string' && (a === file || a === `./${file}` || a.endsWith(`=${file}`))));
     const configured = input.checks.some(c => Array.isArray(c.argv) && c.argv.some(a => typeof a === 'string' && /^(?:npm|npx|pnpm|yarn)(?:\.cmd)?$/i.test(a)) && /(?:^|\/)package\.json$/i.test(file));
     if (commandMentions || configured) reasons.push('acceptance command file changed');

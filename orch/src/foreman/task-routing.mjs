@@ -7,17 +7,28 @@ import { selectRouting, validateRoutingPolicy, validateTask } from '../routing.m
 import { getAdapter } from '../adapters/index.mjs';
 import { normalizeRepoPath } from '../scope.mjs';
 
-/** Compile a path pattern while rejecting nested quantifiers that risk backtracking. */
+/** Compile a path pattern while rejecting nested or excessive unbounded quantifiers and backtracking features. */
 export function compileSafePattern(pattern) {
   if (typeof pattern !== 'string' || !pattern.length || pattern.length > 200) throw new Error('invalid pattern');
   const stack = [];
   let inClass = false;
+  let unboundedCount = 0;
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
-    if (ch === '\\') { i++; continue; }
+    if (ch === '\\') {
+      if (i + 1 < pattern.length && /[1-9]/.test(pattern[i + 1])) throw new Error('backreference in pattern');
+      i++;
+      continue;
+    }
     if (inClass) { if (ch === ']') inClass = false; continue; }
     if (ch === '[') { inClass = true; continue; }
-    if (ch === '(') { stack.push({ hasRepeatOrAlt: false }); continue; }
+    if (ch === '(') {
+      if (pattern[i + 1] === '?' && (pattern[i + 2] === '=' || pattern[i + 2] === '!' || pattern.slice(i + 2, i + 4) === '<=' || pattern.slice(i + 2, i + 4) === '<!')) {
+        throw new Error('lookaround in pattern');
+      }
+      stack.push({ hasRepeatOrAlt: false });
+      continue;
+    }
     if (ch === ')') {
       const frame = stack.pop();
       const next = pattern[i + 1];
@@ -28,6 +39,13 @@ export function compileSafePattern(pattern) {
     }
     if (ch === '*' || ch === '+' || ch === '{' || ch === '|') {
       if (ch !== '|' && (pattern[i + 1] === '*' || pattern[i + 1] === '+')) throw new Error('nested quantifier in pattern');
+      if (ch === '*' || ch === '+') {
+        unboundedCount++;
+      } else if (ch === '{') {
+        const brace = /^\{\d+,\}/.exec(pattern.slice(i));
+        if (brace) unboundedCount++;
+      }
+      if (unboundedCount > 4) throw new Error('too many unbounded quantifiers in pattern');
       if (stack.length) stack[stack.length - 1].hasRepeatOrAlt = true;
     }
   }

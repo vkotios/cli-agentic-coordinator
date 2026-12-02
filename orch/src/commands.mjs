@@ -150,6 +150,11 @@ async function runLocked(args, io, opts) {
 
   const id = newRunId();
   return withQuotaAdmission({args,cfg,cli:cliName,model,role,id}, async (quota, markAttempted) => {
+  if (opts.expectedClaimToken !== undefined) {
+    const wpNow = args.wp || opts.recordExtra?.wp;
+    if (!wpNow) throw new OrchError('expected claim requires a work package', 'claim-changed');
+    requireClaim(cfg, wpNow, args.by || opts.recordExtra?.by, opts.expectedClaimToken);
+  }
   // Adapter pre-flight runs in THIS process, BEFORE any record exists, so a bad handoff
   // or a bad model config fails the caller's command loudly and leaves nothing half-born.
   const P = paths(cfg, id);

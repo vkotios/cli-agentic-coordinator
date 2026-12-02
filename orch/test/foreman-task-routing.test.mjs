@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { effectiveTask } from '../src/foreman/task-routing.mjs';
+import { effectiveTask, compileSafePattern } from '../src/foreman/task-routing.mjs';
 import { validateItem } from '../src/foreman/schema.mjs';
 import path from 'node:path';
 import { makeCase, waitFor } from './helpers.mjs';
@@ -239,4 +239,6 @@ test('foreman review launch binds the effective routing task and the profile lau
   const row = store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(item.id);
   assert.equal(row.state, 'running');
   assert.equal(row.review_id, 'rv-routing');
+
+  assert.throws(() => compileSafePattern('^(a/)*'.repeat(20) + '$'), /too many unbounded quantifiers/);
 });

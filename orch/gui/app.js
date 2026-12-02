@@ -243,7 +243,7 @@ function itemForm(projects) {
   const handoff = el('textarea', { id: 'f-handoff', rows: '5', placeholder: 'TASK: ...' });
   const allow = el('textarea', { id: 'f-allow', rows: '3', placeholder: 'one path per line' });
   const accept = el('textarea', { id: 'f-accept', rows: '3', placeholder: 'one command per line, e.g. node --test test/a.test.mjs' });
-  const task = el('textarea', { id: 'f-task', rows: '5', placeholder: '{"version":1,"type":"helper","class":"C2","size":"S","risk":"standard","tools":[],"modalities":["text"],"contextTokens":32000,"capability":"code"}' });
+  const task = el('textarea', { id: 'f-task', rows: '5', placeholder: '{"version":1,"type":"helper","class":"C2","size":"XS","risk":"standard","tools":[],"modalities":["text"],"contextTokens":32000,"capability":"code"}' });
   const errors = el('div', { class: 'error', role: 'alert', id: 'f-errors' });
   const form = el('form', { class: 'grid-form', novalidate: true, onsubmit: async (event) => {
     event.preventDefault();
@@ -335,7 +335,7 @@ function reviewPanel(item, review) {
       r.advice ? el('div', {}, el('h4', { text: 'Advice and assessment history' }), el('pre', { text: JSON.stringify(r.advice, null, 2) })) : null)) : el('p', { text: 'No review rounds.' }),
     latest ? el('button', { onclick: async () => { try { const result = await api(`/api/items/${item.id}/review/diff`, { version }); diff.textContent = result.status === 'available' ? result.diff : `Diff ${result.status}.`; } catch (error) { notice(error.message); } } }, 'Read snapshot diff') : null,
     diff,
-    latest && ['needs-review', 'awaiting-validation'].includes(item.state) ? el('div', {}, learningTrigger, learningLesson, learningGuard, el('button', { onclick: async () => {
+    latest && review.waiting_for !== 'acceptance' && ['needs-review', 'awaiting-validation'].includes(item.state) ? el('div', {}, learningTrigger, learningLesson, learningGuard, el('button', { onclick: async () => {
       await act('Learning recorded.', async () => { const result = await api(`/api/items/${item.id}/learning`, { trigger: learningTrigger.value, lesson: learningLesson.value, guard: learningGuard.value }); if (result.status !== 'added') throw new Error(`Learning not added: ${result.status}.`); return result; });
     } }, 'Record learning')) : null,
     latest && review.waiting_for !== 'acceptance' && (item.state === 'awaiting-validation' || (item.state === 'parked' && ['review-failed', 'review-unresolved', 'needs-input'].includes(item.park_tag))) ? el('button', { onclick: async () => {

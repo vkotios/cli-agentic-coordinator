@@ -313,7 +313,7 @@ export async function overrideOperatorReviewChanges(store, id, version, reason, 
     }
     let binding; try { binding = JSON.parse(store.kvGet(`correction-run:${run.id}`) || 'null'); } catch { return { status: 'unavailable' }; }
     const tier = binding?.tier === 'local' ? 'T0' : binding?.tier || 'T0';
-    if (improvements.length && (item.improvement_rounds > 0 || tier !== 'T0')) return { status: 'needs-validation' };
+    if (improvements.length && (item.improvement_rounds >= (settings.review.improvementRounds ?? 1) || tier !== 'T0')) return { status: 'needs-validation' };
     let acceptance;
     try { acceptance = JSON.parse(store.kvGet(`acceptance-run:${run.id}`) || 'null'); } catch { acceptance = null; }
     if (improvements.length && (acceptance?.state !== 'complete' || acceptance.snapshot?.sha !== row.snapshot || !Array.isArray(acceptance.results) ||
@@ -337,7 +337,7 @@ export async function overrideOperatorReviewChanges(store, id, version, reason, 
         if (improvements.length) store.kvSet(`advice-episode:${row.id}`, JSON.stringify({ version: 1, reviewId: row.id, round: row.round, attempt: row.attempt, runId: row.run_row_id, snapshot: source.snapshot, tree: source.tree, baseline: source.baseline,
           advisor: { cli: 'operator', model: 'operator', identitySource: 'operator-authored', actor }, improvements, defectPaths: selected.map(f => f.path), evidence: { acceptance: acceptance.results, changedPaths: [] }, history: [] }));
         store.kvSet(`correction:${id}`, JSON.stringify(intent));
-        const next = store.transition(id, 'ready', { actor, reason: reason.trim(), patch: { failed_reviews: item.failed_reviews + 1, ...(improvements.length ? { improvement_rounds: 1 } : {}) }, data: { action: 'override-changes', review: row.id, snapshot_sha: source.snapshot } });
+        const next = store.transition(id, 'ready', { actor, reason: reason.trim(), patch: { failed_reviews: item.failed_reviews + 1, ...(improvements.length ? { improvement_rounds: item.improvement_rounds + 1 } : {}) }, data: { action: 'override-changes', review: row.id, snapshot_sha: source.snapshot } });
         return { status: 'overridden', item: id, state: next.state };
       });
       if (applied.status !== 'overridden') { const live = readClaim(cfg, item.wp || id); if (acquired && live.state === 'ok' && live.value.token === claim.value.token) await cmdRelease(cfg, { _: [item.wp || id], by: settings.actor }, { log() {} }); }

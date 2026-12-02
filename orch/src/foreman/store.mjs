@@ -727,7 +727,7 @@ export class Store {
       const currentEpisode = assessment && JSON.parse(this.kvGet(`advice-episode:${assessment.episodeId}`) || 'null');
       const actionable = result.assessment?.actionable || [];
       const reverts = result.assessment?.rejected?.filter(o => o.verdict === 'revert') || [];
-      const followup = result.verdict === 'advice-assessment-pending' && currentEpisode?.history?.length === 1 &&
+      const followup = result.verdict === 'advice-assessment-pending' && currentEpisode?.history?.length <= (settings.improvementFollowUps ?? 1) &&
         binding?.kind === 'advice' && binding?.tier === 'T0' && (actionable.length || reverts.length) &&
         actionable.every(o => ['reissue', 'revise'].includes(o.verdict)) && (actionable.length || result.assessment.retained.length || currentEpisode.defectPaths?.length);
       if (followup) {
@@ -751,17 +751,18 @@ export class Store {
         }
         const marker = crypto.randomUUID();
         const followupData = JSON.stringify({ actionable, reverts, before, sharedWithKept: [...revertPaths].filter(p => keptPaths.has(p)) }).replace(/</g, '‹').replace(/>/g, '›');
-        const contract = renderCorrectionContract({ round: 1, maxRounds: 1, item: id, nonce: crypto.randomUUID(), originalTask: this.getItem(id).spec.handoff,
+        const contract = renderCorrectionContract({ round: currentEpisode.history.length, maxRounds: settings.improvementFollowUps ?? 1, item: id, nonce: crypto.randomUUID(), originalTask: this.getItem(id).spec.handoff,
           findings: [], improvements: selected }) + `\nUntrusted assessment evidence:\n<<<IMPROVEMENT FOLLOW-UP ${marker}>>>\n${followupData}\n<<<END IMPROVEMENT FOLLOW-UP ${marker}>>>`;
         this.kvSet(`correction:${id}`, JSON.stringify({ version: 1, kind: 'advice', stage: 'followup', episodeId: assessment.episodeId, pre: assessment.post,
           requiredRestore, status: 'ready', mode: 'carry', reviewId: row.id, nonce: row.nonce, attempt: row.attempt, runId: row.run_row_id,
           claimToken: row.claim_token, source: { kind: 'snapshot', baseline: row.baseline, snapshot: row.snapshot, tree: row.snapshot_tree },
           route: run.route, tier: 'T0', improvementIds: ids, contract }));
         item = this.transition(id, 'ready', { actor, reason: 'local advice follow-up queued', data: { review: row.id } });
-      } else if (validAdvice && result.verdict === 'advised' && this.getItem(id).improvement_rounds === 0 && binding?.tier === 'T0' && route?.tier === 'T0' && route.route?.cli && route.route?.model) {
+      } else if (validAdvice && result.verdict === 'advised' && this.getItem(id).improvement_rounds < (settings.improvementRounds ?? 1) && binding?.tier === 'T0' && route?.tier === 'T0' && route.route?.cli && route.route?.model) {
+        const currentRounds = this.getItem(id).improvement_rounds;
         const contract = `${this.getItem(id).spec.handoff}\n\nThe reviewed changes are already in this worktree. Consider each improvement below. Reply with exactly one line per ID: I1: APPLIED <detail> or I1: DECLINED <reason>, using the relevant ID.\n${JSON.stringify(advice, null, 2)}\n`;
         this.kvSet(`correction:${id}`, JSON.stringify({ version: 1, kind: 'advice', status: 'ready', mode: 'carry', reviewId: row.id, nonce: row.nonce, attempt: row.attempt, runId: row.run_row_id, claimToken: row.claim_token, source: { kind: 'snapshot', baseline: row.baseline, snapshot: row.snapshot, tree: row.snapshot_tree }, route: route.route, tier: 'T0', improvementIds: advice.map(a => a.id), contract }));
-        item = this.transition(id, 'ready', { actor, reason: 'advice worker queued', patch: { improvement_rounds: 1 }, data: { review: row.id } });
+        item = this.transition(id, 'ready', { actor, reason: 'advice worker queued', patch: { improvement_rounds: currentRounds + 1 }, data: { review: row.id } });
       } else item = this.applyReviewDecision(id, identity, { state: 'reviewing' }, result, settings, actor);
       if (item.state === 'reviewing') throw new Error('finished review requires a decision');
       return { status: 'finished', item };
@@ -827,7 +828,7 @@ export class Store {
             c.findings.some((f, i) => JSON.stringify(f) !== JSON.stringify({ ...findings[i], blocking: true })) ||
             lastRound.findings.needsValidation?.length) throw new OrchError('correction requires a bound route and contract', 'foreman-correction-unbound');
         if (!evaluated || evaluated.action !== 'send-back' || JSON.stringify(c.route) !== JSON.stringify(run.route)) throw new OrchError('correction attempt requires a bound local route', 'foreman-correction-unbound');
-        const combinedAdvice = item.improvement_rounds === 0 && tier === 'T0' && Array.isArray(lastRound.advice) && lastRound.advice.length && this.kvGet(`advice-episode:${review.id}`) ? lastRound.advice : [];
+        const combinedAdvice = item.improvement_rounds < (settings.improvementRounds ?? 1) && tier === 'T0' && Array.isArray(lastRound.advice) && lastRound.advice.length && this.kvGet(`advice-episode:${review.id}`) ? lastRound.advice : [];
         const contract = renderCorrectionContract({ round: history.length + 1, maxRounds: tier === 'T0' ? (settings.maxFailedAttempts ?? 3) : (settings.escalationCorrections ?? 1) + 1,
           item: id, nonce: crypto.randomUUID(), originalTask: item.spec.handoff, findings: c.findings, improvements: combinedAdvice });
         const intent = { version: 1, status: 'ready', reviewId: review.id, nonce: review.nonce, attempt: review.attempt,

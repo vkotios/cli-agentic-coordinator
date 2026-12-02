@@ -1,6 +1,7 @@
 import { loadConfig } from '../config.mjs';
 import { readRun } from '../store.mjs';
 import { validateTask } from '../routing.mjs';
+import { canonicalId } from '../models.mjs';
 import { readSettings } from './settings.mjs';
 import { effectiveTask, selectImplementation } from './task-routing.mjs';
 
@@ -31,10 +32,11 @@ export async function operatorRouteResolver(store, id, stateRoot) {
       const index = tiers.indexOf(tier);
       if (index < 0) return null;
       const next = tiers[index + 1];
-      const routes = settings.review.tiers[next]?.implementers;
+      const currentSettings = readSettings(store);
+      const routes = currentSettings.review.tiers[next]?.implementers;
       if (!next || !Array.isArray(routes) || context.run?.id !== run.id || store.kvGet(rulesKey) !== savedRules) return null;
       const route = selections[next];
-      if (!route) return null;
+      if (!route || !routes.some(r => r.cli === route.cli && canonicalId(r.model) === canonicalId(route.model) && (r.profile ?? null) === (route.profile ?? null))) return null;
       const confirmedIds = context.answers.filter(a => a.status === 'confirmed').map(a => a.id).sort();
       if (context.kind === 'advice') return { runId: run.id, snapshot: context.row.snapshot, tier: next, confirmedIds, route };
       if (context.kind === 'finding') return { identity: context.row, tier: next, confirmedIds, route };

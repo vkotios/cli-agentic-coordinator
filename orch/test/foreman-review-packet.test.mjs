@@ -63,8 +63,8 @@ test('argv passes the routing task and profile launch selectors only when suppli
   assert.deepEqual(routed.slice(0, 16), base);
   assert.deepEqual(routed.slice(16), ['--profile', 'p1', '--task', 'review-packets/task.json',
     '--agent', 'implementer', '--effort', 'high', '--flag', '--flag-a', '--flag', '--flag-b']);
-  for (const override of [{ taskFile: ' ' }, { taskFile: '' }, { agent: 'x'.repeat(65) }, { agent: '  ' },
-    { agent: 5 }, { effort: 'x'.repeat(65) }, { effort: ' ' }, { flags: 'flag' },
-    { flags: Array.from({ length: 17 }, () => '--f') }, { flags: ['x'.repeat(257)] }, { flags: ['  '] }, { flags: [5] }])
+  for (const override of [{ taskFile: ' ' }, { taskFile: '' }, { agent: 'x'.repeat(65) }, { agent: '  ' }, { agent: 'a\0b' },
+    { agent: 5 }, { effort: 'x'.repeat(65) }, { effort: ' ' }, { effort: 'hi\0gh' }, { flags: 'flag' },
+    { flags: Array.from({ length: 17 }, () => '--f') }, { flags: ['x'.repeat(257)] }, { flags: ['  '] }, { flags: ['--ok\0bad'] }, { flags: [5] }])
     assert.throws(() => buildReviewArgv(/** @type {any} */ ({ ...args, ...override })));
 });

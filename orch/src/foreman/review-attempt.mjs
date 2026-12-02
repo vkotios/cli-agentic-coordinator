@@ -4,7 +4,9 @@ const hash = (value) => createHash('sha256').update(JSON.stringify(value)).diges
 const clean = (line) => line.replace(/\x1b\[[0-9;]*m/g, '').trim().replace(/\s+/g, ' ');
 // Durations differ between identical runs; strip elapsed runner timings on summary
 // lines while preserving durations/thresholds inside concrete failure assertions.
-const stripSummaryDurations = (line) => line.replace(/\bin \d+(?:\.\d+)?s\b/gi, 'in <duration>s').replace(/\(\d+(?:\.\d+)?\s*(?:ms|s)\)/gi, '(<duration>)');
+const stripSummaryDurations = (line) => /\b(?:passed|failed|skipped|tests?|suites?|assertions?|ran|ok|not ok|pass|fail|duration_ms)\b/i.test(line)
+  ? line.replace(/\bin \d+(?:\.\d+)?s\b/gi, 'in <duration>s').replace(/\(\d+(?:\.\d+)?\s*(?:ms|s)\)/gi, '(<duration>)')
+  : line;
 // Strip only runner timings in detail lines (`(120 ms)`, `(1.2 s)`) while preserving integer
 // or compact configuration thresholds such as `(2s)` or `(200ms)` and keeping `(<duration>)`.
 const stripDetailRunnerTiming = (line) => line.replace(/\(\d+(?:\.\d+)?\s+(?:ms|s)\)\s*$/i, '(<duration>)');

@@ -133,4 +133,14 @@ test('typed non-quality outcomes and attempt limit', () => {
   assert.equal(decideAttempt(check('Error: third'), [a, d]).action, 'validate');
   const n = decideAttempt(noop(), [a]).record;
   assert.equal(decideAttempt(check('Error: third'), [a, n]).action, 'validate');
+
+  // Arbitrary output numbers (e.g. timeouts) stay distinct; runner summary durations normalize.
+  assert.notEqual(
+    acceptanceFingerprint(['cmd'], 'Timeout in 2s'),
+    acceptanceFingerprint(['cmd'], 'Timeout in 5s'),
+  );
+  assert.equal(
+    acceptanceFingerprint(['pytest'], '3 failed in 1.20s'),
+    acceptanceFingerprint(['pytest'], '3 failed in 4.80s'),
+  );
 });
