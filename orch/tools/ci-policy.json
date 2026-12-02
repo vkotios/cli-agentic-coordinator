@@ -72,7 +72,8 @@
         "orch/test/ci-policy.test.mjs",
         "orch/test/ci-fixtures.test.mjs",
         "orch/test/darwin-process-evidence.test.mjs",
-        "orch/test/foreman-review-routing.test.mjs"
+        "orch/test/foreman-review-routing.test.mjs",
+        "orch/test/foreman-attention.test.mjs"
       ],
       "inputs": []
     },
