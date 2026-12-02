@@ -394,7 +394,7 @@ function resolveDeadlineAt(startedAt, opts) {
  * @param {any} store
  * @param {any} cfg
  * @param {any} settings
- * @param {{now?: Date|number, deadlineMs?: number, budgetMs?: number, runToast?: (payload: any) => any, runCommand?: (payload: any, command: string[]) => any}} [opts]
+ * @param {{now?: Date|number, deadlineMs?: number, budgetMs?: number, foremanRunning?: boolean, runToast?: (payload: any) => any, runCommand?: (payload: any, command: string[]) => any}} [opts]
  * @returns {Promise<{sent: number, queued: number, flushed: number, digestSent: boolean}>}
  */
 export async function notifyTick(store, cfg, settings, opts = {}) {
@@ -413,10 +413,14 @@ export async function notifyTick(store, cfg, settings, opts = {}) {
     const at = new Date(nowMs).toISOString();
     const quiet = attention.quietHours !== null && inQuietHours(minutes, attention.quietHours);
     const channelsOn = attention.notify.toast === true || attention.notify.command !== null;
+    if (!channelsOn && !store.kvGet('attention:notified')) {
+      return summary;
+    }
 
     const entries = await deriveAttention(store, {
       stateRoot: cfg?.stateRoot ?? undefined,
       guiUrl: attention.guiUrl ?? undefined,
+      ...(typeof opts.foremanRunning === 'boolean' ? { foremanRunning: opts.foremanRunning } : {}),
     });
 
     // Active set, first entry wins per de-duplication key.

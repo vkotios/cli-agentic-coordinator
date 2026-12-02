@@ -849,3 +849,31 @@ test('orch foreman settings configures and strictly validates attention via CLI 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('notifyTick honors foremanRunning=true to skip lock probe and short-circuits disabled idle ticks', async () => {
+  const { root, store } = fresh('daemon-fast-path');
+  try {
+    store.event('foreman-started', { actor: 'foreman', data: { pid: 99999 } });
+
+    // Disabled channels + no prior attention:notified returns zeroed summary without probing.
+    const idleRes = await notifyTick(store, { stateRoot: root }, DEFAULT_SETTINGS);
+    assert.deepEqual(idleRes, { sent: 0, queued: 0, flushed: 0, digestSent: false });
+    assert.equal(store.kvGet('attention:notified'), null);
+
+    // Enabled channel + foremanRunning:true suppresses foreman-stopped-unexpectedly probe.
+    const settings = withAttention(store, { notify: { command: ['node', 'sink.mjs'] } });
+    const sent = [];
+    const runCommand = async (payload) => { sent.push(payload); };
+    const daemonTick = await notifyTick(store, { stateRoot: root }, settings, { foremanRunning: true, runCommand });
+    assert.deepEqual(daemonTick, { sent: 0, queued: 0, flushed: 0, digestSent: false });
+    assert.equal(sent.length, 0);
+
+    // Omitting foremanRunning falls back to probing the lock and detects stopped daemon.
+    const outsideTick = await notifyTick(store, { stateRoot: root }, settings, { runCommand });
+    assert.equal(outsideTick.sent, 1);
+    assert.equal(sent[0].reason, 'foreman-stopped-unexpectedly');
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

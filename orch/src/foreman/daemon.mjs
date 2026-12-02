@@ -41,7 +41,10 @@ export async function runForeman({ stateRoot = null, once = false, tickSeconds =
       }
       try {
         // Owner attention notifications (P2B-S2): read settings fresh every tick, never fail the tick.
-        await notifyTick(store, cfg, readSettings(store), { deadlineMs: DEFAULT_NOTIFY_TICK_BUDGET_MS });
+        await notifyTick(store, cfg, readSettings(store), {
+          deadlineMs: DEFAULT_NOTIFY_TICK_BUDGET_MS,
+          foremanRunning: true,
+        });
       } catch (error) {
         store.event('notify-error', { actor: 'foreman', data: { channel: 'notify', error: String(error && error.message ? error.message : error) } });
         log(`notify failed: ${error && error.message ? error.message : error}`);
