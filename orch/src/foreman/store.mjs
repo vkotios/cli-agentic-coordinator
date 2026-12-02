@@ -369,7 +369,7 @@ export class Store {
    * goal returns to 'proposed'.
    */
   setGoalStatus(project, id, status, actor, text) {
-    if (!['proposed', 'approved', 'retired', 'met'].includes(status)) throw new OrchError(`invalid goal status ${status}`, 'foreman-bad-goal');
+    if (!['proposed', 'approved', 'retired'].includes(status)) throw new OrchError(`invalid goal status ${status}`, 'foreman-bad-goal');
     return this.tx(() => {
       const goal = this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(project, id);
       if (!goal) throw new OrchError(`no such goal: ${project}/${id}`, 'foreman-no-goal');
@@ -378,6 +378,17 @@ export class Store {
       const oldHash = goal.text_sha256 ?? sha256Hex(goal.text);
       let effective = status;
       if (newHash !== oldHash && goal.status === 'approved' && status === 'approved') effective = 'proposed';
+      if (newHash !== oldHash) {
+        // Invalidate previously approved plans whenever goal text changes so re-approving
+        // the goal never dispatches an old plan tied to the prior goal text.
+        const superseded = this.q("SELECT id FROM plans WHERE project = ? AND goal = ? AND state = 'approved'").all(project, id);
+        if (superseded.length) {
+          this.q("UPDATE plans SET state = 'superseded' WHERE project = ? AND goal = ? AND state = 'approved'").run(project, id);
+          for (const row of superseded) {
+            this.event('plan-superseded', { actor, data: { plan: row.id, project, goal: id, reason: 'goal text changed' } });
+          }
+        }
+      }
       this.q('UPDATE goals SET status = ?, text = ?, text_sha256 = ?, updated_at = ? WHERE project = ? AND id = ?').run(effective, newText, newHash, nowIso(), project, id);
       this.event(`goal-${effective}`, { actor, data: { id, project, ...(newHash !== oldHash ? { text_changed: true, text_sha256: newHash } : {}) } });
       return this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(project, id);
@@ -388,6 +399,23 @@ export class Store {
     return project
       ? this.q('SELECT * FROM goals WHERE project = ? ORDER BY id').all(project)
       : this.q('SELECT * FROM goals ORDER BY project, id').all();
+  }
+
+  /** Exact per-(project, goal) progress counts across all items (no pagination cap). */
+  goalProgress() {
+    const rows = this.q(
+      `SELECT project, goal_ref AS goal, COUNT(*) AS total,
+              SUM(CASE WHEN state IN ('done', 'archived', 'integrated') THEN 1 ELSE 0 END) AS done
+       FROM items
+       WHERE goal_ref IS NOT NULL
+       GROUP BY project, goal_ref`,
+    ).all();
+    /** @type {Map<string, {done: number, total: number}>} */
+    const map = new Map();
+    for (const r of rows) {
+      map.set(`${r.project}/${r.goal}`, { done: Number(r.done || 0), total: Number(r.total || 0) });
+    }
+    return map;
   }
 
   // ---- items -------------------------------------------------------------------------

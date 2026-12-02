@@ -391,3 +391,47 @@ test('mcp: foreman_plan_submit submits a plan and refuses an invalid one atomica
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('goal text revision supersedes approved plans, met is exclusive to closeGoal, and goalProgress counts beyond 500 items', () => {
+  const { store, done } = fresh('cubic-hardening');
+  try {
+    const sub = submitPlan(store, plan(), 'actor');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'actor');
+    approvePlan(store, sub.plan.id, sub.sha256, 'actor');
+    assert.equal(store.pickNext()?.id, sub.mapping.a);
+
+    // Changing approved goal text resets the goal to proposed and supersedes approved plans.
+    const revised = store.setGoalStatus('alpha', 'g1', 'approved', 'actor', 'Revised goal text');
+    assert.equal(revised.status, 'proposed');
+    assert.equal(store.getPlan(sub.plan.id)?.state, 'superseded');
+
+    // Re-approving the revised goal does not dispatch items tied to the superseded plan.
+    store.setGoalStatus('alpha', 'g1', 'approved', 'actor');
+    assert.equal(store.pickNext(), null);
+
+    // Direct met transition via setGoalStatus is rejected; only closeGoal may mark met.
+    assert.throws(
+      () => store.setGoalStatus('alpha', 'g1', 'met', 'actor'),
+      (err) => /** @type {any} */ (err)?.code === 'foreman-bad-goal',
+    );
+
+    // goalProgress counts all items past the 500-item default listItems pagination limit.
+    store.ensureGoal('alpha', 'g-tail', 'actor', 'Tail goal');
+    const now = new Date().toISOString();
+    const spec = JSON.stringify({ allowlist: ['a.mjs'], acceptance: [{ kind: 'command', argv: ['node', '--version'] }], context_budget: 0, handoff: 'h' });
+    store.tx(() => {
+      for (let seq = 10; seq < 515; seq += 1) {
+        const goalRef = seq >= 513 ? 'g-tail' : 'g1';
+        const state = seq === 513 ? 'done' : 'ready';
+        store.q(
+          `INSERT INTO items(id, project, seq, title, domain, goal_ref, priority, latency, size, capability, review, spec_json, state, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        ).run(`alpha-${String(seq).padStart(4, '0')}`, 'alpha', seq, `item ${seq}`, 'general', goalRef, 1, 'normal', 'S', 'code', 'none', spec, state, now, now);
+      }
+    });
+    assert.equal(store.listItems({ project: 'alpha' }).length, 500);
+    assert.deepEqual(store.goalProgress().get('alpha/g-tail'), { done: 1, total: 2 });
+  } finally {
+    done();
+  }
+});

@@ -119,6 +119,7 @@ export async function startGui(options = {}) {
   route('GET', '/api/overview', async () => {
     const settings = settingsNow();
     const holder = await foremanHolder(cfg.stateRoot);
+    const progress = store.goalProgress();
     return {
       foreman: { running: holder !== null, holder, paused: settings.paused, in_process: options.inProcessForeman === true },
       counts: store.counts(),
@@ -126,7 +127,10 @@ export async function startGui(options = {}) {
       igm: await igmStatus(),
       pending_checks: store.listChecks({ status: 'pending' }).length,
       projects: store.listProjects(),
-      goals: store.listGoals(),
+      goals: store.listGoals().map((g) => ({
+        ...g,
+        progress: progress.get(`${g.project}/${g.id}`) || { done: 0, total: 0 },
+      })),
       events: store.events({ after: Math.max(0, Number(store.q('SELECT COALESCE(MAX(seq),0) AS m FROM events').get().m) - 15), limit: 15 }).map(fm.publicForemanEvent).reverse(),
       settings: { tickSeconds: settings.tickSeconds, maxConcurrent: settings.maxConcurrent, igmUrl: settings.igmUrl },
     };
