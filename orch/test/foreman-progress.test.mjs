@@ -14,7 +14,8 @@ import { Progress, longestRepeat, repeatedFailures, worktreeFingerprint, parkInt
 import { IgmClient } from '../src/foreman/igm.mjs';
 import { Dispatcher } from '../src/foreman/dispatcher.mjs';
 import { makeCall } from '../src/foreman/engine.mjs';
-import { addProject, enqueue, answerCheck, requestCheckNow } from '../src/foreman/api.mjs';
+import { addProject, answerCheck, requestCheckNow } from '../src/foreman/api.mjs';
+import { enqueueLegacyFixture } from './foreman-fixtures.mjs';
 import { readSettings, saveSettings } from '../src/foreman/settings.mjs';
 
 const SETTINGS = { actor: 'foreman' };
@@ -38,7 +39,7 @@ function world(t, name) {
 
 /** A running item with a run row, a worktree directory and a scripted orch (`call`). */
 function running(w, { log = [], size = 'XS' } = {}) {
-  const it = enqueue(w.store, baseItem({ size }), 'test');
+  const it = enqueueLegacyFixture(w.store, baseItem({ size }), 'test');
   const run = w.store.startRun(it.id, { cli: 'fake', model: 'm' }, 'foreman');
   w.store.updateRun(run.id, { run_id: 'run-1', state: 'running', worktree: w.repo });
   const calls = [];
@@ -272,7 +273,7 @@ function liveSetup(t, name, flags) {
   addProject(store, { id: 'alpha', repo }, 'test');
   store.ensureGoal('alpha', 'g1', 'test');
   store.setGoalStatus('alpha', 'g1', 'approved', 'test');
-  const it = enqueue(store, baseItem({ route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags } }), 'test');
+  const it = enqueueLegacyFixture(store, baseItem({ route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags } }), 'test');
   t.after(() => {
     store.close();
     c.cleanup();

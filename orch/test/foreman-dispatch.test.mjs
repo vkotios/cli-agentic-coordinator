@@ -4,18 +4,205 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { makeCase, waitFor, TEST_ROOT } from './helpers.mjs';
 import { makeRepo, craftFinishedRun } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
 import { Dispatcher } from '../src/foreman/dispatcher.mjs';
+import { launchReview } from '../src/foreman/review-dispatch.mjs';
 import { makeCall } from '../src/foreman/engine.mjs';
-import { acceptItem, addProject, enqueue, requeueItem } from '../src/foreman/api.mjs';
+import { acceptItem, addProject, requeueItem, validateReviewFindings, showOperatorReview, startOperatorReview, validateOperatorReview, overrideOperatorReviewChanges, listSupersededAttempts, cleanupSupersededAttempt } from '../src/foreman/api.mjs';
+import { enqueueLegacyFixture } from './foreman-fixtures.mjs';
+import { parseReviewReport } from '../src/foreman/review-report.mjs';
 import { saveSettings } from '../src/foreman/settings.mjs';
 import { readLedger } from '../src/ledger.mjs';
 import { cmdForeman } from '../src/foreman/commands.mjs';
 import { gitSafe } from '../src/foreman/git.mjs';
+import { readClaim } from '../src/claims.mjs';
+import { loadConfig } from '../src/config.mjs';
+import { DEFAULT_REVIEW_SETTINGS } from '../src/foreman/review-settings.mjs';
 
 const NODE_OK = ['node', '-e', "process.exit(require('fs').existsSync('out.txt') ? 0 : 1)"];
+
+test('lane-busy correction retains its intent; manual requeue archives its retry history', async (t) => {
+  const { store, make } = setup(t, 'fm-correction-busy');
+  const it = enqueueLegacyFixture(store, item(), 'test');
+  const run = store.startRun(it.id, it.spec.route, 'foreman');
+  const intent = { status: 'consumed', claimToken: 'original-token', reviewId: 1 };
+  store.kvSet(`correction:${it.id}`, JSON.stringify(intent));
+  store.kvSet(`correction-run:${run.id}`, JSON.stringify({ tier: 'T1', source: { snapshot: 'bound' } }));
+  store.kvSet(`review-attempts:${it.id}:T1`, '[{"evidence":"retained"}]');
+  let releases = 0;
+  const d = make({ call: async argv => { if (argv[0] === 'release') releases++; return { ok: true }; } });
+  await d.returnLaneBusy(it, run, d.settings);
+  assert.equal(store.getItem(it.id).state, 'parked');
+  assert.deepEqual(JSON.parse(store.kvGet(`correction:${it.id}`)), intent);
+  assert.equal(releases, 0);
+  requeueItem(store, it.id, 'test');
+  assert.equal(store.getItem(it.id).state, 'ready');
+  assert.equal(store.kvGet(`correction:${it.id}`), null);
+  assert.equal(store.kvGet(`review-attempts:${it.id}:T1`), null);
+  assert.equal(store.kvGet(`review-attempts-archive:${it.id}:${run.attempt}:T1`), '[{"evidence":"retained"}]');
+});
+
+test('validated parsed defect launches a fresh bound escalation', { timeout: 150000 }, async (t) => {
+  const { store, call, make } = setup(t, 'fm-fresh-escalation');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  const first = make.review();
+  assert.equal((await drive(first, store, it.id, ['reviewing', 'parked'])).state, 'reviewing');
+  const row = store.q('SELECT * FROM reviews WHERE item = ?').get(it.id);
+  store.prepareReview(it.id, row); store.attachReview(it.id, row, 'rv-escalate');
+  const finding = id => ({ id, kind: 'defect', severity: 'high', in_scope: true, path: 'out.txt', line: 1,
+    claim: `Fault ${id}`, evidence: 'out.txt:1', expected: 'Correct output', spec_ref: null,
+    category: 'off-spec done', failure_scenario: 'Incorrect output' });
+  const parsed = parseReviewReport('```orch-review\n' + JSON.stringify({ nonce: row.nonce, verdict: 'changes-required',
+    findings: [finding('F1'), finding('F2')], rubrics: [], coverage: ['reviewed'], limitations: [] }) + '\n```',
+  { nonce: row.nonce, changedPaths: ['out.txt'], allowlist: ['out.txt'], handoff: it.spec.handoff, rubricCount: 0, ignoreCase: false });
+  assert.equal(parsed.verdict, 'changes-required');
+  store.finishReview(it.id, row, 'rv-escalate', { outcome: 'validate-findings', containment: 'clear', unresolved: false, verdict: parsed.verdict,
+    findings: { blocking: parsed.blocking, needsValidation: parsed.needsValidation } }, {}, { autoReview: true }, 'foreman');
+  const identity = { ...row, review_id: 'rv-escalate' };
+  const answers = [{ id: 'blocking:F1', status: 'confirmed', note: 'reproduced' }, { id: 'blocking:F2', status: 'refuted', note: 'not present' }];
+  const route = { cli: 'fake', model: 'escalated-model' };
+  assert.equal(validateReviewFindings(store, it.id, identity, answers, 'foreman', () => ({ identity, confirmedIds: ['blocking:F1'], tier: 'T1', route })).item.state, 'ready');
+  const intent = JSON.parse(store.kvGet(`correction:${it.id}`));
+  assert.equal(intent.mode, 'fresh');
+  assert.match(intent.contract, /Fault F1/); assert.doesNotMatch(intent.contract, /Fault F2|already in this worktree/);
+  assert.throws(() => store.startRun(it.id, { cli: 'fake', model: 'default' }, 'foreman', intent), /stale/);
+  let ran = false;
+  const d = make({ occupancy: async () => ({ serial: false, free: 1 }), call: async (argv, options) => {
+    if (argv[0] === 'run') {
+      ran = true;
+      assert.equal(argv[argv.indexOf('--model') + 1], route.model);
+      assert.equal(options.expectedClaimToken, row.claim_token);
+      assert.equal(fs.existsSync(path.join(argv[argv.indexOf('--dir') + 1], 'out.txt')), false);
+      assert.equal(fs.readFileSync(argv[argv.indexOf('--handoff') + 1], 'utf8'), intent.contract);
+      return { ok: true, out: { id: 'fresh-worker', admission: 'acquired' } };
+    }
+    return call(argv, options);
+  } });
+  await d.launchNext(d.settings);
+  assert.equal(ran, true, store.getItem(it.id).park_reason);
+  assert.equal(JSON.parse(store.kvGet(`correction:${it.id}`)).status, 'consumed');
+});
+
+for (const scenario of ['initial', 'repair', 'cloud']) test(`advice intent launches the carried snapshot on its trusted route${scenario === 'repair' ? ' and repairs its report' : scenario === 'cloud' ? ' and completes a cloud round' : ''}`, { timeout: 150000 }, async (t) => {
+  const repair = scenario === 'repair';
+  const { c, store, call, make } = setup(t, 'fm-bound-advice');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  const first = make.review();
+  const reviewed = await drive(first, store, it.id, ['reviewing', 'parked']);
+  assert.equal(reviewed.state, 'reviewing', reviewed.park_reason);
+  const row = store.q('SELECT * FROM reviews WHERE item = ?').get(it.id);
+  store.prepareReview(it.id, row); store.attachReview(it.id, row, 'rv-advice');
+  const route = { cli: repair ? 'codex' : 'fake', model: 'local-advice' };
+  const result = { outcome: 'park-unresolved', containment: 'clear', unresolved: true, verdict: 'advised', findings: { advice: [{ id: 'I1', kind: 'improvement', claim: 'Simplify' }] }, adviceEvidence: { acceptance: [], changedPaths: ['out.txt'] } };
+  const finished = store.finishReview(it.id, row, 'rv-advice', result, { reviewerCli: 'fake', requestedModel: 'advisor', actualModel: 'advisor', identitySource: 'runtime-reported' }, { autoReview: true, adviceRoute: { tier: 'T0', route } }, 'foreman');
+  assert.equal(finished.item.state, 'ready');
+  const intent = JSON.parse(store.kvGet(`correction:${it.id}`));
+  let ran = false, repairRun = null, originalRun = null;
+  const session = '00000000-0000-7000-8000-000000000003';
+  const d = make({ occupancy: async () => ({ serial: false, free: 1 }), call: async (argv, options) => {
+    if (argv[0] === 'run') {
+      if (options.resumeRun) {
+        assert.equal(options.resumeRun, originalRun);
+        repairRun = craftFinishedRun(c.stateRoot, { dir: store.currentRun(it.id).worktree, baseline: row.baseline, allow: ['out.txt'], wp: it.id, extra: { cli: 'codex', role: 'implement', continued_from: originalRun, session_identity: { provider: 'codex', id: session } } });
+        return { ok: true, out: { id: repairRun, admission: 'acquired' } };
+      }
+      ran = true;
+      assert.equal(options.expectedClaimToken, row.claim_token);
+      assert.equal(argv[argv.indexOf('--model') + 1], route.model);
+      assert.equal(fs.readFileSync(path.join(argv[argv.indexOf('--dir') + 1], 'out.txt'), 'utf8').replace(/\r\n/g, '\n'), fs.readFileSync(path.join(store.getRun(row.run_row_id).worktree, 'out.txt'), 'utf8').replace(/\r\n/g, '\n'));
+      assert.match(fs.readFileSync(argv[argv.indexOf('--handoff') + 1], 'utf8'), /I1: APPLIED/);
+      const wt = argv[argv.indexOf('--dir') + 1];
+      if (scenario !== 'cloud') fs.rmSync(path.join(wt, 'out.txt'));
+      const id = craftFinishedRun(c.stateRoot, { dir: wt, baseline: row.baseline, allow: ['out.txt'], wp: it.id, slice: argv[argv.indexOf('--slice') + 1], extra: repair ? { cli: 'codex', model_requested: route.model, continuation_policy: { flags: [] }, session_identity: { provider: 'codex', id: session } } : {} });
+      originalRun = id;
+      return { ok: true, out: { id, admission: 'acquired' } };
+    }
+    if (argv[0] === 'scope') return { ok: true, exitCode: 0, out: { result: 'clean' } };
+    if (argv[0] === 'result') return { ok: true, out: { id: argv[1], status: 'completed', model_requested: route.model, model_actual: route.model, final_message: repair && argv[1] !== repairRun ? 'malformed' : 'I1: APPLIED simplified output' } };
+    return call(argv, options);
+  } });
+  await d.launchNext(d.settings);
+  assert.equal(ran, true, store.getItem(it.id).park_reason);
+  assert.equal(JSON.parse(store.kvGet(`correction:${it.id}`)).status, 'consumed');
+  assert.deepEqual(intent.improvementIds, ['I1']);
+  assert.equal(store.getItem(it.id).state, 'running', store.getItem(it.id).park_reason);
+  const run = store.currentRun(it.id);
+  if (scenario === 'cloud') {
+    const binding = JSON.parse(store.kvGet(`correction-run:${run.id}`));
+    store.kvSet(`correction-run:${run.id}`, JSON.stringify({ ...binding, stage: 'cloud' }));
+  }
+  store.transition(it.id, 'verifying', { actor: 'foreman' });
+  if (repair || scenario === 'cloud') d.reviewQualified = () => true;
+  await d.verify(store.getItem(it.id), run, d.settings);
+  if (repair) { assert.equal(store.getItem(it.id).state, 'verifying'); await d.verify(store.getItem(it.id), run, d.settings); }
+  if (repair) assert.equal(store.getItem(it.id).attempt, run.attempt, 'format repair is not a new quality attempt');
+  if (scenario === 'cloud') {
+    assert.equal(store.getItem(it.id).state, 'needs-review', store.getItem(it.id).park_reason);
+    assert.equal(JSON.parse(store.kvGet(`advice-episode:${row.id}`)).history.at(-1).kind, 'cloud-implementation');
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM reviews WHERE item = ?').get(it.id).n, 1);
+    return;
+  }
+  assert.equal(store.getItem(it.id).state, 'reviewing', store.getItem(it.id).park_reason);
+  const assessment = store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(it.id);
+  const evidence = JSON.parse(store.kvGet(`advice-assessment:${assessment.id}`));
+  assert.equal(evidence.post.acceptance[0].status, 'fail');
+  assert.equal(evidence.responses.responses.I1.status, 'APPLIED');
+  assert.equal(store.events({ item: it.id }).filter(e => e.kind === 'item-needs-review').length, 0);
+  d.reviewQualified = () => true;
+  d.reviewRouteFacts = () => ({ risk: 'standard', implementerModels: [{ model: 'localai/qwen3-coder-30b', family: 'original' }, { model: route.model, family: 'worker' }], routes: [{ cli: 'fake', model: 'advisor', family: 'advisor', available: true, taskFit: true, quota: 'eligible' }] });
+  const settings = d.settings;
+  settings.review.tiers.T1.reviewers = [{ cli: 'fake', model: 'advisor' }];
+  await launchReview(d, settings);
+  assert.equal(store.getItem(it.id).state, 'parked');
+  assert.match(store.getItem(it.id).park_reason, /independent advice assessment route unavailable|advice assessment implementer identity unavailable/);
+});
+
+test('bound correction carries the reviewed tree and launches its exact contract', { timeout: 150000 }, async (t) => {
+  const { store, call, make } = setup(t, 'fm-bound-correction');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  const first = make.review();
+  const reviewed = await drive(first, store, it.id, ['reviewing', 'parked']);
+  assert.equal(reviewed.state, 'reviewing', reviewed.park_reason);
+  const row = store.q('SELECT * FROM reviews WHERE item = ?').get(it.id);
+  store.prepareReview(it.id, row); store.attachReview(it.id, row, 'rv-correction');
+  const finding = { id: 'F1', kind: 'defect', severity: 'High', in_scope: true, path: 'out.txt', line: 1,
+    claim: 'Output is wrong', expected: 'Correct output', evidence: 'Observed output' };
+  const required = { ...finding, blocking: true };
+  const route = store.getRun(row.run_row_id).route;
+  const result = { outcome: 'send-back', containment: 'clear', unresolved: false, verdict: 'changes-required', findings: { blocking: [finding], needsValidation: [] } };
+  store.finishReview(it.id, row, 'rv-correction', result, {}, { autoReview: true, maxFailedAttempts: 3,
+    correction: { tier: 'local', route, findings: [required], attempt: { outcome: 'defect', findings: [{ key: 'F1', substantiveEdit: true }] } } }, 'foreman');
+  const intent = JSON.parse(store.kvGet(`correction:${it.id}`));
+  const refused = await call(['worktree', 'create', '--repo', store.getProject('alpha').repo, '--wp', it.id,
+    '--slice', 'stale', '--by', 'foreman', '--base', row.baseline], { expectedClaimToken: 'wrong-token' });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, 'claim-changed');
+  store.q('UPDATE reviews SET nonce = ? WHERE id = ?').run('changed', row.id);
+  assert.throws(() => store.startRun(it.id, route, 'foreman', intent), /stale/);
+  store.q('UPDATE reviews SET nonce = ? WHERE id = ?').run(row.nonce, row.id);
+  let ran = false;
+  const boundCall = async (argv, options) => {
+    if (argv[0] === 'run') {
+      ran = true;
+      assert.equal(options.expectedClaimToken, row.claim_token);
+      assert.equal(argv[argv.indexOf('--model') + 1], route.model);
+      const wt = argv[argv.indexOf('--dir') + 1];
+      assert.equal(fs.readFileSync(path.join(wt, 'out.txt'), 'utf8'), fs.readFileSync(path.join(store.getRun(row.run_row_id).worktree, 'out.txt'), 'utf8'));
+      assert.equal(fs.readFileSync(argv[argv.indexOf('--handoff') + 1], 'utf8'), intent.contract);
+      return { ok: true, out: { id: 'correction-worker', admission: 'acquired' } };
+    }
+    if (argv[0] === 'worktree') assert.equal(options.expectedClaimToken, row.claim_token);
+    return call(argv, options);
+  };
+  const d = make({ call: boundCall, occupancy: async () => ({ serial: false, free: 1 }) });
+  await d.launchNext(d.settings);
+  assert.equal(ran, true, store.getItem(it.id).park_reason);
+  assert.equal(JSON.parse(store.kvGet(`correction:${it.id}`)).status, 'consumed');
+  assert.throws(() => store.startRun(it.id, route, 'foreman', intent), /stale/);
+});
 
 function item(over = {}) {
   return {
@@ -48,6 +235,13 @@ function setup(t, name, /** @type {{settings?: any}} */ { settings } = {}) {
   if (settings) saveSettings(store, settings, 'test');
   const call = makeCall(c.stateRoot);
   const make = (extra = {}) => new Dispatcher({ store, stateRoot: c.stateRoot, call, ...extra });
+  make.review = (qualified = true) => {
+    const review = { ...structuredClone(DEFAULT_REVIEW_SETTINGS), enabled: true, projects: ['alpha'], riskPaths: { alpha: [] },
+      tiers: { T1: { implementers: [], reviewers: [] }, T2: { implementers: [], reviewers: [] }, T3: { implementers: [], reviewers: [] } } };
+    store.setSetting('foreman', { review }, 'test');
+    // Cases attach a deterministic review receipt themselves after checking the queue.
+    return make({ reviewQualified: () => qualified });
+  };
   t.after(() => {
     store.close();
     c.cleanup();
@@ -66,9 +260,325 @@ async function drive(dispatcher, store, id, states, timeoutMs = 90000) {
   }, { timeoutMs, intervalMs: 300, what: `${id} to reach ${states.join('/')}` });
 }
 
+test('initial tier persists for a canonically matching implementer route', { timeout: 150000 }, async (t) => {
+  const { store, make } = setup(t, 'fm-initial-tier');
+  const it = enqueueLegacyFixture(store, item(), 'test');
+  const d = make.review();
+  const settings = store.getSetting('foreman').value;
+  settings.review.tiers.T2.implementers = [{ cli: 'fake', model: 'QWEN3-CODER-30B' }];
+  store.setSetting('foreman', settings, 'test');
+  await drive(d, store, it.id, ['running', 'verifying', 'reviewing', 'needs-review', 'parked']);
+  const run = store.currentRun(it.id);
+  assert.equal(JSON.parse(store.kvGet(`correction-run:${run.id}`)).tier, 'T2');
+});
+
+test('manual start requires qualification and queues exactly one claim-bound snapshot under a race', { timeout: 150000 }, async t => {
+  const { c, store, make } = setup(t, 'fm-manual-start');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  await drive(make(), store, it.id, ['needs-review', 'parked']);
+  assert.equal(store.getItem(it.id).state, 'needs-review');
+  const review = { ...structuredClone(DEFAULT_REVIEW_SETTINGS), enabled: true, projects: ['alpha'], riskPaths: { alpha: [] } };
+  store.setSetting('foreman', { review }, 'test');
+  const version = showOperatorReview(store, it.id).start_version;
+  assert.equal((await startOperatorReview(store, it.id, version, 'operator', c.stateRoot)).status, 'qualification-required');
+  const results = await Promise.all([startOperatorReview(store, it.id, version, 'operator-a', c.stateRoot, () => true), startOperatorReview(store, it.id, version, 'operator-b', c.stateRoot, () => true)]);
+  assert.equal(results.filter(r => r.status === 'queued').length, 1);
+  assert.equal(store.q('SELECT COUNT(*) AS n FROM reviews WHERE item = ?').get(it.id).n, 1);
+  assert.equal(store.getItem(it.id).state, 'reviewing');
+  assert.equal(readClaim(make().cfg, it.id).state, 'ok');
+});
+
+test('superseded cleanup requires current preview and retains a replacement claim', { timeout: 180000 }, async t => {
+  const { c, store, make } = setup(t, 'fm-old-worktree');
+  const it = enqueueLegacyFixture(store, item(), 'test'), d = make();
+  await drive(d, store, it.id, ['needs-review', 'parked']);
+  assert.equal(store.getItem(it.id).state, 'needs-review');
+  requeueItem(store, it.id, 'operator'); await d.tick();
+  const view = listSupersededAttempts(store, it.id, c.stateRoot);
+  assert.equal(view.attempts.length, 1);
+  const target = view.attempts[0];
+  await assert.rejects(cleanupSupersededAttempt(store, it.id, { ...target, currentRunId: view.currentRunId }, 'operator', c.stateRoot), /explicit confirmation/);
+  assert.equal((await cleanupSupersededAttempt(store, it.id, { ...target, currentRunId: view.currentRunId + 1, confirm: true }, 'operator', c.stateRoot)).status, 'stale');
+  const retained = await cleanupSupersededAttempt(store, it.id, { ...target, currentRunId: view.currentRunId, confirm: true }, 'operator', c.stateRoot);
+  assert.equal(retained.status, 'retained');
+  assert.equal(fs.existsSync(target.path), true);
+  await drive(d, store, it.id, ['needs-review', 'parked']);
+  assert.equal(store.getItem(it.id).state, 'needs-review');
+  // The real liveness guard may be inconclusive under the test runner; supply a
+  // deterministic completed fake-run observation rather than weakening it.
+  const oldRun = store.getRun(target.runId);
+  const recordFile = path.join(c.stateRoot, 'runs', oldRun.run_id, 'run.json');
+  const record = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+  record.helper_audit = { state: 'observed' }; record.escaped_helpers = [];
+  fs.writeFileSync(recordFile, JSON.stringify(record));
+  const removed = await cleanupSupersededAttempt(store, it.id, { ...target, currentRunId: view.currentRunId, confirm: true }, 'operator', c.stateRoot);
+  assert.equal(removed.status, 'removed', JSON.stringify(removed.result));
+  assert.equal(fs.existsSync(target.path), false);
+});
+
+test('override changes binds findings, claim and charged attempt to the reviewed snapshot', { timeout: 150000 }, async t => {
+  const { c, store, call, make } = setup(t, 'fm-override-changes');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  const d = make.review(); await drive(d, store, it.id, ['reviewing', 'parked']);
+  const row = store.q('SELECT * FROM reviews WHERE item = ?').get(it.id);
+  store.prepareReview(it.id, row); store.attachReview(it.id, row, 'rv-override');
+  store.finishReview(it.id, row, 'rv-override', { outcome: 'pass', containment: 'clear', unresolved: false, verdict: 'pass', findings: [] }, {}, { autoReview: true }, 'foreman');
+  await call(['release', it.id, '--by', 'foreman']);
+  const findings = [{ id: 'F1', kind: 'defect', severity: 'high', in_scope: true, path: 'out.txt', line: 1, claim: 'Wrong', expected: 'Correct', evidence: 'Observed' }];
+  assert.equal((await overrideOperatorReviewChanges(store, it.id, { round: row.round, snapshot: 'wrong' }, 'Fix it', findings, 'operator', c.stateRoot)).status, 'stale');
+  const done = await overrideOperatorReviewChanges(store, it.id, { round: row.round, snapshot: row.snapshot }, 'Fix it', findings, 'operator', c.stateRoot);
+  assert.equal(done.status, 'overridden'); assert.equal(done.state, 'ready');
+  assert.equal(store.getItem(it.id).failed_reviews, 1);
+  const intent = JSON.parse(store.kvGet(`correction:${it.id}`));
+  assert.match(intent.contract, /F1.*Wrong/);
+  assert.equal(JSON.parse(store.kvGet(`review-attempts:${it.id}:T0`)).length, 1);
+  assert.equal(store.startRun(it.id, intent.route, 'foreman', intent).attempt, row.attempt + 1);
+});
+
+test('validated advice binds one cloud intent to the current assessment and trusted route', async t => {
+  const { store, call, make } = setup(t, 'fm-advice-cloud');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  const d = make.review();
+  const config = store.getSetting('foreman').value;
+  config.review.tiers.T1.implementers = [{ cli: 'fake', model: 'cloud' }];
+  store.setSetting('foreman', config, 'test');
+  const claim = await call(['claim', it.id, '--by', 'foreman']);
+  const run = store.startRun(it.id, it.spec.route, 'foreman');
+  store.kvSet(`correction-run:${run.id}`, JSON.stringify({ kind: 'advice', tier: 'T0' }));
+  store.updateRun(run.id, { run_id: 'worker' }); store.transition(it.id, 'verifying', { actor: 'foreman' });
+  const snapshot = 'a'.repeat(40), tree = 'b'.repeat(40), baseline = 'c'.repeat(40);
+  const row = store.queueReview(it.id, { attempt: run.attempt, runId: run.id, run: 'worker', snapshot, tree, baseline, claimToken: claim.out.token, autoReview: true }, 'foreman');
+  const improvement = { id: 'I1', kind: 'improvement', category: 'clarity', path: 'out.txt', claim: 'clarify' };
+  store.kvSet('advice-episode:100', JSON.stringify({ history: [], improvements: [improvement] }));
+  store.kvSet(`advice-assessment:${row.id}`, JSON.stringify({ episodeId: 100, runId: run.id, post: { snapshot, tree, baseline, acceptance: [] }, responses: {} }));
+  store.prepareReview(it.id, row); store.attachReview(it.id, row, 'rv-cloud');
+  const decision = { retained: [], rejected: [], actionable: [{ id: 'I1', verdict: 'escalate', reason: 'clear', evidence: 'reply' }] };
+  store.finishReview(it.id, row, 'rv-cloud', { outcome: 'validate-advice', containment: 'clear', unresolved: false, verdict: 'advice-assessment-pending', assessment: decision }, { requestedModel: 'assessor' }, { autoReview: true }, 'foreman');
+  const view = showOperatorReview(store, it.id).validation;
+  assert.equal(view.findings[0].ref, 'advice:I1');
+  const answers = [{ id: 'advice:I1', status: 'confirmed', note: 'Useful' }];
+  const resolver = () => ({ runId: run.id, snapshot, tier: 'T1', confirmedIds: ['advice:I1'], route: { cli: 'fake', model: 'cloud' } });
+  assert.equal(validateOperatorReview(store, it.id, { round: row.round + 1, snapshot }, answers, 'operator', resolver).status, 'stale');
+  assert.equal(validateOperatorReview(store, it.id, { round: row.round, snapshot }, answers, 'operator', resolver).state, 'ready');
+  const intent = JSON.parse(store.kvGet(`correction:${it.id}`));
+  assert.equal(intent.stage, 'cloud'); assert.equal(intent.episodeId, 100); assert.equal(intent.tier, 'T1');
+  assert.equal(store.startRun(it.id, intent.route, 'foreman', intent).attempt, 2);
+});
+
+test('qualified acceptance survives a crash before review queue without rerunning the command', { timeout: 150000 }, async (t) => {
+  const { c, store, make } = setup(t, 'fm-acceptance-restart');
+  const counter = path.join(c.base, 'acceptance-count');
+  const script = `const fs=require('fs'); const p=${JSON.stringify(counter)}; fs.writeFileSync(p,String(Number(fs.existsSync(p)?fs.readFileSync(p,'utf8'):0)+1))`;
+  const it = enqueueLegacyFixture(store, item({ review: 'full', acceptance: [{ kind: 'command', argv: ['node', '-e', script] }] }), 'test');
+  const d = make.review();
+  d.recordEvidence = async () => { throw new Error('simulated crash'); };
+  await waitFor(async () => { await d.tick(); return store.events({ item: it.id }).some(e => e.kind === 'dispatcher-error'); }, { timeoutMs: 90000, intervalMs: 300, what: 'simulated crash' });
+  assert.equal(fs.readFileSync(counter, 'utf8'), '1');
+  assert.equal(store.getItem(it.id).state, 'verifying');
+  const resumed = make.review();
+  await resumed.tick();
+  assert.equal(store.getItem(it.id).state, 'reviewing');
+  assert.equal(fs.readFileSync(counter, 'utf8'), '1');
+  assert.equal(store.events({ item: it.id }).filter(e => e.kind === 'acceptance').length, 1);
+});
+
+for (const same of [true, false]) test(`qualified acceptance baseline ${same ? 'matches' : 'attributes'} failure`, { timeout: 150000 }, async (t) => {
+  const { store, make } = setup(t, 'fm-acceptance-baseline');
+  const script = same ? "console.error('failure: identical'); process.exit(1)" : "if(require('fs').existsSync('out.txt')) { console.error('failure: changed'); process.exit(1) }";
+  const it = enqueueLegacyFixture(store, item({ review: 'full', acceptance: [{ kind: 'command', argv: ['node', '-e', script] }] }), 'test');
+  const d = make.review();
+  await drive(d, store, it.id, ['parked', 'running', 'verifying']);
+  await waitFor(async () => { await d.tick(); return store.getItem(it.id).state === 'parked' || store.currentRun(it.id)?.attempt > 1; }, { timeoutMs: 90000, intervalMs: 300, what: 'baseline attribution' });
+  if (same) {
+    assert.equal(store.getItem(it.id).park_tag, 'check-failed');
+    assert.match(store.getItem(it.id).park_reason, /identically at baseline/);
+    assert.equal(store.kvGet(`review-attempts:${it.id}:T0`), null);
+  } else {
+    const history = JSON.parse(store.kvGet(`review-attempts:${it.id}:T0`));
+    assert.equal(history.length, 1);
+    assert.equal(history[0].outcome, 'check-failed');
+    assert.equal(history[0].replay.status, 'pass');
+    assert.equal(store.currentRun(it.id).attempt, 2);
+  }
+});
+
+test('repeated acceptance failure requires current command validation and refutation sends it back', { timeout: 150000 }, async (t) => {
+  const { store, make } = setup(t, 'fm-acceptance-validation');
+  const script = "if(require('fs').existsSync('out.txt')) { console.error('failure: changed'); process.exit(1) }";
+  const it = enqueueLegacyFixture(store, item({ review: 'full', acceptance: [{ kind: 'command', argv: ['node', '-e', script] }] }), 'test');
+  const d = make.review();
+  const done = await drive(d, store, it.id, ['awaiting-validation', 'parked']);
+  assert.equal(done.state, 'awaiting-validation', done.park_reason);
+  const view = showOperatorReview(store, it.id).validation;
+  assert.equal(view.reason, 'repeated-check');
+  const version = { attempt: view.attempt, snapshot: view.snapshot };
+  const answers = [{ id: view.findings[0].ref, status: 'refuted', note: 'Continue the ordinary correction' }];
+  assert.equal(validateOperatorReview(store, it.id, { ...version, attempt: version.attempt - 1 }, answers, 'operator').status, 'stale');
+  assert.equal(validateOperatorReview(store, it.id, version, answers, 'operator').state, 'ready');
+  assert.equal(JSON.parse(store.kvGet(`correction:${it.id}`)).kind, 'acceptance');
+});
+
+test('baseline replay timeout parks without charging the attempt', { timeout: 150000 }, async (t) => {
+  const { store, make } = setup(t, 'fm-baseline-timeout');
+  const script = "if(require('fs').existsSync('out.txt')) { console.error('failure'); process.exit(1) } else setTimeout(()=>{}, 10000)";
+  const it = enqueueLegacyFixture(store, item({ review: 'full', acceptance: [{ kind: 'command', argv: ['node', '-e', script], timeout_s: 1 }] }), 'test');
+  const done = await drive(make.review(), store, it.id, ['parked']);
+  assert.equal(done.park_tag, 'timeout');
+  assert.match(done.park_reason, /baseline acceptance replay inconclusive/);
+  assert.equal(store.kvGet(`review-attempts:${it.id}:T0`), null);
+});
+
+test('mixed attempt limit validates earlier review findings against the current acceptance run', { timeout: 150000 }, async (t) => {
+  const { store, make } = setup(t, 'fm-mixed-acceptance');
+  const script = "if(require('fs').existsSync('out.txt')) { console.error('failure: changed'); process.exit(1) }";
+  const it = enqueueLegacyFixture(store, item({ review: 'full', acceptance: [{ kind: 'command', argv: ['node', '-e', script] }] }), 'test');
+  const d = make.review();
+  await d.tick();
+  const sha = 'a'.repeat(40), tree = 'b'.repeat(40), base = 'c'.repeat(40);
+  const finding = { id: 'F1', kind: 'defect', severity: 'High', in_scope: true, path: 'out.txt', line: 1, claim: 'Wrong output', evidence: 'Observed', expected: 'Correct' };
+  store.q("INSERT INTO runs(id,item,attempt,wp,slice,run_id,state,started_at) VALUES (0,?,0,?,'old','old-run','finished','2026-01-01')").run(it.id, it.id);
+  store.q("INSERT INTO reviews(item,round,attempt,run_id,run_row_id,phase,state,snapshot,snapshot_tree,claim_token,baseline,nonce,findings_json,started_at) VALUES (?,1,0,'old-run',0,'local','finished',?,?, 'old-claim',?,'old-nonce',?,'2026-01-01')").run(it.id, sha, tree, base, JSON.stringify({ blocking: [finding], needsValidation: [] }));
+  const reviewId = store.q('SELECT id FROM reviews WHERE item = ?').get(it.id).id;
+  store.kvSet(`review-attempts:${it.id}:T0`, JSON.stringify([
+    { outcome: 'defect', qualityFailure: true, runRowId: 0, reviewId, snapshot: sha, tree, baseline: base, findings: [{ key: 'F1', substantiveEdit: true }], findingsEvidence: [finding] },
+    { outcome: 'no-change', qualityFailure: true, runRowId: -1 },
+  ]));
+  const done = await drive(d, store, it.id, ['awaiting-validation', 'parked']);
+  assert.equal(done.state, 'awaiting-validation', done.park_reason);
+  const view = showOperatorReview(store, it.id).validation;
+  assert.equal(view.reason, 'attempt-limit');
+  assert.equal(view.findings[0].ref, `review:${reviewId}:blocking:F1`);
+  const settings = store.getSetting('foreman').value;
+  settings.review.tiers.T1.implementers = [{ cli: 'fake', model: 'higher' }];
+  store.setSetting('foreman', settings, 'test');
+  const result = validateOperatorReview(store, it.id, { attempt: view.attempt, snapshot: view.snapshot }, [{ id: view.findings[0].ref, status: 'confirmed', note: 'Finding confirmed' }], 'operator', ({ run }) => ({ runId: run.id, attempt: run.attempt, snapshot: view.snapshot, tier: 'T1', confirmedIds: [view.findings[0].ref], route: { cli: 'fake', model: 'higher' } }));
+  assert.equal(result.state, 'ready');
+  const intent = JSON.parse(store.kvGet(`correction:${it.id}`));
+  assert.equal(intent.kind, 'acceptance');
+  assert.equal(intent.mode, 'fresh');
+  assert.equal(intent.tier, 'T1');
+  assert.match(intent.contract, /Wrong output/);
+});
+
+test('all-attributable acceptance failures escalate through a trusted configured route at the limit', { timeout: 180000 }, async (t) => {
+  const { store, make } = setup(t, 'fm-acceptance-escalate');
+  const script = "const fs=require('fs'); if(fs.existsSync('out.txt')) { console.error('failure: '+fs.readFileSync('out.txt','utf8')); process.exit(1) }";
+  const it = enqueueLegacyFixture(store, item({ review: 'full', acceptance: [{ kind: 'command', argv: ['node', '-e', script] }] }), 'test');
+  const d = make.review();
+  const route = { cli: 'fake', model: 'higher', flags: ['--write-file', 'out.txt'] };
+  const settings = store.getSetting('foreman').value;
+  settings.review.tiers.T1.implementers = [{ cli: route.cli, model: route.model }];
+  store.setSetting('foreman', settings, 'test');
+  d.resolveCorrection = ({ kind }) => kind === 'acceptance' ? { tier: 'T1', route } : null;
+  await waitFor(async () => { await d.tick(); const current = store.currentRun(it.id); return current?.attempt >= 4 || store.getItem(it.id).state === 'parked'; }, { timeoutMs: 150000, intervalMs: 300, what: 'acceptance escalation' });
+  const current = store.currentRun(it.id);
+  assert.equal(current.attempt, 4, store.getItem(it.id).park_reason);
+  assert.equal(JSON.parse(store.kvGet(`correction-run:${current.id}`)).tier, 'T1');
+  const history = JSON.parse(store.kvGet(`review-attempts:${it.id}:T0`));
+  assert.equal(history.length, 3);
+  assert.equal(history[2].decision, 'escalate');
+});
+
+test('dispatcher queues one bound review and repeated verification cannot rerun checks or replace evidence', { timeout: 150000 }, async (t) => {
+  const { c, store, make } = setup(t, 'fm-auto-review');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  const d = make.review();
+  const done = await drive(d, store, it.id, ['reviewing', 'parked']);
+  assert.equal(done.state, 'reviewing', done.park_reason);
+  const run = store.currentRun(it.id);
+  const review = store.q('SELECT * FROM reviews WHERE item = ?').get(it.id);
+  const claim = readClaim(d.cfg, it.id);
+  assert.equal(claim.state, 'ok');
+  assert.equal(review.claim_token, claim.value.token);
+  assert.equal(review.run_id, run.run_id);
+  assert.equal(review.run_row_id, run.id);
+  assert.equal(review.attempt, run.attempt);
+  assert.equal(review.state, 'queued');
+  assert.match(gitSafe(run.worktree, ['cat-file', '-p', review.snapshot]).stdout, new RegExp(`tree ${review.snapshot_tree}`));
+  assert.equal(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows[0].disposition, 'accepted');
+  const before = store.events({ item: it.id });
+  await Promise.all([d.verify(done, run, d.settings), make.review().verify(done, run, d.settings)]);
+  await make.review().tick();
+  assert.deepEqual(store.q('SELECT * FROM reviews WHERE item = ?').all(it.id), [review]);
+  assert.equal(store.events({ item: it.id }).filter((e) => e.kind === 'acceptance').length, before.filter((e) => e.kind === 'acceptance').length);
+  assert.equal(execFileSync('git', ['-C', run.worktree, 'rev-parse', `refs/orch/review/${it.id}/a${run.attempt}`], { encoding: 'utf8' }).trim(), review.snapshot);
+  const rubric = enqueueLegacyFixture(store, item({ review: 'light', acceptance: [{ kind: 'command', argv: NODE_OK }, { kind: 'rubric', text: 'output is useful' }] }), 'test');
+  const rubricDone = await drive(d, store, rubric.id, ['reviewing', 'parked']);
+  assert.equal(rubricDone.state, 'reviewing', rubricDone.park_reason);
+  assert.equal(store.q('SELECT COUNT(*) AS n FROM reviews WHERE item = ?').get(rubric.id).n, 1);
+});
+
+test('dispatcher keeps manual paths and fails closed for missing or replaced claims', { timeout: 240000 }, async (t) => {
+  const { store, call, make } = setup(t, 'fm-review-policy');
+  for (const [review, policy] of /** @type {Array<[string, boolean | undefined]>} */ ([['full', undefined], ['full', false], ['light', true]])) {
+    const it = enqueueLegacyFixture(store, item({ review }), 'test');
+    const d = policy === undefined ? make() : make.review(policy);
+    const done = await drive(d, store, it.id, ['needs-review', 'parked']);
+    assert.equal(done.state, 'needs-review', done.park_reason);
+    assert.ok(store.events({ item: it.id }).find((e) => e.kind === 'item-needs-review').data.snapshot_sha);
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM reviews WHERE item = ?').get(it.id).n, 0);
+    assert.equal(readClaim(d.cfg, it.id).state, 'absent');
+  }
+  for (const replace of [false, true]) {
+    const it = enqueueLegacyFixture(store, item({ review: 'full', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt', '--hold', '2'] } }), 'test');
+    const d = make.review();
+    await d.tick();
+    assert.equal((await call(['release', it.id, '--by', 'foreman'])).ok, true);
+    if (replace) assert.equal((await call(['claim', it.id, '--by', 'foreman'])).ok, true);
+    const done = await drive(d, store, it.id, ['reviewing', 'parked']);
+    assert.equal(done.state, 'parked');
+    assert.equal(done.park_tag, 'needs-input');
+    assert.match(done.park_reason, /claim/);
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM reviews WHERE item = ?').get(it.id).n, 0);
+    assert.equal(readClaim(d.cfg, it.id).state, replace ? 'ok' : 'absent');
+  }
+});
+
+test('verification ignores stale evidence and queue failure callbacks', { timeout: 180000 }, async (t) => {
+  const { store, make } = setup(t, 'fm-stale-verification');
+  for (const point of ['evidence', 'queue']) {
+    const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+    const d = make.review();
+    /** @type {any} */
+    let newRun;
+    const replaceAttempt = () => {
+      store.transition(it.id, 'parked', { actor: 'test', parkTag: 'needs-input', reason: 'replace attempt' });
+      requeueItem(store, it.id, 'test');
+      newRun = store.startRun(it.id, it.spec.route, 'test');
+      store.updateRun(newRun.id, { run_id: `new-${point}`, state: 'finished' });
+      store.transition(it.id, 'verifying', { actor: 'test' });
+    };
+    if (point === 'evidence') {
+      d.recordEvidence = async () => { replaceAttempt(); };
+    } else {
+      const original = store.queueReview;
+      store.queueReview = () => { replaceAttempt(); throw new Error('queue failed'); };
+      t.after(() => { store.queueReview = original; });
+    }
+    await drive(d, store, it.id, ['verifying', 'parked', 'reviewing']);
+    assert.ok(newRun, point);
+    assert.equal(store.getItem(it.id).state, 'verifying', point);
+    assert.equal(store.currentRun(it.id).id, newRun.id);
+    assert.equal(readClaim(d.cfg, it.id).state, 'ok', point);
+    if (point === 'queue') delete store.queueReview;
+    store.transition(it.id, 'parked', { actor: 'test', parkTag: 'needs-input', reason: 'test complete' });
+  }
+});
+
+test('queue failure parks current attempt and releases its claim', { timeout: 150000 }, async (t) => {
+  const { store, make } = setup(t, 'fm-review-queue-failure');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  const d = make.review();
+  store.queueReview = () => { throw new Error('queue failed'); };
+  const done = await drive(d, store, it.id, ['parked', 'reviewing']);
+  assert.equal(done.state, 'parked');
+  assert.match(done.park_reason, /could not queue review: queue failed/);
+  assert.equal(readClaim(d.cfg, it.id).state, 'absent');
+});
+
 test('dispatcher: a ready item runs to needs-review with its worktree kept and its claim released', { timeout: 150000 }, async (t) => {
   const { c, store, call, make } = setup(t, 'fm-ok');
-  const it = enqueue(store, item(), 'test');
+  const it = enqueueLegacyFixture(store, item(), 'test');
   const d = make();
   const done = await drive(d, store, it.id, ['needs-review', 'parked']);
   assert.equal(done.state, 'needs-review', done.park_reason);
@@ -111,8 +621,8 @@ test('dispatcher: a ready item runs to needs-review with its worktree kept and i
 
 test('acceptance refuses a replacement attempt between validation and completion', (t) => {
   const { c, store } = setup(t, 'fm-accept-race');
-  const it = enqueue(store, item(), 'test');
-  const dependent = enqueue(store, item({ depends_on: [it.id] }), 'test');
+  const it = enqueueLegacyFixture(store, item(), 'test');
+  const dependent = enqueueLegacyFixture(store, item({ depends_on: [it.id] }), 'test');
   const first = store.startRun(it.id, {}, 'test');
   store.updateRun(first.id, { run_id: 'first' });
   store.q("UPDATE items SET state = 'needs-review', run_id = 'first' WHERE id = ?").run(it.id);
@@ -142,7 +652,7 @@ test('acceptance refuses a replacement attempt between validation and completion
 
 test('dispatcher: acceptance cannot publish an out-of-scope file', { timeout: 120000 }, async (t) => {
   const { store, make } = setup(t, 'fm-acceptance-scope');
-  const it = enqueue(store, item({ acceptance: [{ kind: 'command', argv: ['node', '-e', "require('fs').writeFileSync('outside.txt', 'fixture')"] }] }), 'test');
+  const it = enqueueLegacyFixture(store, item({ acceptance: [{ kind: 'command', argv: ['node', '-e', "require('fs').writeFileSync('outside.txt', 'fixture')"] }] }), 'test');
   const done = await drive(make(), store, it.id, ['parked', 'needs-review']);
   assert.equal(done.state, 'parked');
   assert.equal(done.park_tag, 'scope-violation');
@@ -152,7 +662,7 @@ test('dispatcher: acceptance cannot publish an out-of-scope file', { timeout: 12
 
 test('dispatcher: derived terminal status retains its disposition until persisted, across restart', async (t) => {
   const { c, store, make } = setup(t, 'fm-ledger-race');
-  const it = enqueue(store, item(), 'test');
+  const it = enqueueLegacyFixture(store, item(), 'test');
   const run = store.startRun(it.id, it.spec.route, 'test');
   const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { status: 'running', started_at: '2026-01-01T00:00:00Z', scope: null } });
   const file = path.join(c.stateRoot, 'runs', id, 'run.json');
@@ -174,7 +684,7 @@ test('dispatcher: derived terminal status retains its disposition until persiste
 
 test('dispatcher: delayed old evidence cannot consume a requeued run park intent', async (t) => {
   const { c, store, make } = setup(t, 'fm-park-runs');
-  const it = enqueue(store, item(), 'test');
+  const it = enqueueLegacyFixture(store, item(), 'test');
   const first = store.startRun(it.id, it.spec.route, 'test');
   const id1 = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { status: 'running', scope: null } });
   store.updateRun(first.id, { run_id: id1, state: 'running' });
@@ -199,7 +709,7 @@ test('dispatcher: delayed old evidence cannot consume a requeued run park intent
 
 test('dispatcher: missing run record does not pin a delayed failed launch as blocked', async (t) => {
   const { c, store, make } = setup(t, 'fm-missing-launch');
-  const it = enqueue(store, item(), 'test');
+  const it = enqueueLegacyFixture(store, item(), 'test');
   const run = store.startRun(it.id, it.spec.route, 'test');
   const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { status: 'interrupted', started_at: null, worker_pid: null, scope: null } });
   const file = path.join(c.stateRoot, 'runs', id, 'run.json');
@@ -216,17 +726,17 @@ test('dispatcher: missing run record does not pin a delayed failed launch as blo
 
 test('dispatcher: unattended interrupted launch is failed and lane-busy and missing IDs are excluded', async (t) => {
   const { c, store, make } = setup(t, 'fm-ledger-launch');
-  const it = enqueue(store, item(), 'test');
+  const it = enqueueLegacyFixture(store, item(), 'test');
   const run = store.startRun(it.id, it.spec.route, 'test');
   const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { status: 'interrupted', scope: null } });
   store.updateRun(run.id, { run_id: id, state: 'abandoned' });
   store.transition(it.id, 'parked', { actor: 'test', parkTag: 'needs-input', reason: 'launch' });
-  const busy = enqueue(store, item(), 'test');
+  const busy = enqueueLegacyFixture(store, item(), 'test');
   const busyRun = store.startRun(busy.id, busy.spec.route, 'test');
   const busyId = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { scope: null } });
   store.updateRun(busyRun.id, { run_id: busyId, state: 'abandoned', result: { admission: 'lane-busy' } });
   store.transition(busy.id, 'ready', { actor: 'test', reason: 'busy' });
-  const noId = enqueue(store, item(), 'test');
+  const noId = enqueueLegacyFixture(store, item(), 'test');
   store.startRun(noId.id, noId.spec.route, 'test');
   await make({ call: async () => ({ ok: true }) }).reconcile(make().settings);
   const rows = readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows;
@@ -234,9 +744,11 @@ test('dispatcher: unattended interrupted launch is failed and lane-busy and miss
 });
 
 test('dispatcher: recovers a split-write lane-busy admission across restart', async (t) => {
-  const { c, store, make } = setup(t, 'fm-busy-recovery');
-  const it = enqueue(store, item(), 'test');
+  const { c, store, call, make } = setup(t, 'fm-busy-recovery');
+  const it = enqueueLegacyFixture(store, item(), 'test');
+  const claim = await call(['claim', it.id, '--by', 'foreman']);
   const run = store.startRun(it.id, it.spec.route, 'test');
+  store.kvSet(`run-claim:${run.id}`, claim.out.token);
   const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { status: 'blocked', reason: 'lane-busy', scope: null } });
   store.updateRun(run.id, { run_id: id, worktree: c.work });
   const calls = [];
@@ -247,7 +759,7 @@ test('dispatcher: recovers a split-write lane-busy admission across restart', as
   assert.deepEqual(store.currentRun(it.id).result, { admission: 'lane-busy' });
   assert.equal(store.currentRun(it.id).worktree, c.work);
   assert.equal(fs.existsSync(c.work), true);
-  assert.equal(calls.filter((argv) => argv[0] === 'release').length, 1);
+  assert.equal(readClaim(loadConfig(c.stateRoot), it.id).state, 'absent');
   assert.deepEqual(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows, []);
   await make({ call: async () => ({ ok: true }), occupancy: async () => ({ serial: true, free: 0 }) }).tick();
   assert.equal(store.getItem(it.id).state, 'ready');
@@ -255,8 +767,8 @@ test('dispatcher: recovers a split-write lane-busy admission across restart', as
 });
 
 test('dispatcher: saves lane-busy admission with its ID and recovers a launch handling error', async (t) => {
-  const { c, store, make } = setup(t, 'fm-busy-error');
-  const it = enqueue(store, item(), 'test');
+  const { c, store, call: realCall, make } = setup(t, 'fm-busy-error');
+  const it = enqueueLegacyFixture(store, item(), 'test');
   const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { status: 'blocked', reason: 'lane-busy', scope: null } });
   const transition = store.transition.bind(store);
   let injected = false;
@@ -271,8 +783,9 @@ test('dispatcher: saves lane-busy admission with its ID and recovers a launch ha
     return transition(itemId, state, options);
   };
   const calls = [];
-  const d = make({ occupancy: async () => ({ serial: false }), call: async (argv) => {
+  const d = make({ occupancy: async () => ({ serial: false }), call: async (argv, opts) => {
     calls.push(argv);
+    if (argv[0] === 'claim') return realCall(argv, opts);
     if (argv[0] === 'worktree') return { ok: true, out: { path: c.work } };
     if (argv[0] === 'run') return { ok: false, out: { id, admission: 'lane-busy' } };
     return { ok: true };
@@ -281,13 +794,13 @@ test('dispatcher: saves lane-busy admission with its ID and recovers a launch ha
   assert.equal(injected, true);
   assert.equal(store.getItem(it.id).state, 'ready');
   assert.equal(store.currentRun(it.id).state, 'abandoned');
-  assert.equal(calls.filter((argv) => argv[0] === 'release').length, 1);
+  assert.equal(readClaim(loadConfig(c.stateRoot), it.id).state, 'absent');
   assert.deepEqual(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows, []);
 });
 
 test('dispatcher: an incomplete ledger marker is recorded as uncertain without blocking', async (t) => {
   const { c, store, make } = setup(t, 'fm-ledger-pending');
-  const it = enqueue(store, item(), 'test');
+  const it = enqueueLegacyFixture(store, item(), 'test');
   const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { scope: null } });
   const markerDir = path.join(c.stateRoot, 'ledger.jsonl.d');
   fs.mkdirSync(markerDir, { recursive: true });
@@ -303,7 +816,7 @@ test('dispatcher: an incomplete ledger marker is recorded as uncertain without b
 
 test('dispatcher: a writer exception retries through its published marker', async (t) => {
   const { c, store, make } = setup(t, 'fm-ledger-retry');
-  const it = enqueue(store, item(), 'test');
+  const it = enqueueLegacyFixture(store, item(), 'test');
   const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { scope: null } });
   const ledger = path.join(c.stateRoot, 'ledger.jsonl');
   fs.mkdirSync(ledger);
@@ -320,7 +833,7 @@ test('dispatcher: a writer exception retries through its published marker', asyn
 
 test('dispatcher: a run parked by an operator is recorded after it finishes', async (t) => {
   const { c, store, make } = setup(t, 'fm-ledger-parked');
-  const it = enqueue(store, item(), 'test');
+  const it = enqueueLegacyFixture(store, item(), 'test');
   const run = store.startRun(it.id, it.spec.route, 'test');
   const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: null, allow: [], extra: { scope: null } });
   store.updateRun(run.id, { run_id: id, state: 'running' });
@@ -332,7 +845,7 @@ test('dispatcher: a run parked by an operator is recorded after it finishes', as
 
 test('dispatcher: an acceptance timeout is recorded as inconclusive', { timeout: 120000 }, async (t) => {
   const { c, store, make } = setup(t, 'fm-ledger-timeout');
-  const it = enqueue(store, item({ acceptance: [{ kind: 'command', argv: ['node', '-e', 'setTimeout(() => {}, 10000)'], timeout_s: 1 }] }), 'test');
+  const it = enqueueLegacyFixture(store, item({ acceptance: [{ kind: 'command', argv: ['node', '-e', 'setTimeout(() => {}, 10000)'], timeout_s: 1 }] }), 'test');
   const done = await drive(make(), store, it.id, ['parked', 'needs-review']);
   assert.equal(done.park_tag, 'timeout');
   assert.equal(readLedger(path.join(c.stateRoot, 'ledger.jsonl')).rows[0].disposition, 'inconclusive-timeout');
@@ -340,10 +853,10 @@ test('dispatcher: an acceptance timeout is recorded as inconclusive', { timeout:
 
 test('dispatcher: failures park the item with the right tag and a reason', { timeout: 300000 }, async (t) => {
   const { c, store, make } = setup(t, 'fm-park');
-  const failedWorker = enqueue(store, item({ title: 'worker fails', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--exit', '1'] } }), 'test');
-  const badCheck = enqueue(store, item({ title: 'check fails', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt'] }, acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(7)'] }] }), 'test');
-  const outside = enqueue(store, item({ title: 'writes outside the allowlist', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'intruder.txt'] }, acceptance: [{ kind: 'command', argv: ['node', '--version'] }] }), 'test');
-  const noRoute = enqueue(store, item({ title: 'no route', route: undefined }), 'test');
+  const failedWorker = enqueueLegacyFixture(store, item({ title: 'worker fails', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--exit', '1'] } }), 'test');
+  const badCheck = enqueueLegacyFixture(store, item({ title: 'check fails', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt'] }, acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(7)'] }] }), 'test');
+  const outside = enqueueLegacyFixture(store, item({ title: 'writes outside the allowlist', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'intruder.txt'] }, acceptance: [{ kind: 'command', argv: ['node', '--version'] }] }), 'test');
+  const noRoute = enqueueLegacyFixture(store, item({ title: 'no route', route: undefined }), 'test');
   const d = make();
   const a = await drive(d, store, failedWorker.id, ['parked', 'needs-review']);
   assert.equal(a.state, 'parked');
@@ -363,8 +876,8 @@ test('dispatcher: failures park the item with the right tag and a reason', { tim
 
 test('dispatcher: a default route covers an item with none, and an item without an approved goal never starts', { timeout: 150000 }, async (t) => {
   const { store, make } = setup(t, 'fm-default', { settings: { defaultRoute: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt'] } } });
-  const ungoaled = enqueue(store, item({ title: 'proposed goal only', goal_ref: 'g-unapproved', route: undefined }), 'test');
-  const ok = enqueue(store, item({ title: 'uses the default route', route: undefined }), 'test');
+  const ungoaled = enqueueLegacyFixture(store, item({ title: 'proposed goal only', goal_ref: 'g-unapproved', route: undefined }), 'test');
+  const ok = enqueueLegacyFixture(store, item({ title: 'uses the default route', route: undefined }), 'test');
   const d = make();
   const finished = await drive(d, store, ok.id, ['needs-review', 'parked']);
   assert.equal(finished.state, 'needs-review', finished.park_reason);
@@ -373,8 +886,8 @@ test('dispatcher: a default route covers an item with none, and an item without 
 
 test('dispatcher: pause stops launches but still watches a running item; resume starts again', { timeout: 150000 }, async (t) => {
   const { store, make } = setup(t, 'fm-pause');
-  const first = enqueue(store, item({ title: 'first', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt', '--hold', '4'] } }), 'test');
-  const second = enqueue(store, item({ title: 'second' }), 'test');
+  const first = enqueueLegacyFixture(store, item({ title: 'first', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt', '--hold', '4'] } }), 'test');
+  const second = enqueueLegacyFixture(store, item({ title: 'second' }), 'test');
   const d = make();
   await d.tick();
   assert.equal(store.getItem(first.id).state, 'running');
@@ -390,7 +903,7 @@ test('dispatcher: pause stops launches but still watches a running item; resume 
 
 test('dispatcher: a new Foreman picks up a running item from the store and orch records after a restart', { timeout: 150000 }, async (t) => {
   const { store, make } = setup(t, 'fm-restart');
-  const it = enqueue(store, item({ route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt', '--hold', '3'] } }), 'test');
+  const it = enqueueLegacyFixture(store, item({ route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt', '--hold', '3'] } }), 'test');
   await make().tick();
   assert.equal(store.getItem(it.id).state, 'running');
   const restarted = make(); // a different instance: nothing is carried over in memory
@@ -400,7 +913,7 @@ test('dispatcher: a new Foreman picks up a running item from the store and orch 
 
 test('dispatcher: an interrupted launch is parked for inspection, never retried', { timeout: 60000 }, async (t) => {
   const { store, make } = setup(t, 'fm-interrupted');
-  const it = enqueue(store, item(), 'test');
+  const it = enqueueLegacyFixture(store, item(), 'test');
   store.startRun(it.id, { cli: 'fake', model: 'm' }, 'foreman'); // the process died right here
   await make().tick();
   const after = store.getItem(it.id);
@@ -412,7 +925,7 @@ test('dispatcher: an interrupted launch is parked for inspection, never retried'
 
 test('dispatcher: a serial lane with no free permit leaves the item ready; concurrency is capped', { timeout: 90000 }, async (t) => {
   const { store, make } = setup(t, 'fm-lane');
-  const it = enqueue(store, item(), 'test');
+  const it = enqueueLegacyFixture(store, item(), 'test');
   let free = 0;
   const d = make({ occupancy: async () => ({ serial: true, total: 1, free, used: 1 - free, permits: [] }) });
   await d.tick();
@@ -422,8 +935,8 @@ test('dispatcher: a serial lane with no free permit leaves the item ready; concu
   const done = await drive(d, store, it.id, ['needs-review', 'parked']);
   assert.equal(done.state, 'needs-review', done.park_reason);
 
-  const a = enqueue(store, item({ title: 'a', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt', '--hold', '12'] } }), 'test');
-  const b = enqueue(store, item({ title: 'b' }), 'test');
+  const a = enqueueLegacyFixture(store, item({ title: 'a', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt', '--hold', '12'] } }), 'test');
+  const b = enqueueLegacyFixture(store, item({ title: 'b' }), 'test');
   await d.tick();
   await d.tick();
   assert.equal(store.getItem(a.id).state, 'running');
@@ -434,7 +947,7 @@ test('dispatcher: a serial lane with no free permit leaves the item ready; concu
 test('dispatcher: a scope violation parks the item before any acceptance command runs', { timeout: 120000 }, async (t) => {
   const { c, store, make } = setup(t, 'fm-scope-first');
   const marker = path.join(c.base, 'acceptance-ran.txt');
-  const it = enqueue(store, item({
+  const it = enqueueLegacyFixture(store, item({
     title: 'writes outside the allowlist',
     route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'intruder.txt'] },
     acceptance: [{ kind: 'command', argv: ['node', '-e', `require('fs').writeFileSync(${JSON.stringify(marker)}, 'ran')`] }],
@@ -476,7 +989,7 @@ test('acceptance: the process gets a reduced environment and never resolves prog
 
 test('dispatcher: adapter flags are refused for real adapters', { timeout: 60000 }, async (t) => {
   const { store, make } = setup(t, 'fm-flags');
-  const it = enqueue(store, item({ route: { cli: 'codex', model: 'gpt-x', flags: ['--dangerously-bypass-approvals-and-sandbox'] } }), 'test');
+  const it = enqueueLegacyFixture(store, item({ route: { cli: 'codex', model: 'gpt-x', flags: ['--dangerously-bypass-approvals-and-sandbox'] } }), 'test');
   await make().tick();
   const parked = store.getItem(it.id);
   assert.equal(parked.state, 'parked');
@@ -496,20 +1009,20 @@ test('dispatcher: a git-ignored file the worker planted parks the item before an
   store.setGoalStatus('alpha', 'g1', 'approved', 'test');
   const marker = path.join(c.base, 'ran.txt');
   const check = { kind: 'command', argv: ['node', '-e', `require('fs').writeFileSync(${JSON.stringify(marker)}, 'ran')`] };
-  const planted = enqueue(store, item({ title: 'plants an ignored file', allowlist: ['out.txt'], route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'hidden.log'] }, acceptance: [check] }), 'test');
+  const planted = enqueueLegacyFixture(store, item({ title: 'plants an ignored file', allowlist: ['out.txt'], route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'hidden.log'] }, acceptance: [check] }), 'test');
   const d = new Dispatcher({ store, stateRoot: c.stateRoot, call: makeCall(c.stateRoot) });
   const parked = await drive(d, store, planted.id, ['parked', 'needs-review']);
   assert.equal(parked.park_tag, 'scope-violation');
   assert.match(parked.park_reason, /git-ignored files outside the allowlist.*hidden\.log/);
   assert.equal(fs.existsSync(marker), false, 'no command ran');
   // The same file is fine when the item says so.
-  const allowed = enqueue(store, item({ title: 'ignored file is allowed', allowlist: ['hidden.log'], route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'hidden.log'] }, acceptance: [check] }), 'test');
+  const allowed = enqueueLegacyFixture(store, item({ title: 'ignored file is allowed', allowlist: ['hidden.log'], route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'hidden.log'] }, acceptance: [check] }), 'test');
   const ok = await drive(d, store, allowed.id, ['parked', 'needs-review']);
   assert.equal(ok.state, 'needs-review', ok.park_reason);
 
   const filename = 'tsconfig.tsbuildinfo';
   const absent = { kind: 'command', argv: ['node', '-e', `process.exit(Number(require('fs').existsSync(${JSON.stringify(filename)})))`] };
-  const cache = enqueue(store, item({
+  const cache = enqueueLegacyFixture(store, item({
     title: 'worker cache is purged before acceptance',
     route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', filename] },
     acceptance: [absent],
@@ -543,4 +1056,284 @@ test('acceptance: ignored-file listing honours the allowlist and the tolerated c
   fs.mkdirSync(path.join(dir, 'sub', '.pytest_cache'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'sub', '.pytest_cache', 'evil.js'), '1');
   assert.deepEqual(ignoredOutsideAllowlist(dir, ['build/', 'z.log'], ['.pytest_cache/']).offending, ['sub/.pytest_cache/evil.js']);
+});
+
+test('override changes carries the restored snapshot after an advice revert', { timeout: 300000 }, async t => {
+  const { c, store, call, make } = setup(t, 'fm-override-restore');
+  const repo = store.getProject('alpha').repo;
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true }).trim();
+  const baseline = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(repo, 'out.txt'), 'implementation\n'); git('add', 'out.txt'); git('commit', '-qm', 'before advice');
+  const beforeTree = git('rev-parse', 'HEAD^{tree}'), before = git('commit-tree', beforeTree, '-p', baseline, '-m', 'before snapshot');
+  fs.writeFileSync(path.join(repo, 'out.txt'), 'implementation clearer\n'); git('add', 'out.txt'); git('commit', '-qm', 'after advice');
+  const tree = git('rev-parse', 'HEAD^{tree}'), snapshot = git('commit-tree', tree, '-p', baseline, '-m', 'after snapshot');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  const claim = await call(['claim', it.id, '--by', 'foreman']);
+  const run = store.startRun(it.id, it.spec.route, 'foreman');
+  const worker = craftFinishedRun(c.stateRoot, { dir: repo, baseline, allow: ['out.txt'], wp: it.id, extra: { model_actual: 'localai/qwen3-coder-30b' } });
+  store.updateRun(run.id, { run_id: worker, worktree: repo, state: 'finished' });
+  store.event('launched', { item: it.id, run: worker, actor: 'foreman', data: { attempt: run.attempt } });
+  store.event('acceptance', { item: it.id, run: worker, actor: 'foreman', data: { results: [{ index: 1, kind: 'command', status: 'pass', exit_code: 0 }] } });
+  store.transition(it.id, 'verifying', { actor: 'foreman' });
+  const row = store.queueReview(it.id, { attempt: run.attempt, runId: run.id, run: worker, snapshot, tree, baseline, claimToken: claim.out.token, autoReview: true }, 'foreman');
+  const advice = { id: 'I1', kind: 'improvement', category: 'clarity', path: 'out.txt', claim: 'clarify' };
+  const pre = { snapshot: before, tree: beforeTree, baseline, acceptance: [{ index: 1, status: 'pass' }] };
+  store.kvSet('advice-episode:100', JSON.stringify({ snapshot: before, tree: beforeTree, baseline, advisor: { model: 'advisor', identitySource: 'runtime-reported' },
+    improvements: [advice], evidence: { acceptance: [{ index: 1, kind: 'command', status: 'pass', exit_code: 0 }] }, history: [] }));
+  store.kvSet(`advice-assessment:${row.id}`, JSON.stringify({ episodeId: 100, runId: run.id, workerRun: worker,
+    implementer: 'localai/qwen3-coder-30b', actualImplementer: 'localai/qwen3-coder-30b',
+    responses: { responses: { I1: { status: 'APPLIED', detail: 'clearer' } } }, pre,
+    post: { snapshot, tree, baseline, acceptance: [{ index: 1, status: 'pass' }] } }));
+  const review = { ...structuredClone(DEFAULT_REVIEW_SETTINGS), enabled: true, projects: ['alpha'], riskPaths: { alpha: [] } };
+  review.tiers.T1.reviewers = [{ cli: 'fake', model: 'assessor' }];
+  store.setSetting('foreman', { review }, 'foreman');
+  let launches = 0;
+  const d = make({ reviewQualified: () => true,
+    reviewRouteFacts: () => ({ risk: 'standard', implementerModels: [{ model: 'localai/qwen3-coder-30b', family: 'original' }],
+      routes: [{ cli: 'fake', model: 'assessor', family: 'assessor', available: true, taskFit: true, quota: 'eligible' }] }),
+    call: async (argv, opts) => {
+      if (argv[0] === 'review' && !argv.includes('--finish')) { launches++; return { out: { review_id: 'rv-1', run_id: 'assessor-run', status: 'running' } }; }
+      if (argv[0] === 'review') return { out: { id: 'rv-1', status: 'finished', implementer_run: worker, ref: snapshot, commit: snapshot, run_id: 'assessor-run', reviewer_cli: 'fake', reviewer_model: 'assessor', reviewer_model_actual: 'assessor', containment: 'clean', outcome: 'reviewed' } };
+      if (argv[0] === 'result') return { ok: true, out: { id: 'assessor-run', status: 'completed', model_requested: 'assessor', final_message: '```orch-review\n' + JSON.stringify({ nonce: row.nonce, findings: [], rubrics: [], coverage: ['checked'], limitations: [] }) + '\n```\n```orch-assessment\n' + JSON.stringify({ nonce: row.nonce, assessments: [{ id: 'I1', verdict: 'revert', reason: 'assessed', evidence: 'diff' }] }) + '\n```' } };
+      return call(argv, opts);
+    } });
+  await d.tick();
+  assert.equal(launches, 1, store.getItem(it.id).park_reason);
+  await d.tick();
+  assert.equal(store.getItem(it.id).state, 'needs-review', store.getItem(it.id).park_reason);
+  const restored = JSON.parse(store.kvGet(`accepted-restore:${it.id}`));
+  assert.equal(fs.readFileSync(path.join(restored.path, 'out.txt'), 'utf8').replace(/\r\n/g, '\n'), 'implementation\n');
+  const shown = showOperatorReview(store, it.id);
+  assert.deepEqual(shown.override_version, { round: row.round, snapshot: restored.snapshot });
+  assert.equal(shown.rounds.at(-1).snapshot, row.snapshot);
+  const findings = [{ id: 'F1', kind: 'defect', severity: 'high', in_scope: true, path: 'out.txt', line: 1, claim: 'Wrong', expected: 'Correct', evidence: 'Observed' }];
+  assert.equal((await overrideOperatorReviewChanges(store, it.id, { round: row.round, snapshot: row.snapshot }, 'Fix it', findings, 'operator', c.stateRoot)).status, 'stale');
+  const done = await overrideOperatorReviewChanges(store, it.id, shown.override_version, 'Fix it', findings, 'operator', c.stateRoot);
+  assert.equal(done.status, 'overridden');
+  assert.equal(done.state, 'ready');
+  const history = JSON.parse(store.kvGet(`review-attempts:${it.id}:T0`));
+  assert.equal(history.at(-1).snapshot, restored.snapshot);
+  assert.equal(history.at(-1).tree, restored.tree);
+  const intent = JSON.parse(store.kvGet(`correction:${it.id}`));
+  assert.deepEqual(intent.source, { kind: 'snapshot', baseline: restored.baseline, snapshot: restored.snapshot, tree: restored.tree });
+  assert.notEqual(intent.source.snapshot, row.snapshot);
+  assert.notEqual(intent.source.tree, row.snapshot_tree);
+  let carried = null;
+  const launcher = make({ occupancy: async () => ({ serial: false, free: 1 }), call: async (argv, opts) => {
+    if (argv[0] === 'run') {
+      carried = fs.readFileSync(path.join(argv[argv.indexOf('--dir') + 1], 'out.txt'), 'utf8').replace(/\r\n/g, '\n');
+      return { ok: true, out: { id: 'correction-worker', admission: 'acquired' } };
+    }
+    return call(argv, opts);
+  } });
+  await launcher.launchNext(launcher.settings);
+  assert.equal(store.getItem(it.id).state, 'running', store.getItem(it.id).park_reason);
+  assert.equal(carried, 'implementation\n', 'the correction carries the restored tree, not the reverted advice edit');
+});
+
+test('override changes reports needs-validation as exit code 2', { timeout: 150000 }, async t => {
+  const { c, store, call, make } = setup(t, 'fm-override-exit');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  const d = make.review(); await drive(d, store, it.id, ['reviewing', 'parked']);
+  const row = store.q('SELECT * FROM reviews WHERE item = ?').get(it.id);
+  store.prepareReview(it.id, row); store.attachReview(it.id, row, 'rv-exit');
+  store.finishReview(it.id, row, 'rv-exit', { outcome: 'pass', containment: 'clear', unresolved: false, verdict: 'pass', findings: [] }, {}, { autoReview: true }, 'foreman');
+  await call(['release', it.id, '--by', 'foreman']);
+  store.kvSet(`correction-run:${store.currentRun(it.id).id}`, JSON.stringify({ tier: 'T1' }));
+  const findings = [{ id: 'I1', kind: 'improvement', severity: 'medium', in_scope: true, category: 'clarity', path: 'out.txt', line: 1, claim: 'Confusing', evidence: 'Observed', better_way: 'Name the helper clearly' }];
+  const result = await cmdForeman({ _: ['review', 'override-changes', it.id], request: JSON.stringify({ version: { round: row.round, snapshot: row.snapshot }, reason: 'Operator reviewed', findings }), 'state-root': c.stateRoot }, /** @type {any} */ ({ log() {} }));
+  assert.equal(result.status, 'needs-validation');
+  assert.equal(result.exitCode, 2);
+});
+
+test('a replaced claim survives non-verification termination', { timeout: 150000 }, async t => {
+  const { c, store, call, make } = setup(t, 'fm-replaced-claim');
+  const it = enqueueLegacyFixture(store, item(), 'test');
+  const d = make();
+  await d.launchNext(d.settings);
+  const run = store.currentRun(it.id);
+  assert.equal(store.getItem(it.id).state, 'running', store.getItem(it.id).park_reason);
+  await call(['release', it.id, '--by', 'foreman']);
+  const reclaimed = await call(['claim', it.id, '--by', 'foreman']);
+  assert.ok(reclaimed.out.token, 'the replacement claim was acquired');
+  await d.finishRun(it, run, 'failed', d.settings);
+  assert.equal(store.getItem(it.id).state, 'parked');
+  const claim = readClaim(loadConfig(c.stateRoot), it.id);
+  assert.equal(claim.state, 'ok', 'the replacement claim is not released');
+  assert.equal(claim.value.token, reclaimed.out.token);
+});
+
+test('manual requeue releases the stale retained claim before the next launch', { timeout: 150000 }, async t => {
+  const { c, store, call, make } = setup(t, 'fm-requeue-claim');
+  const it = enqueueLegacyFixture(store, item(), 'test');
+  const claim = await call(['claim', it.id, '--by', 'foreman']);
+  const run = store.startRun(it.id, it.spec.route, 'foreman');
+  store.updateRun(run.id, { run_id: 'worker-run' });
+  store.kvSet(`correction:${it.id}`, JSON.stringify({ status: 'consumed', claimToken: claim.out.token, reviewId: 1 }));
+  store.kvSet(`correction-run:${run.id}`, JSON.stringify({ tier: 'T1', source: { snapshot: 'bound' } }));
+  const d = make();
+  await d.returnLaneBusy(it, run, d.settings);
+  assert.equal(store.getItem(it.id).state, 'parked');
+  assert.equal(readClaim(loadConfig(c.stateRoot), it.id).state, 'ok', 'the correction retains its claim');
+  requeueItem(store, it.id, 'operator');
+  assert.equal(store.getItem(it.id).state, 'ready');
+  const launcher = make({ occupancy: async () => ({ serial: false, free: 1 }) });
+  await launcher.launchNext(launcher.settings);
+  assert.equal(store.getItem(it.id).state, 'running', store.getItem(it.id).park_reason);
+  assert.equal(store.getItem(it.id).attempt, run.attempt + 1);
+});
+
+test('a declined advice correction with failing acceptance skips the advice-assessment queue', { timeout: 150000 }, async (t) => {
+  const { c, store, call, make } = setup(t, 'fm-advice-declined-failed');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  const first = make.review();
+  const reviewed = await drive(first, store, it.id, ['reviewing', 'parked']);
+  assert.equal(reviewed.state, 'reviewing', reviewed.park_reason);
+  const row = store.q('SELECT * FROM reviews WHERE item = ?').get(it.id);
+  store.prepareReview(it.id, row); store.attachReview(it.id, row, 'rv-advice');
+  const route = { cli: 'fake', model: 'local-advice' };
+  const result = { outcome: 'park-unresolved', containment: 'clear', unresolved: true, verdict: 'advised', findings: { advice: [{ id: 'I1', kind: 'improvement', claim: 'Simplify' }] }, adviceEvidence: { acceptance: [], changedPaths: ['out.txt'] } };
+  const finished = store.finishReview(it.id, row, 'rv-advice', result, { reviewerCli: 'fake', requestedModel: 'advisor', actualModel: 'advisor', identitySource: 'runtime-reported' }, { autoReview: true, adviceRoute: { tier: 'T0', route } }, 'foreman');
+  assert.equal(finished.item.state, 'ready');
+  let ran = false;
+  const d = make({ occupancy: async () => ({ serial: false, free: 1 }), call: async (argv, options) => {
+    if (argv[0] === 'run') {
+      ran = true;
+      assert.equal(options.expectedClaimToken, row.claim_token);
+      const wt = argv[argv.indexOf('--dir') + 1];
+      assert.equal(fs.readFileSync(path.join(wt, 'out.txt'), 'utf8').replace(/\r\n/g, '\n'), fs.readFileSync(path.join(store.getRun(row.run_row_id).worktree, 'out.txt'), 'utf8').replace(/\r\n/g, '\n'));
+      assert.match(fs.readFileSync(argv[argv.indexOf('--handoff') + 1], 'utf8'), /I1: APPLIED/);
+      // The worker declines the advice but its run breaks acceptance: no regression
+      // signal exists, so the run must fall through to baseline attribution.
+      fs.rmSync(path.join(wt, 'out.txt'));
+      const id = craftFinishedRun(c.stateRoot, { dir: wt, baseline: row.baseline, allow: ['out.txt'], wp: it.id, slice: argv[argv.indexOf('--slice') + 1], extra: {} });
+      return { ok: true, out: { id, admission: 'acquired' } };
+    }
+    if (argv[0] === 'scope') return { ok: true, exitCode: 0, out: { result: 'clean' } };
+    if (argv[0] === 'result') return { ok: true, out: { id: argv[1], status: 'completed', model_requested: route.model, model_actual: route.model, final_message: 'I1: DECLINED not an improvement' } };
+    return call(argv, options);
+  } });
+  await d.launchNext(d.settings);
+  assert.equal(ran, true, store.getItem(it.id).park_reason);
+  store.transition(it.id, 'verifying', { actor: 'foreman' });
+  await d.verify(store.getItem(it.id), store.currentRun(it.id), d.settings);
+  assert.equal(store.q('SELECT COUNT(*) AS n FROM reviews WHERE item = ?').get(it.id).n, 1, 'no assessment review round was queued');
+  assert.equal(store.q("SELECT COUNT(*) AS n FROM kv WHERE key LIKE 'advice-assessment:%'").get().n, 0, 'no advice assessment was recorded');
+  const current = store.getItem(it.id);
+  assert.ok(['parked', 'ready'].includes(current.state), `item went through baseline attribution: ${current.state} ${current.park_reason}`);
+  assert.notEqual(current.waiting_for, 'advice');
+  assert.equal(current.state === 'parked' ? current.park_tag : current.state, current.state === 'parked' ? 'check-failed' : current.state);
+});
+
+test('manual requeue and worktree-less termination preserve newer same-actor replacement claims', { timeout: 150000 }, async t => {
+  const { c, store, call, make } = setup(t, 'fm-requeue-replacement-claim');
+  const it = enqueueLegacyFixture(store, item(), 'test');
+  const cfg = loadConfig(c.stateRoot);
+  const first = await call(['claim', it.id, '--by', 'foreman']);
+  const run = store.startRun(it.id, it.spec.route, 'foreman');
+  store.kvSet(`run-claim:${run.id}`, first.out.token);
+  store.transition(it.id, 'parked', { actor: 'foreman', parkTag: 'needs-input', reason: 'paused' });
+  requeueItem(store, it.id, 'operator');
+  await call(['release', it.id, '--by', 'foreman']);
+  const replacement = await call(['claim', it.id, '--by', 'foreman']);
+  assert.notEqual(replacement.out.token, first.out.token);
+  const d = make();
+  await d.releaseRunClaim(it, run, d.settings);
+  assert.equal(readClaim(cfg, it.id).value.token, replacement.out.token, 'releaseRunClaim preserves replacement claim');
+  await d.launchNext(d.settings);
+  assert.equal(readClaim(cfg, it.id).value.token, replacement.out.token, 'manual requeue does not release replacement claim');
+});
+
+test('review claim change before finalization abandons the review row and preserves replacement claim', { timeout: 150000 }, async t => {
+  const { c, store, call, make } = setup(t, 'fm-review-claim-changed');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  const cfg = loadConfig(c.stateRoot);
+  const d = make.review();
+  assert.equal((await drive(d, store, it.id, ['reviewing', 'parked'])).state, 'reviewing');
+  const row = store.q('SELECT * FROM reviews WHERE item = ?').get(it.id);
+  store.prepareReview(it.id, row); store.attachReview(it.id, row, 'rv-changed');
+  await call(['release', it.id, '--by', 'foreman']);
+  const replacement = await call(['claim', it.id, '--by', 'foreman']);
+  assert.notEqual(replacement.out.token, row.claim_token);
+  const realCall = makeCall(c.stateRoot);
+  const finisher = make({ reviewQualified: () => true, call: (argv, opts) => realCall(argv, opts) });
+  await finisher.tick();
+  assert.equal(store.getItem(it.id).state, 'parked');
+  assert.equal(store.getItem(it.id).park_tag, 'needs-input');
+  assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row.id).state, 'abandoned');
+  assert.equal(readClaim(cfg, it.id).value.token, replacement.out.token);
+});
+
+test('unknown-token releaseRunClaim never releases a live same-actor claim on disk', async t => {
+  const { c, store, call, make } = setup(t, 'fm-unknown-run-claim');
+  const it = enqueueLegacyFixture(store, item(), 'test');
+  const cfg = loadConfig(c.stateRoot);
+  const run = store.startRun(it.id, it.spec.route, 'foreman');
+  const replacement = await call(['claim', it.id, '--by', 'foreman']);
+  const calls = [];
+  const realCall = makeCall(c.stateRoot);
+  const d = make({ call: async (argv, opts) => { calls.push(argv); return realCall(argv, opts); } });
+  await d.releaseRunClaim(it, run, d.settings);
+  assert.equal(calls.filter(argv => argv[0] === 'release').length, 0);
+  assert.equal(readClaim(cfg, it.id).state, 'ok');
+  assert.equal(readClaim(cfg, it.id).value.token, replacement.out.token);
+});
+
+test('setup failure releases its own bound claim and preserves a same-actor replacement claim', async t => {
+  for (const mode of ['own', 'replacement']) {
+    const { c, store, call, make } = setup(t, `fm-setup-fail-${mode}`);
+    const it = enqueueLegacyFixture(store, item(), 'test');
+    store.q('UPDATE projects SET setup_json = ? WHERE id = ?').run(JSON.stringify({ argv: ['node', '-e', 'process.exit(1)'], timeout_s: 10 }), it.project);
+    const cfg = loadConfig(c.stateRoot);
+    let replacementToken = null;
+    const d = make({ occupancy: async () => ({ serial: false, free: 1 }) });
+    d.runSetup = async () => {
+      if (mode === 'replacement') {
+        await call(['release', it.id, '--by', 'foreman']);
+        replacementToken = (await call(['claim', it.id, '--by', 'foreman'])).out.token;
+      }
+      return { ok: false, reason: 'setup failed', log: null };
+    };
+    await d.launchNext(d.settings);
+    assert.equal(store.getItem(it.id).state, 'parked');
+    assert.equal(store.getItem(it.id).park_tag, 'setup-failed');
+    if (mode === 'own') {
+      assert.equal(readClaim(cfg, it.id).state, 'absent');
+    } else {
+      assert.equal(readClaim(cfg, it.id).state, 'ok');
+      assert.equal(readClaim(cfg, it.id).value.token, replacementToken);
+    }
+  }
+});
+
+test('requeueItem prefers active review claim B over earlier worker claim A on the same attempt', { timeout: 150000 }, async t => {
+  const { c, store, call, make } = setup(t, 'fm-requeue-review-claim');
+  const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
+  const cfg = loadConfig(c.stateRoot);
+  const run = store.startRun(it.id, it.spec.route, 'foreman');
+  const workerClaim = await call(['claim', it.id, '--by', 'foreman']);
+  store.kvSet(`run-claim:${run.id}`, workerClaim.out.token);
+  await call(['release', it.id, '--by', 'foreman']);
+  store.updateRun(run.id, { run_id: 'w1', worktree: c.work, state: 'finished' });
+  store.transition(it.id, 'verifying', { actor: 'foreman' });
+  const reviewClaim = await call(['claim', it.id, '--by', 'foreman']);
+  assert.notEqual(reviewClaim.out.token, workerClaim.out.token);
+  store.queueReview(it.id, { attempt: run.attempt, runId: run.id, run: 'w1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: reviewClaim.out.token, autoReview: true }, 'foreman');
+  store.transition(it.id, 'parked', { actor: 'foreman', parkTag: 'needs-input', reason: 'paused during review' });
+  requeueItem(store, it.id, 'operator');
+  const saved = JSON.parse(store.kvGet(`manual-requeue-claim:${it.id}`));
+  assert.equal(saved.token, reviewClaim.out.token);
+  const d = make({ occupancy: async () => ({ serial: false, free: 1 }) });
+  await d.launchNext(d.settings);
+  assert.equal(store.getItem(it.id).state, 'running');
+  assert.equal(store.getItem(it.id).attempt, run.attempt + 1);
+  assert.equal(readClaim(cfg, it.id).state, 'ok');
+  assert.notEqual(readClaim(cfg, it.id).value.token, reviewClaim.out.token);
+
+  // A stale review claim from an earlier attempt never overrides the active attempt's worker claim.
+  const run2 = store.currentRun(it.id);
+  const secondClaim = readClaim(cfg, it.id).value.token;
+  store.transition(it.id, 'parked', { actor: 'foreman', parkTag: 'needs-input', reason: 'paused on attempt 2' });
+  requeueItem(store, it.id, 'operator');
+  assert.equal(JSON.parse(store.kvGet(`manual-requeue-claim:${it.id}`)).token, secondClaim);
 });

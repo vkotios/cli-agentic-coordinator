@@ -336,7 +336,7 @@ export const TOOLS = {
   },
   enqueue: {
     cmd: 'enqueue',
-    description: 'Add one work item to the Foreman queue. The item is a JSON object (project, title, handoff, allowlist, acceptance, and optional goal_ref, size, priority, latency, depends_on, route). It is refused, with every problem listed, when it has no acceptance check. The Foreman runs an item only when its goal is approved. Nothing starts from this call.',
+    description: 'Add one work item to the Foreman queue. The item is a JSON object (project, title, handoff, allowlist, acceptance with at least one check, and structured routing task in the task field; optional goal_ref, priority, latency, depends_on, route). It is refused, with every problem listed, when it has no acceptance check. The Foreman runs an item only when its goal is approved. Nothing starts from this call.',
     opts: { item: S('the work item as a JSON object, passed as a string'), by: S('--by <who is adding it>') },
     required: ['item'],
   },
@@ -374,6 +374,41 @@ export const TOOLS = {
     opts: { note: S('--note <text>'), by: S('--by <who is accepting>') },
     required: [],
   },
+  foreman_review_show: {
+    cmd: 'foreman', sub: ['review', 'show'], description: 'Show stored review rounds and the current validation set without private claim credentials.',
+    pos: [{ key: 'item', desc: 'item id', required: true }], opts: {},
+  },
+  foreman_superseded_list: { cmd: 'foreman', sub: ['superseded', 'list'], description: 'List earlier attempt worktrees for an item.', pos: [{ key: 'item', desc: 'item id', required: true }], opts: {} },
+  foreman_superseded_cleanup: { cmd: 'foreman', sub: ['superseded', 'cleanup'], description: 'Remove a confirmed displayed earlier attempt using existing worktree protections.', pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with currentRunId, runId, resourceId and confirm:true'), by: S('operator') }, required: ['request'] },
+  foreman_learning_add: { cmd: 'foreman', sub: ['learning', 'add'], description: 'Record an operator learning from a current review.', pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with trigger, lesson and guard'), by: S('operator') }, required: ['request'] },
+  foreman_learning_list: { cmd: 'foreman', sub: ['learning', 'list'], description: 'List a project’s recorded learnings.', pos: [{ key: 'project', desc: 'project id', required: true }], opts: {} },
+  foreman_learning_promote: { cmd: 'foreman', sub: ['learning', 'promote'], description: 'Record a named guard for a project learning.', pos: [{ key: 'project', desc: 'project id', required: true }], opts: { request: S('JSON with id and guard'), by: S('operator') }, required: ['request'] },
+  foreman_review_start: {
+    cmd: 'foreman', sub: ['review', 'start'], description: 'Queue review of the displayed current snapshot when the project is qualified.',
+    pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version {attempt,snapshot}'), by: S('operator') }, required: ['request'],
+  },
+  foreman_review_validate: {
+    cmd: 'foreman', sub: ['review', 'validate'], description: 'Validate every finding with a reason against the displayed round and snapshot.',
+    pos: [{ key: 'item', desc: 'item id', required: true }],
+    opts: { request: S('JSON with version {round,snapshot} for review findings or {attempt,snapshot} for acceptance validation, and answers [{id,status,note}]'), by: S('operator') }, required: ['request'],
+  },
+  foreman_review_skip_advice: {
+    cmd: 'foreman', sub: ['review', 'skip-advice'], description: 'Skip the current advice validation against the displayed round and snapshot.',
+    pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version {round,snapshot}'), by: S('operator') }, required: ['request'],
+  },
+  foreman_review_diff: {
+    cmd: 'foreman', sub: ['review', 'diff'], description: 'Read the bounded recorded snapshot diff for the displayed round.',
+    pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version {round,snapshot}') }, required: ['request'],
+  },
+  foreman_review_override_changes: {
+    cmd: 'foreman', sub: ['review', 'override-changes'], description: 'Record bounded operator findings against the current finished review.',
+    pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version, reason and findings'), by: S('operator') }, required: ['request'],
+  },
+  foreman_review_override_pass: {
+    cmd: 'foreman', sub: ['review', 'override-pass'], description: 'Override the current eligible review with a recorded one-line reason.',
+    pos: [{ key: 'item', desc: 'item id', required: true }], opts: { request: S('JSON with version {round,snapshot} and reason'), by: S('operator') }, required: ['request'],
+  },
+  foreman_settings: { cmd: 'foreman', sub: ['settings'], description: 'Read Foreman settings.', opts: {} },
 };
 
 export function toolList() {

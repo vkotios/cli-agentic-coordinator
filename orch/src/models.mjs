@@ -18,6 +18,12 @@ export function canonicalId(model) {
   return s.toLowerCase();
 }
 
+/** Identity for independence and retry exclusions. Launch routes retain the exact ID. */
+export function modelIdentity(model) {
+  const id = canonicalId(model);
+  return id === 'gemini-4-neon-medium' || id === 'gemini-4-neon-high' ? 'gemini-4-neon' : id;
+}
+
 export const ROSTER_FILE = path.join(KIT_ROOT, 'roster.json');
 export const ROSTER_EXAMPLE_FILE = path.join(KIT_ROOT, 'roster.example.json');
 

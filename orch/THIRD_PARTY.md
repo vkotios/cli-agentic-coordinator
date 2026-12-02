@@ -29,6 +29,36 @@ project: a database reset rule, generated-file rules, immutable migrations, a CI
 
 ## Borrowed code
 
+### loopkit defect categories
+
+`src/foreman/review-report.mjs` adapts the eleven shortcut names from
+[Archive228/loopkit](https://github.com/Archive228/loopkit),
+`skills/adversarial-verify/SKILL.md:19-31`, MIT, Copyright (c) 2026 Archive228.
+
+```text
+MIT License
+
+Copyright (c) 2026 Archive228
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 No source file from Orbit, Taurus, coding-agent-a2a, Hydra, acpx, Runner, VibeAround or
 edulelis/opencode-mcp was copied into this repository. Those projects were evaluated as possible
 donors; nothing was needed, so nothing was lifted and no licence obligation is incurred beyond the

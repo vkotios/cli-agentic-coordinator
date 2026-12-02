@@ -44,6 +44,18 @@ function runDirWith(prompt) {
 
 /* -------------------------------------------------------------- codex ----- */
 
+test('Codex continuation uses the exact session UUID with reviewer restrictions', () => {
+  const rd = runDirWith('repair');
+  const session = '00000000-0000-7000-8000-000000000003';
+  const base = { model: 'gpt-5.6-terra', dir: TMP, flags: [], promptPath: path.join(rd, 'prompt.txt'), runDir: rd, role: 'review', listMcpServers: () => '[]' };
+  withEnv({ ORCH_CODEX_EXE: 'C:\\fake\\codex.exe' }, () => {
+    const built = codex.build({ ...base, resumeSession: session });
+    assert.deepEqual(built.args.slice(-3), ['resume', session, '-']);
+    assert.equal(built.args[built.args.indexOf('--sandbox') + 1], 'read-only');
+    assert.throws(() => codex.build({ ...base, resumeSession: '--last' }), /exact recorded session UUID/);
+  });
+});
+
 test('S7 codex: argv exactly as specified (implement and review), model required, effort explicit', () => {
   const rd = runDirWith('hello');
   const wt = 'C:\\work\\sandbox\\wt with space';

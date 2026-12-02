@@ -95,8 +95,9 @@ export function runCheck(check, { root, logFile, defaultTimeoutS, maxLogBytes, e
       if (finished) return;
       finished = true;
       clearTimeout(timer);
-      out.end();
-      resolve({ kind: check.kind, argv: check.argv, ms: Date.now() - started, log: logFile, ...result });
+      // The caller reads the captured output immediately for attribution. Wait for
+      // the stream to flush before reporting a completed command.
+      out.end(() => resolve({ kind: check.kind, argv: check.argv, ms: Date.now() - started, log: logFile, ...result }));
     };
     const sink = (chunk) => {
       if (written < maxLogBytes) {

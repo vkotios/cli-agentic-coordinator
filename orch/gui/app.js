@@ -147,7 +147,41 @@ async function refresh(force) {
 const stateChip = (state, tag) => el('span', { class: `state ${state}`, text: tag ? `${state}:${tag}` : state });
 
 async function overview() {
-  const o = await api('/api/overview');
+  const [o, reviewSettings] = await Promise.all([api('/api/overview'), api('/api/foreman/review-settings')]);
+  const learningSets = await Promise.all(o.projects.map(p => api(`/api/projects/${p.id}/learnings`)));
+  const review = reviewSettings.review;
+  const switchField = (label, value) => { const control = el('input', { type: 'checkbox', checked: value }); return { control, view: el('label', {}, control, ` ${label}`) }; };
+  const enabled = switchField('Enable review', review.enabled);
+  const projects = o.projects.map(p => ({ id: p.id, ...switchField(p.id, review.projects.includes(p.id)) }));
+  const booleans = ['improvementEscalation', 'acceptanceFailuresSendBack'].map(key => ({ key, ...switchField(key, review[key]) }));
+  const numbers = ['maxConcurrent', 'maxFailedAttempts', 'improvementRounds', 'improvementFollowUps', 'escalationCorrections'].map(key => {
+    const control = el('input', { type: 'number', min: '1', max: '1000', value: String(review[key]), 'aria-label': key });
+    return { key, control, view: el('label', {}, key, control) };
+  });
+  const capability = el('input', { value: review.capability || '', 'aria-label': 'Review capability' });
+  const structured = ['riskPaths', 'tiers'].map(key => {
+    const control = el('textarea', { rows: key === 'tiers' ? '12' : '5', 'aria-label': key });
+    control.value = JSON.stringify(review[key], null, 2);
+    return { key, control, view: el('label', {}, `${key} (JSON)`, control) };
+  });
+  const tierPicker = el('select', { 'aria-label': 'Review tier' }, ['T1', 'T2', 'T3'].map(t => el('option', { value: t, text: t })));
+  const rolePicker = el('select', { 'aria-label': 'Review role' }, ['reviewers', 'implementers'].map(r => el('option', { value: r, text: r })));
+  const rosterPicker = el('select', { 'aria-label': 'Roster model' }, (reviewSettings.roster || []).map((m, i) => el('option', { value: String(i), text: `${m.cli} / ${m.model} · cost ${m.cost_class || 'unknown'}` })));
+  const routeProfile = el('input', { 'aria-label': 'Routing profile', placeholder: 'Routing profile (if required)' });
+  const addRoute = el('button', { type: 'button', onclick: () => {
+    const model = (reviewSettings.roster || [])[Number(rosterPicker.value)];
+    const workload = rolePicker.value === 'reviewers' ? 'review' : 'implement';
+    if (!model || !model.workloads?.includes(workload)) { notice('Choose a roster model with the selected workload.'); return; }
+    const editor = structured.find(x => x.key === 'tiers').control;
+    try {
+      const tiers = JSON.parse(editor.value), route = { cli: model.cli, model: model.model };
+      if (routeProfile.value.trim()) route.profile = routeProfile.value.trim();
+      tiers[tierPicker.value] ??= { reviewers: [], implementers: [] };
+      tiers[tierPicker.value][rolePicker.value] ??= [];
+      tiers[tierPicker.value][rolePicker.value].push(route);
+      editor.value = JSON.stringify(tiers, null, 2);
+    } catch { notice('Fix the tier JSON before adding a route.'); }
+  } }, 'Add roster route');
   const f = o.foreman;
   const card = (title, ...kids) => el('article', { class: 'card' }, el('h2', { text: title }), ...kids);
   const counts = el('div', { class: 'chips' }, Object.entries(o.counts).map(([k, n]) => el('span', { class: 'chip' }, `${k} `, el('b', { text: n }))));
@@ -158,9 +192,14 @@ async function overview() {
         el('p', { class: 'small', text: `${o.igm.loaded_model || 'no model'} · queued ${o.igm.admission?.queue?.length ?? 0} · mode ${o.igm.admission?.mode ?? '?'} · reserved ${o.igm.admission?.reserved_now ?? 0}` }));
   const goals = o.goals.map((g) => el('div', { class: 'item' }, el('span', { class: 'grow', text: `${g.project}/${g.id}: ${g.text}` }), el('span', { class: 'state', text: g.status }),
     g.status === 'proposed' ? el('button', { class: 'small', onclick: () => act(`Goal ${g.id} approved.`, () => api(`/api/goals/${g.project}/${encodeURIComponent(g.id)}/approve`, {})) }, 'Approve') : null));
-  const projects = o.projects.map((p) => el('div', { class: 'item' },
+  const projectCards = o.projects.map((p, index) => el('div', { class: 'item' },
     el('span', { class: 'grow' }, el('b', { text: p.id }), ` ${p.repo}`, el('br'),
-      el('span', { class: 'small', text: p.setup ? `setup: ${p.setup.argv.join(' ')} (timeout ${p.setup.timeout_s} s)` : 'no setup command' })),
+      el('span', { class: 'small', text: p.setup ? `setup: ${p.setup.argv.join(' ')} (timeout ${p.setup.timeout_s} s)` : 'no setup command' }),
+      learningSets[index].promotion_due ? el('p', { class: 'small', text: 'At least 12 learnings are unpromoted. Promote recurring lessons into a test, lint rule, or risk path.' }) : null,
+      learningSets[index].learnings.filter(l => !l.promoted).map(l => el('div', { class: 'small' }, `${l.trigger}: ${l.lesson} · ${l.guard} `, el('button', { class: 'small', onclick: async () => {
+        const answer = await ask({ title: 'Record a guard?', text: 'Name the test, lint rule, script, or risk path that enforces this lesson.', action: 'Record guard', reason: true });
+        if (answer) await act('Guard recorded.', () => api(`/api/projects/${p.id}/learnings/promote`, { id: l.id, guard: answer.reason }));
+      } }, 'Promote…')))),
     p.paused ? el('span', { class: 'state', text: 'paused' }) : null));
   const events = o.events.map((e) => el('div', { class: 'item' }, el('span', { class: 'small', text: ago(e.at) }), el('span', { class: 'grow', text: `${e.kind}${e.item ? ' · ' + e.item : ''} · ${e.actor}` })));
   return el('div', { class: 'grid' },
@@ -173,10 +212,22 @@ async function overview() {
         if (ok) await act(pause ? 'Paused.' : 'Resumed.', () => api(`/api/foreman/${pause ? 'pause' : 'resume'}`, {}));
       } }, f.paused ? 'Resume' : 'Pause'))),
     card('Queue', counts, el('p', { class: 'small', text: `${o.pending_checks} progress check(s) waiting for a verdict` })),
+    card('Review settings', el('p', { class: 'small', text: `Version ${reviewSettings.version}. Review activation requires project qualification.` }), enabled.view,
+      el('div', {}, projects.map(p => p.view)), el('label', {}, 'Capability', capability), el('div', {}, numbers.map(x => x.view)), el('div', {}, booleans.map(x => x.view)),
+      el('div', {}, tierPicker, rolePicker, rosterPicker, routeProfile, addRoute), structured.map(x => x.view),
+      el('h3', { text: 'Completed advice outcomes by adviser' }),
+      (reviewSettings.adviceQuality || []).map(q => el('p', { class: 'small', text: `${q.model}: kept ${q.kept}, decline accepted ${q['decline-accepted']}, reverted ${q.revert}` })),
+      el('button', { onclick: async () => {
+        const next = { ...review, enabled: enabled.control.checked, projects: projects.filter(p => p.control.checked).map(p => p.id), capability: capability.value.trim() || null };
+        for (const x of numbers) next[x.key] = Number(x.control.value);
+        for (const x of booleans) next[x.key] = x.control.checked;
+        try { for (const x of structured) next[x.key] = JSON.parse(x.control.value); } catch { notice('Risk paths and tiers must be valid JSON.'); return; }
+        await act('Review settings saved.', () => api('/api/foreman/review-settings', { version: reviewSettings.version, review: next }));
+      } }, 'Save review settings')),
     card('Local lane', el('div', { class: 'big', text: `${lane.used}/${lane.total} permits used` }),
       el('p', { class: 'small', text: lane.permits.map((p) => `#${p.permit} ${p.state === 'free' ? 'free' : p.holder_run || p.state}`).join(' · ') })),
     card('Inference gateway', gateway),
-    card('Projects', el('div', { class: 'list' }, projects.length ? projects : el('p', { class: 'small', text: 'No projects. Add one with: orch foreman project add --id <id> --repo <path>' })),
+    card('Projects', el('div', { class: 'list' }, projectCards.length ? projectCards : el('p', { class: 'small', text: 'No projects. Add one with: orch foreman project add --id <id> --repo <path>' })),
       el('p', { class: 'small', text: 'A setup command is set from the command line: orch foreman project update <id> --setup \'["npm","ci"]\'' })),
     card('Goals', el('div', { class: 'list' }, goals.length ? goals : el('p', { class: 'small', text: 'No goals yet. enqueue proposes one.' }))),
     card('Recent activity', el('div', { class: 'list' }, events.length ? events : el('p', { class: 'small', text: 'Nothing yet.' }))));
@@ -192,11 +243,14 @@ function itemForm(projects) {
   const handoff = el('textarea', { id: 'f-handoff', rows: '5', placeholder: 'TASK: ...' });
   const allow = el('textarea', { id: 'f-allow', rows: '3', placeholder: 'one path per line' });
   const accept = el('textarea', { id: 'f-accept', rows: '3', placeholder: 'one command per line, e.g. node --test test/a.test.mjs' });
+  const task = el('textarea', { id: 'f-task', rows: '5', placeholder: '{"version":1,"type":"helper","class":"C2","size":"XS","risk":"standard","tools":[],"modalities":["text"],"contextTokens":32000,"capability":"code"}' });
   const errors = el('div', { class: 'error', role: 'alert', id: 'f-errors' });
   const form = el('form', { class: 'grid-form', novalidate: true, onsubmit: async (event) => {
     event.preventDefault();
     const commands = accept.value.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => ({ kind: 'command', argv: l.startsWith('[') ? JSON.parse(l) : l.split(/\s+/) }));
-    const item = { project: project.value, title: title.value, goal_ref: goal.value || undefined, size: size.value, priority: priority.value, handoff: handoff.value,
+    let taskInput;
+    try { taskInput = JSON.parse(task.value); } catch { errors.textContent = 'Enter a valid routing task JSON object.'; return; }
+    const item = { project: project.value, title: title.value, goal_ref: goal.value || undefined, size: size.value, priority: priority.value, handoff: handoff.value, task: taskInput,
       allowlist: allow.value.split('\n').map((l) => l.trim()).filter(Boolean), acceptance: commands };
     errors.textContent = '';
     try {
@@ -205,7 +259,7 @@ function itemForm(projects) {
     } catch (error) { errors.textContent = (error.details && error.details.length ? error.details.join('\n') : error.message); }
   } },
   field('Project', project), field('Title', title), field('Goal', goal), field('Size', size), field('Priority', priority),
-  field('Handoff (the worker\'s instructions)', handoff, true), field('Allowed files', allow, true), field('Acceptance commands (an item with none is refused)', accept, true),
+  field('Handoff (the worker\'s instructions)', handoff, true), field('Routing task', task, true), field('Allowed files', allow, true), field('Acceptance commands (an item with none is refused)', accept, true),
   el('div', { class: 'wide' }, errors, el('button', { type: 'submit' }, 'Add item')));
   return el('details', {}, el('summary', { text: 'Add an item' }), form);
 }
@@ -215,11 +269,15 @@ async function queue() {
   if (ui.project) query.set('project', ui.project);
   if (ui.state) query.set('state', ui.state);
   const [list, overviewData, checks] = await Promise.all([api(`/api/items?${query}`), api('/api/overview'), api('/api/checks?status=pending')]);
-  const details = new Map(await Promise.all(list.items.filter((i) => ui.expanded.has(i.id)).map(async (i) => [i.id, await api(`/api/items/${i.id}`).catch(() => null)])));
+  const details = new Map(await Promise.all(list.items.filter((i) => ui.expanded.has(i.id)).map(async (i) => {
+    const detail = await api(`/api/items/${i.id}`).catch(() => null);
+    if (detail) [detail.review, detail.superseded] = await Promise.all([api(`/api/items/${i.id}/review`), api(`/api/items/${i.id}/superseded`)]);
+    return [i.id, detail];
+  })));
   const projects = overviewData.projects;
   const filters = el('div', { class: 'row' },
     el('select', { 'aria-label': 'Project', onchange: (e) => { ui.project = e.target.value; refresh(true); } }, el('option', { value: '', text: 'All projects' }), projects.map((p) => el('option', { value: p.id, text: p.id, selected: p.id === ui.project }))),
-    el('select', { 'aria-label': 'State', onchange: (e) => { ui.state = e.target.value; refresh(true); } }, el('option', { value: '', text: 'All states' }), ['ready', 'blocked', 'running', 'verifying', 'needs-review', 'parked', 'done', 'archived'].map((s) => el('option', { value: s, text: s, selected: s === ui.state }))),
+    el('select', { 'aria-label': 'State', onchange: (e) => { ui.state = e.target.value; refresh(true); } }, el('option', { value: '', text: 'All states' }), ['ready', 'blocked', 'running', 'verifying', 'reviewing', 'awaiting-validation', 'needs-review', 'parked', 'done', 'archived'].map((s) => el('option', { value: s, text: s, selected: s === ui.state }))),
     projects.map((p) => el('button', { class: 'secondary small', onclick: async () => {
       const ok = await ask({ title: `${p.paused ? 'Resume' : 'Pause'} project ${p.id}?`, text: p.paused ? 'Its ready items can start again.' : 'None of its items will start. Running work finishes.', action: p.paused ? 'Resume' : 'Pause' });
       if (ok) await act(`Project ${p.id} ${p.paused ? 'resumed' : 'paused'}.`, () => api(`/api/projects/${p.id}/${p.paused ? 'resume' : 'pause'}`, {}));
@@ -253,7 +311,59 @@ function itemRow(item, detail) {
   return row;
 }
 
-function itemDetail({ item, events, checks, runs }) {
+function reviewPanel(item, review) {
+  if (!review) return null;
+  const validation = review.validation;
+  const latest = review.rounds[review.rounds.length - 1];
+  const version = latest && { round: latest.round, snapshot: latest.snapshot };
+  const overrideVersion = review.override_version || version;
+  const diff = el('pre', {});
+  const overrideFindings = el('textarea', { 'aria-label': 'Override findings JSON', placeholder: 'Findings JSON array' });
+  const learningTrigger = el('input', { 'aria-label': 'Learning trigger', placeholder: 'Trigger' });
+  const learningLesson = el('input', { 'aria-label': 'Learning lesson', placeholder: 'Lesson' });
+  const learningGuard = el('input', { 'aria-label': 'Learning guard', placeholder: 'Guard or none-yet', value: 'none-yet' });
+  const inputs = (validation?.findings || []).map(f => ({ finding: f,
+    status: el('select', { 'aria-label': `Decision for ${f.ref}` }, el('option', { value: '', text: 'Choose a decision' }), ['confirmed', 'refuted', 'unverifiable'].map(v => el('option', { value: v, text: v }))),
+    note: el('input', { 'aria-label': `Reason for ${f.ref}`, placeholder: 'one-line reason' }) }));
+  return el('div', {}, el('h3', { text: 'Review' }),
+    review.start_version ? el('button', { onclick: async () => { await act('Review queued.', async () => { const result = await api(`/api/items/${item.id}/review/start`, { version: review.start_version }); if (result.status !== 'queued') throw new Error(`Review not queued: ${result.status}.`); return result; }); } }, 'Start review') : null,
+    review.rounds.length ? review.rounds.map(r => el('div', { class: 'detail' },
+      el('div', { class: 'small', text: `Round ${r.round} · ${r.state} · ${r.outcome || 'pending'} · tier ${r.tier || 'unknown'} · ${r.reviewer.cli || 'unknown'} / ${r.reviewer.model || 'unknown'} (${r.reviewer.identity_source}) · containment ${r.containment || 'unknown'} · quota ${r.quota.status}${r.quota.retry_at ? ` (retry timestamp ${r.quota.retry_at})` : ''} · snapshot ${r.snapshot}` }),
+      r.findings.map(f => el('pre', { text: JSON.stringify(f, null, 2) })),
+      r.followups?.length ? el('div', {}, el('h4', { text: 'Follow-ups' }), r.followups.map(f => el('pre', { text: JSON.stringify(f, null, 2) }))) : null,
+      r.contract ? el('div', {}, el('h4', { text: 'Correction contract' }), el('pre', { text: typeof r.contract === 'string' ? r.contract : JSON.stringify(r.contract, null, 2) })) : null,
+      r.advice ? el('div', {}, el('h4', { text: 'Advice and assessment history' }), el('pre', { text: JSON.stringify(r.advice, null, 2) })) : null)) : el('p', { text: 'No review rounds.' }),
+    latest ? el('button', { onclick: async () => { try { const result = await api(`/api/items/${item.id}/review/diff`, { version }); diff.textContent = result.status === 'available' ? result.diff : `Diff ${result.status}.`; } catch (error) { notice(error.message); } } }, 'Read snapshot diff') : null,
+    diff,
+    latest && review.waiting_for !== 'acceptance' && ['needs-review', 'awaiting-validation'].includes(item.state) ? el('div', {}, learningTrigger, learningLesson, learningGuard, el('button', { onclick: async () => {
+      await act('Learning recorded.', async () => { const result = await api(`/api/items/${item.id}/learning`, { trigger: learningTrigger.value, lesson: learningLesson.value, guard: learningGuard.value }); if (result.status !== 'added') throw new Error(`Learning not added: ${result.status}.`); return result; });
+    } }, 'Record learning')) : null,
+    latest && review.waiting_for !== 'acceptance' && (item.state === 'awaiting-validation' || (item.state === 'parked' && ['review-failed', 'review-unresolved', 'needs-input'].includes(item.park_tag))) ? el('button', { onclick: async () => {
+      const answer = await ask({ title: `Override review for ${item.id}?`, text: 'Record your reason and return the item to needs-review.', action: 'Override pass', reason: true });
+      if (answer) await act('Review overridden.', async () => { const result = await api(`/api/items/${item.id}/review/override-pass`, { version, reason: answer.reason }); if (result.status !== 'overridden') throw new Error('Review changed; reload before overriding.'); return result; });
+    } }, 'Override pass…') : null,
+    latest && review.waiting_for !== 'acceptance' && (item.state === 'needs-review' || item.state === 'awaiting-validation' || (item.state === 'parked' && ['review-failed', 'review-unresolved', 'needs-input'].includes(item.park_tag))) ? el('div', {}, overrideFindings, el('button', { onclick: async () => {
+      let findings; try { findings = JSON.parse(overrideFindings.value); } catch { notice('Enter a findings JSON array.'); return; }
+      const answer = await ask({ title: `Request changes for ${item.id}?`, text: 'Record a reason and send these findings to the worker.', action: 'Request changes', reason: true });
+      if (answer) await act('Changes requested.', async () => { const result = await api(`/api/items/${item.id}/review/override-changes`, { version: overrideVersion, reason: answer.reason, findings }); if (result.status !== 'overridden') throw new Error(`Changes not queued: ${result.status}.`); return result; });
+    } }, 'Override changes…')) : null,
+    item.state === 'awaiting-validation' && review.waiting_for === 'advice' && latest ? el('button', { onclick: async () => {
+      await act('Advice skipped.', async () => { const result = await api(`/api/items/${item.id}/review/skip-advice`, { version }); if (result.status !== 'skipped') throw new Error('Review changed; reload before skipping advice.'); return result; });
+    } }, 'Skip advice') : null,
+    validation?.command ? el('pre', { text: `Acceptance evidence\n${JSON.stringify({ command: validation.command, replay: validation.replay }, null, 2)}` }) : null,
+    inputs.length ? el('div', {}, inputs.map(({ finding, status, note }) => el('div', { class: 'detail' }, el('pre', { text: `${finding.ref}\n${JSON.stringify(finding, null, 2)}` }), status, note)),
+      el('button', { onclick: async () => {
+        if (inputs.some(x => !x.status.value || !x.note.value.trim())) { notice('Each finding needs a decision and one-line reason.'); return; }
+        await act('Validation submitted.', async () => {
+          const validationVersion = validation.attempt !== undefined ? { attempt: validation.attempt, snapshot: validation.snapshot } : { round: validation.round, snapshot: validation.snapshot };
+          const result = await api(`/api/items/${item.id}/review/validate`, { version: validationVersion, answers: inputs.map(x => ({ id: x.finding.ref, status: x.status.value, note: x.note.value })) });
+          if (result.status === 'stale') throw new Error('Review changed; reload before validating.');
+          return result;
+        });
+      } }, 'Validate findings')) : null);
+}
+
+function itemDetail({ item, events, checks, runs, review, superseded }) {
   const button = (label, onclick, cls = 'secondary small') => el('button', { class: cls, onclick }, label);
   const a = [];
   const post = (verb, body = {}) => api(`/api/items/${item.id}/${verb}`, body);
@@ -280,6 +390,11 @@ function itemDetail({ item, events, checks, runs }) {
     el('h3', { text: 'Acceptance' }), el('pre', { text: item.spec.acceptance.map((c) => c.kind === 'rubric' ? `rubric: ${c.text}` : `${c.kind}: ${c.argv.join(' ')}`).join('\n') }),
     el('h3', { text: 'Allowed files' }), el('pre', { text: item.spec.allowlist.join('\n') }),
     el('div', { class: 'actions' }, a),
+    reviewPanel(item, review),
+    superseded?.attempts?.length ? el('div', {}, el('h3', { text: 'Earlier worktrees' }), superseded.attempts.map(r => el('div', { class: 'item' }, el('span', { class: 'grow', text: `attempt ${r.attempt} · ${r.path}` }), el('button', { class: 'small', onclick: async () => {
+      const answer = await ask({ title: `Remove attempt ${r.attempt}?`, text: 'This may discard uncommitted files in the displayed worktree. Existing resource protections still apply.', detail: r.path, action: 'Remove worktree' });
+      if (answer) await act('Cleanup attempted.', async () => { const result = await api(`/api/items/${item.id}/superseded/cleanup`, { currentRunId: superseded.currentRunId, runId: r.runId, resourceId: r.resourceId, confirm: true }); if (result.status !== 'removed') throw new Error(`Worktree retained: ${result.status}.`); return result; });
+    } }, 'Remove…')))) : null,
     runs.length ? el('div', {}, el('h3', { text: 'Runs' }), runs.map((r) => el('div', { class: 'item' }, el('span', { class: 'grow', text: `attempt ${r.attempt} · ${r.state} · ${r.run_id || 'not started'}${r.worktree ? ' · ' + r.worktree : ''}` }),
       r.run_id ? el('button', { class: 'secondary small', onclick: () => { screen = 'runs'; ui.runDetail = r.run_id; refresh(true); } }, 'Open run') : null))) : null,
     checks.length ? el('div', {}, el('h3', { text: 'Checks' }), checks.map((c) => el('div', { class: 'small', text: `#${c.id} tier ${c.tier} ${c.status}${c.verdict ? ' · ' + c.verdict + ': ' + (c.reason || '') : ''}` }))) : null,

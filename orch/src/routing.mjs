@@ -4,7 +4,7 @@ import path from 'node:path';
 import {setting} from './config.mjs';
 import {OrchError} from './errors.mjs';
 import {getAdapter,PUBLIC_ADAPTERS} from './adapters/index.mjs';
-import {canonicalId,familyOf,loadRoster} from './models.mjs';
+import {canonicalId,familyOf,loadRoster,modelIdentity} from './models.mjs';
 import {computePick,readLedger,ledgerPath} from './ledger.mjs';
 import {evaluateQuota,quotaSnapshot} from './quota.mjs';
 
@@ -42,7 +42,7 @@ export function validateRoutingPolicy(raw){
     if(adapter.validateRequest)try{adapter.validateRequest({model:p.model,agent:launch.agent,effort:launch.effort,flags:launch.flags,role:p.role==='reviewer'?'review':'implement'});}catch(e){fail('Execution profile cannot launch: '+e.message);}
     return {id:identifier(p.id),cli:p.cli,harnessVersion:p.harnessVersion,model:p.model,role:p.role,account:identifier(p.account),billing:p.billing,enabled:p.enabled,availability:{status:p.availability.status,checkedAt:p.availability.checkedAt??null},qualification:{status:p.qualification.status,evidence:p.qualification.evidence??null},launch:{agent:launch.agent??null,effort:launch.effort??null,flags:[...launch.flags]},capability:identifier(p.capability),supports:{types:list(s.types,Object.keys(TYPES)),classes:list(s.classes,['C1','C2','C3','C4']),risks:list(s.risks,['standard','critical']),tools:list(s.tools),modalities:list(s.modalities,['text','image','audio','video','document']),contextTokens:amount(s.contextTokens)},costRank:amount(p.costRank,100),latencyRank:amount(p.latencyRank,100)};
   });
-  if(new Set(profiles.map(p=>p.id)).size!==profiles.length||new Set(profiles.map(p=>JSON.stringify([p.role,p.cli,canonicalId(p.model)]))).size!==profiles.length)fail('Ambiguous profile/model/account selectors; an execution route must be unique');
+  if(new Set(profiles.map(p=>p.id)).size!==profiles.length||new Set(profiles.map(p=>JSON.stringify([p.role,p.cli,canonicalId(p.model),p.launch]))).size!==profiles.length)fail('Ambiguous profile/model/launch selectors; an execution route must be unique');
   return {version:1,catalogVersion:identifier(raw.catalogVersion),availabilityMaxAgeMinutes:maxAge,preference:raw.preference,profiles};
 }
 
@@ -64,7 +64,7 @@ export function selectRouting({policy,task,role,candidates,roster=[],implementer
   const requiredClass=role==='reviewer'&&task.risk==='critical'?'C4':task.class;
   const out={enabled:true,policyVersion:policy.version,catalogVersion:policy.catalogVersion,task,requiredClass,mode,status:'no-eligible-route',profile:null,pick:null,profiles:[],quota:null};
   if(task.class==='C0')return {...out,status:'action-required',reason:'C0 requires an explicit recorded deterministic action route; no model launch selected'};
-  const impl=new Set(implementerModels.map(canonicalId)),families=new Set(implementerModels.map(m=>familyOf(m,roster)));
+  const impl=new Set(implementerModels.map(modelIdentity)),families=new Set(implementerModels.map(m=>familyOf(m,roster)));
   out.profiles=policy.profiles.map((p,index)=>{
     const c=candidates.find(c=>c.cli===p.cli&&c.model===p.model),reasons=[];let unknown=false;
     if(!c)reasons.push('excluded by roster eligibility');
@@ -79,7 +79,7 @@ export function selectRouting({policy,task,role,candidates,roster=[],implementer
     if(p.supports.contextTokens<task.contextTokens)reasons.push('insufficient context allowance');
     for(const key of ['tools','modalities'])if(task[key].some(v=>!p.supports[key].includes(v)))reasons.push('required '+key+' unsupported');
     const sameFamily=role==='reviewer'&&families.has(familyOf(p.model,roster));
-    if(role==='reviewer'&&impl.has(canonicalId(p.model)))reasons.push('implementer model cannot review itself');
+    if(role==='reviewer'&&impl.has(modelIdentity(p.model)))reasons.push('implementer model cannot review itself');
     if(sameFamily&&task.risk==='critical')reasons.push('critical review requires a different model family');
     if(role==='reviewer'&&task.risk==='critical'&&(!implementerModels.length||[p.model,...implementerModels].some(m=>!roster.find(r=>canonicalId(r.model)===canonicalId(m))?.family)))reasons.push('critical review requires known roster family identities');
     // Only task-eligible profiles influence unknown-vs-ineligible outcomes.

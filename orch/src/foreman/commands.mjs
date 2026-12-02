@@ -2,11 +2,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { OrchError } from '../errors.mjs';
-import { openStore, addProject, setProjectSetup, enqueue, parkItem, requeueItem, archiveItem, acceptItem, summary, answerCheck, requestCheckNow } from './api.mjs';
+import { openStore, addProject, setProjectSetup, enqueue, parkItem, requeueItem, archiveItem, acceptItem, summary, answerCheck, requestCheckNow, showOperatorReview, startOperatorReview, validateOperatorReview, skipOperatorAdvice, readOperatorReviewDiff, publicForemanEvent, overrideOperatorReviewPass, overrideOperatorReviewChanges, addProjectLearning, listProjectLearnings, promoteProjectLearning, listSupersededAttempts, cleanupSupersededAttempt } from './api.mjs';
 import { runForeman } from './daemon.mjs';
 import { foremanHolder } from './lock.mjs';
 import { readSettings, saveSettings } from './settings.mjs';
 import { loadConfig } from '../config.mjs';
+import { operatorRouteResolver } from './operator-route.mjs';
+import { compileSafePattern } from './task-routing.mjs';
 
 function actorOf(args) {
   const by = args.by;
@@ -98,12 +100,64 @@ export async function cmdForeman(args, io = console) {
         if (args.progress) patch.progress = JSON.parse(args.progress);
         if (args.defaultRoute) patch.defaultRoute = JSON.parse(args.defaultRoute);
         if (args.purgeIgnored !== undefined) patch.purgeIgnored = JSON.parse(args.purgeIgnored);
+        if (args.review !== undefined) patch.review = JSON.parse(args.review);
         if (Object.keys(patch).length) saveSettings(store, patch, actor);
         const now = readSettings(store);
         out(args, io, now, Object.entries(now).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join('\n'));
         return { ...now, exitCode: 0 };
       }
+      case 'review': {
+        if (a1 === 'show' && a2) {
+          const view = showOperatorReview(store, a2);
+          out(args, io, view, JSON.stringify(view, null, 2));
+          return { ...view, exitCode: 0 };
+        }
+        if (['start', 'validate', 'skip-advice', 'diff', 'override-pass', 'override-changes'].includes(a1) && a2 && typeof args.request === 'string') {
+          let request;
+          try { request = JSON.parse(args.request); } catch { throw new OrchError('request must be JSON', 'foreman-bad-validation'); }
+          const resolver = a1 === 'validate' ? await operatorRouteResolver(store, a2, args['state-root']) : undefined;
+          const result = a1 === 'start' ? await startOperatorReview(store, a2, request.version, actor, args['state-root']) : a1 === 'override-changes' ? await overrideOperatorReviewChanges(store, a2, request.version, request.reason, request.findings, actor, args['state-root']) : a1 === 'validate' ? validateOperatorReview(store, a2, request.version, request.answers, actor, resolver) : a1 === 'skip-advice' ? skipOperatorAdvice(store, a2, request.version, actor) : a1 === 'override-pass' ? overrideOperatorReviewPass(store, a2, request.version, request.reason, actor) : readOperatorReviewDiff(store, a2, request.version);
+          out(args, io, result, JSON.stringify(result, null, 2));
+          return { ...result, exitCode: ['stale', 'qualification-required', 'claim-unavailable', 'unavailable', 'needs-validation'].includes(result.status) ? 2 : 0 };
+        }
+        throw new OrchError('usage: orch foreman review show <item> | start|validate|skip-advice|diff|override-pass|override-changes <item> --request <json>', 'missing-arg');
+      }
+      case 'learning': {
+        if (a1 === 'list' && a2) { const result = listProjectLearnings(store, a2); out(args, io, result, JSON.stringify(result, null, 2)); return { ...result, exitCode: 0 }; }
+        if (['add', 'promote'].includes(a1) && a2 && typeof args.request === 'string') {
+          let request; try { request = JSON.parse(args.request); } catch { throw new OrchError('request must be JSON', 'foreman-bad-learning'); }
+          const result = a1 === 'add' ? addProjectLearning(store, a2, request, actor) : promoteProjectLearning(store, a2, request.id, request.guard, actor);
+          out(args, io, result, JSON.stringify(result, null, 2)); return { ...result, exitCode: result.status === 'stale' ? 2 : 0 };
+        }
+        throw new OrchError('usage: orch foreman learning list <project> | add <item> --request <json> | promote <project> --request <json>', 'missing-arg');
+      }
+      case 'superseded': {
+        if (a1 === 'list' && a2) { const result = listSupersededAttempts(store, a2, args['state-root']); out(args, io, result, JSON.stringify(result, null, 2)); return { ...result, exitCode: 0 }; }
+        if (a1 === 'cleanup' && a2 && typeof args.request === 'string') {
+          let request; try { request = JSON.parse(args.request); } catch { throw new OrchError('request must be JSON', 'foreman-bad-cleanup'); }
+          const result = await cleanupSupersededAttempt(store, a2, request, actor, args['state-root']); out(args, io, result, JSON.stringify(result, null, 2)); return { ...result, exitCode: result.status === 'removed' ? 0 : 2 };
+        }
+        throw new OrchError('usage: orch foreman superseded list <item> | cleanup <item> --request <json>', 'missing-arg');
+      }
       case 'project': {
+        if (a1 === 'routing-rules' && a2) {
+          if (!store.getProject(a2)) throw new OrchError('project not found', 'foreman-no-project');
+          if (args.rules !== undefined) {
+            let rules;
+            try {
+              rules = JSON.parse(args.rules);
+              if (!Array.isArray(rules) || rules.length > 100) throw new Error();
+              for (const r of rules) {
+                if (!r || Object.keys(r).some(k => !['pattern', 'minClass', 'cloud', 'minBand'].includes(k)) || typeof r.pattern !== 'string' || r.pattern.length > 200 || !/^C[1-4]$/.test(r.minClass) || typeof r.cloud !== 'boolean' || (r.minBand != null && !['A', 'B', 'C', 'D'].includes(r.minBand))) throw new Error();
+                compileSafePattern(r.pattern);
+              }
+            } catch { throw new OrchError('rules must be a JSON array of {pattern,minClass,cloud}', 'foreman-bad-routing-rules'); }
+            store.tx(() => { store.kvSet(`routing-rules:${a2}`, JSON.stringify(rules)); store.event('routing-rules', { actor, data: { project: a2, rules } }); });
+          }
+          const rules = JSON.parse(store.kvGet(`routing-rules:${a2}`) || '[]');
+          out(args, io, { project: a2, rules }, JSON.stringify(rules, null, 2));
+          return { project: a2, rules, exitCode: 0 };
+        }
         // `--setup '["npm","ci"]'` is a JSON array (an argv, never a shell string); `none` clears it.
         const setupArgv = (value) => {
           if (value === undefined) return undefined;
@@ -160,7 +214,7 @@ export async function cmdForeman(args, io = console) {
       case 'item': {
         const item = store.getItem(a1);
         if (!item) throw new OrchError(`no such item: ${a1}`, 'foreman-no-item');
-        const view = { ...item, events: store.events({ item: a1, limit: 50 }), checks: store.listChecks({ item: a1 }) };
+        const view = { ...item, events: store.events({ item: a1, limit: 50 }).map(publicForemanEvent), checks: store.listChecks({ item: a1 }) };
         out(args, io, view, `${item.id}  ${item.state}  ${item.priority}  ${item.title}`);
         return { ...view, exitCode: 0 };
       }

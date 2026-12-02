@@ -11,7 +11,7 @@ orch foreman project add --id alpha --repo C:\path\to\repo
 orch foreman project update alpha --setup '["npm","ci"]'   # optional: install dependencies in each fresh worktree ("Project setup command")
 orch enqueue --file item.json            # or the `enqueue` MCP tool
 orch foreman goal approve g1 --project alpha
-orch foreman settings --defaultRoute "{\"cli\":\"opencode\",\"model\":\"igm-local/qwen3.8-flash-next-halogen-flash\"}"
+orch foreman settings --defaultRoute "{\"cli\":\"opencode\",\"model\":\"igm-local/qwen3.8-flash-next-halogen-flash\"}"   # fallback for legacy items without `task`, and `preferredLocal` constraint for structured `task` items routed through `routingPolicy` / `ORCH_ROUTING_POLICY`
 orch foreman start                        # runs until `orch foreman stop`
 orch foreman status
 ```
@@ -26,11 +26,14 @@ orch foreman status
   "handoff": "TASK: ...  (the worker's instructions, as in templates/handoff.md)",
   "allowlist": ["test/parser.test.mjs"],
   "acceptance": [{"kind": "command", "argv": ["node", "--test", "test/parser.test.mjs"]}],
-  "size": "XS",
+  "task": {
+    "version": 1, "type": "helper", "class": "C2", "size": "XS",
+    "risk": "standard", "tools": [], "modalities": ["text"],
+    "contextTokens": 8192, "capability": "coding"
+  },
   "priority": "P2",
   "latency": "whenever",
-  "depends_on": [],
-  "route": {"cli": "opencode", "model": "..."}
+  "depends_on": []
 }
 ```
 
@@ -52,7 +55,15 @@ Use `purgeIgnored` for caches that contain executable content, such as Python by
 
 A failed run is never retried automatically (orch's rule: a second attempt needs a recorded change). Requeue with `orch foreman requeue <id>` after amending. After you merge a verified item yourself, record it with `orch foreman accept <id>` or the `foreman_accept` MCP tool.
 
-The Foreman MCP tools are `enqueue`, `foreman_status`, `foreman_items`, `foreman_checks`, `foreman_verdict`, and `foreman_accept`.
+For review audit, use `orch foreman review show <item> --json` or `foreman_review_show`. It shows recorded rounds, containment, reviewer identity source, findings and recorded quota deferral, without claim credentials. The quota display is audit evidence, not a fresh admission decision. Use `orch foreman review diff <item> --request '<JSON>'` or `foreman_review_diff` with `{"version":{"round":1,"snapshot":"<displayed SHA>"}}` to read the recorded snapshot diff. The read is bounded; unavailable diffs are refused, while oversized diffs return a truncated `--stat` preview (`truncated: true`). It never substitutes the current worktree.
+
+For a findings validation, submit the complete displayed set with one-line reasons and the displayed round and snapshot using `orch foreman review validate <item> --request '<JSON>'` or `foreman_review_validate`. For advice only, `orch foreman review skip-advice <item> --request '<JSON>'` or `foreman_review_skip_advice` uses the same version shape. Reload after a stale response. Skipping advice returns the item to ordinary `needs-review`; it does not accept or merge it. Confirmed findings without a trusted correction decision are parked for human resolution. Containment breaches require investigation and are not bypassed by advice skip. The GUI exposes these review views and actions under item details.
+
+Manual Start and Override Pass/Changes are exposed by the CLI, MCP and item panel. Start uses the displayed `{attempt,snapshot}` and currently returns `qualification-required`: the production daemon has no project qualification provider. Overrides use the displayed `{round,snapshot}` and a reason; Changes also requires a findings array and charges an attempt. Stale or unsafe requests are refused. Escalation uses the original run's qualified routing task; older runs without it park rather than choosing a client-provided route. No review action implies permission to merge or deploy.
+
+New Foreman items require the structured routing `task` described in the routing documentation; task size, class and capability must agree with any corresponding item fields. Existing saved items retain legacy routing. `orch foreman project routing-rules <project> --rules '<JSON>'` records path rules with `pattern`, `minClass`, `cloud` and optional `minBand` (A–D, matching roster `capability_tier`); rules raise requirements and may require cloud. For tasks that do not require cloud or specify an item route, `defaultRoute` selects its exact profile and parks the item if that profile cannot meet the task rather than falling back to another local profile; the Foreman never loads or switches a gateway model. Verified critical scope is checked again before review. Qualified subscription routes still require the configured quota binding. Routing integration remains under verification; project review qualification is a separate rollout gate.
+
+The GUI can record and promote project learnings only with password authentication; a passwordless local session is insufficient. CLI and MCP learning writes currently refuse requests because those entry points have no trusted operator proof; listing remains available. Superseded worktrees can be previewed and explicitly removed through the item panel or `orch foreman superseded list|cleanup`; current resource and claim protections still apply.
 
 ## Project setup command
 
@@ -122,7 +133,7 @@ orch gui serve --no-foreman                                              # GUI o
 
 `orch gui serve` refuses a non-loopback address until a password is set. Sign-in uses an HttpOnly, SameSite=Strict cookie, a per-session CSRF token on every change, Host and Origin checks, and a login rate limit; the page is plain HTTP, so keep it on a trusted LAN. The password is stored only as a scrypt hash in `<state root>/gui/auth.json`, and never goes on the command line.
 
-Screens: **Overview** (Foreman state with pause/resume, queue counts, local lane permits used, gateway slots and queue when `igmUrl` is set, goals to approve, recent activity), **Queue** (filter, add an item with every schema error shown, details, park/requeue/accept/archive/pause/priority, pending progress checks with a verdict form), **Claims** (claim, release, finish), **Runs** (recent runs, live log tail, result, cancel with a required reason, request a progress check), **Worktrees** (list, cleanup preview, then apply after a dialog that lists exactly what will be removed). Every change calls the same engine functions as the CLI, runs destructive steps behind a native dialog (Cancel focused first, a reason where one is recorded), and is written to the audit log with the browser session. Long operations (finish, cleanup apply) run as jobs. Not in this version: goal editing beyond approve, a review/gate screen, quota, settings and audit screens.
+Screens: **Overview** (Foreman state and settings), **Queue** (items, progress checks and review audit/actions), **Claims**, **Runs**, and **Worktrees**. Changes use the shared engine and are audited with the browser session. Review quota data reflects recorded deferrals, not live quota admission. Long operations such as finish and cleanup apply run as jobs.
 
 ## Limits in this version
 

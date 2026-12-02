@@ -15,7 +15,7 @@ import { OrchError } from './errors.mjs';
 import { nowIso, readJson, readTailLines, writeJsonAtomic } from './util.mjs';
 import { setting } from './config.mjs';
 import { paths, readRun, keeperFacts, TERMINAL } from './store.mjs';
-import { canonicalId, familyOf, loadRoster } from './models.mjs';
+import { canonicalId, familyOf, loadRoster, modelIdentity } from './models.mjs';
 import { git, splitZ, topLevel, worktreeList } from './git.mjs';
 import { readRounds, computeGate } from './gate.mjs';
 import { publishExclusive } from './exclusive.mjs';
@@ -285,7 +285,7 @@ function writeMarker(file, doc) {
 export function computePick({ roster, rows, workload, size, implementerModels = [] }) {
   if (!WORKLOADS.includes(workload)) throw new OrchError('--workload must be implement or review', 'bad-workload');
   if (!SIZES.includes(size)) throw new OrchError('--size must be XS, S or M', 'bad-size');
-  const implCanon = new Set(implementerModels.map(canonicalId).filter(Boolean));
+  const implCanon = new Set(implementerModels.map(modelIdentity).filter(Boolean));
   const implFam = new Set(implementerModels.map((m) => familyOf(m, roster)).filter(Boolean));
   const excluded = [];
   const cands = [];
@@ -295,7 +295,7 @@ export function computePick({ roster, rows, workload, size, implementerModels = 
     if (!(m.workloads || []).includes(workload)) return excluded.push({ model: tag, why: `not suited to ${workload}` });
     if (m.requires_permission) return excluded.push({ model: tag, why: 'needs the owner\'s permission per run' });
     if (m.lane === 'local' && !['XS', 'S'].includes(size)) return excluded.push({ model: tag, why: `local models only for XS/S (size ${size})` });
-    if (workload === 'review' && implCanon.has(c)) return excluded.push({ model: tag, why: 'the implementer\'s own model' });
+    if (workload === 'review' && implCanon.has(modelIdentity(m.model))) return excluded.push({ model: tag, why: 'the implementer\'s own model' });
     const mine = rows.filter((r) => r.workload === workload && canonicalId(r.model_canonical || r.model_actual || r.model_requested) === c);
     const failures = mine.filter((r) => FAILURE_DISPOSITIONS.has(r.disposition)).length;
     if (failures >= 2) return excluded.push({ model: tag, why: `${failures} recorded ${workload} failures` });

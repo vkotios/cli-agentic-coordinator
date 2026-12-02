@@ -11,6 +11,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../config.mjs';
+import { loadRoster } from '../models.mjs';
 import { OrchError } from '../errors.mjs';
 import { laneOccupancy } from '../commands.mjs';
 import { Store } from '../foreman/store.mjs';
@@ -126,7 +127,7 @@ export async function startGui(options = {}) {
       pending_checks: store.listChecks({ status: 'pending' }).length,
       projects: store.listProjects(),
       goals: store.listGoals(),
-      events: store.events({ after: Math.max(0, Number(store.q('SELECT COALESCE(MAX(seq),0) AS m FROM events').get().m) - 15), limit: 15 }).reverse(),
+      events: store.events({ after: Math.max(0, Number(store.q('SELECT COALESCE(MAX(seq),0) AS m FROM events').get().m) - 15), limit: 15 }).map(fm.publicForemanEvent).reverse(),
       settings: { tickSeconds: settings.tickSeconds, maxConcurrent: settings.maxConcurrent, igmUrl: settings.igmUrl },
     };
   });
@@ -137,11 +138,63 @@ export async function startGui(options = {}) {
     return { paused: params[0] === 'pause' };
   });
 
+  route('GET', '/api/foreman/review-settings', async () => {
+    let roster = [];
+    try { roster = loadRoster().models.map(m => ({ cli: m.cli, model: m.model, workloads: m.workloads, cost_class: m.cost_class })); } catch { /* settings remain readable without a roster */ }
+    return { review: readSettings(store).review, version: store.getSetting('foreman').version, roster, adviceQuality: fm.adviceQualityCounts(store) };
+  });
+  route('POST', '/api/foreman/review-settings', async ({ body, session }) => store.tx(() => {
+    if (!passwordSet) throw new OrchError('review settings require an authenticated operator session', 'foreman-operator-required');
+    need(Number.isInteger(body.version) && body.version === store.getSetting('foreman').version, 'settings changed; reload before saving', 409);
+    try { saveSettings(store, { review: body.review }, `gui:${session.id}`); }
+    catch (error) {
+      if (error instanceof Error && /^(?:invalid review settings:|unknown Foreman setting:|purgeIgnored must be)/.test(error.message)) {
+        throw new HttpError(400, error.message);
+      }
+      throw error;
+    }
+    audit(session, 'review-settings', {}, true);
+    return { review: readSettings(store).review, version: store.getSetting('foreman').version };
+  }));
+  route('GET', '/api/items/([a-z0-9-]+-\\d{4,})/review', async ({ params }) => fm.showOperatorReview(store, params[0]));
+  route('GET', '/api/items/([a-z0-9-]+-\\d{4,})/superseded', async ({ params }) => fm.listSupersededAttempts(store, params[0], cfg.stateRoot));
+  route('POST', '/api/items/([a-z0-9-]+-\\d{4,})/superseded/cleanup', async ({ params, body, session }) => fm.cleanupSupersededAttempt(store, params[0], body, `gui:${session.id}`, cfg.stateRoot));
+  route('GET', '/api/projects/([a-z0-9-]+)/learnings', async ({ params }) => fm.listProjectLearnings(store, params[0]));
+  route('POST', '/api/items/([a-z0-9-]+-\\d{4,})/learning', async ({ params, body, session }) => fm.addProjectLearning(store, params[0], body, `gui:${session.id}`, passwordSet));
+  route('POST', '/api/projects/([a-z0-9-]+)/learnings/promote', async ({ params, body, session }) => fm.promoteProjectLearning(store, params[0], body.id, body.guard, `gui:${session.id}`, passwordSet));
+  route('POST', '/api/items/([a-z0-9-]+-\\d{4,})/review/start', async ({ params, body, session }) => {
+    const result = await fm.startOperatorReview(store, params[0], body.version, `gui:${session.id}`, cfg.stateRoot);
+    audit(session, 'review:start', { item: params[0] }, result.status === 'queued');
+    return result;
+  });
+  route('POST', '/api/items/([a-z0-9-]+-\\d{4,})/review/diff', async ({ params, body }) => fm.readOperatorReviewDiff(store, params[0], body.version));
+  route('POST', '/api/items/([a-z0-9-]+-\\d{4,})/review/skip-advice', async ({ params, body, session }) => {
+    const result = fm.skipOperatorAdvice(store, params[0], body.version, `gui:${session.id}`);
+    audit(session, 'review:skip-advice', { item: params[0] }, result.status === 'skipped');
+    return result;
+  });
+  route('POST', '/api/items/([a-z0-9-]+-\\d{4,})/review/validate', async ({ params, body, session }) => {
+    const { operatorRouteResolver } = await import('../foreman/operator-route.mjs');
+    const resolver = await operatorRouteResolver(store, params[0], cfg.stateRoot);
+    const result = fm.validateOperatorReview(store, params[0], body.version, body.answers, `gui:${session.id}`, resolver);
+    audit(session, 'review:validate', { item: params[0] }, result.status === 'validated');
+    return result;
+  });
+  route('POST', '/api/items/([a-z0-9-]+-\\d{4,})/review/override-pass', async ({ params, body, session }) => {
+    const result = fm.overrideOperatorReviewPass(store, params[0], body.version, body.reason, `gui:${session.id}`);
+    audit(session, 'review:override-pass', { item: params[0] }, result.status === 'overridden');
+    return result;
+  });
+  route('POST', '/api/items/([a-z0-9-]+-\\d{4,})/review/override-changes', async ({ params, body, session }) => {
+    const result = await fm.overrideOperatorReviewChanges(store, params[0], body.version, body.reason, body.findings, `gui:${session.id}`, cfg.stateRoot);
+    audit(session, 'review:override-changes', { item: params[0] }, result.status === 'overridden');
+    return result;
+  });
   route('GET', '/api/items', async ({ query }) => ({ items: store.listItems({ project: query.get('project') || undefined, state: query.get('state') || undefined }).map(itemView) }));
   route('GET', '/api/items/([a-z0-9-]+-\\d{4,})', async ({ params }) => {
     const item = store.getItem(params[0]);
     need(item, 'no such item', 404);
-    return { item, events: store.events({ item: params[0], limit: 100 }), checks: store.listChecks({ item: params[0] }), runs: store.runsFor(params[0]) };
+    return { item, events: store.events({ item: params[0], limit: 100 }).map(fm.publicForemanEvent), checks: store.listChecks({ item: params[0] }), runs: store.runsFor(params[0]) };
   });
   route('POST', '/api/items', async ({ body, session }) => {
     const created = fm.enqueue(store, body, `gui:${session.id}`);

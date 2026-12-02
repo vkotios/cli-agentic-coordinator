@@ -48,25 +48,32 @@ export function worktreeRecordForDir(cfg, dir) {
   return listWorktreeRecords(cfg).find((r) => !r.removed_at && samePath(r.path, dir)) || null;
 }
 
-export async function cmdWorktree(cfg, args, io) {
+export async function cmdWorktree(cfg, args, io, opts = {}) {
   const sub = (args._ || [])[0];
-  if (sub === 'create') return withWpOperation(cfg, args.wp, () => worktreeCreate(cfg, args, io));
+  if (sub === 'create') return withWpOperation(cfg, args.wp, () => worktreeCreate(cfg, args, io, opts));
   if (sub === 'list') return worktreeListCmd(cfg, args, io);
   if (sub === 'remove') {
     const rec = readJson(wtFile(cfg, (args._ || [])[1] || ''), null);
-    return withWpOperation(cfg, rec && rec.wp, () => worktreeRemove(cfg, args, io));
+    return withWpOperation(cfg, rec && rec.wp, () => {
+      if (opts.expectedClaimToken !== undefined) {
+        if (!rec?.wp) throw new OrchError('expected claim requires a work package', 'claim-changed');
+        requireClaim(cfg, rec.wp, args.by, opts.expectedClaimToken);
+      }
+      if (opts.guard && opts.guard() !== true) throw new OrchError('worktree cleanup identity changed', 'worktree-stale');
+      return worktreeRemove(cfg, args, io);
+    });
   }
   throw new OrchError('usage: orch worktree create|list|remove ...', 'missing-arg');
 }
 
-async function worktreeCreate(cfg, args, io) {
+async function worktreeCreate(cfg, args, io, opts = {}) {
   const repoArg = req(args, 'repo');
   const wp = req(args, 'wp');
   const slice = req(args, 'slice');
   const by = req(args, 'by');
   const wk = wpKey(wp);
   const sk = sliceKey(slice);
-  requireClaim(cfg, wp, by);
+  requireClaim(cfg, wp, by, opts.expectedClaimToken);
   assertPackageOpen(cfg, wp, by);
 
   const repo = path.resolve(repoArg);

@@ -36,6 +36,7 @@ Shape:
 | `lane` | yes | `local` (a model on your gateway: strictly one run at a time, XS/S slices only) or `cloud` |
 | `workloads` | yes | which of `implement` / `review` pick may propose it for; `[]` = listed but never proposed |
 | `requires_permission` | no | `true`: never proposed by pick, and `orch run` refuses it unless `--owner-approved-model` is given (use it for very expensive models) |
+| `capability_tier` | no | capability band (`A`, `B`, `C`, or `D`, highest to lowest) checked when a Foreman project routing rule sets `minBand` |
 | `cost_class` | no | free text shown in the pick result (`local-free`, `subscription`, `metered`, ...) |
 | `playbook_note` | no | free text for you |
 

@@ -36,7 +36,7 @@ import { git, gitOk, splitZ, resolveCommit, worktreeList, samePath, isInside, to
 import { requireClaim } from './claims.mjs';
 import { paths, readRun, keeperFacts, TERMINAL } from './store.mjs';
 import { getAdapter } from './adapters/index.mjs';
-import { canonicalId, familyOf, loadRoster } from './models.mjs';
+import { familyOf, loadRoster, modelIdentity } from './models.mjs';
 import { prepareRoutingLaunch } from './routing.mjs';
 import { normalizeRepoPath, sha256File } from './scope.mjs';
 import { cmdRun } from './commands.mjs';
@@ -227,12 +227,12 @@ export function compareSourceStatus(before, after) {
 
 /* -------------------------------------------------------------- command -- */
 
-export async function cmdReview(args, io = console) {
+export async function cmdReview(args, io = console, opts = {}) {
   const cfg = loadConfig(args['state-root']);
-  if (args.finish) return finishReview(cfg, String(args.finish), args, io);
-  return withRunOperation(cfg, req(args, 'run'), () => reviewLocked(args, io, cfg));
+  if (args.finish) return finishReview(cfg, String(args.finish), args, io, opts);
+  return withRunOperation(cfg, req(args, 'run'), () => reviewLocked(args, io, cfg, opts));
 }
-async function reviewLocked(args, io, cfg) {
+async function reviewLocked(args, io, cfg, opts) {
 
   const implId = req(args, 'run');
   const impl = readRun(cfg, implId);
@@ -246,13 +246,14 @@ async function reviewLocked(args, io, cfg) {
   const ref = req(args, 'ref');
   const by = req(args, 'by');
   const wp = impl.wp || args.wp || null;
-  if (wp) requireClaim(cfg, wp, by);
+  if (!wp && opts.expectedClaimToken !== undefined) throw new OrchError('expected claim requires a work package', 'claim-changed');
+  if (wp) requireClaim(cfg, wp, by, opts.expectedClaimToken);
 
   // 1. reviewer != implementer, by canonical model id.
   const implModels = [impl.model_requested, impl.model_actual].filter(Boolean);
   await prepareRoutingLaunch({args,cfg,cli:reviewerCli,model,role:'reviewer',implementerModels:implModels});
-  const implCanon = [...new Set(implModels.map(canonicalId))];
-  const revCanon = canonicalId(model);
+  const implCanon = [...new Set(implModels.map(modelIdentity))];
+  const revCanon = modelIdentity(model);
   if (implCanon.includes(revCanon)) {
     throw new OrchError(
       `refused: reviewer model ${model} is the implementer's model (canonical "${revCanon}"; implementer ran ${implModels.join(' / ')}). A reviewer must be a different model.`,
@@ -318,6 +319,7 @@ async function reviewLocked(args, io, cfg) {
   let handoffFile = promptFile;
   try {
     await withWpOperation(cfg, wp, async () => {
+    if (wp && opts.expectedClaimToken !== undefined) requireClaim(cfg, wp, by, opts.expectedClaimToken);
     assertPackageOpen(cfg, wp, by);
     const resource = await beginResource(cfg, { id: reviewId, kind: 'review', review_id: reviewId, wp, by, repo: source, root, path: wt, baseline: commit });
     await withResourceLock(cfg, resource, async () => {
@@ -336,7 +338,10 @@ async function reviewLocked(args, io, cfg) {
     rv.containment = 'not-applicable';
     delete rv.pre;
     writeJsonAtomic(reviewFile(cfg, reviewId), rv);
-    const rm = rv.worktree_created || fs.existsSync(wt) ? await withWpOperation(cfg, wp, () => removeReviewWorktree(cfg, rv)) : { removed: true, error: null };
+    const rm = rv.worktree_created || fs.existsSync(wt) ? await withWpOperation(cfg, wp, () => {
+      if (wp && opts.expectedClaimToken !== undefined) requireClaim(cfg, wp, by, opts.expectedClaimToken);
+      return removeReviewWorktree(cfg, rv);
+    }) : { removed: true, error: null };
     rv.worktree_removed = rm.removed;
     rv.worktree_remove_error = rm.error;
     throw new OrchError(
@@ -380,13 +385,14 @@ async function reviewLocked(args, io, cfg) {
         json: true,
       },
       quiet,
-      { role: 'review', routingImplementerModels: implModels, recordExtra: { review_of: implId, review_id: reviewId, wp, slice: impl.slice || null, by } },
+      { role: 'review', routingImplementerModels: implModels, expectedClaimToken: opts.expectedClaimToken, recordExtra: { review_of: implId, review_id: reviewId, wp, slice: impl.slice || null, by } },
     );
   } catch (e) {
     rv.launch_error = String((e && e.message) || e);
+    if (e?.code === 'quota-deferred') rv.admission = 'quota-refused';
   }
   rv.run_id = launch ? launch.id : null;
-  rv.admission = launch ? launch.admission : 'launch-error';
+  rv.admission = launch ? launch.admission : (rv.admission || 'launch-error');
   if (launch && launch.admission !== 'acquired') {
     const l = /** @type {any} */ (launch);
     rv.launch_error = `admission ${l.admission}: ${l.reason || l.holder_text || ''}`.trim();
@@ -408,7 +414,7 @@ async function reviewLocked(args, io, cfg) {
       return { ...out, exitCode: 4 };
     }
   }
-  return finishReview(cfg, reviewId, args, io);
+  return finishReview(cfg, reviewId, args, io, opts);
 }
 
 /**
@@ -507,16 +513,28 @@ async function waitRunFinished(cfg, runId, maxMs) {
   return true;
 }
 
-async function finishReview(cfg, reviewId, args, io) {
+async function finishReview(cfg, reviewId, args, io, opts = {}) {
   if (!/^rv-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$/.test(reviewId)) throw new OrchError(`invalid review id ${reviewId}`, 'bad-id');
   const file = reviewFile(cfg, reviewId);
   const rv = readEvidence(cfg, 'review', reviewId)?.record;
   if (!rv) throw new OrchError(`no such review: ${reviewId}`, 'no-such-review');
-  return withWpOperation(cfg, rv.wp, () => rv.run_id ? withRunOperation(cfg, rv.run_id, () => finishReviewLocked(cfg, reviewId, args, io, file, rv)) : finishReviewLocked(cfg, reviewId, args, io, file, rv));
+  return withWpOperation(cfg, rv.wp, () => {
+    if (opts.expectedClaimToken !== undefined) {
+      if (!rv.wp) throw new OrchError('expected claim requires a work package', 'claim-changed');
+      requireClaim(cfg, rv.wp, String(args.by || ''), opts.expectedClaimToken);
+    }
+    return rv.run_id ? withRunOperation(cfg, rv.run_id, () => finishReviewLocked(cfg, reviewId, args, io, file, rv, opts)) : finishReviewLocked(cfg, reviewId, args, io, file, rv, opts);
+  });
 }
 
-async function finishReviewLocked(cfg, reviewId, args, io, file, rv) {
+async function finishReviewLocked(cfg, reviewId, args, io, file, initialRv, opts = {}) {
+  const rv = readEvidence(cfg, 'review', reviewId)?.record;
+  if (!rv) throw new OrchError(`no such review: ${reviewId}`, 'no-such-review');
+  if (rv.wp !== initialRv.wp || rv.run_id !== initialRv.run_id) {
+    throw new OrchError(`review ${reviewId} changed while acquiring finish locks`, 'review-stale');
+  }
   if (rv.finished_at) {
+    if (opts.inspectOnly) throw new OrchError('review was already finalized; original session context is unavailable', 'review-context-unavailable');
     const r = readResource(cfg, rv.id);
     if (r && r.state !== 'removed') {
       if (rv.wp) cleanupAuthority(cfg, rv.wp, args.by);
@@ -553,7 +571,7 @@ async function finishReviewLocked(cfg, reviewId, args, io, file, rv) {
     throw e;
   }
   try {
-    return await doFinish(cfg, rv, file, args, io);
+    return await doFinish(cfg, rv, file, args, io, opts);
   } finally {
     try {
       fs.unlinkSync(lock); // our own lock
@@ -563,7 +581,7 @@ async function finishReviewLocked(cfg, reviewId, args, io, file, rv) {
   }
 }
 
-async function doFinish(cfg, rv, file, args, io) {
+async function doFinish(cfg, rv, file, args, io, opts = {}) {
   const wt = rv.worktree;
   const breaches = [];
   const unknown = [];
@@ -660,6 +678,17 @@ async function doFinish(cfg, rv, file, args, io) {
   if (rv.status === 'not-launched' || !rv.run_id) outcome = 'not-launched';
   else if (!runRec || runRec.status !== 'completed') outcome = 'not-reviewed';
   else outcome = 'reviewed';
+
+  // Foreman can inspect containment before deciding whether the same review
+  // session needs a format repair. No durable finish or cleanup occurs here;
+  // finalization repeats the containment inspection before removing anything.
+  if (opts.inspectOnly) {
+    const out = { ...rv, status: 'finished', outcome, containment, breaches, unknown, evidence,
+      reviewer_run_status: runRec?.status ?? null, reviewer_model_actual: runRec?.model_actual ?? null };
+    delete out.pre;
+    emit(args, io, out, reviewText(out));
+    return { ...out, exitCode: exitFor(out) };
+  }
 
   Object.assign(rv, {
     status: 'finished',

@@ -147,6 +147,17 @@ test('S6: pick rules - suited, fewest runs, two failures skip, local only XS/S, 
   assert.throws(() => computePick({ roster: ROSTER, rows: [], workload: 'review', size: 'XL' }), /size/);
 });
 
+test('S6: a review pick excludes effort variants of the implementer\'s model identity', () => {
+  const roster = [...ROSTER, { cli: 'agy', model: 'gemini-4-neon-high', family: 'gemini', lane: 'cloud', workloads: ['review'] }];
+  const p = computePick({ roster, rows: [], workload: 'review', size: 'S', implementerModels: ['gemini-4-neon-medium'] });
+  assert.ok(p.excluded.some((e) => /gemini-4-neon-high/.test(e.model) && /implementer's own model/.test(e.why)),
+    'the high effort variant shares the medium implementer\'s identity');
+  assert.ok(!p.candidates.some((x) => /gemini-4-neon-high/.test(x.model)));
+  assert.equal(p.pick.model, 'localai/qwen3-coder-30b');
+  const other = computePick({ roster, rows: [], workload: 'review', size: 'S', implementerModels: ['mistral-medium-3.5'] });
+  assert.ok(!other.excluded.some((e) => /gemini-4-neon-high/.test(e.model)), 'a different identity is not excluded');
+});
+
 test('S6: pick is deterministic given the ledger (pure and through the CLI), and a review pick needs --for-run', { timeout: 60000 }, async (t) => {
   const c = makeCase('s6-pick');
   t.after(() => c.cleanup());

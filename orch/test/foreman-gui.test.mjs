@@ -11,8 +11,10 @@ import { makeRepo } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
 import { startGui } from '../src/gui/server.mjs';
 import { setPassword, hasPassword } from '../src/gui/auth.mjs';
-import { addProject, enqueue } from '../src/foreman/api.mjs';
+import { addProject } from '../src/foreman/api.mjs';
+import { enqueueLegacyFixture, fixtureTask } from './foreman-fixtures.mjs';
 import { parkIntent } from '../src/foreman/progress.mjs';
+import { callTool } from '../src/mcp.mjs';
 
 const PASSWORD = 'a sufficiently long test password';
 
@@ -73,6 +75,80 @@ function browser(base) {
 const goodItem = (over = {}) => ({
   project: 'alpha', title: 'a task', goal_ref: 'g1', handoff: 'TASK: x', allowlist: ['out.txt'], size: 'XS',
   acceptance: [{ kind: 'command', argv: ['node', '--version'] }], ...over,
+});
+
+for (const password of [true, false]) test(`learning writes ${password ? 'require and accept password authentication' : 'refuse passwordless sessions'}`, async t => {
+  let id;
+  const { base, gui } = await withGui(t, `learning-${password}`, { password, setup: async root => {
+    const store = Store.open(root);
+    try {
+      const item = enqueueLegacyFixture(store, goodItem(), 'test'); id = item.id;
+      const run = store.startRun(id, {}, 'test'); store.updateRun(run.id, { run_id: 'worker' }); store.transition(id, 'verifying', { actor: 'test' });
+      const row = store.queueReview(id, { attempt: run.attempt, runId: run.id, run: 'worker', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true }, 'test');
+      store.prepareReview(id, row); store.attachReview(id, row, 'rv-learning');
+      store.finishReview(id, row, 'rv-learning', { outcome: 'pass', containment: 'clear', unresolved: false }, {}, { autoReview: true }, 'test');
+    } finally { store.close(); }
+  } });
+  if (password) {
+    const b = browser(base); await b.login();
+    const added = await b.post(`/api/items/${id}/learning`, { trigger: 'trigger', lesson: 'lesson', guard: 'none-yet' });
+    assert.equal(added.status, 200); assert.equal(added.json.status, 'added');
+  } else {
+    const { token, session } = gui.sessions.create('127.0.0.1');
+    const response = await fetch(`${base}/api/items/${id}/learning`, { method: 'POST', headers: { cookie: `orch_session=${token}`, 'x-csrf-token': session.csrf, 'content-type': 'application/json' }, body: JSON.stringify({ trigger: 'worker', lesson: 'self approval', guard: 'none-yet' }) });
+    assert.equal(response.status, 409); assert.equal((await response.json()).code, 'foreman-operator-required');
+  }
+});
+
+test('gui review routes bind validation and settings to displayed versions', async (t) => {
+  let id;
+  const { base, root } = await withGui(t, 'operator-review', { setup: async root => {
+    const store = Store.open(root);
+    try {
+      const item = enqueueLegacyFixture(store, goodItem(), 'test'); id = item.id;
+      const run = store.startRun(id, {}, 'test');
+      store.updateRun(run.id, { run_id: 'worker' });
+      store.transition(id, 'verifying', { actor: 'test' });
+      const row = store.queueReview(id, { attempt: run.attempt, runId: run.id, run: 'worker', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'secret-token', autoReview: true }, 'test');
+      store.prepareReview(id, row); store.attachReview(id, row, 'rv-1');
+      store.finishReview(id, row, 'rv-1', { outcome: 'validate-findings', containment: 'clear', unresolved: false, findings: { blocking: [{ id: 'F1', claim: 'broken' }], needsValidation: [] } }, {}, { autoReview: true }, 'test');
+    } finally { store.close(); }
+  } });
+  const b = browser(base);
+  assert.equal((await b.get(`/api/items/${id}/review`)).status, 401);
+  await b.login();
+  const shown = await b.get(`/api/items/${id}/review`);
+  assert.equal(shown.status, 200);
+  assert.doesNotMatch(shown.text, /secret-token|nonce|claim_token/);
+  const version = { round: shown.json.validation.round, snapshot: shown.json.validation.snapshot };
+  const answers = [{ id: 'blocking:F1', status: 'refuted', note: 'checked' }];
+  const mcpShown = await callTool('foreman_review_show', { item: id }, { stateRoot: root });
+  assert.equal(mcpShown.isError, false);
+  assert.deepEqual(mcpShown.structuredContent.output.validation, shown.json.validation);
+  const mcpStale = await callTool('foreman_review_validate', { item: id, request: JSON.stringify({ version: { ...version, round: 2 }, answers }) }, { stateRoot: root });
+  assert.equal(mcpStale.structuredContent.exit_code, 2);
+  assert.equal(mcpStale.structuredContent.output.status, 'stale');
+  assert.equal((await b.post(`/api/items/${id}/review/validate`, { version: { ...version, round: 2 }, answers })).json.status, 'stale');
+  assert.equal((await b.post(`/api/items/${id}/review/validate`, { version, answers })).json.state, 'needs-review');
+  const settings = (await b.get('/api/foreman/review-settings')).json;
+  assert.equal((await b.post('/api/foreman/review-settings', settings)).status, 200);
+  assert.equal((await b.post('/api/foreman/review-settings', settings)).status, 409);
+});
+
+test('review settings writes refuse passwordless sessions and accept authenticated ones', async (t) => {
+  const open = await withGui(t, 'review-settings-open', { password: false });
+  const { token, session } = open.gui.sessions.create('127.0.0.1');
+  const shown = await (await fetch(`${open.base}/api/foreman/review-settings`, { headers: { cookie: `orch_session=${token}` } })).json();
+  const refused = await fetch(`${open.base}/api/foreman/review-settings`, { method: 'POST',
+    headers: { cookie: `orch_session=${token}`, 'x-csrf-token': session.csrf, 'content-type': 'application/json' },
+    body: JSON.stringify(shown) });
+  assert.equal(refused.status, 409);
+  assert.equal((await refused.json()).code, 'foreman-operator-required');
+  const authed = await withGui(t, 'review-settings-authed', { password: true });
+  const b = browser(authed.base);
+  await b.login();
+  const settings = (await b.get('/api/foreman/review-settings')).json;
+  assert.equal((await b.post('/api/foreman/review-settings', settings)).status, 200);
 });
 
 test('gui: a LAN address is never served without a password, loopback may be', async (t) => {
@@ -158,7 +234,7 @@ test('gui actions: add an item, approve a goal, park with a reason, and every ac
   const refused = await b.post('/api/items', goodItem({ acceptance: [] }));
   assert.equal(refused.status, 422);
   assert.match(refused.json.details.join(), /acceptance/);
-  const created = await b.post('/api/items', goodItem());
+  const created = await b.post('/api/items', goodItem({ task: fixtureTask() }));
   assert.equal(created.status, 200, created.text);
   assert.equal(created.json.id, 'alpha-0001');
   assert.equal(created.json.spec, undefined, 'the list view does not carry the whole spec');
@@ -232,7 +308,7 @@ test('gui runs: list, status, log, and a cancel that needs a reason and a confir
   const id = idFrom(started.stdout);
   const linked = Store.open(c.stateRoot);
   addProject(linked, { id: 'alpha', repo }, 'test');
-  const item = enqueue(linked, goodItem(), 'test');
+  const item = enqueueLegacyFixture(linked, goodItem(), 'test');
   const run = linked.startRun(item.id, {}, 'test');
   linked.updateRun(run.id, { run_id: id, state: 'running' });
   linked.close();
@@ -268,7 +344,7 @@ test('gui runs: list, status, log, and a cancel that needs a reason and a confir
 test('gui rolls back intent when a valid associated run is missing', async (t) => {
   const { base, root } = await withGui(t, 'cancel-missing');
   const store = Store.open(root);
-  const it = enqueue(store, goodItem(), 'test');
+  const it = enqueueLegacyFixture(store, goodItem(), 'test');
   const run = store.startRun(it.id, {}, 'test');
   const id = '20260101-000000-abcdef';
   store.updateRun(run.id, { run_id: id });
@@ -297,7 +373,7 @@ test('gui serializes cancellation by run and releases it after errors', async (t
   };
   const { base, root } = await withGui(t, 'cancel-serial', { call });
   const store = Store.open(root);
-  const it = enqueue(store, goodItem(), 'test');
+  const it = enqueueLegacyFixture(store, goodItem(), 'test');
   const run = store.startRun(it.id, {}, 'test');
   const id = '20260101-000000-abcdef';
   store.updateRun(run.id, { run_id: id });

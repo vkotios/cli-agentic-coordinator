@@ -3,13 +3,17 @@
 // and the GUI never re-implement a command; they call it through here.
 import { parseArgs, runCommand } from '../cli.mjs';
 import { OrchError } from '../errors.mjs';
+import { cmdReview } from '../review.mjs';
+import { cmdWorktree } from '../worktrees.mjs';
+import { cmdRun } from '../commands.mjs';
+import { loadConfig } from '../config.mjs';
 
 /**
  * @param {string|null} stateRoot
- * @returns {(argv: string[]) => Promise<{ok: boolean, exitCode: number, out: any, text: string, error: string|null, code: string|null}>}
+ * @returns {(argv: string[], options?: {expectedClaimToken?: string, inspectOnly?: boolean}) => Promise<{ok: boolean, exitCode: number, out: any, text: string, error: string|null, code: string|null}>}
  */
 export function makeCall(stateRoot) {
-  return async function call(argv) {
+  return async function call(argv, options = {}) {
     const lines = [];
     const io = { log: (s) => lines.push(String(s)) };
     try {
@@ -17,7 +21,14 @@ export function makeCall(stateRoot) {
       const args = parseArgs(rest);
       args.json = true;
       if (stateRoot && !args['state-root']) args['state-root'] = stateRoot;
-      const value = await runCommand(cmd, args, io);
+      if (cmd !== 'pick' && (Object.hasOwn(args, 'advice') || args['advice-policy'])) throw new OrchError('Advice options are supported by pick only', 'bad-adviser-selection');
+      if (options.expectedClaimToken !== undefined && !['review', 'worktree', 'run'].includes(cmd)) throw new Error('claim binding is not supported for this command');
+      if (options.inspectOnly && (cmd !== 'review' || !args.finish || options.expectedClaimToken === undefined)) throw new Error('review inspection requires a bound review finish');
+      const value = options.expectedClaimToken === undefined
+        ? await runCommand(cmd, args, io)
+        : cmd === 'review' ? await cmdReview(args, /** @type {any} */ (io), options)
+          : cmd === 'worktree' ? await cmdWorktree(loadConfig(args['state-root']), args, io, options)
+            : await cmdRun(args, io, options);
       const text = lines.join('\n');
       let out = null;
       try { out = JSON.parse(text); } catch { out = null; }

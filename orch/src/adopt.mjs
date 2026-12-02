@@ -46,11 +46,13 @@ export const MANIFEST = '.orch-adopt.json';
 export const COPIES = [
   ['skills/orchestrate/SKILL.md', '.claude/skills/orchestrate/SKILL.md'],
   ['skills/orchestrate/workflow.md', '.claude/skills/orchestrate/workflow.md'],
+  ['skills/orchestrate/foreman-queue.md', '.claude/skills/orchestrate/foreman-queue.md'],
   ['agents/researcher.md', '.claude/agents/researcher.md'],
   ['agents/escalation-reviewer.md', '.claude/agents/escalation-reviewer.md'],
   ['agents/escalation-reviewer-opus.md', '.claude/agents/escalation-reviewer-opus.md'],
   ['.agents/skills/orchestrate/SKILL.md', '.agents/skills/orchestrate/SKILL.md'],
   ['skills/orchestrate/workflow.md', '.agents/skills/orchestrate/workflow.md'],
+  ['skills/orchestrate/foreman-queue.md', '.agents/skills/orchestrate/foreman-queue.md'],
 ];
 
 const PAYLOAD_COPIES = [
@@ -60,6 +62,7 @@ const PAYLOAD_COPIES = [
   ['templates/instructions/reviewer.md', '.orch/instructions/reviewer.md'],
   ['ORCHESTRATOR.md', '.orch/instructions/protocol.md'],
   ['skills/orchestrate/workflow.md', '.orch/instructions/workflow.md'],
+  ['skills/orchestrate/foreman-queue.md', '.orch/instructions/foreman-queue.md'],
 ];
 
 export const lf = (s) => String(s).replace(/\r\n/g, '\n');

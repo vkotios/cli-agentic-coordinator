@@ -82,3 +82,10 @@ silent model/harness substitution. Running jobs and claims continue. Read `docs/
     Audit prompt packages are retained for the configured evidence-retention policy. Legacy resources
     without confirmed ownership require inspection. `release` remains an explicit operator action;
     it does not replace normal finalization or clean resources.
+
+For Foreman review, use `foreman_review_show` to inspect the stored round and snapshot, containment,
+findings and recorded quota deferral. `foreman_review_diff` reads a bounded recorded snapshot diff.
+Submit complete findings validation, or skip current advice only, with the displayed round and snapshot.
+Reload stale requests. Investigate breaches; a pass or skipped advice returns to ordinary needs-review
+and does not authorize acceptance or merge. Public Start requires project qualification, which the
+default daemon does not currently provide. Overrides require the displayed version and a reason.
