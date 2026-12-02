@@ -84,8 +84,8 @@ export function submitPlan(store, raw, actor) {
   // dispatchable right now (open, approved goal, approved plan or no plan) can overlap.
   const goalId = raw && typeof raw === 'object' && !Array.isArray(raw) && raw.goal && typeof raw.goal === 'object' && typeof raw.goal.id === 'string' ? raw.goal.id.trim() : null;
   const dispatchable = (i) => {
-    if (['done', 'archived'].includes(i.state)) return false;
-    if (goalId && i.goal_ref === goalId) return false;
+    if (['done', 'archived', 'integrated'].includes(i.state)) return false;
+    if (goalId && i.goal_ref === goalId && i.plan_id && store.getPlan(i.plan_id)?.state === 'approved') return false;
     const goal = store.q('SELECT status FROM goals WHERE project = ? AND id = ?').get(i.project, i.goal_ref);
     if (goal?.status !== 'approved') return false;
     if (i.plan_id) return store.getPlan(i.plan_id)?.state === 'approved';
@@ -106,6 +106,15 @@ export function submitPlan(store, raw, actor) {
   if (checked.ok) {
     for (const entry of checked.plan.items) {
       if (!entry.item.task) errors.push(`items (${entry.localId}).task: a structured routing task is required for new items`);
+      for (const dep of entry.item.depends_on) {
+        const target = store.getItem(dep);
+        if (!target || ['done', 'archived', 'integrated'].includes(target.state) || !target.plan_id) continue;
+        const targetPlan = store.getPlan(target.plan_id);
+        const supersededByThis = targetPlan?.project === checked.plan.project && targetPlan?.goal === checked.plan.goal.id && targetPlan?.state === 'approved';
+        if (targetPlan?.state === 'superseded' || supersededByThis) {
+          errors.push(`items (${entry.localId}).depends_on: ${dep} belongs to a superseded plan and will not run; complete it or include it in this plan`);
+        }
+      }
     }
   }
   if (!checked.ok || errors.length) {

@@ -379,11 +379,11 @@ export class Store {
       let effective = status;
       if (newHash !== oldHash && goal.status === 'approved' && status === 'approved') effective = 'proposed';
       if (newHash !== oldHash) {
-        // Invalidate previously approved plans whenever goal text changes so re-approving
-        // the goal never dispatches an old plan tied to the prior goal text.
-        const superseded = this.q("SELECT id FROM plans WHERE project = ? AND goal = ? AND state = 'approved'").all(project, id);
+        // Invalidate previously proposed or approved plans whenever goal text changes so
+        // approving or re-approving the goal never dispatches a plan tied to prior goal text.
+        const superseded = this.q("SELECT id FROM plans WHERE project = ? AND goal = ? AND state IN ('proposed', 'approved')").all(project, id);
         if (superseded.length) {
-          this.q("UPDATE plans SET state = 'superseded' WHERE project = ? AND goal = ? AND state = 'approved'").run(project, id);
+          this.q("UPDATE plans SET state = 'superseded' WHERE project = ? AND goal = ? AND state IN ('proposed', 'approved')").run(project, id);
           for (const row of superseded) {
             this.event('plan-superseded', { actor, data: { plan: row.id, project, goal: id, reason: 'goal text changed' } });
           }

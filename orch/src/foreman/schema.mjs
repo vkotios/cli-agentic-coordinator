@@ -256,11 +256,15 @@ export function needsReview(item) {
 
 const LOCAL_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/;
 
+const normalizeAllowlistPath = (p) => String(p).replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^(?:\.\/)+/, '');
+
 /** Do two allowlist paths touch the same file or directory? */
 function pathsOverlap(a, b) {
-  const na = a.endsWith('/') ? a : `${a}/`;
-  const nb = b.endsWith('/') ? b : `${b}/`;
-  return a === b || na.startsWith(nb) || nb.startsWith(na);
+  const pa = normalizeAllowlistPath(a);
+  const pb = normalizeAllowlistPath(b);
+  const na = pa.endsWith('/') ? pa : `${pa}/`;
+  const nb = pb.endsWith('/') ? pb : `${pb}/`;
+  return pa === pb || na.startsWith(nb) || nb.startsWith(na);
 }
 
 /**

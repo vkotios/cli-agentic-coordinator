@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { TEST_ROOT, orch } from './helpers.mjs';
 import { validateItem } from '../src/foreman/schema.mjs';
 import { Store } from '../src/foreman/store.mjs';
-import { addProject, submitPlan, approvePlan, closeGoal } from '../src/foreman/api.mjs';
+import { addProject, enqueue, submitPlan, approvePlan, closeGoal } from '../src/foreman/api.mjs';
 import { fixtureTask } from './foreman-fixtures.mjs';
 import { workerHandoffText } from '../src/foreman/dispatcher.mjs';
 import { buildReviewPacket } from '../src/foreman/review-packet.mjs';
@@ -431,6 +431,52 @@ test('goal text revision supersedes approved plans, met is exclusive to closeGoa
     });
     assert.equal(store.listItems({ project: 'alpha' }).length, 500);
     assert.deepEqual(store.goalProgress().get('alpha/g-tail'), { done: 1, total: 2 });
+  } finally {
+    done();
+  }
+});
+
+test('intake hardening: equivalent allowlists, replacement dep refusal, standalone overlap, and proposed plan text invalidation', () => {
+  const { store, done } = fresh('cr-hardening');
+  try {
+    // 1. Equivalent ./allowlist paths are treated as overlapping.
+    badPlan(store, plan({ items: [
+      { id: 'a', ...baseItem({ allowlist: ['src/file.js'] }) },
+      { id: 'b', ...baseItem({ allowlist: ['./src/file.js'] }) },
+    ] }));
+
+    // 2. Changing goal text while plan is still proposed supersedes it so it cannot be approved later.
+    const prop = submitPlan(store, plan(), 'actor');
+    store.setGoalStatus('alpha', 'g1', 'proposed', 'actor', 'Revised goal before approval');
+    assert.equal(store.getPlan(prop.plan.id)?.state, 'superseded');
+    assert.throws(() => approvePlan(store, prop.plan.id, prop.sha256, 'actor'), /superseded/);
+
+    // 3. Replacement plan cannot depend on an unfinished item from the approved plan it supersedes.
+    const cur = submitPlan(store, { ...plan(), goal: { id: 'g1', text: 'Current goal' } }, 'actor');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'actor');
+    approvePlan(store, cur.plan.id, cur.sha256, 'actor');
+    assert.throws(
+      () => submitPlan(store, {
+        project: 'alpha',
+        goal: { id: 'g1', text: 'Current goal' },
+        items: [{ id: 'next', ...baseItem({ allowlist: ['c.mjs'], depends_on: [cur.mapping.a] }) }],
+      }, 'actor'),
+      (/** @type {any} */ e) => e.code === 'foreman-bad-plan' && /superseded plan/.test(e.details.join('\n')),
+    );
+    assert.equal(store.getPlan(cur.plan.id)?.state, 'approved');
+
+    // 4. Standalone ready items under the same goal remain in overlap checks unless ordered.
+    store.ensureGoal('alpha', 'g-solo', 'actor', 'Solo goal');
+    store.setGoalStatus('alpha', 'g-solo', 'approved', 'actor');
+    const solo = enqueue(store, { project: 'alpha', goal_ref: 'g-solo', title: 'Standalone', ...baseItem({ allowlist: ['solo.mjs'] }) }, 'actor');
+    assert.throws(
+      () => submitPlan(store, {
+        project: 'alpha',
+        goal: { id: 'g-solo', text: 'Solo goal' },
+        items: [{ id: 'p1', ...baseItem({ goal_ref: 'g-solo', allowlist: ['./solo.mjs'] }) }],
+      }, 'actor'),
+      (/** @type {any} */ e) => e.code === 'foreman-bad-plan' && new RegExp(`overlaps open item ${solo.id}`).test(e.details.join('\n')),
+    );
   } finally {
     done();
   }
