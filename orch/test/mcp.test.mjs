@@ -25,7 +25,7 @@ const TOOL_NAMES = [
   'setup_controller_run',
   'setup_repository_smoke','setup_repository_start','setup_repository_run','setup_repository_qualify','setup_repository_qualification','setup_repository_close',
   'setup_task_smoke','setup_task_start','setup_task_step','setup_task_qualify','setup_task_qualification','setup_task_close',
-  'enqueue','foreman_status','foreman_items','foreman_checks','foreman_verdict','foreman_accept','foreman_review_show',
+  'enqueue','foreman_status','foreman_items','foreman_checks','foreman_verdict','foreman_accept','foreman_plan_submit','foreman_review_show',
   'foreman_review_start','foreman_review_validate','foreman_review_skip_advice','foreman_review_diff',
   'foreman_review_override_pass','foreman_review_override_changes','foreman_superseded_list','foreman_superseded_cleanup',
   'foreman_learning_add','foreman_learning_list','foreman_learning_promote','foreman_settings',
@@ -303,6 +303,16 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   });
   assert.equal(enq.isError, false, text(enq));
   assert.equal(enq.structuredContent.output.id, 'alpha-0001');
+  const planSub = await srv.call('foreman_plan_submit', {
+    plan: JSON.stringify({
+      project: 'alpha',
+      goal: { id: 'g-plan', text: 'Plan batch goal' },
+      items: [{ id: 's1', title: 'plan batch item', handoff: 'TASK: plan step', allowlist: ['src/b.js'], task: fixtureTask(), acceptance: [{ kind: 'command', argv: ['node', '--version'] }] }],
+    }),
+    by: 'claude-code',
+  });
+  assert.equal(planSub.isError, false, text(planSub));
+  assert.equal(planSub.structuredContent.output.mapping.s1, 'alpha-0002');
   await equalCli('foreman_status', await srv.call('foreman_status'), ['foreman', 'status']);
   await equalCli('foreman_items', await srv.call('foreman_items'), ['foreman', 'items']);
   await equalCli('foreman_checks', await srv.call('foreman_checks'), ['foreman', 'checks']);

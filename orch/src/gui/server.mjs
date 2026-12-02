@@ -119,6 +119,7 @@ export async function startGui(options = {}) {
   route('GET', '/api/overview', async () => {
     const settings = settingsNow();
     const holder = await foremanHolder(cfg.stateRoot);
+    const progress = store.goalProgress();
     return {
       foreman: { running: holder !== null, holder, paused: settings.paused, in_process: options.inProcessForeman === true },
       counts: store.counts(),
@@ -126,7 +127,10 @@ export async function startGui(options = {}) {
       igm: await igmStatus(),
       pending_checks: store.listChecks({ status: 'pending' }).length,
       projects: store.listProjects(),
-      goals: store.listGoals(),
+      goals: store.listGoals().map((g) => ({
+        ...g,
+        progress: progress.get(`${g.project}/${g.id}`) || { done: 0, total: 0 },
+      })),
       events: store.events({ after: Math.max(0, Number(store.q('SELECT COALESCE(MAX(seq),0) AS m FROM events').get().m) - 15), limit: 15 }).map(fm.publicForemanEvent).reverse(),
       settings: { tickSeconds: settings.tickSeconds, maxConcurrent: settings.maxConcurrent, igmUrl: settings.igmUrl },
     };
@@ -227,6 +231,17 @@ export async function startGui(options = {}) {
     const goal = store.setGoalStatus(params[0], decodeURIComponent(params[1]), params[2] === 'approve' ? 'approved' : 'retired', `gui:${session.id}`, typeof body.text === 'string' ? body.text.slice(0, 300) : undefined);
     audit(session, `goal:${params[2]}`, { project: params[0], goal: params[1] }, true);
     return goal;
+  });
+  route('POST', '/api/goals/([a-z0-9-]+)/([^/]+)/close', async ({ params, session }) => {
+    const receipt = fm.closeGoal(store, params[0], decodeURIComponent(params[1]), `gui:${session.id}`);
+    audit(session, 'goal:close', { project: params[0], goal: params[1] }, true);
+    return receipt;
+  });
+  route('GET', '/api/plans', async ({ query }) => ({ plans: store.listPlans({ project: query.get('project') || undefined, goal: query.get('goal') || undefined }) }));
+  route('POST', '/api/plans/([^/]+)/approve', async ({ params, body, session }) => {
+    const plan = fm.approvePlan(store, params[0], typeof body.sha256 === 'string' ? body.sha256 : '', `gui:${session.id}`);
+    audit(session, 'plan:approve', { plan: params[0] }, true);
+    return plan;
   });
 
   route('GET', '/api/checks', async ({ query }) => ({ checks: store.listChecks({ status: query.get('status') || undefined }) }));

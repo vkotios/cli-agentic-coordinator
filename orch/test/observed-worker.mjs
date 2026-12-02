@@ -40,42 +40,50 @@ export async function observedFixture(args, env, { launch = orch, timeoutMs = 45
     const runs = path.join(env.ORCH_STATE_ROOT, 'runs'), ids = () => fs.existsSync(runs) ? fs.readdirSync(runs) : [], before = new Set(ids()), release = path.join(env.ORCH_STATE_ROOT, 'fixture-release-' + crypto.randomBytes(8).toString('hex'));
     const next = [...args.slice(0, at), '--flag', '--wait-for-file', '--flag', release, ...args.slice(at + 4)];
     let done = false, error, loopError, observed = false, newRun = false, notLaunched = false;
-    let runDir = null, evidence = null;
+    /** @type {string|null} */ let runDir = null;
+    /** @type {any} */ let evidence = null;
     /** @type {any} */ let result;
     const pending = Promise.resolve().then(() => launch(next, env)).then(value => { done = true; result = value; }, e => { done = true; error = e; });
+    const sample = () => {
+        const fresh = ids().filter(id => !before.has(id));
+        if (fresh.length > 1)
+            throw Error('Observed fixture created multiple runs');
+        if (fresh.length) {
+            newRun = true;
+            try {
+                runDir = path.join(runs, fresh[0]);
+                const record = JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8'));
+                evidence = { status: short(record.status), worker_pid: Number.isSafeInteger(record.worker_pid) ? record.worker_pid : null,
+                    worker_created_at: short(record.worker_created_at), helper_audit: { state: short(record.helper_audit?.state), reason: short(record.helper_audit?.reason) },
+                    query_failures: [] };
+                if (record.worker_created_at && record.helper_audit?.state === 'observed') {
+                    observed = true;
+                    return 'done';
+                }
+            }
+            catch { /* Partial atomic record publication is not observed evidence. */ }
+        }
+        if (done && result?.code !== 0) {
+            try {
+                notLaunched = JSON.parse(result.stdout).outcome === 'not-launched';
+            }
+            catch { /* A non-JSON failure is not proof of refused admission. */ }
+            if (notLaunched)
+                return 'done';
+        }
+        if (done && !fresh.length)
+            return 'done';
+        return 'continue';
+    };
     try {
         const until = Date.now() + timeoutMs;
         while (Date.now() < until) {
-            const fresh = ids().filter(id => !before.has(id));
-            if (fresh.length > 1)
-                throw Error('Observed fixture created multiple runs');
-            if (fresh.length) {
-                newRun = true;
-                try {
-                    runDir = path.join(runs, fresh[0]);
-                    const record = JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8'));
-                    evidence = { status: short(record.status), worker_pid: Number.isSafeInteger(record.worker_pid) ? record.worker_pid : null,
-                        worker_created_at: short(record.worker_created_at), helper_audit: { state: short(record.helper_audit?.state), reason: short(record.helper_audit?.reason) },
-                        query_failures: [] };
-                    if (record.worker_created_at && record.helper_audit?.state === 'observed') {
-                        observed = true;
-                        break;
-                    }
-                }
-                catch { /* Partial atomic record publication is not observed evidence. */ }
-            }
-            if (done && result?.code !== 0) {
-                try {
-                    notLaunched = JSON.parse(result.stdout).outcome === 'not-launched';
-                }
-                catch { /* A non-JSON failure is not proof of refused admission. */ }
-                if (notLaunched)
-                    break;
-            }
-            if (done && !fresh.length)
+            if (sample() === 'done')
                 break;
             await pause(pollMs);
         }
+        if (!observed && !notLaunched)
+            sample();
     }
     catch (e) {
         loopError = e;

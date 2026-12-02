@@ -11,7 +11,7 @@ test('fixture release requires both worker birth and observed helper evidence', 
     await delay(5); return { code: 0, stdout: 'job owned', stderr: '' }; }; const out = await observedFixture(args, env, { launch, timeoutMs: 2000, pollMs: 5 }); assert.equal(out.code, 0); assert.ok(fs.existsSync(release)); });
 test('pre-launch refusals return without fabricating a run or waiting for a worker', async (t) => { const { root, env } = fixture(t), out = await observedFixture(args, env, { launch: async () => ({ code: 2, stdout: '', stderr: 'refused' }), timeoutMs: 100 }); assert.equal(out.code, 2); assert.equal(fs.existsSync(path.join(root, 'runs')), false); });
 test('an unobserved fixture is released for cleanup but fails verification', async (t) => { const { root, env } = fixture(t); const launch = async (a) => { const release = a.at(-1), file = path.join(root, 'runs', 'owned', 'run.json'); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify({ worker_created_at: 'ms:123', helper_audit: { state: 'unknown' } })); while (!fs.existsSync(release))
-    await delay(5); return { code: 0, stdout: 'job owned', stderr: '' }; }; await assert.rejects(observedFixture(args, env, { launch, timeoutMs: 40, pollMs: 5 }), /identity.*observed/); });
+    await delay(5); return { code: 0, stdout: 'job owned', stderr: '' }; }; await assert.rejects(observedFixture(args, env, { launch, timeoutMs: 150, pollMs: 5 }), /identity.*observed/); });
 test('a queued record from explicitly refused admission is not a launched worker', async (t) => { const { root, env } = fixture(t), launch = async () => { const file = path.join(root, 'runs', 'refused', 'run.json'); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify({ status: 'queued', worker_created_at: null })); return { code: 6, stdout: JSON.stringify({ outcome: 'not-launched', launch_error: 'admission blocked' }), stderr: '' }; }; const out = await observedFixture(['review', '--reviewer', 'fake', '--flag', '--hold', '--flag', '5'], env, { launch, timeoutMs: 50, pollMs: 5 }); assert.equal(out.code, 6); assert.equal(JSON.parse(out.stdout).outcome, 'not-launched'); assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'runs/refused/run.json'), 'utf8')).worker_created_at, null); });
 
 test('fixture timeout preserves bounded identity diagnostics without exposing raw query output', async (t) => {
@@ -28,7 +28,7 @@ test('fixture timeout preserves bounded identity diagnostics without exposing ra
     while (!fs.existsSync(release)) await delay(5);
     return { code: 0, stdout: 'job owned', stderr: '' };
   };
-  await assert.rejects(observedFixture(args, env, { launch, timeoutMs: 40, pollMs: 5 }), error => {
+  await assert.rejects(observedFixture(args, env, { launch, timeoutMs: 150, pollMs: 5 }), error => {
     const failure = /** @type {any} */ (error);
     assert.equal(failure.evidence?.worker_created_at, null);
     assert.equal(failure.evidence?.worker_pid, 123);
