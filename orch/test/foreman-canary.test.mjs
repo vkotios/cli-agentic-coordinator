@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { ORCH_BIN } from './helpers.mjs';
 import { loadConfig } from '../src/config.mjs';
-import { addProject, enqueue } from '../src/foreman/api.mjs';
+import { addProject, enqueue, startOperatorReview } from '../src/foreman/api.mjs';
+import { Dispatcher } from '../src/foreman/dispatcher.mjs';
 import { isProjectQualified, runAcceptanceCanary } from '../src/foreman/canary.mjs';
 import { cmdForeman } from '../src/foreman/commands.mjs';
 import { runLoopDrills } from '../src/foreman/drill.mjs';
@@ -571,6 +572,66 @@ test('canary reads all project items (limit MAX_SAFE_INTEGER) and rejects dirty 
     assert.equal(receipt.ok, false);
     assert.match(receipt.error || '', /dirty/i);
     assert.equal(receipt.steps.length, 0);
+  } finally {
+    store.close();
+  }
+});
+
+test('startOperatorReview and Dispatcher default to receipt-backed isProjectQualified without injected callbacks', async (t) => {
+  const stateRoot = makeTempDir(t, 'orch-canary-defaults-');
+  const configDir = makeTempDir(t, 'orch-canary-defaults-cfg-');
+  const configPath = path.join(configDir, 'orch.config.json');
+  const rosterPath = path.join(configDir, 'roster.json');
+  fs.writeFileSync(configPath, '{}\n', 'utf8');
+  fs.writeFileSync(rosterPath, JSON.stringify({ models: reviewRosterModels() }), 'utf8');
+
+  const prev = { ORCH_CONFIG: process.env.ORCH_CONFIG, ORCH_ROSTER: process.env.ORCH_ROSTER, ORCH_QUOTA_POLICY: process.env.ORCH_QUOTA_POLICY, ORCH_ROUTING_POLICY: process.env.ORCH_ROUTING_POLICY };
+  process.env.ORCH_CONFIG = configPath;
+  process.env.ORCH_ROSTER = rosterPath;
+  delete process.env.ORCH_QUOTA_POLICY;
+  delete process.env.ORCH_ROUTING_POLICY;
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  const { repo } = createProjectRepo(t, {
+    'src/app.mjs': 'export function same(a, b) {\n  return a === b;\n}\n',
+    'test/app.test.mjs': [
+      "import { test } from 'node:test';",
+      "import assert from 'node:assert/strict';",
+      "import { same } from '../src/app.mjs';",
+      "test('ok', () => { assert.equal(same(1, 1), true); assert.equal(same(1, 2), false); });",
+    ].join('\n'),
+  });
+
+  const store = Store.open(stateRoot);
+  try {
+    addProject(store, { id: 'demo', repo }, 'owner');
+    const item = enqueue(store, validItemSpec('demo', ['node', '--test', 'test/app.test.mjs']), 'owner');
+    const cfg = loadConfig(stateRoot);
+
+    const drill = runLoopDrills();
+    assert.equal(drill.ok, true);
+    store.kvSet('foreman:drill-receipt', JSON.stringify(drill));
+    const receipt = await runAcceptanceCanary(store, cfg, 'demo', { actor: 'owner' });
+    assert.equal(receipt.ok, true, receipt.error || '');
+
+    saveSettings(store, { review: validReviewConfig('demo') }, 'owner');
+
+    const review = readSettings(store).review;
+    const dispatcher = new Dispatcher({ store, stateRoot, call: async () => ({ ok: true }) });
+    assert.equal(dispatcher.reviewQualified('demo', review), true);
+
+    const passedGate = await startOperatorReview(store, item.id, { attempt: 99, snapshot: 'bad' }, 'operator', stateRoot);
+    assert.equal(passedGate.status, 'stale');
+
+    store.kvDelete('qualification:demo');
+    assert.equal(dispatcher.reviewQualified('demo', review), false);
+    const missingGate = await startOperatorReview(store, item.id, { attempt: 99, snapshot: 'bad' }, 'operator', stateRoot);
+    assert.equal(missingGate.status, 'qualification-required');
   } finally {
     store.close();
   }

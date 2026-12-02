@@ -20,6 +20,7 @@ import { decideAttempt } from './review-attempt.mjs';
 import crypto from 'node:crypto';
 import { cleanupReviewRefs } from './review-refs.mjs';
 import { worktreeRecordForDir, cmdWorktree } from '../worktrees.mjs';
+import { isProjectQualified } from './canary.mjs';
 
 export function openStore(stateRootArg) {
   return Store.open(loadConfig(stateRootArg).stateRoot);
@@ -289,7 +290,7 @@ export function showOperatorReview(store, id) {
 /** Claim the current verified snapshot and atomically queue one manual review.
  * @param {(project: string, review: any) => boolean} [qualified]
  */
-export async function startOperatorReview(store, id, version, actor, stateRoot, qualified = () => false) {
+export async function startOperatorReview(store, id, version, actor, stateRoot, qualified = (project, review) => isProjectQualified(store, project, review)) {
   const cfg = loadConfig(stateRoot), settings = readSettings(store), initial = store.getItem(id);
   if (!initial || !version || !Number.isSafeInteger(version.attempt) || typeof version.snapshot !== 'string') return { status: 'stale' };
   if (!settings.review.enabled || !settings.review.projects.includes(initial.project) || qualified(initial.project, settings.review) !== true) return { status: 'qualification-required' };
