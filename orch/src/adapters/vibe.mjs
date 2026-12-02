@@ -21,6 +21,13 @@ import { isAscii, nonAsciiSamples, readJson } from '../util.mjs';
 import { protocolErrorText } from '../statusrules.mjs';
 
 export const DEFAULT_VIBE_LOG_DIR = path.join(os.homedir(), '.vibe', 'logs');
+export const ALLOWED_EFFORTS = ['off', 'low', 'medium', 'high', 'max'];
+
+function validateRequest(ctx) {
+  if (ctx?.effort != null && !ALLOWED_EFFORTS.includes(ctx.effort)) {
+    throw new OrchError(`Invalid reasoning effort for Vibe (supported: ${ALLOWED_EFFORTS.join(', ')})`, 'bad-effort');
+  }
+}
 
 /** Overridable so session binding can be tested against fixtures. */
 export function vibeLogDir() {
@@ -59,41 +66,94 @@ export function providerFor(model) {
   return s.includes('/') ? s.split('/')[0] : 'mistral';
 }
 
+function decodeTomlBasicString(raw) {
+  return String(raw).replace(/\\(["\\btnfr]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8})/g, (full, esc) => {
+    switch (esc[0]) {
+      case '"': return '"';
+      case '\\': return '\\';
+      case 'b': return '\b';
+      case 't': return '\t';
+      case 'n': return '\n';
+      case 'f': return '\f';
+      case 'r': return '\r';
+      case 'u':
+      case 'U': {
+        const cp = Number.parseInt(esc.slice(1), 16);
+        return cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) ? String.fromCodePoint(cp) : full;
+      }
+      default: return full;
+    }
+  });
+}
+
+function hasClosingTripleQuote(text, delim) {
+  return delim === '"""' ? /(?:^|[^\\])(?:\\\\)*"""/.test(text) : text.includes("'''");
+}
+
+function parseTomlAssignment(line) {
+  const m = /^\s*(?:"((?:[^"\\]|\\.)+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*=\s*(.*)$/.exec(line);
+  if (!m) return null;
+  const key = m[1] !== undefined ? decodeTomlBasicString(m[1]) : (m[2] ?? m[3]);
+  const rest = m[4].trim();
+  let stringValue = null;
+  if (!rest.startsWith('"""') && !rest.startsWith("'''")) {
+    const dq = /^"((?:[^"\\]|\\.)*)"/.exec(rest);
+    const sq = !dq ? /^'([^']*)'/.exec(rest) : null;
+    stringValue = dq ? decodeTomlBasicString(dq[1]) : (sq ? sq[1] : null);
+  }
+  return { key, rest, stringValue };
+}
+
 /**
  * Merge our model declaration into an existing .vibe/config.toml without losing
  * anything else in it. Top-level `active_model` must precede any table, and any
  * previous [[models]] block for the same alias/name is replaced, not duplicated.
  */
-export function mergeVibeConfig(existing, { alias, name, provider }) {
+export function mergeVibeConfig(existing, { alias, name, provider, thinking = null }) {
   const lines = String(existing || '').split(/\r?\n/);
   const firstSection = lines.findIndex((l) => /^\s*\[/.test(l));
   const preambleEnd = firstSection < 0 ? lines.length : firstSection;
-  const preamble = lines.slice(0, preambleEnd).filter((l) => !/^\s*active_model\s*=/.test(l));
+  const preamble = lines.slice(0, preambleEnd).filter((l) => parseTomlAssignment(l)?.key !== 'active_model');
   const body = lines.slice(preambleEnd);
 
   // Take over the [[models]] block that declares the same alias or name - but KEEP every
   // other key it carries (item 12: temperature, prices, thinking, auto_compact_threshold and
-  // anything else the owner set were silently discarded before).
+  // anything else the owner set were silently discarded before). When `thinking` is passed
+  // explicitly via `--effort`, replace only our managed `thinking` key cleanly.
   const kept = [];
   const carried = [];
-  const OURS = new Set(['name', 'provider', 'alias']);
+  const OURS = new Set(['name', 'provider', 'alias', ...(thinking != null ? ['thinking'] : [])]);
   let i = 0;
   while (i < body.length) {
     if (/^\s*\[\[\s*models\s*\]\]/.test(body[i])) {
       let j = i + 1;
       while (j < body.length && !/^\s*\[/.test(body[j])) j++;
       const blockLines = body.slice(i + 1, j);
-      const block = blockLines.join('\n');
-      const sameAlias = new RegExp(`alias\\s*=\\s*"${escapeRe(alias)}"`).test(block);
-      const sameName = new RegExp(`name\\s*=\\s*"${escapeRe(name)}"`).test(block);
-      if (sameAlias || sameName) {
-        for (const line of blockLines) {
-          const key = /^\s*([A-Za-z0-9_-]+)\s*=/.exec(line);
-          if (!key) {
+      const parsed = blockLines.map((line) => ({ line, assign: parseTomlAssignment(line) }));
+      const sameModel = parsed.some(({ assign }) => assign && ((assign.key === 'alias' && assign.stringValue === alias) || (assign.key === 'name' && assign.stringValue === name)));
+      if (sameModel) {
+        let inTriple = null;
+        for (const { line, assign } of parsed) {
+          if (inTriple) {
+            if (!inTriple.drop) carried.push(line);
+            if (hasClosingTripleQuote(line, inTriple.delim)) inTriple = null;
+            continue;
+          }
+          if (!assign) {
             if (line.trim()) carried.push(line); // comments and anything else stay
             continue;
           }
-          if (!OURS.has(key[1])) carried.push(line.trim());
+          const isOurs = OURS.has(assign.key);
+          for (const delim of ['"""', "'''"]) {
+            if (assign.rest.startsWith(delim)) {
+              if (!hasClosingTripleQuote(assign.rest.slice(3), delim)) {
+                inTriple = { delim, drop: isOurs };
+              }
+              break;
+            }
+          }
+          if (isOurs) continue;
+          carried.push(inTriple ? line : line.trim());
         }
       } else {
         kept.push(...body.slice(i, j));
@@ -110,7 +170,16 @@ export function mergeVibeConfig(existing, { alias, name, provider }) {
   if (pre) out.push('', pre);
   const rest = kept.join('\n').trim();
   if (rest) out.push('', rest);
-  out.push('', '[[models]]', `name = "${name}"`, `provider = "${provider}"`, `alias = "${alias}"`, ...carried, '');
+  out.push(
+    '',
+    '[[models]]',
+    `name = "${name}"`,
+    `provider = "${provider}"`,
+    `alias = "${alias}"`,
+    ...(thinking != null ? [`thinking = "${thinking}"`] : []),
+    ...carried,
+    '',
+  );
   return out.join('\n');
 }
 
@@ -323,8 +392,11 @@ export default {
     return String(model).includes('/') ? String(model).split('/').pop() : String(model);
   },
 
+  validateRequest,
+
   /** Refuse non-ASCII handoffs (cp1252 stdin decode) and write the model config. */
   preLaunch(ctx) {
+    validateRequest(ctx);
     const notes = [];
     const prompt = ctx.promptBuffer || fs.readFileSync(ctx.promptPath);
     if (!isAscii(prompt) && !ctx.allowNonAscii) {
@@ -343,17 +415,19 @@ export default {
     const alias = aliasFor(ctx.model);
     const provider = providerFor(ctx.model);
     const name = this.canonicalModel(ctx.model);
+    const thinking = ctx.effort || null;
     const cfgDir = path.join(ctx.dir, '.vibe');
     const cfgFile = path.join(cfgDir, 'config.toml');
     fs.mkdirSync(cfgDir, { recursive: true });
     const before = fs.existsSync(cfgFile) ? fs.readFileSync(cfgFile, 'utf8') : '';
-    const merged = mergeVibeConfig(before, { alias, name, provider });
+    const merged = mergeVibeConfig(before, { alias, name, provider, thinking });
     fs.writeFileSync(cfgFile, merged, 'utf8');
-    notes.push(`.vibe/config.toml ${before ? 'merged' : 'created'}: active_model="${alias}" name="${name}" provider="${provider}"`);
-    return { notes, extra: { vibe_alias: alias, vibe_provider: provider, vibe_config: cfgFile } };
+    notes.push(`.vibe/config.toml ${before ? 'merged' : 'created'}: active_model="${alias}" name="${name}" provider="${provider}"${thinking ? ` thinking="${thinking}"` : ''}`);
+    return { notes, extra: { vibe_alias: alias, vibe_provider: provider, vibe_thinking: thinking, vibe_config: cfgFile } };
   },
 
   build(ctx) {
+    validateRequest(ctx);
     const exe = resolveExe();
     const args = ['-p', '--workdir', ctx.dir, '--auto-approve', '--trust', '--output', 'streaming'];
     if (ctx.maxTurns != null) args.push('--max-turns', String(ctx.maxTurns));
