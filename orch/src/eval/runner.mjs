@@ -580,8 +580,14 @@ export async function runEval({ stateRoot, caseId, route, reviewRoute = null, ef
         activeRunIds.add(outcome.reviewerRunId);
       }
       for (const runId of activeRunIds) {
-        const liveRec = readRun(cfg, runId);
-        const needsCancel = liveRec ? !TERMINAL.has(liveRec.status) : Boolean(outcome && outcome.timedOut);
+        let liveRec = null;
+        let readFailed = false;
+        try {
+          liveRec = readRun(cfg, runId);
+        } catch {
+          readFailed = true;
+        }
+        const needsCancel = liveRec ? !TERMINAL.has(liveRec.status) : Boolean(readFailed || (outcome && outcome.timedOut));
         if (needsCancel) {
           await cancelFn(cfg, runId);
         }
