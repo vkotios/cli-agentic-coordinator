@@ -7,6 +7,7 @@ import { makeCase, waitFor } from './helpers.mjs';
 import { makeRepo, craftFinishedRun } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
 import { addProject, enqueue } from '../src/foreman/api.mjs';
+import { operatorRouteResolver } from '../src/foreman/operator-route.mjs';
 import fs from 'node:fs';
 import { Dispatcher } from '../src/foreman/dispatcher.mjs';
 import { saveSettings } from '../src/foreman/settings.mjs';
@@ -241,4 +242,32 @@ test('foreman review launch binds the effective routing task and the profile lau
   assert.equal(row.review_id, 'rv-routing');
 
   assert.throws(() => compileSafePattern('^(a/)*'.repeat(20) + '$'), /too many unbounded quantifiers/);
+});
+
+test('operatorRouteResolver accepts unpinned tier entries and enforces pinned profile changes', async t => {
+  const c = makeCase('foreman-operator-route'), repo = path.join(c.base, 'repo');
+  makeRepo(repo, { 'a.txt': 'baseline\n' });
+  const store = Store.open(c.stateRoot); t.after(() => { store.close(); c.cleanup(); });
+  const { local, cloud } = await cloudFixture(t, c);
+  addProject(store, { id: 'demo', repo }, 'test');
+  store.ensureGoal('demo', 'g1', 'test'); store.setGoalStatus('demo', 'g1', 'approved', 'test');
+  const review = structuredClone(DEFAULT_REVIEW_SETTINGS);
+  review.tiers.T1.implementers = [cloud];
+  store.setSetting('foreman', { defaultRoute: local, review }, 'test');
+  const item = enqueue(store, { project: 'demo', goal_ref: 'g1', title: 'Operator route', allowlist: ['a.txt'], acceptance: [{ kind: 'command', argv: ['node', '-v'] }], handoff: 'Do work', task }, 'test');
+  const baseline = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+  const runId = craftFinishedRun(c.stateRoot, { dir: repo, baseline, allow: ['a.txt'], wp: item.id, slice: item.id, extra: { routing: { task, billing: 'local' } } });
+  const started = store.updateRun(store.startRun(item.id, local, 'test').id, { run_id: runId });
+  const resolve = await operatorRouteResolver(store, item.id, c.stateRoot);
+  const resolved = resolve({ kind: 'finding', run: started, row: { id: 'F1' }, answers: [{ id: 'F1', status: 'confirmed' }] });
+  assert.equal(resolved?.tier, 'T1');
+  assert.equal(resolved?.route.profile, 'cloud');
+  const changed = structuredClone(review);
+  changed.tiers.T1.implementers = [{ ...cloud, profile: 'other' }];
+  store.setSetting('foreman', { defaultRoute: local, review: changed }, 'test');
+  assert.equal(resolve({ kind: 'finding', run: started, row: { id: 'F1' }, answers: [{ id: 'F1', status: 'confirmed' }] }), null);
+  const pinned = structuredClone(review);
+  pinned.tiers.T1.implementers = [{ ...cloud, profile: 'cloud' }];
+  store.setSetting('foreman', { defaultRoute: local, review: pinned }, 'test');
+  assert.equal(resolve({ kind: 'finding', run: started, row: { id: 'F1' }, answers: [{ id: 'F1', status: 'confirmed' }] })?.route.profile, 'cloud');
 });

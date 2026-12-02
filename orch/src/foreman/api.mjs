@@ -147,8 +147,18 @@ export function adviceQualityCounts(store) {
       if (row?.outcome !== 'pass') continue;
       const counts = totals.get(episode.advisor.model) || { model: episode.advisor.model, kept: 0, 'decline-accepted': 0, revert: 0 };
       if (row.verdict === 'advice-reverted') counts.revert += (episode.improvements || []).length;
-      else for (const outcome of [...(last.decision?.retained || []), ...(last.decision?.rejected || [])])
-        if (['kept', 'decline-accepted', 'revert'].includes(outcome.verdict)) counts[outcome.verdict]++;
+      else {
+        const finalById = new Map();
+        let anonIndex = 0;
+        for (const entry of history) {
+          for (const outcome of [...(entry?.decision?.retained || []), ...(entry?.decision?.rejected || [])]) {
+            if (!['kept', 'decline-accepted', 'revert'].includes(outcome?.verdict)) continue;
+            const key = outcome.id != null ? `id:${outcome.id}` : `anon:${anonIndex++}`;
+            finalById.set(key, outcome.verdict);
+          }
+        }
+        for (const verdict of finalById.values()) counts[verdict]++;
+      }
       totals.set(episode.advisor.model, counts);
     } catch { /* corrupt history is not counted */ }
   }
@@ -333,7 +343,7 @@ export async function overrideOperatorReviewChanges(store, id, version, reason, 
     try {
       const applied = store.tx(() => {
         if (store.currentRun(id)?.id !== run.id || store.getItem(id)?.state !== item.state || store.q('SELECT id FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id)?.id !== row.id) return { status: 'stale' };
-        store.kvSet(historyKey, JSON.stringify([...history, { ...outcome.record, runRowId: run.id, runId: run.run_id, attempt: run.attempt, reviewId: row.id, snapshot: source.snapshot, tree: source.tree, baseline: source.baseline, decision: 'send-back', findingsEvidence: selected }]));
+        store.kvSet(historyKey, JSON.stringify([...history, { ...outcome.record, runRowId: run.id, runId: run.run_id, attempt: run.attempt, reviewId: row.id, snapshot: row.snapshot, tree: row.snapshot_tree, baseline: row.baseline, decision: 'send-back', findingsEvidence: selected }]));
         if (improvements.length) store.kvSet(`advice-episode:${row.id}`, JSON.stringify({ version: 1, reviewId: row.id, round: row.round, attempt: row.attempt, runId: row.run_row_id, snapshot: source.snapshot, tree: source.tree, baseline: source.baseline,
           advisor: { cli: 'operator', model: 'operator', identitySource: 'operator-authored', actor }, improvements, defectPaths: selected.map(f => f.path), evidence: { acceptance: acceptance.results, changedPaths: [] }, history: [] }));
         store.kvSet(`correction:${id}`, JSON.stringify(intent));

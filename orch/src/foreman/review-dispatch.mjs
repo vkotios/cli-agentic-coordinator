@@ -514,7 +514,7 @@ export async function reconcileReviews(d, settings) {
     if (assessment && result.verdict === 'advice-assessment-pending' && result.assessment) {
       const episode = JSON.parse(d.store.kvGet(`advice-episode:${assessment.episodeId}`) || 'null');
       const pendingCloud = episode && result.assessment.actionable.length > 0 &&
-        (episode.history?.length >= 1 || result.assessment.actionable.some(o => o.verdict === 'escalate'));
+        (episode.history?.length >= (settings.review.improvementFollowUps ?? 1) || result.assessment.actionable.some(o => o.verdict === 'escalate'));
       const acceptancePassed = Array.isArray(assessment.post?.acceptance) && assessment.post.acceptance.every(r => ['pass', 'needs-judgement'].includes(r.status));
       if (pendingCloud && acceptancePassed) result = { ...result, outcome: 'validate-advice', unresolved: false };
     }
@@ -528,7 +528,7 @@ export async function reconcileReviews(d, settings) {
       if (correction) result = { ...result, outcome: 'send-back' };
     }
     let applied;
-    const finishSettings = { autoReview: true, maxFailedAttempts: settings.review.maxFailedAttempts, escalationCorrections: settings.review.escalationCorrections };
+    const finishSettings = { autoReview: true, maxFailedAttempts: settings.review.maxFailedAttempts, escalationCorrections: settings.review.escalationCorrections, improvementRounds: settings.review.improvementRounds, improvementFollowUps: settings.review.improvementFollowUps };
     try {
       const commit = () => d.store.finishReview(item.id, row, recovery.reviewId, result, provenance, { ...finishSettings, correction, adviceRoute, restored }, settings.actor);
       applied = restored ? await withWpOperation(d.cfg, item.wp || item.id, () => {

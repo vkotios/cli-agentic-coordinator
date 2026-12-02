@@ -36,7 +36,7 @@ export async function operatorRouteResolver(store, id, stateRoot) {
       const routes = currentSettings.review.tiers[next]?.implementers;
       if (!next || !Array.isArray(routes) || context.run?.id !== run.id || store.kvGet(rulesKey) !== savedRules) return null;
       const route = selections[next];
-      if (!route || !routes.some(r => r.cli === route.cli && canonicalId(r.model) === canonicalId(route.model) && (r.profile ?? null) === (route.profile ?? null))) return null;
+      if (!route || !routes.some(r => r.cli === route.cli && canonicalId(r.model) === canonicalId(route.model) && (r.profile == null || r.profile === route.profile))) return null;
       const confirmedIds = context.answers.filter(a => a.status === 'confirmed').map(a => a.id).sort();
       if (context.kind === 'advice') return { runId: run.id, snapshot: context.row.snapshot, tier: next, confirmedIds, route };
       if (context.kind === 'finding') return { identity: context.row, tier: next, confirmedIds, route };

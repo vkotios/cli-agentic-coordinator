@@ -143,4 +143,12 @@ test('typed non-quality outcomes and attempt limit', () => {
     acceptanceFingerprint(['pytest'], '3 failed in 1.20s'),
     acceptanceFingerprint(['pytest'], '3 failed in 4.80s'),
   );
+  assert.equal(
+    acceptanceFingerprint(['npm', 'test'], 'FAIL widget (120 ms)\nError: broken'),
+    acceptanceFingerprint(['npm', 'test'], 'FAIL widget (150 ms)\nError: broken'),
+  );
+  assert.notEqual(
+    acceptanceFingerprint(['npm', 'test'], 'FAIL widget (2s)\nError: broken'),
+    acceptanceFingerprint(['npm', 'test'], 'FAIL widget (3s)\nError: broken'),
+  );
 });

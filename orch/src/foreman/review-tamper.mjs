@@ -51,13 +51,15 @@ export function detectTamper(input) {
     let assertionChanged = oldAssertions.some(l => !added.includes(l));
     if (!assertionChanged && removed.length) {
       const entry = gitSafe(input.repo, ['ls-tree', '-z', input.before, '--', `:(literal)${file}`]);
-      const blobMatch = entry.status === 0 && /^(100644|100755) blob ([a-f0-9]{40}(?:[a-f0-9]{24})?)\t([^\0]+)\0$/.exec(entry.stdout);
+      if (entry.status !== 0 || entry.error) return invalid();
+      const blobMatch = /^(100644|100755) blob ([a-f0-9]{40}(?:[a-f0-9]{24})?)\t([^\0]+)\0$/.exec(entry.stdout);
       const blob = blobMatch && blobMatch[3] === file ? gitSafe(input.repo, ['cat-file', 'blob', blobMatch[2]], { maxBuffer: 1024 * 1024, timeout: 15000 }) : null;
-      if (blob?.status === 0) {
+      if (blob && (blob.status !== 0 || blob.error)) return invalid();
+      if (blob) {
         const beforeLines = blob.stdout.split(/\r?\n/);
         const insideMultilineAssertion = (lineNo) => {
           let depth = 0;
-          for (let i = lineNo - 1; i >= 0 && i >= lineNo - 25; i--) {
+          for (let i = lineNo - 2; i >= 0 && i >= lineNo - 26; i--) {
             const text = beforeLines[i];
             for (let j = text.length - 1; j >= 0; j--) {
               if (text[j] === ')' || text[j] === ']') depth++;

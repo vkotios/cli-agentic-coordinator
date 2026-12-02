@@ -32,7 +32,7 @@ export function acceptanceFingerprint(argv, output, testName = '') {
   } else {
     error = stripSummaryDurations(failureLines.at(-1) || lines.at(-1) || '');
   }
-  const test = clean(testName) || [...lines].reverse().find((line) => /^(?:not ok\s+\d+\s*[-:]|(?:FAIL|FAILED)\s+)/i.test(line)) || '';
+  const test = clean(testName) || stripDetailRunnerTiming([...lines].reverse().find((line) => /^(?:not ok\s+\d+\s*[-:]|(?:FAIL|FAILED)\s+)/i.test(line)) || '');
   return hash([argv, error, test]);
 }
 
