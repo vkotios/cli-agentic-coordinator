@@ -664,3 +664,72 @@ test('snapshotSeededWorktree skips repo hooks, sub-ms timeout_s clamps to >=1ms,
   assert.match(text, /dup-case \(v1 #aaaa1111\)/);
   assert.match(text, /dup-case \(v1 #cccc3333\)/);
 });
+
+test('reviewer-canary aggregation separates review_route, same-model rejects upfront, and CLI timeouts clamp to 32-bit int', async (t) => {
+  const repo = makeGitRepo(t);
+  const head = gitIn(repo, 'rev-parse', 'HEAD');
+  const stateRoot = tempDir(t, 'orch-eval-cr-');
+  const cfg = loadConfig(stateRoot);
+  fs.mkdirSync(evalRunsDir(cfg), { recursive: true });
+  const baseCanary = {
+    version: 1,
+    case_id: 'sample-canary-v1',
+    case_version: 1,
+    case_hash: 'eeee5555ffff6666',
+    kind: 'reviewer-canary',
+    route: 'codex:impl-model',
+    repeat: 1,
+    base_sha: head,
+    status: 'pass',
+    usage: { tokens_in: null, tokens_out: null, cost: null, wall_s: 1, source: 'unknown' },
+    canary: { seeded: ['s1'], found: ['s1'], false_alarms: 0 },
+  };
+  writeJsonAtomic(path.join(evalRunsDir(cfg), 'c1.json'), { ...baseCanary, eval_run_id: 'c1', review_route: 'claude:rev-a' });
+  writeJsonAtomic(path.join(evalRunsDir(cfg), 'c2.json'), { ...baseCanary, eval_run_id: 'c2', review_route: 'gemini:rev-b' });
+  const report = buildEvalReport(cfg);
+  assert.equal(report.rows.length, 2);
+  assert.deepEqual(report.rows.map((r) => r.review_route), ['claude:rev-a', 'gemini:rev-b']);
+  const lines = [];
+  await reportEvalCommand({ 'state-root': stateRoot }, /** @type {any} */ ({ log: (s) => lines.push(s) }));
+  const text = lines.join('\n');
+  assert.match(text, /via codex:impl-model \(reviewer claude:rev-a\)/);
+  assert.match(text, /via codex:impl-model \(reviewer gemini:rev-b\)/);
+
+  let executorCalled = false;
+  await assert.rejects(
+    runEval({
+      stateRoot,
+      caseId: 'sample-canary-v1',
+      route: 'codex:same-model',
+      reviewRoute: 'claude:same-model',
+      repo,
+      executor: async () => { executorCalled = true; return {}; },
+    }),
+    { code: 'same-model' },
+  );
+  assert.equal(executorCalled, false);
+
+  const timeouts = [];
+  const fakeRunCli = async (_cfg, _argv, opts) => {
+    timeouts.push(opts.timeoutMs);
+    return { code: 1, stdout: '', stderr: 'stubbed' };
+  };
+  await runImplementer({
+    cfg,
+    route: { cli: 'codex', model: 'm1' },
+    worktreeDir: repo,
+    handoffPath: path.join(stateRoot, 'handoff.md'),
+    timeoutS: 90.0001,
+    _runCli: fakeRunCli,
+  });
+  await runImplementer({
+    cfg,
+    route: { cli: 'codex', model: 'm1' },
+    worktreeDir: repo,
+    handoffPath: path.join(stateRoot, 'handoff.md'),
+    timeoutS: 1e9,
+    _runCli: fakeRunCli,
+  });
+  assert.equal(timeouts[0], 90000);
+  assert.equal(timeouts[1], 2147483647);
+});

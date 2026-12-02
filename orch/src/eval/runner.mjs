@@ -298,6 +298,9 @@ export async function cancelOrchRun(cfg, runId, runCli = runOrchCli) {
 
 /* ------------------------------------------- default executor (real CLI) -- */
 
+const MAX_TIMEOUT_MS = 2147483647;
+const clampTimeoutMs = (ms, minMs = 60000) => Math.min(MAX_TIMEOUT_MS, Math.max(minMs, Math.round(ms)));
+
 /** `orch run` through the real CLI; waits for the run to reach a terminal state. */
 export async function runImplementer(ctx) {
   const runCli = ctx._runCli || runOrchCli;
@@ -310,7 +313,7 @@ export async function runImplementer(ctx) {
     '--state-root', ctx.cfg.stateRoot, '--json',
   ];
   if (ctx.effort) argv.push('--effort', ctx.effort);
-  const out = await runCli(ctx.cfg, argv, { timeoutMs: Math.max(60000, ctx.timeoutS * 1000) });
+  const out = await runCli(ctx.cfg, argv, { timeoutMs: clampTimeoutMs(ctx.timeoutS * 1000) });
   const parsed = parseJsonOutput(out.stdout);
   if (!parsed || !parsed.id) {
     return { completed: false, usage: makeUsage(), error: `orch run produced no run id (exit ${out.code}): ${(out.stderr || out.stdout).trim().slice(0, 500)}` };
@@ -358,7 +361,7 @@ export async function runReviewer(ctx, implRunId, reviewRef = ctx.baseSha) {
     '--prompt', ctx.reviewPromptPath, '--by', 'eval',
     '--state-root', ctx.cfg.stateRoot, '--wait-timeout', String(ctx.timeoutS), '--json',
   ];
-  const out = await runCli(ctx.cfg, argv, { timeoutMs: Math.max(60000, (ctx.timeoutS + 120) * 1000) });
+  const out = await runCli(ctx.cfg, argv, { timeoutMs: clampTimeoutMs((ctx.timeoutS + 120) * 1000) });
   const parsed = parseJsonOutput(out.stdout);
   // The review record prints its own shape: `id` is the review id, `run_id` the
   // reviewer's run (some callers also use `review_id`; accept either).
@@ -454,6 +457,9 @@ export async function runEval({ stateRoot, caseId, route, reviewRoute = null, ef
   if (beforeStatus === null) throw new OrchError(`${targetRepo} is not a git work tree; eval needs a git repo to worktree from`, 'bad-repo');
   if (caseObj.kind === 'reviewer-canary' && !parsedReviewRoute && !executor) {
     throw new OrchError('a reviewer-canary case needs --review-route <cli:model> different from --route', 'missing-arg');
+  }
+  if (caseObj.kind === 'reviewer-canary' && parsedReviewRoute && modelIdentity(parsedReviewRoute.model) === modelIdentity(parsedRoute.model)) {
+    throw new OrchError(`refused: reviewer model ${parsedReviewRoute.model} is the implementer's model; a reviewer must be a different model`, 'same-model');
   }
   const run = executor || defaultExecutor;
   const cancelFn = _cancelRun || cancelOrchRun;

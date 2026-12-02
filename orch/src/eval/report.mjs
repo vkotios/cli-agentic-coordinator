@@ -69,7 +69,8 @@ export function listEvalRuns(cfg, opts = {}) {
 export function aggregateEvalRuns(records) {
   const groups = new Map();
   for (const record of records || []) {
-    const key = `${record.case_id || '?'}|${record.case_version || '?'}|${record.case_hash || '?'}|${record.route || '?'}`;
+    const reviewRoute = record.kind === 'reviewer-canary' ? (record.review_route || null) : null;
+    const key = `${record.case_id || '?'}|${record.case_version || '?'}|${record.case_hash || '?'}|${record.route || '?'}|${reviewRoute || ''}`;
     if (!groups.has(key)) {
       groups.set(key, {
         case_id: record.case_id || null,
@@ -77,6 +78,7 @@ export function aggregateEvalRuns(records) {
         case_hash: record.case_hash || null,
         kind: record.kind || null,
         route: record.route || null,
+        review_route: reviewRoute,
         records: [],
       });
     }
@@ -112,6 +114,7 @@ export function aggregateEvalRuns(records) {
       case_hash: group.case_hash,
       kind: group.kind,
       route: group.route,
+      review_route: group.review_route,
       runs: runs.length,
       passed,
       failed,
@@ -127,7 +130,8 @@ export function aggregateEvalRuns(records) {
     String(a.case_id).localeCompare(String(b.case_id)) ||
     String(a.case_version).localeCompare(String(b.case_version)) ||
     String(a.case_hash).localeCompare(String(b.case_hash)) ||
-    String(a.route).localeCompare(String(b.route))
+    String(a.route).localeCompare(String(b.route)) ||
+    String(a.review_route || '').localeCompare(String(b.review_route || ''))
   ));
   return rows;
 }
@@ -158,8 +162,9 @@ function num(value, suffix = '') {
 
 function renderRow(row) {
   const hashTag = row.case_hash ? ` #${String(row.case_hash).slice(0, 8)}` : '';
+  const reviewerTag = row.review_route ? ` (reviewer ${row.review_route})` : '';
   const lines = [
-    `${row.case_id} (v${row.case_version || '?'}${hashTag}) [${row.kind}] via ${row.route}`,
+    `${row.case_id} (v${row.case_version || '?'}${hashTag}) [${row.kind}] via ${row.route}${reviewerTag}`,
     `  runs: ${row.runs} (pass ${row.passed}, fail ${row.failed}, aborted ${row.aborted})  pass rate: ${pct(row.pass_rate)}`,
     `  median wall: ${num(row.median_wall_s, 's')}  median diff delta vs reference: ${num(row.median_diff_delta, ' lines')}`,
     `  usage coverage: tokens_in ${pct(row.usage_coverage.tokens_in)}, tokens_out ${pct(row.usage_coverage.tokens_out)}, cost ${pct(row.usage_coverage.cost)}, wall_s ${pct(row.usage_coverage.wall_s)}`,
