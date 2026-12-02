@@ -97,6 +97,7 @@
         "orch/test/foreman-task-routing.test.mjs",
         "orch/test/foreman-setup.test.mjs",
         "orch/test/foreman-purge.test.mjs",
+        "orch/test/foreman-canary.test.mjs",
         "orch/test/foreman-gui.test.mjs",
         "orch/test/foreman-notify.test.mjs",
         "orch/test/keeper.test.mjs",
