@@ -15,17 +15,16 @@ function tempStateRoot(t, prefix = 'orch-drill-state-') {
   return dir;
 }
 
-function drillTempEntries() {
-  return fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('orch-drill-tamper-'));
+function drillTempEntries(dir = os.tmpdir()) {
+  return fs.readdirSync(dir).filter((name) => name.startsWith('orch-drill-tamper-'));
 }
 
-test('runLoopDrills passes all curated positive and negative Phase 1 guardrail cases offline', () => {
-  const beforeTmp = drillTempEntries();
-  const first = runLoopDrills();
-  const second = runLoopDrills();
-  const afterTmp = drillTempEntries();
+test('runLoopDrills passes all curated positive and negative Phase 1 guardrail cases offline', (t) => {
+  const tmpDir = tempStateRoot(t, 'orch-drill-tmp-');
+  const first = runLoopDrills({ tmpDir });
+  const second = runLoopDrills({ tmpDir });
 
-  assert.deepEqual(afterTmp, beforeTmp);
+  assert.deepEqual(drillTempEntries(tmpDir), []);
   assert.equal(first.ok, true);
   assert.equal(first.failed, 0);
   assert.ok(first.total > 0);
@@ -119,8 +118,9 @@ test('tampered or failing injected drill fixture sets ok=false, exitCode=1, clea
     },
   };
 
-  const directFail = runLoopDrills({ extraCases: [failingCase] });
-  assert.deepEqual(drillTempEntries(), beforeTmp);
+  const tmpDir = tempStateRoot(t, 'orch-drill-fail-tmp-');
+  const directFail = runLoopDrills({ extraCases: [failingCase], tmpDir });
+  assert.deepEqual(drillTempEntries(tmpDir), []);
   assert.equal(directFail.ok, false);
   assert.equal(directFail.failed, 1);
   assert.equal(directFail.passed, baseline.total);
@@ -157,4 +157,21 @@ test('tampered or failing injected drill fixture sets ok=false, exitCode=1, clea
   const emptySuite = runLoopDrills({ cases: [] });
   assert.equal(emptySuite.ok, false);
   assert.equal(emptySuite.total, 0);
+
+  // Changing case assertion / run implementation must alter suiteHash even when metadata and ok match.
+  const caseA = {
+    id: 'hash-impl-bind',
+    component: 'parseReviewReport',
+    direction: /** @type {'positive'} */ ('positive'),
+    description: 'Same metadata, different implementation',
+    run: () => { assert.equal(1 + 1, 2); },
+  };
+  const caseB = {
+    ...caseA,
+    run: () => { assert.equal(2 + 2, 4); },
+  };
+  assert.notEqual(
+    runLoopDrills({ cases: [caseA] }).suiteHash,
+    runLoopDrills({ cases: [caseB] }).suiteHash,
+  );
 });

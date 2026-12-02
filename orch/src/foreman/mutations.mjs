@@ -77,16 +77,56 @@ export const MUTATION_OPERATORS = Object.freeze([
   }),
 ]);
 
+const HASH_COMMENT_EXTS = new Set(['rb', 'py', 'sh', 'bash', 'zsh', 'php']);
+const JS_EXTS = new Set(['js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx']);
+const REGEX_LITERAL_EXTS = new Set(['js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'rb']);
+const REGEX_KEYWORDS = new Set(['return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete', 'yield', 'await', 'else', 'do', 'new']);
+const REGEX_PRECEDERS = new Set(['(', '[', '{', ':', ';', ',', '=', '!', '&', '|', '?', '+', '-', '*', '%', '^', '~', '<', '>']);
+
+function scanRegexLiteral(content, start) {
+  let inClass = false;
+  for (let i = start + 1; i < content.length; i += 1) {
+    const ch = content[i];
+    if (ch === '\n' || ch === '\r') return -1;
+    if (ch === '\\') {
+      if (i + 1 >= content.length || content[i + 1] === '\n' || content[i + 1] === '\r') return -1;
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+    } else if (ch === ']' && inClass) {
+      inClass = false;
+    } else if (ch === '/' && !inClass) {
+      let end = i;
+      while (end + 1 < content.length && /[a-z]/i.test(content[end + 1])) end += 1;
+      return end;
+    }
+  }
+  return -1;
+}
+
 /**
  * Build a mask indicating which character positions are executable code
- * (skipping line comments, block comments, strings, and template literals).
+ * (skipping line comments, block comments, strings, regex literals, and template text
+ * while unmasking `${...}` template interpolations).
  * @param {string} content
+ * @param {string} [filePath]
  * @returns {Uint8Array}
  */
-function codeMask(content) {
+function codeMask(content, filePath = '') {
+  const ext = typeof filePath === 'string' ? (filePath.match(/\.([a-z0-9]+)$/i)?.[1]?.toLowerCase() || '') : '';
+  const allHashComments = HASH_COMMENT_EXTS.has(ext);
+  const jsShebangOnly = JS_EXTS.has(ext);
+  const allowRegexLiterals = ext === '' || REGEX_LITERAL_EXTS.has(ext);
   const mask = new Uint8Array(content.length);
   /** @type {'code' | 'line' | 'block' | 'single' | 'double' | 'template'} */
   let state = 'code';
+  let canStartRegex = true;
+  let lastNonWs = '';
+  /** @type {number[]} */
+  const templateBraceStack = [];
+
   for (let at = 0; at < content.length; at += 1) {
     const char = content[at];
     const next = content[at + 1];
@@ -97,8 +137,13 @@ function codeMask(content) {
       } else if (char === '/' && next === '*') {
         state = 'block';
         at += 1;
-      } else if (char === '#' && (at === 0 || /\s/.test(content[at - 1]))) {
-        // `#` opens a comment in shell, Python, and Ruby, while `this.#x` is code.
+      } else if (
+        char === '#'
+        && (allHashComments
+          || (jsShebangOnly ? (at === 0 && next === '!') : (at === 0 || /\s/.test(content[at - 1]))))
+      ) {
+        // `#` opens a comment in rb/py/sh/php; JS/TS only allow `#!` shebangs (preserving `#priv`);
+        // extensionless callers fall back to start-of-line/whitespace `#` heuristic.
         state = 'line';
       } else if (char === "'") {
         state = 'single';
@@ -106,8 +151,46 @@ function codeMask(content) {
         state = 'double';
       } else if (char === '`') {
         state = 'template';
+      } else if (allowRegexLiterals && char === '/' && canStartRegex) {
+        const regexEnd = scanRegexLiteral(content, at);
+        if (regexEnd >= 0) {
+          at = regexEnd;
+          canStartRegex = false;
+          lastNonWs = '/';
+        } else {
+          mask[at] = 1;
+          canStartRegex = true;
+          lastNonWs = '/';
+        }
+      } else if (char === '}' && templateBraceStack.length > 0) {
+        templateBraceStack[templateBraceStack.length - 1] -= 1;
+        if (templateBraceStack[templateBraceStack.length - 1] === 0) {
+          templateBraceStack.pop();
+          state = 'template';
+        } else {
+          mask[at] = 1;
+          canStartRegex = false;
+          lastNonWs = '}';
+        }
+      } else if (char === '{' && templateBraceStack.length > 0) {
+        templateBraceStack[templateBraceStack.length - 1] += 1;
+        mask[at] = 1;
+        canStartRegex = true;
+        lastNonWs = '{';
+      } else if (/[A-Za-z_$]/.test(char)) {
+        let end = at;
+        while (end + 1 < content.length && /[A-Za-z0-9_$]/.test(content[end + 1])) end += 1;
+        const word = content.slice(at, end + 1);
+        for (let k = at; k <= end; k += 1) mask[k] = 1;
+        canStartRegex = lastNonWs !== '.' && REGEX_KEYWORDS.has(word);
+        lastNonWs = content[end];
+        at = end;
       } else {
         mask[at] = 1;
+        if (!/\s/.test(char)) {
+          canStartRegex = REGEX_PRECEDERS.has(char);
+          lastNonWs = char;
+        }
       }
       continue;
     }
@@ -122,15 +205,33 @@ function codeMask(content) {
       }
       continue;
     }
+    if (state === 'template') {
+      if (char === '\\') {
+        at += 1;
+      } else if (char === '$' && next === '{') {
+        templateBraceStack.push(1);
+        at += 1;
+        state = 'code';
+        canStartRegex = true;
+        lastNonWs = '{';
+      } else if (char === '`') {
+        state = 'code';
+        canStartRegex = false;
+        lastNonWs = '`';
+      }
+      continue;
+    }
     if (char === '\\') {
       at += 1;
     } else if (state === 'single' && char === "'") {
       state = 'code';
+      canStartRegex = false;
+      lastNonWs = "'";
     } else if (state === 'double' && char === '"') {
       state = 'code';
-    } else if (state === 'template' && char === '`') {
-      state = 'code';
-    } else if (char === '\n' && state !== 'template') {
+      canStartRegex = false;
+      lastNonWs = '"';
+    } else if (char === '\n') {
       state = 'code';
     }
   }
@@ -192,9 +293,10 @@ function resolveOperators(preferredOperators) {
  * mutating only the first executable-code occurrence.
  * @param {string} sourceText
  * @param {Array<string | {id: string, description?: string, pattern: RegExp, replace: string}>} [preferredOperators]
+ * @param {{filePath?: string}} [options]
  * @returns {{ok: true, operator: string, description: string, line: number, before: string, after: string, patched: string} | {ok: false, reason: string}}
  */
-export function applyFirstMutation(sourceText, preferredOperators) {
+export function applyFirstMutation(sourceText, preferredOperators, options = {}) {
   if (typeof sourceText !== 'string' || !sourceText) {
     return { ok: false, reason: 'source text must be a non-empty string' };
   }
@@ -202,7 +304,7 @@ export function applyFirstMutation(sourceText, preferredOperators) {
   if (!operators.length) {
     return { ok: false, reason: 'no valid mutation operators available' };
   }
-  const mask = codeMask(sourceText);
+  const mask = codeMask(sourceText, options?.filePath);
   for (const operator of operators) {
     const pattern = new RegExp(operator.pattern.source, 'g');
     let match;

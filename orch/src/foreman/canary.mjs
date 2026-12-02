@@ -1,7 +1,6 @@
 // Acceptance canary and qualification seam (`docs/SPEC-EVIDENCE-AND-EVAL.md` section 3).
 // Proves each project's acceptance check passes on clean base, passes in a fresh
 // throwaway worktree at baseSha (catching FU-1), and fails on a seeded defect.
-import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -91,7 +90,7 @@ function deduplicateChecks(checks) {
 function resolveConfiguredCommands(store, project) {
   const itemChecks = [];
   if (typeof store?.listItems === 'function') {
-    const items = store.listItems({ project: project.id });
+    const items = store.listItems({ project: project.id, limit: Number.MAX_SAFE_INTEGER });
     for (const item of items) {
       const list = Array.isArray(item?.spec?.acceptance) ? item.spec.acceptance : [];
       for (const raw of list) {
@@ -177,7 +176,7 @@ function selectTargetAndMutation(repo, baseSha, requestedTarget, preferredOperat
     if (content === null) {
       throw new OrchError(`--target file is not a regular text file at HEAD (${baseSha.slice(0, 12)}): ${rel}`, 'foreman-canary-bad-target');
     }
-    const mutation = applyFirstMutation(content, preferredOperators);
+    const mutation = applyFirstMutation(content, preferredOperators, { filePath: rel });
     return { targetFile: rel, mutation };
   }
 
@@ -198,7 +197,7 @@ function selectTargetAndMutation(repo, baseSha, requestedTarget, preferredOperat
   for (const candidate of candidates) {
     const blob = gitSafe(repo, ['cat-file', 'blob', candidate.blobSha], { maxBuffer: MAX_TARGET_BYTES * 2 });
     if (blob.status !== 0 || blob.error || blob.stdout.includes('\0')) continue;
-    const mutation = applyFirstMutation(blob.stdout, preferredOperators);
+    const mutation = applyFirstMutation(blob.stdout, preferredOperators, { filePath: candidate.rel });
     if (mutation.ok) {
       return { targetFile: candidate.rel, mutation };
     }
@@ -212,9 +211,19 @@ function selectTargetAndMutation(repo, baseSha, requestedTarget, preferredOperat
   };
 }
 
+function removeSymlinkOrJunction(target) {
+  if (process.platform === 'win32') {
+    try {
+      fs.rmdirSync(target);
+      return;
+    } catch { /* fall through to unlinkSync for file symlinks */ }
+  }
+  try { fs.unlinkSync(target); } catch { /* ignore */ }
+}
+
 /**
  * Remove directory junctions / symlinks inside `root` without ever recursing into their targets.
- * On Windows, directory junctions are removed via `cmd /c rmdir` so target directories stay untouched.
+ * Uses native filesystem calls (no shell/cmd invocation) so metacharacters in entry names are safe.
  * @param {string} root
  */
 function removeJunctionsSafely(root) {
@@ -236,15 +245,7 @@ function removeJunctionsSafely(root) {
         continue;
       }
       if (lst.isSymbolicLink()) {
-        if (process.platform === 'win32') {
-          spawnSync('cmd', ['/c', 'rmdir', full], { windowsHide: true, shell: false, timeout: 15000 });
-          try {
-            fs.lstatSync(full);
-            fs.unlinkSync(full);
-          } catch { /* already removed */ }
-        } else {
-          try { fs.unlinkSync(full); } catch { /* ignore */ }
-        }
+        removeSymlinkOrJunction(full);
         continue;
       }
       if (entry.isDirectory()) {
@@ -268,15 +269,7 @@ function removeDirNoFollow(target) {
     return;
   }
   if (lst.isSymbolicLink()) {
-    if (process.platform === 'win32') {
-      spawnSync('cmd', ['/c', 'rmdir', target], { windowsHide: true, shell: false, timeout: 15000 });
-      try {
-        fs.lstatSync(target);
-        fs.unlinkSync(target);
-      } catch { /* already removed */ }
-    } else {
-      try { fs.unlinkSync(target); } catch { /* ignore */ }
-    }
+    removeSymlinkOrJunction(target);
     return;
   }
   if (!lst.isDirectory()) {
@@ -475,6 +468,18 @@ export async function runAcceptanceCanary(store, cfg, projectId, options = {}) {
   const nextLog = (label) => path.join(logDir, `${++logSeq}-${label}.log`);
 
   try {
+    // Guard project.repo cleanly before Phase (a): clean-base must run on project.repo
+    // (rather than a worktree) so Phase (b) still catches FU-1, so reject dirty checkouts
+    // up front and fail if Phase (a) mutates tracked files. Wait: gitignored runtime artifacts
+    // stay allowed via default `status --porcelain` (no `--ignored`).
+    const preStatus = gitSafe(project.repo, ['status', '--porcelain']);
+    if (preStatus.status !== 0 || preStatus.stdout.trim() !== '') {
+      error = preStatus.status !== 0
+        ? `could not inspect project repository cleanliness: ${preStatus.stderr.trim() || 'git status failed'}`
+        : 'project repository is dirty; commit or stash changes before running canary';
+      return persist();
+    }
+
     // Phase (a): Clean base in project.repo (must exit 0).
     let baseFailed = false;
     for (let i = 0; i < commands.length; i++) {
@@ -499,6 +504,14 @@ export async function runAcceptanceCanary(store, cfg, projectId, options = {}) {
       }
     }
     if (baseFailed) return persist();
+
+    const postStatus = gitSafe(project.repo, ['status', '--porcelain']);
+    if (postStatus.status !== 0 || postStatus.stdout.trim() !== '') {
+      error = postStatus.status !== 0
+        ? `could not inspect project repository cleanliness after clean-base: ${postStatus.stderr.trim() || 'git status failed'}`
+        : 'clean-base check modified tracked or untracked files in project repository';
+      return persist();
+    }
 
     // Phase (b): Fresh worktree at baseSha (must exit 0).
     let wtFailed = false;

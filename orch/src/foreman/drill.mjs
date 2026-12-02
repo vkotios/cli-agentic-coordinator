@@ -4,11 +4,17 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { decideAttempt } from './review-attempt.mjs';
 import { parseCorrectionResponses, renderCorrectionContract } from './review-contract.mjs';
 import { decideNext } from './review-decision.mjs';
 import { parseReviewReport } from './review-report.mjs';
 import { detectTamper } from './review-tamper.mjs';
+
+const DRILL_SOURCE_HASH = createHash('sha256')
+  .update(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8'))
+  .digest('hex');
+const NO_HOOKS = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
 const REVIEW_HANDOFF = 'Implement validateInput in src/target.mjs so callers receive a structured result.';
 
@@ -58,13 +64,19 @@ function defectFinding(over = {}) {
   };
 }
 
-function createGitFixture() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-drill-tamper-'));
+function createGitFixture(tmpRoot = os.tmpdir()) {
+  const dir = fs.mkdtempSync(path.join(tmpRoot, 'orch-drill-tamper-'));
   try {
     const git = (...args) => {
       const res = spawnSync(
         'git',
-        ['-c', 'user.name=Orch Drill', '-c', 'user.email=drill@example.invalid', ...args],
+        [
+          '-c', 'user.name=Orch Drill',
+          '-c', 'user.email=drill@example.invalid',
+          '-c', `core.hooksPath=${NO_HOOKS}`,
+          '-c', 'commit.gpgsign=false',
+          ...args,
+        ],
         { cwd: dir, encoding: 'utf8', windowsHide: true },
       );
       if (res.status !== 0) {
@@ -511,19 +523,20 @@ function defaultDrillCases() {
 
 /**
  * Run curated offline Foreman loop drills over the real Phase 1 guardrails.
- * @param {{cases?: Array<{id:string, component:string, direction:'positive'|'negative', description:string, run:(ctx:{getGit:() => ReturnType<typeof createGitFixture>}) => void}>, extraCases?: Array<{id:string, component:string, direction:'positive'|'negative', description:string, run:(ctx:{getGit:() => ReturnType<typeof createGitFixture>}) => void}>}} [options]
+ * @param {{cases?: Array<{id:string, component:string, direction:'positive'|'negative', description:string, run:(ctx:{getGit:() => ReturnType<typeof createGitFixture>}) => void}>, extraCases?: Array<{id:string, component:string, direction:'positive'|'negative', description:string, run:(ctx:{getGit:() => ReturnType<typeof createGitFixture>}) => void}>, tmpDir?: string}} [options]
  * @returns {{ok:boolean, total:number, passed:number, failed:number, suiteHash:string, ranAt:string, cases:Array<{id:string, component:string, direction:string, description:string, ok:boolean, error:string|null}>}}
  */
 export function runLoopDrills(options = {}) {
   const suite = Array.isArray(options?.cases)
     ? options.cases
     : [...defaultDrillCases(), ...(Array.isArray(options?.extraCases) ? options.extraCases : [])];
+  const tmpRoot = typeof options?.tmpDir === 'string' && options.tmpDir ? options.tmpDir : os.tmpdir();
 
   /** @type {ReturnType<typeof createGitFixture> | null} */
   let gitFixture = null;
   const ctx = {
     getGit: () => {
-      if (!gitFixture) gitFixture = createGitFixture();
+      if (!gitFixture) gitFixture = createGitFixture(tmpRoot);
       return gitFixture;
     },
   };
@@ -554,7 +567,14 @@ export function runLoopDrills(options = {}) {
   const failed = results.length - passed;
   const ok = results.length > 0 && failed === 0;
   const suiteHash = createHash('sha256')
-    .update(JSON.stringify({ version: 1, cases: results }))
+    .update(JSON.stringify({
+      version: 2,
+      sourceHash: DRILL_SOURCE_HASH,
+      cases: results.map((r, idx) => ({
+        ...r,
+        impl: typeof suite[idx]?.run === 'function' ? suite[idx].run.toString() : null,
+      })),
+    }))
     .digest('hex');
 
   return {

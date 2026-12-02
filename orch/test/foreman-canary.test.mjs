@@ -232,6 +232,7 @@ test('canary fails a project whose check passes on clean base but fails in a fre
     assert.equal(receipt.steps.some((s) => s.phase === 'seeded-defect'), false);
     assert.equal(worktreeCount(repo), 1);
     assert.equal(repoStatus(repo), '');
+    assert.equal(fs.readFileSync(path.join(repo, '.local-runtime-only.json'), 'utf8'), '{"ok":true}\n');
     assert.equal(isProjectQualified(store, 'demo', {}), false);
   } finally {
     store.close();
@@ -410,6 +411,146 @@ test('saveSettings fails closed until drill and canary receipts pass and match, 
       qualified: () => true,
     });
     assert.equal(overridden.value.review.enabled, true);
+  } finally {
+    store.close();
+  }
+});
+
+test('mutations scanner skips regex literals and Ruby inline comments while mutating template interpolations', () => {
+  const regexSrc = [
+    'const re = /===/;',
+    'export function check(a, b) {',
+    '  return a === b;',
+    '}',
+  ].join('\n');
+  const regexMut = applyFirstMutation(regexSrc, undefined, { filePath: 'src/re.mjs' });
+  assert.equal(regexMut.ok, true);
+  if (regexMut.ok) {
+    assert.equal(regexMut.line, 3);
+    assert.match(regexMut.patched, /\/===\//);
+    assert.match(regexMut.patched, /a !== b/);
+  }
+
+  const tplSrc = 'export const msg = (a, b) => `eq=${a === b}`;\n';
+  const tplMut = applyFirstMutation(tplSrc, undefined, { filePath: 'src/tpl.mjs' });
+  assert.equal(tplMut.ok, true);
+  if (tplMut.ok) {
+    assert.match(tplMut.patched, /`eq=\$\{a !== b\}`/);
+  }
+
+  const rubySrc = 'x=1# a === b\ndef ok(a, b)\n  return a === b\nend\n';
+  const rubyMut = applyFirstMutation(rubySrc, undefined, { filePath: 'lib/app.rb' });
+  assert.equal(rubyMut.ok, true);
+  if (rubyMut.ok) {
+    assert.equal(rubyMut.line, 3);
+    assert.match(rubyMut.patched, /x=1# a === b/);
+  }
+
+  const privateFieldSrc = 'class Box { #v = 1; eq(o) { return this.#v === o; } }\n';
+  const pfMut = applyFirstMutation(privateFieldSrc, undefined, { filePath: 'src/box.mjs' });
+  assert.equal(pfMut.ok, true);
+  if (pfMut.ok) {
+    assert.match(pfMut.patched, /this\.#v !== o/);
+  }
+});
+
+test('canary junction cleanup handles shell metacharacters safely without invoking cmd', async (t) => {
+  const stateRoot = makeTempDir(t, 'orch-canary-meta-');
+  const sharedDeps = makeTempDir(t, 'orch-canary-shared-meta-');
+  const markerFile = path.join(sharedDeps, 'preserve-me.txt');
+  fs.writeFileSync(markerFile, 'must survive metachar junction removal\n', 'utf8');
+
+  const metaName = 'deps & echo safe';
+  const setupScript = [
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    "fs.mkdirSync('orch', { recursive: true });",
+    `const target = ${JSON.stringify(sharedDeps)};`,
+    `const link = path.join(process.cwd(), 'orch', ${JSON.stringify(metaName)});`,
+    "if (!fs.existsSync(link)) fs.symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir');",
+  ].join(' ');
+
+  const { repo } = createProjectRepo(t, {
+    '.gitignore': 'orch/\n',
+    'src/app.mjs': 'export function same(a, b) {\n  return a === b;\n}\n',
+    'test/app.test.mjs': [
+      "import { test } from 'node:test';",
+      "import assert from 'node:assert/strict';",
+      "import { same } from '../src/app.mjs';",
+      "test('same works while setup creates metacharacter junction in worktrees', () => {",
+      '  assert.equal(same(1, 1), true);',
+      '  assert.equal(same(1, 2), false);',
+      '});',
+    ].join('\n'),
+  });
+
+  const store = Store.open(stateRoot);
+  try {
+    addProject(store, {
+      id: 'demo',
+      repo,
+      setup: ['node', '-e', setupScript],
+    }, 'owner');
+    enqueue(store, validItemSpec('demo', ['node', '--test', 'test/app.test.mjs']), 'owner');
+    const drill = runLoopDrills();
+    store.kvSet('foreman:drill-receipt', JSON.stringify(drill));
+
+    const cfg = loadConfig(stateRoot);
+    const receipt = await runAcceptanceCanary(store, cfg, 'demo', { actor: 'owner' });
+    assert.equal(receipt.ok, true, `canary failed: ${receipt.error}`);
+    assert.equal(receipt.steps.some((s) => s.phase === 'fresh-worktree-setup' && s.ok === true), true);
+    assert.equal(receipt.steps.some((s) => s.phase === 'seeded-defect-setup' && s.ok === true), true);
+    assert.equal(fs.readFileSync(markerFile, 'utf8'), 'must survive metachar junction removal\n');
+    assert.equal(worktreeCount(repo), 1);
+  } finally {
+    store.close();
+  }
+});
+
+test('canary reads all project items (limit MAX_SAFE_INTEGER) and rejects dirty repos', async (t) => {
+  const { repo, head } = createProjectRepo(t, {
+    'src/app.mjs': 'export function same(a, b) {\n  return a === b;\n}\n',
+    'test/app.test.mjs': "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.ok(true));\n",
+  });
+
+  /** @type {any[]} */
+  const listCalls = [];
+  const mockStore = {
+    getProject: (id) => (id === 'demo' ? { id: 'demo', repo, setup: null } : null),
+    listItems: (query) => {
+      listCalls.push(query);
+      return [validItemSpec('demo', ['node', '--test', 'test/app.test.mjs'])];
+    },
+    kvGet: (k) => {
+      if (k === 'foreman:drill-receipt') return JSON.stringify({ ok: true, suiteHash: 'a'.repeat(64) });
+      if (k === 'qualification:demo') {
+        return JSON.stringify({
+          ok: true,
+          project: 'demo',
+          baseSha: head,
+          acceptanceHash: 'b'.repeat(64),
+          drillSuiteHash: 'a'.repeat(64),
+          commandSource: 'item-acceptance',
+        });
+      }
+      return null;
+    },
+  };
+  isProjectQualified(mockStore, 'demo', {});
+  assert.equal(listCalls.length, 1);
+  assert.equal(listCalls[0].limit, Number.MAX_SAFE_INTEGER);
+
+  const stateRoot = makeTempDir(t, 'orch-canary-dirty-');
+  const store = Store.open(stateRoot);
+  try {
+    addProject(store, { id: 'demo', repo }, 'owner');
+    enqueue(store, validItemSpec('demo', ['node', '--test', 'test/app.test.mjs']), 'owner');
+    fs.writeFileSync(path.join(repo, 'src/app.mjs'), 'export function same(a, b) {\n  return a !== b;\n}\n', 'utf8');
+    const cfg = loadConfig(stateRoot);
+    const receipt = await runAcceptanceCanary(store, cfg, 'demo', { actor: 'owner' });
+    assert.equal(receipt.ok, false);
+    assert.match(receipt.error || '', /dirty/i);
+    assert.equal(receipt.steps.length, 0);
   } finally {
     store.close();
   }
