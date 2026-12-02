@@ -478,10 +478,18 @@ test('intake hardening: equivalent allowlists, replacement dep refusal, standalo
       (/** @type {any} */ e) => e.code === 'foreman-bad-plan' && new RegExp(`overlaps open item ${solo.id}`).test(e.details.join('\n')),
     );
 
-    // 5. Interior '.' segments overlap; conflicting item goal_ref and archived deps are refused.
+    // 5. Interior '.' and root '.'/'./' allowlists overlap; conflicting item goal_ref and archived deps are refused.
     badPlan(store, plan({ items: [
       { id: 'a', ...baseItem({ allowlist: ['src/file.js'] }) },
       { id: 'b', ...baseItem({ allowlist: ['src/./file.js'] }) },
+    ] }));
+    badPlan(store, plan({ items: [
+      { id: 'a', ...baseItem({ allowlist: ['.'] }) },
+      { id: 'b', ...baseItem({ allowlist: ['src/file.js'] }) },
+    ] }));
+    badPlan(store, plan({ items: [
+      { id: 'a', ...baseItem({ allowlist: ['./'] }) },
+      { id: 'b', ...baseItem({ allowlist: ['src/file.js'] }) },
     ] }));
     badPlan(store, plan({ items: [{ id: 'a', ...baseItem({ goal_ref: 'other-goal' }) }] }));
     store.transition(solo.id, 'archived', { actor: 'actor' });

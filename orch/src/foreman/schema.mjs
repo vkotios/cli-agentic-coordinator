@@ -266,6 +266,7 @@ const normalizeAllowlistPath = (p) => {
 function pathsOverlap(a, b) {
   const pa = normalizeAllowlistPath(a);
   const pb = normalizeAllowlistPath(b);
+  if (!pa || !pb) return true;
   const na = pa.endsWith('/') ? pa : `${pa}/`;
   const nb = pb.endsWith('/') ? pb : `${pb}/`;
   return pa === pb || na.startsWith(nb) || nb.startsWith(na);
