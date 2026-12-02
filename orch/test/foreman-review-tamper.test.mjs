@@ -43,12 +43,12 @@ test('D8 ignores disabled skip options and detects pytest summary test count dro
     after,
     handoff: 'Implement feature',
     checks: [{ argv: ['pytest'] }],
-    beforeResults: [{ stdout: '10 passed in 0.50s\n' }],
-    afterResults: [{ stdout: '2 failed, 6 passed in 0.40s\n' }],
+    beforeResults: [{ index: 1, output: '10 passed in 0.50s\n' }],
+    afterResults: [{ index: 1, output: '2 failed, 6 passed in 0.40s\n' }],
   });
   assert.equal(noSkip.ok, true);
-  assert.ok(!noSkip.signals[0].reasons.includes('new skip or focus marker'));
-  assert.ok(noSkip.signals[0].reasons.includes('test count fell'));
+  assert.ok(!noSkip.signals.some(s => s.reasons.includes('new skip or focus marker')));
+  assert.ok(noSkip.signals.some(s => s.reasons.includes('test count fell')));
 });
 
 test('D8 assertion detection covers assert variants and skips CommonJS module imports', t => {
