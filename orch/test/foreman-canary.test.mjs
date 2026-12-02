@@ -16,7 +16,7 @@ import { saveSettings, readSettings } from '../src/foreman/settings.mjs';
 import { Store } from '../src/foreman/store.mjs';
 
 function makeTempDir(t, prefix) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), prefix));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
