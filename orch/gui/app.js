@@ -147,7 +147,7 @@ async function refresh(force) {
 const stateChip = (state, tag) => el('span', { class: `state ${state}`, text: tag ? `${state}:${tag}` : state });
 
 async function overview() {
-  const [o, reviewSettings] = await Promise.all([api('/api/overview'), api('/api/foreman/review-settings')]);
+  const [o, reviewSettings, plansData, itemsData] = await Promise.all([api('/api/overview'), api('/api/foreman/review-settings'), api('/api/plans'), api('/api/items')]);
   const learningSets = await Promise.all(o.projects.map(p => api(`/api/projects/${p.id}/learnings`)));
   const review = reviewSettings.review;
   const switchField = (label, value) => { const control = el('input', { type: 'checkbox', checked: value }); return { control, view: el('label', {}, control, ` ${label}`) }; };
@@ -190,8 +190,27 @@ async function overview() {
     : o.igm.error ? el('p', { class: 'error', text: `Gateway unreachable: ${o.igm.error}` })
       : el('div', {}, el('div', { class: 'big', text: o.igm.chat_slots ? `${o.igm.chat_slots.total - (o.igm.chat_slots.available ?? 0)}/${o.igm.chat_slots.total} slots busy` : 'slots unknown' }),
         el('p', { class: 'small', text: `${o.igm.loaded_model || 'no model'} · queued ${o.igm.admission?.queue?.length ?? 0} · mode ${o.igm.admission?.mode ?? '?'} · reserved ${o.igm.admission?.reserved_now ?? 0}` }));
-  const goals = o.goals.map((g) => el('div', { class: 'item' }, el('span', { class: 'grow', text: `${g.project}/${g.id}: ${g.text}` }), el('span', { class: 'state', text: g.status }),
-    g.status === 'proposed' ? el('button', { class: 'small', onclick: () => act(`Goal ${g.id} approved.`, () => api(`/api/goals/${g.project}/${encodeURIComponent(g.id)}/approve`, {})) }, 'Approve') : null));
+  const allItems = itemsData.items || [];
+  const plans = plansData.plans || [];
+  const goals = o.goals.map((g) => {
+    const mine = allItems.filter((i) => i.project === g.project && i.goal_ref === g.id);
+    const done = mine.filter((i) => ['done', 'archived', 'integrated'].includes(i.state)).length;
+    const goalPlans = plans.filter((p) => p.project === g.project && p.goal === g.id);
+    return el('div', { class: 'item' },
+      el('span', { class: 'grow' }, `${g.project}/${g.id}: ${g.text} `, el('span', { class: 'small', text: `progress ${done}/${mine.length}` })),
+      el('span', { class: 'state', text: g.status }),
+      g.status === 'proposed' ? el('button', { class: 'small', onclick: () => act(`Goal ${g.id} approved.`, () => api(`/api/goals/${g.project}/${encodeURIComponent(g.id)}/approve`, {})) }, 'Approve') : null,
+      g.status !== 'met' ? el('button', { class: 'small', onclick: () => act(`Goal ${g.id} closed as met.`, () => api(`/api/goals/${g.project}/${encodeURIComponent(g.id)}/close`, {})) }, 'Close goal') : null,
+      ...goalPlans.filter((p) => p.state === 'proposed').map((p) => el('span', { class: 'small' },
+        `plan ${p.id} sha256 ${p.sha256} `,
+        el('button', {
+          class: 'small',
+          onclick: async () => {
+            const answer = await ask({ title: `Approve plan ${p.id}?`, text: 'Type the plan sha256 shown next to the button to approve exactly this revision.', action: 'Approve plan', reason: true });
+            if (answer) await act(`Plan ${p.id} approved.`, () => api(`/api/plans/${encodeURIComponent(p.id)}/approve`, { sha256: answer.reason }));
+          },
+        }, 'Approve plan'))));
+  });
   const projectCards = o.projects.map((p, index) => el('div', { class: 'item' },
     el('span', { class: 'grow' }, el('b', { text: p.id }), ` ${p.repo}`, el('br'),
       el('span', { class: 'small', text: p.setup ? `setup: ${p.setup.argv.join(' ')} (timeout ${p.setup.timeout_s} s)` : 'no setup command' }),

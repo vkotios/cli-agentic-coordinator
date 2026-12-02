@@ -5,6 +5,7 @@
 // refused: the Foreman only runs work that can be checked mechanically or is explicitly
 // marked for review.
 
+import crypto from 'node:crypto';
 import { validateTask } from '../routing.mjs';
 
 export const STATES = ['ready', 'blocked', 'running', 'verifying', 'reviewing', 'awaiting-validation', 'needs-review', 'parked', 'done', 'archived'];
@@ -19,6 +20,33 @@ export const ACCEPTANCE_KINDS = ['command', 'validator', 'rubric'];
 export const MAX_HANDOFF_BYTES = 64 * 1024;
 export const MAX_ACCEPTANCE = 16;
 export const MAX_ALLOWLIST = 200;
+export const MAX_OUT_OF_SCOPE = 20;
+export const MAX_OUT_OF_SCOPE_TEXT = 200;
+export const MAX_PLAN_ITEMS = 200;
+export const MAX_GOAL_TEXT = 2000;
+
+/** sha256 hex of a UTF-8 string; approvals and plan hashes are bound to content, never to a row id. */
+export function sha256Hex(text) {
+  return crypto.createHash('sha256').update(String(text), 'utf8').digest('hex');
+}
+
+/** Deterministic JSON (object keys sorted recursively) so a plan's sha256 is stable. */
+export function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/** The canonical plan payload that a plan's sha256 is computed over. */
+export function planCanonical(plan) {
+  return { project: plan.project, goal: plan.goal, items: plan.items.map((e) => ({ id: e.localId, ...e.item })) };
+}
+
+export function planSha256(plan) {
+  return sha256Hex(canonicalJson(planCanonical(plan)));
+}
 const ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const ITEM_ID = /^[a-z0-9][a-z0-9-]{0,30}-\d{4,}$/;
 
@@ -122,7 +150,7 @@ export function validateItem(raw) {
   const errors = [];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, item: null, errors: ['the item must be a JSON object'] };
   const known = new Set(['project', 'title', 'domain', 'goal_ref', 'allowlist', 'acceptance', 'context_budget', 'size', 'capability', 'latency',
-    'priority', 'depends_on', 'review', 'handoff', 'route', 'notes', 'class', 'task']);
+    'priority', 'depends_on', 'review', 'handoff', 'route', 'notes', 'class', 'task', 'out_of_scope']);
   for (const key of Object.keys(raw)) if (!known.has(key)) errors.push(`${key}: unknown field`);
 
   if (!isProjectId(raw.project)) errors.push('project: a registered project id (lowercase letters, digits, hyphen; at most 31 characters)');
@@ -172,6 +200,15 @@ export function validateItem(raw) {
     else dependsOn = [...new Set(raw.depends_on)];
   }
 
+  let outOfScope = null;
+  if (raw.out_of_scope !== undefined && raw.out_of_scope !== null) {
+    if (!Array.isArray(raw.out_of_scope) || raw.out_of_scope.length > MAX_OUT_OF_SCOPE) {
+      errors.push(`out_of_scope: an array of at most ${MAX_OUT_OF_SCOPE} strings`);
+    } else if (raw.out_of_scope.some((x) => typeof x !== 'string' || !x.trim() || x.length > MAX_OUT_OF_SCOPE_TEXT)) {
+      errors.push(`out_of_scope: each entry is a non-empty string of at most ${MAX_OUT_OF_SCOPE_TEXT} characters`);
+    } else outOfScope = [...new Set(raw.out_of_scope.map((x) => x.trim()))];
+  }
+
   if (!isString(raw.handoff, MAX_HANDOFF_BYTES)) errors.push(`handoff: the worker's instructions, required, at most ${MAX_HANDOFF_BYTES} characters`);
 
   let route = null;
@@ -205,6 +242,7 @@ export function validateItem(raw) {
       handoff: raw.handoff,
       route,
       notes: raw.notes ?? null,
+      ...(outOfScope ? { out_of_scope: outOfScope } : {}),
     },
   };
 }
@@ -212,4 +250,151 @@ export function validateItem(raw) {
 /** Does the item need a person or a frontier session to judge the result (no command can)? */
 export function needsReview(item) {
   return item.acceptance.some((c) => c.kind === 'rubric') || item.review === 'full';
+}
+
+// ---- whole-plan (batch) validation ------------------------------------------------------
+
+const LOCAL_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/;
+
+/** Do two allowlist paths touch the same file or directory? */
+function pathsOverlap(a, b) {
+  const na = a.endsWith('/') ? a : `${a}/`;
+  const nb = b.endsWith('/') ? b : `${b}/`;
+  return a === b || na.startsWith(nb) || nb.startsWith(na);
+}
+
+/**
+ * Validate a whole plan batch at once: `{ project, goal: { id, text }, items: [...] }`.
+ * Batch items carry a local `id` and may reference each other (or existing items) in
+ * `depends_on`. `ctx` supplies the store lookups: `lookupItem(id)` returns
+ * `{ project, state, allowlist }` for an existing item or null, and `openItems(project)`
+ * returns the project's existing items that are not done/archived. Nothing is inserted by
+ * this function; on any error every problem is reported together and `plan` is null.
+ * @param {any} raw
+ * @param {{lookupItem?: (id: string) => any, openItems?: (project: string) => any[]}} [ctx]
+ * @returns {{ok: true, errors: [], plan: {project: string, goal: {id: string, text: string}, items: {localId: string, item: any}[]}} | {ok: false, errors: string[], plan: null}}
+ */
+export function validatePlan(raw, ctx = {}) {
+  const errors = [];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, errors: ['the plan must be a JSON object: { project, goal: { id, text }, items: [...] }'], plan: null };
+  }
+  if (!isProjectId(raw.project)) errors.push('project: a registered project id (lowercase letters, digits, hyphen; at most 31 characters)');
+  let goalId = null, goalText = null;
+  const goal = raw.goal;
+  if (!goal || typeof goal !== 'object' || Array.isArray(goal)) errors.push('goal: an object { id, text } is required');
+  else {
+    if (!isString(goal.id, 80)) errors.push('goal.id: a goal id, at most 80 characters');
+    else goalId = goal.id.trim();
+    if (!isString(goal.text, MAX_GOAL_TEXT)) errors.push(`goal.text: required, at most ${MAX_GOAL_TEXT} characters`);
+    else goalText = goal.text;
+  }
+  if (!Array.isArray(raw.items) || raw.items.length === 0) errors.push('items: a non-empty array of batch items');
+  else if (raw.items.length > MAX_PLAN_ITEMS) errors.push(`items: at most ${MAX_PLAN_ITEMS} items per plan`);
+
+  // Pass 1: collect the local ids (unique, non-empty, not colliding with a real item id).
+  const localIds = new Map();
+  if (Array.isArray(raw.items)) {
+    raw.items.forEach((rawItem, i) => {
+      const id = rawItem && typeof rawItem === 'object' && !Array.isArray(rawItem) ? rawItem.id : undefined;
+      if (typeof id !== 'string' || !LOCAL_ID.test(id.trim())) errors.push(`items[${i}].id: a local batch id (1-40 letters, digits, "_" or "-")`);
+      else if (localIds.has(id.trim())) errors.push(`items[${i}].id: duplicate local id "${id.trim()}"`);
+      else if (ITEM_ID.test(id.trim()) && ctx.lookupItem && ctx.lookupItem(id.trim())) errors.push(`items[${i}].id: "${id.trim()}" collides with an existing item id`);
+      else localIds.set(id.trim(), i);
+    });
+  }
+
+  // Pass 2: validate each item and resolve its dependencies.
+  /** @type {{localId: string|null, item: any, deps: string[]}[]} */
+  const entries = [];
+  if (Array.isArray(raw.items)) {
+    raw.items.forEach((rawItem, i) => {
+      const at = `items[${i}]`;
+      if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) return; // already reported in pass 1
+      const { id, depends_on, ...rest } = rawItem;
+      const localId = typeof id === 'string' && LOCAL_ID.test(id.trim()) && localIds.get(id.trim()) === i ? id.trim() : null;
+      const label = localId ? `${at} (${localId})` : at;
+      if (rest.project !== undefined && rest.project !== raw.project) errors.push(`${label}.project: the plan's project applies to every item`);
+      const checked = validateItem({ ...rest, project: raw.project });
+      if (!checked.ok) {
+        for (const e of checked.errors) errors.push(`${label}: ${e}`);
+        return;
+      }
+      const deps = [];
+      if (depends_on !== undefined) {
+        if (!Array.isArray(depends_on) || depends_on.some((d) => typeof d !== 'string' || !d.trim() || d.length > 40)) {
+          errors.push(`${label}.depends_on: a list of local ids or existing item ids`);
+        } else {
+          for (const d of [...new Set(depends_on.map((x) => x.trim()))]) {
+            if (localIds.has(d)) deps.push(d);
+            else if (ITEM_ID.test(d)) {
+              const existing = ctx.lookupItem ? ctx.lookupItem(d) : null;
+              if (!existing) errors.push(`${label}.depends_on: no such item ${d}`);
+              else if (isProjectId(raw.project) && existing.project !== raw.project) errors.push(`${label}.depends_on: ${d} belongs to another project`);
+              else deps.push(d);
+            } else errors.push(`${label}.depends_on: unknown dependency "${d}" (not a local id, not an existing item)`);
+          }
+        }
+      }
+      if (!checked.item.acceptance.some((c) => c.kind === 'command')) errors.push(`${label}: acceptance needs at least one command check (kind "command")`);
+      entries.push({ localId, item: { ...checked.item, depends_on: deps }, deps });
+    });
+  }
+
+  // Cycle detection over the batch-local dependency graph.
+  const byLocal = new Map(entries.filter((e) => e.localId).map((e) => [e.localId, e]));
+  const color = new Map();
+  const visit = (id, path) => {
+    if (color.get(id) === 2) return;
+    if (color.get(id) === 1) { errors.push(`items: dependency cycle: ${[...path, id].join(' -> ')}`); return; }
+    color.set(id, 1);
+    for (const d of byLocal.get(id)?.deps ?? []) if (byLocal.has(d)) visit(d, [...path, id]);
+    color.set(id, 2);
+  };
+  for (const id of byLocal.keys()) visit(id, []);
+
+  // Transitive closure (local and store deps) per batch item.
+  const reachOf = (id) => {
+    const out = new Set();
+    const stack = [...(byLocal.get(id)?.deps ?? [])];
+    while (stack.length) {
+      const d = stack.pop();
+      if (out.has(d)) continue;
+      out.add(d);
+      if (byLocal.has(d)) for (const dd of byLocal.get(d).deps) stack.push(dd);
+    }
+    return out;
+  };
+
+  // Overlapping allowlists may not be free to run concurrently unless ordered by a dependency.
+  for (let i = 0; i < entries.length; i++) {
+    for (let j = i + 1; j < entries.length; j++) {
+      const a = entries[i], b = entries[j];
+      if (!a.localId || !b.localId) continue;
+      if (!a.item.allowlist.some((p) => b.item.allowlist.some((q) => pathsOverlap(p, q)))) continue;
+      if (!reachOf(a.localId).has(b.localId) && !reachOf(b.localId).has(a.localId)) {
+        errors.push(`items: "${a.localId}" and "${b.localId}" have overlapping allowlists but no dependency between them; order them with depends_on`);
+      }
+    }
+  }
+  if (ctx.openItems && isProjectId(raw.project)) {
+    for (const e of entries) {
+      for (const s of ctx.openItems(raw.project) || []) {
+        if (!e.item.allowlist.some((p) => (s.allowlist || []).some((q) => pathsOverlap(p, q)))) continue;
+        const ordered = e.localId ? reachOf(e.localId).has(s.id) : false;
+        if (!ordered) errors.push(`items${e.localId ? ` "${e.localId}"` : ''}: allowlist overlaps open item ${s.id}; depend on it first`);
+      }
+    }
+  }
+
+  if (errors.length) return { ok: false, errors, plan: null };
+  return {
+    ok: true,
+    errors: [],
+    plan: {
+      project: raw.project,
+      goal: { id: goalId, text: goalText },
+      items: entries.map((e) => ({ localId: e.localId, item: e.item })),
+    },
+  };
 }

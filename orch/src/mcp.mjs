@@ -340,6 +340,12 @@ export const TOOLS = {
     opts: { item: S('the work item as a JSON object, passed as a string'), by: S('--by <who is adding it>') },
     required: ['item'],
   },
+  foreman_plan_submit: {
+    cmd: 'enqueue',
+    description: 'Submit a whole plan batch to the Foreman, exactly like `orch enqueue --plan <file>`. The plan is a JSON object { project, goal: { id, text }, items: [...] } passed as a string; batch items carry a local id and reference each other (or existing items) in depends_on. The whole batch is validated at once and nothing is inserted on any error; the result carries the plan id, its sha256, the goal and the local-id to item-id mapping. Batch items dispatch only after the goal is approved AND the plan is approved with `orch foreman plan approve <plan> --sha <sha256>`.',
+    opts: { plan: S('the plan as a JSON object, passed as a string (same as enqueue --plan <file>)'), by: S('--by <who is submitting it>') },
+    required: ['plan'],
+  },
   foreman_status: {
     cmd: 'foreman',
     sub: ['status'],

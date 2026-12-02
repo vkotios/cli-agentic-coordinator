@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { OrchError } from '../errors.mjs';
 import { loadConfig } from '../config.mjs';
 import { Store } from './store.mjs';
-import { validateItem, isProjectId, validateSetup, PARK_TAGS } from './schema.mjs';
+import { validateItem, validatePlan, planSha256, isProjectId, validateSetup, PARK_TAGS } from './schema.mjs';
 import { VERDICTS } from './progress.mjs';
 import { readRun } from '../store.mjs';
 import { reviewTree, gitSafe } from './git.mjs';
@@ -67,6 +67,62 @@ export function enqueue(store, raw, actor) {
     throw Object.assign(new OrchError(`work item refused:\n  - ${checked.errors.join('\n  - ')}`, 'foreman-bad-item'), { details: checked.errors });
   }
   return store.insertItem(checked.item, actor);
+}
+
+/**
+ * Validate and store a whole plan batch (`{ project, goal: { id, text }, items: [...] }`).
+ * Every check runs at once and nothing is inserted on any error: each item passes
+ * `validateItem` (plus the structured-task rule of `enqueue`), local ids are unique, the
+ * dependency graph has no cycle, every `depends_on` target exists in the batch or the
+ * store, overlapping allowlists are ordered by a dependency, and every item has at least
+ * one `command` acceptance check. On success the plan row, all items and the dependency
+ * edges are inserted in one transaction and `{ plan, goal, mapping, sha256 }` is returned.
+ */
+export function submitPlan(store, raw, actor) {
+  // A replacement plan for the same (project, goal) supersedes the goal's earlier plan, so
+  // those items can no longer run concurrently with the batch; only items that are actually
+  // dispatchable right now (open, approved goal, approved plan or no plan) can overlap.
+  const goalId = raw && typeof raw === 'object' && !Array.isArray(raw) && raw.goal && typeof raw.goal === 'object' && typeof raw.goal.id === 'string' ? raw.goal.id.trim() : null;
+  const dispatchable = (i) => {
+    if (['done', 'archived'].includes(i.state)) return false;
+    if (goalId && i.goal_ref === goalId) return false;
+    const goal = store.q('SELECT status FROM goals WHERE project = ? AND id = ?').get(i.project, i.goal_ref);
+    if (goal?.status !== 'approved') return false;
+    if (i.plan_id) return store.getPlan(i.plan_id)?.state === 'approved';
+    return true;
+  };
+  const ctx = {
+    lookupItem: (id) => {
+      const item = store.getItem(id);
+      return item ? { id: item.id, project: item.project, state: item.state, allowlist: item.spec.allowlist } : null;
+    },
+    openItems: (project) => store
+      .listItems({ project, limit: 100000 })
+      .filter(dispatchable)
+      .map((i) => ({ id: i.id, state: i.state, allowlist: i.spec.allowlist })),
+  };
+  const checked = validatePlan(raw, ctx);
+  const errors = [...checked.errors];
+  if (checked.ok) {
+    for (const entry of checked.plan.items) {
+      if (!entry.item.task) errors.push(`items (${entry.localId}).task: a structured routing task is required for new items`);
+    }
+  }
+  if (!checked.ok || errors.length) {
+    throw Object.assign(new OrchError(`plan refused:\n  - ${errors.join('\n  - ')}`, 'foreman-bad-plan'), { details: errors });
+  }
+  const sha256 = planSha256(checked.plan);
+  return store.insertPlanBatch(checked.plan, sha256, actor);
+}
+
+/** Approve a plan by naming the exact sha256 of its canonical JSON. */
+export function approvePlan(store, id, sha256, actor) {
+  return store.approvePlan(id, sha256, actor);
+}
+
+/** Close a goal as 'met' once every one of its items is done or archived; otherwise refuse with the open items. */
+export function closeGoal(store, project, id, actor) {
+  return store.closeGoal(project, id, actor);
 }
 
 /** Park by hand (operator), with a reason. A running item must be cancelled first. */

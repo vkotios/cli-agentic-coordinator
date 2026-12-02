@@ -10,7 +10,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { OrchError } from '../errors.mjs';
-import { TRANSITIONS, PRIORITIES, isProjectId, isItemId, STATES, PARK_TAGS } from './schema.mjs';
+import { TRANSITIONS, PRIORITIES, isProjectId, isItemId, STATES, PARK_TAGS, sha256Hex } from './schema.mjs';
 import { decideNext } from './review-decision.mjs';
 import { decideAttempt } from './review-attempt.mjs';
 import { renderCorrectionContract } from './review-contract.mjs';
@@ -18,7 +18,7 @@ import { gitSafe } from './git.mjs';
 import { verifyRestoredSnapshot } from './review-restore.mjs';
 import { loadConfig } from '../config.mjs';
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 const QUEUE_REVIEW = Symbol('queueReview');
 const OVERRIDE_REVIEW = Symbol('overrideReview');
 
@@ -164,6 +164,50 @@ const MIGRATIONS = [
   );
   CREATE INDEX learnings_project ON learnings(project, id DESC);
   `,
+  // 7: plan batches (plans table), goal text hashes with a 'met' state, and per-item plan
+  // binding plus an explicit out-of-scope list. The goals table is rebuilt because SQLite
+  // cannot alter a CHECK constraint; existing rows keep their status and gain a text hash.
+  // Idempotent: a database downgraded for testing may already carry the v7 tables/columns.
+  (store) => {
+    const db = store.db;
+    const itemCols = new Set(db.prepare('PRAGMA table_info(items)').all().map((c) => c.name));
+    const goalCols = new Set(db.prepare('PRAGMA table_info(goals)').all().map((c) => c.name));
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS plans(
+      id TEXT PRIMARY KEY,
+      project TEXT NOT NULL REFERENCES projects(id),
+      goal TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('proposed','approved','superseded')),
+      actor TEXT NOT NULL,
+      at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS plans_project_goal ON plans(project, goal, state);
+    `);
+    if (!itemCols.has('plan_id')) db.exec('ALTER TABLE items ADD COLUMN plan_id TEXT;');
+    if (!itemCols.has('out_of_scope_json')) db.exec('ALTER TABLE items ADD COLUMN out_of_scope_json TEXT;');
+    if (!goalCols.has('text_sha256')) {
+      db.exec(`
+      CREATE TABLE goals_v7(
+        id TEXT NOT NULL,
+        project TEXT NOT NULL REFERENCES projects(id),
+        text TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('proposed','approved','retired','met')),
+        text_sha256 TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(project, id)
+      );
+      INSERT INTO goals_v7(id, project, text, status, text_sha256, created_at, updated_at)
+        SELECT id, project, text, status, NULL, created_at, updated_at FROM goals;
+      DROP TABLE goals;
+      ALTER TABLE goals_v7 RENAME TO goals;
+      `);
+    }
+    for (const row of db.prepare('SELECT project, id, text, text_sha256 FROM goals').all()) {
+      if (!row.text_sha256) db.prepare('UPDATE goals SET text_sha256 = ? WHERE project = ? AND id = ?').run(sha256Hex(row.text), row.project, row.id);
+    }
+  },
 ];
 
 const PRIORITY_RANK = Object.fromEntries(PRIORITIES.map((p, i) => [p, i]));
@@ -182,8 +226,8 @@ function rowProject(row) {
 
 function rowItem(row) {
   if (!row) return null;
-  const { spec_json: spec, ...rest } = row;
-  return { ...rest, paused: !!rest.paused, spec: JSON.parse(spec) };
+  const { spec_json: spec, out_of_scope_json: outOfScope, ...rest } = row;
+  return { ...rest, paused: !!rest.paused, spec: JSON.parse(spec), out_of_scope: outOfScope ? JSON.parse(outOfScope) : [] };
 }
 
 export class Store {
@@ -223,7 +267,9 @@ export class Store {
     }
     for (let v = current; v < SCHEMA_VERSION; v++) {
       this.tx(() => {
-        this.db.exec(MIGRATIONS[v]);
+        const step = MIGRATIONS[v];
+        if (typeof step === 'function') step(this);
+        else this.db.exec(step);
         this.db.exec(`PRAGMA user_version = ${v + 1}`);
       });
     }
@@ -307,22 +353,33 @@ export class Store {
     });
   }
 
-  ensureGoal(project, id, actor) {
+  ensureGoal(project, id, actor, text = null) {
     const existing = this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(project, id);
     if (existing) return existing;
     const at = nowIso();
-    this.q("INSERT INTO goals(id, project, text, status, created_at, updated_at) VALUES (?,?,?,'proposed',?,?)").run(id, project, id, at, at);
+    const goalText = text ?? id;
+    this.q("INSERT INTO goals(id, project, text, status, text_sha256, created_at, updated_at) VALUES (?,?,?,'proposed',?,?,?)").run(id, project, goalText, sha256Hex(goalText), at, at);
     this.event('goal-proposed', { actor, data: { id, project } });
     return this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(project, id);
   }
 
+  /**
+   * Set a goal's status, optionally with new text. The text's sha256 is always recorded; when
+   * the text of an approved goal changes, the approval no longer matches the content and the
+   * goal returns to 'proposed'.
+   */
   setGoalStatus(project, id, status, actor, text) {
-    if (!['proposed', 'approved', 'retired'].includes(status)) throw new OrchError(`invalid goal status ${status}`, 'foreman-bad-goal');
+    if (!['proposed', 'approved', 'retired', 'met'].includes(status)) throw new OrchError(`invalid goal status ${status}`, 'foreman-bad-goal');
     return this.tx(() => {
       const goal = this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(project, id);
       if (!goal) throw new OrchError(`no such goal: ${project}/${id}`, 'foreman-no-goal');
-      this.q('UPDATE goals SET status = ?, text = ?, updated_at = ? WHERE project = ? AND id = ?').run(status, text ?? goal.text, nowIso(), project, id);
-      this.event(`goal-${status}`, { actor, data: { id, project } });
+      const newText = text ?? goal.text;
+      const newHash = sha256Hex(newText);
+      const oldHash = goal.text_sha256 ?? sha256Hex(goal.text);
+      let effective = status;
+      if (newHash !== oldHash && goal.status === 'approved' && status === 'approved') effective = 'proposed';
+      this.q('UPDATE goals SET status = ?, text = ?, text_sha256 = ?, updated_at = ? WHERE project = ? AND id = ?').run(effective, newText, newHash, nowIso(), project, id);
+      this.event(`goal-${effective}`, { actor, data: { id, project, ...(newHash !== oldHash ? { text_changed: true, text_sha256: newHash } : {}) } });
       return this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(project, id);
     });
   }
@@ -336,7 +393,7 @@ export class Store {
   // ---- items -------------------------------------------------------------------------
 
   /** Insert a validated item. Dependencies must exist, belong to the project and form no cycle. */
-  insertItem(item, actor) {
+  insertItem(item, actor, planId = null) {
     return this.tx(() => {
       const project = this.getProject(item.project);
       if (!project) throw new OrchError(`project ${item.project} is not registered (orch foreman project add ...)`, 'foreman-no-project');
@@ -347,22 +404,153 @@ export class Store {
       }
       const seq = Number(this.q('SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM items WHERE project = ?').get(item.project).n);
       const id = `${item.project}-${String(seq).padStart(4, '0')}`;
-      if (item.goal_ref) this.ensureGoal(item.project, item.goal_ref, actor);
-      const unmet = item.depends_on.filter((dep) => this.q('SELECT state FROM items WHERE id = ?').get(dep).state !== 'done');
-      const state = unmet.length ? 'blocked' : 'ready';
-      const at = nowIso();
-      const { handoff, notes, ...rest } = item;
-      void rest;
-      this
-        .q(
-          `INSERT INTO items(id, project, seq, title, domain, goal_ref, priority, latency, size, capability, review, spec_json, state, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        )
-        .run(id, item.project, seq, item.title, item.domain, item.goal_ref, item.priority, item.latency, item.size, item.capability, item.review,
-          JSON.stringify({ allowlist: item.allowlist, acceptance: item.acceptance, context_budget: item.context_budget, route: item.route, handoff, notes, ...(item.class !== undefined ? { class: item.class } : {}), ...(item.task ? { task: item.task } : {}) }), state, at, at);
+      this._insertItemRow(item, id, seq, planId, actor);
       for (const dep of item.depends_on) this.q('INSERT INTO deps(item, depends_on) VALUES (?,?)').run(id, dep);
-      this.event('item-enqueued', { item: id, actor, data: { priority: item.priority, state, depends_on: item.depends_on, goal_ref: item.goal_ref } });
       return this.getItem(id);
+    });
+  }
+
+  /** Insert one item row (no deps rows); the caller assigns the id and writes the deps. */
+  _insertItemRow(item, id, seq, planId, actor) {
+    if (item.goal_ref) this.ensureGoal(item.project, item.goal_ref, actor);
+    const unmet = item.depends_on.filter((dep) => this.q('SELECT state FROM items WHERE id = ?').get(dep)?.state !== 'done');
+    const state = unmet.length ? 'blocked' : 'ready';
+    const at = nowIso();
+    const { handoff, notes, out_of_scope: outOfScope, ...rest } = item;
+    void rest;
+    const outOfScopeList = outOfScope ?? [];
+    this
+      .q(
+        `INSERT INTO items(id, project, seq, title, domain, goal_ref, priority, latency, size, capability, review, spec_json, state, plan_id, out_of_scope_json, created_at, updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(id, item.project, seq, item.title, item.domain, item.goal_ref, item.priority, item.latency, item.size, item.capability, item.review,
+        JSON.stringify({ allowlist: item.allowlist, acceptance: item.acceptance, context_budget: item.context_budget, route: item.route, handoff, notes, ...(item.class !== undefined ? { class: item.class } : {}), ...(item.task ? { task: item.task } : {}), ...(outOfScopeList.length ? { out_of_scope: outOfScopeList } : {}) }),
+        state, planId, outOfScopeList.length ? JSON.stringify(outOfScopeList) : null, at, at);
+    this.event('item-enqueued', { item: id, actor, data: { priority: item.priority, state, depends_on: item.depends_on, goal_ref: item.goal_ref, ...(planId ? { plan: planId } : {}) } });
+  }
+
+  // ---- plans ---------------------------------------------------------------------------
+
+  getPlan(id) {
+    return this.q('SELECT * FROM plans WHERE id = ?').get(id) ?? null;
+  }
+
+  /** @param {{project?: string, goal?: string}} [param0] */
+  listPlans({ project, goal } = {}) {
+    const where = [];
+    const args = [];
+    if (project) { where.push('project = ?'); args.push(project); }
+    if (goal) { where.push('goal = ?'); args.push(goal); }
+    return this.q(`SELECT * FROM plans ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY at, id`).all(...args);
+  }
+
+  /**
+   * Insert a validated plan batch atomically: the goal (created 'proposed' or re-texted),
+   * the plans row, every item with its plan binding, and the dependency edges. Local ids are
+   * mapped to the assigned item ids. Any failure rolls the whole batch back.
+   * @param {{project: string, goal: {id: string, text: string}, items: {localId: string, item: any}[]}} plan
+   * @param {string} sha256
+   */
+  insertPlanBatch(plan, sha256, actor) {
+    return this.tx(() => {
+      const project = this.getProject(plan.project);
+      if (!project) throw new OrchError(`project ${plan.project} is not registered (orch foreman project add ...)`, 'foreman-no-project');
+      // The goal exists or is created proposed; changed text re-hashes and un-approves it.
+      let goal = this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal.id);
+      if (!goal) {
+        goal = this.ensureGoal(plan.project, plan.goal.id, actor, plan.goal.text);
+      } else {
+        const newHash = sha256Hex(plan.goal.text);
+        const oldHash = goal.text_sha256 ?? sha256Hex(goal.text);
+        if (newHash !== oldHash) {
+          const status = goal.status === 'approved' ? 'proposed' : goal.status;
+          this.q('UPDATE goals SET text = ?, text_sha256 = ?, status = ?, updated_at = ? WHERE project = ? AND id = ?').run(plan.goal.text, newHash, status, nowIso(), plan.project, plan.goal.id);
+          this.event(status === 'approved' ? 'goal-proposed' : 'goal-text-changed', { actor, data: { id: plan.goal.id, project: plan.project, status, text_sha256: newHash } });
+          goal = this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal.id);
+        }
+      }
+      // A new plan for the same (project, goal) supersedes the previously approved one.
+      const superseded = this.q("SELECT id FROM plans WHERE project = ? AND goal = ? AND state = 'approved'").all(plan.project, plan.goal.id);
+      this.q("UPDATE plans SET state = 'superseded' WHERE project = ? AND goal = ? AND state = 'approved'").run(plan.project, plan.goal.id);
+      for (const row of superseded) this.event('plan-superseded', { actor, data: { plan: row.id, project: plan.project, goal: plan.goal.id, reason: 'replaced by a new plan' } });
+      const planCount = Number(this.q('SELECT COUNT(*) AS n FROM plans WHERE project = ?').get(plan.project).n);
+      const planId = `${plan.project}-plan-${String(planCount + 1).padStart(4, '0')}`;
+      this.q("INSERT INTO plans(id, project, goal, sha256, state, actor, at) VALUES (?,?,?,?,'proposed',?,?)").run(planId, plan.project, plan.goal.id, sha256, actor, nowIso());
+      this.event('plan-submitted', { actor, data: { plan: planId, project: plan.project, goal: plan.goal.id, sha256, items: plan.items.length } });
+      // Assign item ids up front so local ids in depends_on can be resolved before the rows exist.
+      const baseSeq = Number(this.q('SELECT COALESCE(MAX(seq), 0) AS n FROM items WHERE project = ?').get(plan.project).n);
+      /** @type {Record<string, string>} */
+      const mapping = {};
+      plan.items.forEach((entry, i) => { mapping[entry.localId] = `${plan.project}-${String(baseSeq + i + 1).padStart(4, '0')}`; });
+      plan.items.forEach((entry, i) => {
+        const item = { ...entry.item, goal_ref: entry.item.goal_ref ?? plan.goal.id, depends_on: entry.item.depends_on.map((d) => mapping[d] ?? d) };
+        this._insertItemRow(item, mapping[entry.localId], baseSeq + i + 1, planId, actor);
+      });
+      for (const entry of plan.items) {
+        const id = mapping[entry.localId];
+        for (const dep of entry.item.depends_on.map((d) => mapping[d] ?? d)) this.q('INSERT INTO deps(item, depends_on) VALUES (?,?)').run(id, dep);
+      }
+      return { plan: this.getPlan(planId), goal: this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal.id), mapping, sha256 };
+    });
+  }
+
+  /** Approve a plan by naming the exact sha256 of its canonical JSON. */
+  approvePlan(id, sha256, actor) {
+    return this.tx(() => {
+      const plan = this.q('SELECT * FROM plans WHERE id = ?').get(id);
+      if (!plan) throw new OrchError(`no such plan: ${id}`, 'foreman-no-plan');
+      if (typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(sha256)) throw new OrchError('plan approval needs the plan sha256 (64 hex characters)', 'foreman-bad-sha');
+      if (plan.state !== 'proposed') throw new OrchError(`plan ${id} is ${plan.state}; only a proposed plan can be approved`, 'foreman-plan-state');
+      if (plan.sha256 !== sha256.toLowerCase()) throw new OrchError(`sha256 mismatch for plan ${id}: the plan is ${plan.sha256}, not ${sha256.toLowerCase()}`, 'foreman-plan-sha-mismatch');
+      this.q("UPDATE plans SET state = 'approved' WHERE id = ?").run(id);
+      this.event('plan-approved', { actor, data: { plan: id, project: plan.project, goal: plan.goal, sha256: plan.sha256 } });
+      return this.getPlan(id);
+    });
+  }
+
+  /**
+   * Close a goal as 'met' only when every item referencing it is done or archived (or a
+   * future 'integrated'). Otherwise refuse and list every open item with its state. On
+   * success a completion receipt lists each item with its acceptance checks and any
+   * recorded snapshot/integration sha.
+   */
+  closeGoal(project, id, actor) {
+    return this.tx(() => {
+      const goal = this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(project, id);
+      if (!goal) throw new OrchError(`no such goal: ${project}/${id}`, 'foreman-no-goal');
+      const items = this.listItems({ project, limit: 100000 }).filter((i) => i.goal_ref === id);
+      const open = items.filter((i) => !['done', 'archived', 'integrated'].includes(i.state));
+      if (open.length) {
+        const details = open.map((i) => `${i.id} (${i.state})`);
+        throw Object.assign(new OrchError(`goal ${project}/${id} still has ${open.length} open item(s): ${details.join(', ')}`, 'foreman-goal-open'), { details });
+      }
+      if (goal.status !== 'met') {
+        this.q("UPDATE goals SET status = 'met', updated_at = ? WHERE project = ? AND id = ?").run(nowIso(), project, id);
+        this.event('goal-met', { actor, data: { id, project } });
+      }
+      const receipt = {
+        goal: id,
+        project,
+        status: 'met',
+        at: nowIso(),
+        items: items.map((i) => {
+          const review = this.q('SELECT snapshot FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(i.id);
+          const event = this.q("SELECT data_json FROM events WHERE item = ? AND kind = 'item-needs-review' ORDER BY seq DESC LIMIT 1").get(i.id);
+          let snapshotSha = review?.snapshot ?? null;
+          if (!snapshotSha && event?.data_json) { try { snapshotSha = JSON.parse(event.data_json).snapshot_sha ?? null; } catch { /* unavailable */ } }
+          return {
+            id: i.id,
+            state: i.state,
+            acceptance: i.spec.acceptance,
+            out_of_scope: i.out_of_scope ?? i.spec.out_of_scope ?? [],
+            snapshot_sha: snapshotSha,
+            checks: this.listChecks({ item: i.id }).map((c) => ({ id: c.id, tier: c.tier, status: c.status, verdict: c.verdict })),
+          };
+        }),
+      };
+      this.event('goal-closed', { actor, data: { id, project, items: receipt.items.map((x) => x.id) } });
+      return receipt;
     });
   }
 
@@ -484,6 +672,15 @@ export class Store {
         else if (allowed[key]?.includes(value)) this.q(`UPDATE items SET ${key} = ?, updated_at = ? WHERE id = ?`).run(value, nowIso(), id);
         else throw new OrchError(`cannot set ${key} to ${value}`, 'foreman-bad-edit');
       }
+      // Editing an item of an approved plan supersedes the plan: its not-yet-started items
+      // wait until the revised plan is approved again.
+      if (item.plan_id) {
+        const plan = this.q('SELECT * FROM plans WHERE id = ?').get(item.plan_id);
+        if (plan?.state === 'approved') {
+          this.q("UPDATE plans SET state = 'superseded' WHERE id = ?").run(item.plan_id);
+          this.event('plan-superseded', { item: id, actor, data: { plan: item.plan_id, project: item.project, reason: 'item edited' } });
+        }
+      }
       this.event('item-edited', { item: id, actor, data: fields });
       return this.getItem(id);
     });
@@ -500,7 +697,9 @@ export class Store {
         `SELECT i.* FROM items i
            JOIN projects p ON p.id = i.project
            JOIN goals g ON g.project = i.project AND g.id = i.goal_ref
+           LEFT JOIN plans pl ON pl.id = i.plan_id
           WHERE i.state = 'ready' AND i.paused = 0 AND p.paused = 0 AND g.status = 'approved'
+            AND (i.plan_id IS NULL OR pl.state = 'approved')
           ORDER BY i.created_at, i.seq`,
       )
       .all();

@@ -228,6 +228,17 @@ export async function startGui(options = {}) {
     audit(session, `goal:${params[2]}`, { project: params[0], goal: params[1] }, true);
     return goal;
   });
+  route('POST', '/api/goals/([a-z0-9-]+)/([^/]+)/close', async ({ params, session }) => {
+    const receipt = fm.closeGoal(store, params[0], decodeURIComponent(params[1]), `gui:${session.id}`);
+    audit(session, 'goal:close', { project: params[0], goal: params[1] }, true);
+    return receipt;
+  });
+  route('GET', '/api/plans', async ({ query }) => ({ plans: store.listPlans({ project: query.get('project') || undefined, goal: query.get('goal') || undefined }) }));
+  route('POST', '/api/plans/([^/]+)/approve', async ({ params, body, session }) => {
+    const plan = fm.approvePlan(store, params[0], typeof body.sha256 === 'string' ? body.sha256 : '', `gui:${session.id}`);
+    audit(session, 'plan:approve', { plan: params[0] }, true);
+    return plan;
+  });
 
   route('GET', '/api/checks', async ({ query }) => ({ checks: store.listChecks({ status: query.get('status') || undefined }) }));
   route('POST', '/api/checks/(\\d+)/verdict', async ({ params, body, session }) => {
