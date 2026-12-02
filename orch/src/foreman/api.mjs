@@ -343,7 +343,8 @@ export async function overrideOperatorReviewChanges(store, id, version, reason, 
     try {
       const applied = store.tx(() => {
         if (store.currentRun(id)?.id !== run.id || store.getItem(id)?.state !== item.state || store.q('SELECT id FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id)?.id !== row.id) return { status: 'stale' };
-        store.kvSet(historyKey, JSON.stringify([...history, { ...outcome.record, runRowId: run.id, runId: run.run_id, attempt: run.attempt, reviewId: row.id, snapshot: row.snapshot, tree: row.snapshot_tree, baseline: row.baseline, decision: 'send-back', findingsEvidence: selected }]));
+        // Bind history to `source` (the restored snapshot after an advice revert) so post-revert `substantiveEdit` diffs and validation match what the operator reviewed.
+        store.kvSet(historyKey, JSON.stringify([...history, { ...outcome.record, runRowId: run.id, runId: run.run_id, attempt: run.attempt, reviewId: row.id, snapshot: source.snapshot, tree: source.tree, baseline: source.baseline, decision: 'send-back', findingsEvidence: selected }]));
         if (improvements.length) store.kvSet(`advice-episode:${row.id}`, JSON.stringify({ version: 1, reviewId: row.id, round: row.round, attempt: row.attempt, runId: row.run_row_id, snapshot: source.snapshot, tree: source.tree, baseline: source.baseline,
           advisor: { cli: 'operator', model: 'operator', identitySource: 'operator-authored', actor }, improvements, defectPaths: selected.map(f => f.path), evidence: { acceptance: acceptance.results, changedPaths: [] }, history: [] }));
         store.kvSet(`correction:${id}`, JSON.stringify(intent));
