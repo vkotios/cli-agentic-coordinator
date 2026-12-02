@@ -66,13 +66,42 @@ export function providerFor(model) {
   return s.includes('/') ? s.split('/')[0] : 'mistral';
 }
 
+function decodeTomlBasicString(raw) {
+  return String(raw).replace(/\\(["\\btnfr]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8})/g, (full, esc) => {
+    switch (esc[0]) {
+      case '"': return '"';
+      case '\\': return '\\';
+      case 'b': return '\b';
+      case 't': return '\t';
+      case 'n': return '\n';
+      case 'f': return '\f';
+      case 'r': return '\r';
+      case 'u':
+      case 'U': {
+        const cp = Number.parseInt(esc.slice(1), 16);
+        return cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) ? String.fromCodePoint(cp) : full;
+      }
+      default: return full;
+    }
+  });
+}
+
+function hasClosingTripleQuote(text, delim) {
+  return delim === '"""' ? /(?:^|[^\\])(?:\\\\)*"""/.test(text) : text.includes("'''");
+}
+
 function parseTomlAssignment(line) {
-  const m = /^\s*(?:"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)'|([A-Za-z0-9_-]+))\s*=\s*(.*)$/.exec(line);
+  const m = /^\s*(?:"((?:[^"\\]|\\.)+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*=\s*(.*)$/.exec(line);
   if (!m) return null;
-  const key = m[1] || m[2] || m[3];
+  const key = m[1] !== undefined ? decodeTomlBasicString(m[1]) : (m[2] ?? m[3]);
   const rest = m[4].trim();
-  const strMatch = /^(?:"([^"]*)"|'([^']*)')/.exec(rest);
-  return { key, rest, stringValue: strMatch ? (strMatch[1] ?? strMatch[2]) : null };
+  let stringValue = null;
+  if (!rest.startsWith('"""') && !rest.startsWith("'''")) {
+    const dq = /^"((?:[^"\\]|\\.)*)"/.exec(rest);
+    const sq = !dq ? /^'([^']*)'/.exec(rest) : null;
+    stringValue = dq ? decodeTomlBasicString(dq[1]) : (sq ? sq[1] : null);
+  }
+  return { key, rest, stringValue };
 }
 
 /**
@@ -103,26 +132,28 @@ export function mergeVibeConfig(existing, { alias, name, provider, thinking = nu
       const parsed = blockLines.map((line) => ({ line, assign: parseTomlAssignment(line) }));
       const sameModel = parsed.some(({ assign }) => assign && ((assign.key === 'alias' && assign.stringValue === alias) || (assign.key === 'name' && assign.stringValue === name)));
       if (sameModel) {
-        let skipTriple = null;
+        let inTriple = null;
         for (const { line, assign } of parsed) {
-          if (skipTriple) {
-            if (line.includes(skipTriple)) skipTriple = null;
+          if (inTriple) {
+            if (!inTriple.drop) carried.push(line);
+            if (hasClosingTripleQuote(line, inTriple.delim)) inTriple = null;
             continue;
           }
           if (!assign) {
             if (line.trim()) carried.push(line); // comments and anything else stay
             continue;
           }
-          if (OURS.has(assign.key)) {
-            for (const delim of ['"""', "'''"]) {
-              if (assign.rest.startsWith(delim) && !assign.rest.slice(3).includes(delim)) {
-                skipTriple = delim;
-                break;
+          const isOurs = OURS.has(assign.key);
+          for (const delim of ['"""', "'''"]) {
+            if (assign.rest.startsWith(delim)) {
+              if (!hasClosingTripleQuote(assign.rest.slice(3), delim)) {
+                inTriple = { delim, drop: isOurs };
               }
+              break;
             }
-            continue;
           }
-          carried.push(line.trim());
+          if (isOurs) continue;
+          carried.push(inTriple ? line : line.trim());
         }
       } else {
         kept.push(...body.slice(i, j));

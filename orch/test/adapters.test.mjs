@@ -333,6 +333,57 @@ test('vibe: effort maps to config.toml thinking level without duplicating or clo
   assert.equal((preserved.match(/^thinking\s*=/gm) || []).length, 1);
   assert.match(preserved, /^thinking = "low"/m);
 
+  // Escaped double-quoted keys (e.g. "think\u0069ng") must resolve cleanly without leaving duplicates,
+  // and unmanaged multiline strings containing `thinking = ...` must be preserved intact.
+  const escapedAndMultiline = mergeVibeConfig(
+    [
+      'active_model = "old"',
+      '',
+      '[[models]]',
+      'name = "mistral-large-latest"',
+      'provider = "mistral"',
+      'alias = "mistrallargelatest"',
+      '"think\\u0069ng" = "low"',
+      'description = """',
+      'thinking = "low"',
+      '"""',
+      '',
+    ].join('\n'),
+    {
+      alias: 'mistrallargelatest',
+      name: 'mistral-large-latest',
+      provider: 'mistral',
+      thinking: 'high',
+    },
+  );
+  assert.doesNotMatch(escapedAndMultiline, /"think\\u0069ng"/);
+  assert.match(escapedAndMultiline, /^thinking = "high"$/m);
+  assert.match(escapedAndMultiline, /^description = """\r?\nthinking = "low"\r?\n"""$/m);
+
+  // Managed multiline thinking value is replaced cleanly.
+  const managedMultiline = mergeVibeConfig(
+    [
+      '[[models]]',
+      'name = "mistral-large-latest"',
+      'provider = "mistral"',
+      'alias = "mistrallargelatest"',
+      'thinking = """',
+      'low',
+      '"""',
+      'temperature = 0.3',
+    ].join('\n'),
+    {
+      alias: 'mistrallargelatest',
+      name: 'mistral-large-latest',
+      provider: 'mistral',
+      thinking: 'max',
+    },
+  );
+  assert.equal((managedMultiline.match(/thinking\s*=/g) || []).length, 1);
+  assert.match(managedMultiline, /^thinking = "max"$/m);
+  assert.doesNotMatch(managedMultiline, /^low$/m);
+  assert.match(managedMultiline, /^temperature = 0\.3$/m);
+
   const dir = fs.mkdtempSync(path.join(TMP, 'vibe-prelaunch-'));
   const pre = vibe.preLaunch({ model: 'mistral-large-latest', effort: 'high', dir, promptBuffer: Buffer.from('pure ascii handoff\n') });
   assert.equal(pre.extra.vibe_thinking, 'high');
