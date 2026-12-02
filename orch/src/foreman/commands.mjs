@@ -9,6 +9,8 @@ import { readSettings, saveSettings } from './settings.mjs';
 import { loadConfig } from '../config.mjs';
 import { operatorRouteResolver } from './operator-route.mjs';
 import { compileSafePattern } from './task-routing.mjs';
+import { deriveAttention, formatAttentionText } from './attention.mjs';
+import { buildDigest, formatDigestText } from './digest.mjs';
 
 function actorOf(args) {
   const by = args.by;
@@ -113,6 +115,20 @@ export async function cmdForeman(args, io = console) {
         out(args, io, s, `foreman ${s.running ? `running (pid ${holder.pid})` : 'not running'}${s.paused ? ', paused' : ''}\nitems: ${Object.entries(s.counts).map(([k, v]) => `${k} ${v}`).join(', ')}; projects ${s.projects.length}; goals ${s.goals.length}; pending checks ${s.pending_checks}`);
         return { ...s, exitCode: 0 };
       }
+      case 'attention': {
+        const cfg = loadConfig(args['state-root']);
+        const entries = await deriveAttention(store, { stateRoot: cfg.stateRoot, guiUrl: args['gui-url'] });
+        const view = { attention: entries, count: entries.length };
+        out(args, io, view, formatAttentionText(entries));
+        return { ...view, exitCode: 0 };
+      }
+      case 'digest': {
+        const cfg = loadConfig(args['state-root']);
+        const since = args.since !== undefined ? String(args.since) : '24h';
+        const digest = await buildDigest(store, cfg, { since, guiUrl: args['gui-url'] });
+        out(args, io, digest, formatDigestText(digest));
+        return { ...digest, exitCode: 0 };
+      }
       case 'pause':
       case 'resume': {
         saveSettings(store, { paused: sub === 'pause' }, actor);
@@ -133,6 +149,77 @@ export async function cmdForeman(args, io = console) {
         if (args.defaultRoute) patch.defaultRoute = JSON.parse(args.defaultRoute);
         if (args.purgeIgnored !== undefined) patch.purgeIgnored = JSON.parse(args.purgeIgnored);
         if (args.review !== undefined) patch.review = JSON.parse(args.review);
+        const hasConvenienceAttention =
+          args['attention-toast'] !== undefined ||
+          args['attention-command'] !== undefined ||
+          args['quiet-hours'] !== undefined ||
+          args['digest-time'] !== undefined ||
+          args['gui-url'] !== undefined;
+        if (args.attention !== undefined || hasConvenienceAttention) {
+          let attentionPatch = {};
+          if (args.attention !== undefined) {
+            try {
+              attentionPatch = JSON.parse(String(args.attention));
+            } catch {
+              throw new OrchError('--attention must be valid JSON', 'foreman-bad-settings');
+            }
+          }
+          if (hasConvenienceAttention) {
+            if (!attentionPatch || typeof attentionPatch !== 'object' || Array.isArray(attentionPatch)) {
+              throw new OrchError('attention must be an object', 'foreman-bad-settings');
+            }
+            attentionPatch = { ...attentionPatch };
+            if (args['attention-toast'] !== undefined || args['attention-command'] !== undefined) {
+              if (
+                Object.hasOwn(attentionPatch, 'notify') &&
+                (!attentionPatch.notify || typeof attentionPatch.notify !== 'object' || Array.isArray(attentionPatch.notify))
+              ) {
+                throw new OrchError('attention.notify must be an object', 'foreman-bad-settings');
+              }
+              const notify = { ...(attentionPatch.notify || {}) };
+              if (args['attention-toast'] !== undefined) {
+                const rawToast = args['attention-toast'];
+                notify.toast =
+                  typeof rawToast === 'boolean'
+                    ? rawToast
+                    : rawToast === 'true'
+                      ? true
+                      : rawToast === 'false'
+                        ? false
+                        : rawToast;
+              }
+              if (args['attention-command'] !== undefined) {
+                const rawCmd = String(args['attention-command']);
+                if (rawCmd === 'off' || rawCmd === 'none' || rawCmd === 'null') {
+                  notify.command = null;
+                } else {
+                  try {
+                    notify.command = JSON.parse(rawCmd);
+                  } catch {
+                    throw new OrchError(
+                      'attention.notify.command must be null or a JSON array of non-empty strings',
+                      'foreman-bad-settings',
+                    );
+                  }
+                }
+              }
+              attentionPatch.notify = notify;
+            }
+            if (args['quiet-hours'] !== undefined) {
+              const rawQh = String(args['quiet-hours']);
+              attentionPatch.quietHours = rawQh === 'off' || rawQh === 'none' || rawQh === 'null' ? null : rawQh;
+            }
+            if (args['digest-time'] !== undefined) {
+              const rawDt = String(args['digest-time']);
+              attentionPatch.digestTime = rawDt === 'off' || rawDt === 'none' || rawDt === 'null' ? null : rawDt;
+            }
+            if (args['gui-url'] !== undefined) {
+              const rawGui = String(args['gui-url']);
+              attentionPatch.guiUrl = rawGui === 'off' || rawGui === 'none' || rawGui === 'null' ? null : rawGui;
+            }
+          }
+          patch.attention = attentionPatch;
+        }
         if (Object.keys(patch).length) saveSettings(store, patch, actor);
         const now = readSettings(store);
         out(args, io, now, Object.entries(now).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join('\n'));
@@ -324,7 +411,7 @@ export async function cmdForeman(args, io = console) {
         return { ...item, exitCode: 0 };
       }
       default:
-        throw new OrchError('usage: orch foreman start [--once] [--tick <s>] | stop | pause | resume | settings | status | checks | verdict <check-id> --verdict <v> --reason <r> | check-now <item> | project ... | goal ... | plan list | plan approve <plan> --sha <sha256> | items | item <id> | park <id> --reason <r> | accept <id> | requeue <id> | archive <id> | edit <id> --priority P1', 'missing-arg');
+        throw new OrchError('usage: orch foreman start [--once] [--tick <s>] | stop | pause | resume | settings | status | attention [--json] | digest [--since 24h] [--json] | checks | verdict <check-id> --verdict <v> --reason <r> | check-now <item> | project ... | goal ... | plan list | plan approve <plan> --sha <sha256> | items | item <id> | park <id> --reason <r> | accept <id> | requeue <id> | archive <id> | edit <id> --priority P1', 'missing-arg');
     }
   } finally {
     store.close();

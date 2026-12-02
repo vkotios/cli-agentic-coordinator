@@ -27,12 +27,99 @@ export const DEFAULT_SETTINGS = {
   igmKeyEnv: 'IGM_CONTROL_KEY',
   /** Overrides for the progress thresholds (see PROGRESS_DEFAULTS). */
   progress: {},
+  /** Owner attention notifications (P2B-S2): opt-in toast/command channels, quiet hours, daily digest time, GUI base URL. */
+  attention: { notify: { toast: false, command: null }, quietHours: null, digestTime: null, guiUrl: null },
   review: DEFAULT_REVIEW_SETTINGS,
 };
 
 export function readSettings(store) {
   const { value } = store.getSetting('foreman', {});
-  return { ...DEFAULT_SETTINGS, ...(value || {}), review: structuredClone(value?.review ?? DEFAULT_REVIEW_SETTINGS) };
+  const stored = value || {};
+  const storedAttention =
+    stored.attention && typeof stored.attention === 'object' && !Array.isArray(stored.attention) ? stored.attention : {};
+  const storedNotify =
+    storedAttention.notify && typeof storedAttention.notify === 'object' && !Array.isArray(storedAttention.notify)
+      ? storedAttention.notify
+      : {};
+  return {
+    ...DEFAULT_SETTINGS,
+    ...stored,
+    review: structuredClone(stored.review ?? DEFAULT_REVIEW_SETTINGS),
+    attention: {
+      ...DEFAULT_SETTINGS.attention,
+      ...storedAttention,
+      notify: { ...DEFAULT_SETTINGS.attention.notify, ...storedNotify },
+    },
+  };
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+const ATTENTION_KEYS = new Set(['notify', 'quietHours', 'digestTime', 'guiUrl']);
+const NOTIFY_KEYS = new Set(['toast', 'command']);
+const STRICT_TIME = /^([01]\d|2[0-3]):([0-5]\d)$/;
+const STRICT_TIME_RANGE = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/;
+
+/**
+ * Strictly validate an `attention` settings patch (P2B-S2). Only keys present in the patch
+ * are checked, so a partial patch is fine; unknown keys and malformed values are rejected.
+ * @param {any} attention
+ */
+export function validateAttentionSettings(attention) {
+  if (!isPlainObject(attention)) throw new Error('attention must be an object');
+  for (const key of Object.keys(attention)) {
+    if (!ATTENTION_KEYS.has(key)) throw new Error(`unknown attention setting: ${key}`);
+  }
+  if (Object.hasOwn(attention, 'notify')) {
+    const notify = attention.notify;
+    if (!isPlainObject(notify)) throw new Error('attention.notify must be an object');
+    for (const key of Object.keys(notify)) {
+      if (!NOTIFY_KEYS.has(key)) throw new Error(`unknown attention.notify setting: ${key}`);
+    }
+    if (Object.hasOwn(notify, 'toast') && typeof notify.toast !== 'boolean') {
+      throw new Error('attention.notify.toast must be a boolean');
+    }
+    if (Object.hasOwn(notify, 'command')) {
+      const command = notify.command;
+      if (
+        command !== null &&
+        (!Array.isArray(command) ||
+          command.length === 0 ||
+          !command.every((part) => typeof part === 'string' && part.length > 0))
+      ) {
+        throw new Error('attention.notify.command must be null or a non-empty argv array of non-empty strings');
+      }
+    }
+  }
+  if (Object.hasOwn(attention, 'quietHours')) {
+    const quietHours = attention.quietHours;
+    if (quietHours !== null && (typeof quietHours !== 'string' || !STRICT_TIME_RANGE.test(quietHours))) {
+      throw new Error('attention.quietHours must be null or a strict "HH:MM-HH:MM" 24h range');
+    }
+  }
+  if (Object.hasOwn(attention, 'digestTime')) {
+    const digestTime = attention.digestTime;
+    if (digestTime !== null && (typeof digestTime !== 'string' || !STRICT_TIME.test(digestTime))) {
+      throw new Error('attention.digestTime must be null or a strict "HH:MM" 24h time');
+    }
+  }
+  if (Object.hasOwn(attention, 'guiUrl')) {
+    const guiUrl = attention.guiUrl;
+    if (guiUrl !== null) {
+      let parsed = null;
+      try {
+        parsed = new URL(guiUrl);
+      } catch {
+        parsed = null;
+      }
+      if (typeof guiUrl !== 'string' || /[\u0000-\u001f\u007f]/.test(guiUrl) || !parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+        throw new Error('attention.guiUrl must be null or an http:// or https:// URL');
+      }
+    }
+  }
+  return attention;
 }
 
 // The seam is supplied by trusted application code, never by the settings patch.
@@ -73,9 +160,22 @@ export function saveSettings(store, patch, actor, trusted = { loadFacts: loadRev
       (!Array.isArray(patch.purgeIgnored) || !patch.purgeIgnored.every((pattern) => typeof pattern === 'string'))) {
     throw new Error('purgeIgnored must be a JSON array of strings');
   }
+  if (Object.hasOwn(patch, 'attention')) validateAttentionSettings(patch.attention);
   return store.tx(() => {
     const current = store.getSetting('foreman', {}).value || {};
     const next = { ...current, ...patch };
+    if (Object.hasOwn(patch, 'attention')) {
+      // Deep-merge so a partial attention patch never wipes the keys it does not mention.
+      const currentAttention = isPlainObject(current.attention) ? current.attention : {};
+      const currentNotify = isPlainObject(currentAttention.notify) ? currentAttention.notify : {};
+      const patchNotify = isPlainObject(patch.attention.notify) ? patch.attention.notify : {};
+      next.attention = {
+        ...DEFAULT_SETTINGS.attention,
+        ...currentAttention,
+        ...patch.attention,
+        notify: { ...DEFAULT_SETTINGS.attention.notify, ...currentNotify, ...patchNotify },
+      };
+    }
     if (Object.hasOwn(patch, 'review')) {
       if (isDisableOnlyReviewPatch(patch.review, current.review)) {
         next.review = current.review && typeof current.review === 'object'
