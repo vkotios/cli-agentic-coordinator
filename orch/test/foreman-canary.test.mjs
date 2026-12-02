@@ -452,6 +452,26 @@ test('mutations scanner skips regex literals and Ruby inline comments while muta
   if (pfMut.ok) {
     assert.match(pfMut.patched, /this\.#v !== o/);
   }
+
+  const phpSrc = "#[Route('/x')] function eq($a, $b) { return $a === $b; }\n";
+  const phpAttrMut = applyFirstMutation(phpSrc, undefined, { filePath: 'src/app.php' });
+  assert.equal(phpAttrMut.ok, true);
+  if (phpAttrMut.ok) {
+    assert.match(phpAttrMut.patched, /\$a !== \$b/);
+  }
+  const phpCommentMut = applyFirstMutation("$x = 1 # $a === $b\nreturn $a === $b;\n", undefined, { filePath: 'src/app.php' });
+  assert.equal(phpCommentMut.ok, true);
+  if (phpCommentMut.ok) {
+    assert.equal(phpCommentMut.line, 2);
+  }
+
+  const shellWordMut = applyFirstMutation('echo foo#bar && exit 0\n', undefined, { filePath: 'scripts/run.sh' });
+  assert.equal(shellWordMut.ok, true);
+  if (shellWordMut.ok) {
+    assert.match(shellWordMut.patched, /foo#bar \|\| exit 0/);
+  }
+  const shellCommentNoMatch = applyFirstMutation('echo ok # a && b\n', undefined, { filePath: 'scripts/run.sh' });
+  assert.equal(shellCommentNoMatch.ok, false);
 });
 
 test('canary junction cleanup handles shell metacharacters safely without invoking cmd', async (t) => {

@@ -77,7 +77,8 @@ export const MUTATION_OPERATORS = Object.freeze([
   }),
 ]);
 
-const HASH_COMMENT_EXTS = new Set(['rb', 'py', 'sh', 'bash', 'zsh', 'php']);
+const HASH_COMMENT_EXTS = new Set(['rb', 'py', 'php']);
+const SHELL_EXTS = new Set(['sh', 'bash', 'zsh']);
 const JS_EXTS = new Set(['js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx']);
 const REGEX_LITERAL_EXTS = new Set(['js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'rb']);
 const REGEX_KEYWORDS = new Set(['return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete', 'yield', 'await', 'else', 'do', 'new']);
@@ -117,6 +118,8 @@ function scanRegexLiteral(content, start) {
 function codeMask(content, filePath = '') {
   const ext = typeof filePath === 'string' ? (filePath.match(/\.([a-z0-9]+)$/i)?.[1]?.toLowerCase() || '') : '';
   const allHashComments = HASH_COMMENT_EXTS.has(ext);
+  const isPhp = ext === 'php';
+  const isShell = SHELL_EXTS.has(ext);
   const jsShebangOnly = JS_EXTS.has(ext);
   const allowRegexLiterals = ext === '' || REGEX_LITERAL_EXTS.has(ext);
   const mask = new Uint8Array(content.length);
@@ -140,10 +143,15 @@ function codeMask(content, filePath = '') {
       } else if (
         char === '#'
         && (allHashComments
-          || (jsShebangOnly ? (at === 0 && next === '!') : (at === 0 || /\s/.test(content[at - 1]))))
+          ? !(isPhp && next === '[')
+          : isShell
+            ? (at === 0 || /[\s;&|()]/.test(content[at - 1]))
+            : jsShebangOnly
+              ? (at === 0 && next === '!')
+              : (at === 0 || /\s/.test(content[at - 1])))
       ) {
-        // `#` opens a comment in rb/py/sh/php; JS/TS only allow `#!` shebangs (preserving `#priv`);
-        // extensionless callers fall back to start-of-line/whitespace `#` heuristic.
+        // `#` opens a comment in rb/py/php (except PHP 8+ `#[Attr]`); shell comments start at
+        // token boundaries (`foo#bar` stays a word); JS/TS allow `#!` shebangs only (`#priv` stays code).
         state = 'line';
       } else if (char === "'") {
         state = 'single';
