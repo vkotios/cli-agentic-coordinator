@@ -440,7 +440,10 @@ export class Store {
 
   /** Insert one item row (no deps rows); the caller assigns the id and writes the deps. */
   _insertItemRow(item, id, seq, planId, actor) {
-    if (item.goal_ref) this.ensureGoal(item.project, item.goal_ref, actor);
+    if (item.goal_ref) {
+      const goal = this.ensureGoal(item.project, item.goal_ref, actor);
+      if (goal?.status === 'met') throw new OrchError(`goal ${item.project}/${item.goal_ref} is already met; reopen it before adding items`, 'foreman-goal-met');
+    }
     const unmet = item.depends_on.filter((dep) => this.q('SELECT state FROM items WHERE id = ?').get(dep)?.state !== 'done');
     const state = unmet.length ? 'blocked' : 'ready';
     const at = nowIso();
@@ -486,22 +489,26 @@ export class Store {
       if (!project) throw new OrchError(`project ${plan.project} is not registered (orch foreman project add ...)`, 'foreman-no-project');
       // The goal exists or is created proposed; changed text re-hashes and un-approves it.
       let goal = this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal.id);
+      let goalTextChanged = false;
       if (!goal) {
         goal = this.ensureGoal(plan.project, plan.goal.id, actor, plan.goal.text);
       } else {
+        if (goal.status === 'met') throw new OrchError(`goal ${plan.project}/${plan.goal.id} is already met; reopen it before adding items`, 'foreman-goal-met');
         const newHash = sha256Hex(plan.goal.text);
         const oldHash = goal.text_sha256 ?? sha256Hex(goal.text);
         if (newHash !== oldHash) {
+          goalTextChanged = true;
           const status = goal.status === 'approved' ? 'proposed' : goal.status;
           this.q('UPDATE goals SET text = ?, text_sha256 = ?, status = ?, updated_at = ? WHERE project = ? AND id = ?').run(plan.goal.text, newHash, status, nowIso(), plan.project, plan.goal.id);
           this.event(status === 'approved' ? 'goal-proposed' : 'goal-text-changed', { actor, data: { id: plan.goal.id, project: plan.project, status, text_sha256: newHash } });
           goal = this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal.id);
         }
       }
-      // A new plan for the same (project, goal) supersedes the previously approved one.
-      const superseded = this.q("SELECT id FROM plans WHERE project = ? AND goal = ? AND state = 'approved'").all(plan.project, plan.goal.id);
-      this.q("UPDATE plans SET state = 'superseded' WHERE project = ? AND goal = ? AND state = 'approved'").run(plan.project, plan.goal.id);
-      for (const row of superseded) this.event('plan-superseded', { actor, data: { plan: row.id, project: plan.project, goal: plan.goal.id, reason: 'replaced by a new plan' } });
+      // A new plan supersedes prior approved plans, and if goal text changed also proposed ones.
+      const statesToSupersede = goalTextChanged ? "('proposed', 'approved')" : "('approved')";
+      const superseded = this.q(`SELECT id FROM plans WHERE project = ? AND goal = ? AND state IN ${statesToSupersede}`).all(plan.project, plan.goal.id);
+      this.q(`UPDATE plans SET state = 'superseded' WHERE project = ? AND goal = ? AND state IN ${statesToSupersede}`).run(plan.project, plan.goal.id);
+      for (const row of superseded) this.event('plan-superseded', { actor, data: { plan: row.id, project: plan.project, goal: plan.goal.id, reason: goalTextChanged ? 'goal text changed' : 'replaced by a new plan' } });
       const planCount = Number(this.q('SELECT COUNT(*) AS n FROM plans WHERE project = ?').get(plan.project).n);
       const planId = `${plan.project}-plan-${String(planCount + 1).padStart(4, '0')}`;
       this.q("INSERT INTO plans(id, project, goal, sha256, state, actor, at) VALUES (?,?,?,?,'proposed',?,?)").run(planId, plan.project, plan.goal.id, sha256, actor, nowIso());
@@ -512,7 +519,7 @@ export class Store {
       const mapping = {};
       plan.items.forEach((entry, i) => { mapping[entry.localId] = `${plan.project}-${String(baseSeq + i + 1).padStart(4, '0')}`; });
       plan.items.forEach((entry, i) => {
-        const item = { ...entry.item, goal_ref: entry.item.goal_ref ?? plan.goal.id, depends_on: entry.item.depends_on.map((d) => mapping[d] ?? d) };
+        const item = { ...entry.item, goal_ref: plan.goal.id, depends_on: entry.item.depends_on.map((d) => mapping[d] ?? d) };
         this._insertItemRow(item, mapping[entry.localId], baseSeq + i + 1, planId, actor);
       });
       for (const entry of plan.items) {
@@ -700,11 +707,11 @@ export class Store {
         else if (allowed[key]?.includes(value)) this.q(`UPDATE items SET ${key} = ?, updated_at = ? WHERE id = ?`).run(value, nowIso(), id);
         else throw new OrchError(`cannot set ${key} to ${value}`, 'foreman-bad-edit');
       }
-      // Editing an item of an approved plan supersedes the plan: its not-yet-started items
-      // wait until the revised plan is approved again.
+      // Editing an item of a proposed or approved plan supersedes the plan so stale digests
+      // cannot approve or dispatch unreviewed edits.
       if (item.plan_id) {
         const plan = this.q('SELECT * FROM plans WHERE id = ?').get(item.plan_id);
-        if (plan?.state === 'approved') {
+        if (plan && ['proposed', 'approved'].includes(plan.state)) {
           this.q("UPDATE plans SET state = 'superseded' WHERE id = ?").run(item.plan_id);
           this.event('plan-superseded', { item: id, actor, data: { plan: item.plan_id, project: item.project, reason: 'item edited' } });
         }

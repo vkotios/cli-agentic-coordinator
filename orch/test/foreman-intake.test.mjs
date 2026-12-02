@@ -477,6 +477,34 @@ test('intake hardening: equivalent allowlists, replacement dep refusal, standalo
       }, 'actor'),
       (/** @type {any} */ e) => e.code === 'foreman-bad-plan' && new RegExp(`overlaps open item ${solo.id}`).test(e.details.join('\n')),
     );
+
+    // 5. Interior '.' segments overlap; conflicting item goal_ref and archived deps are refused.
+    badPlan(store, plan({ items: [
+      { id: 'a', ...baseItem({ allowlist: ['src/file.js'] }) },
+      { id: 'b', ...baseItem({ allowlist: ['src/./file.js'] }) },
+    ] }));
+    badPlan(store, plan({ items: [{ id: 'a', ...baseItem({ goal_ref: 'other-goal' }) }] }));
+    store.transition(solo.id, 'archived', { actor: 'actor' });
+    badPlan(store, plan({ items: [{ id: 'a', ...baseItem({ depends_on: [solo.id] }) }] }));
+
+    // 6. Changing goal text on replacement batch supersedes proposed plans; updateItem invalidates proposed sha.
+    const propBatch = submitPlan(store, { project: 'alpha', goal: { id: 'g-prop', text: 'Original' }, items: [{ id: 'a', ...baseItem({ allowlist: ['prop.mjs'] }) }] }, 'actor');
+    const nextBatch = submitPlan(store, { project: 'alpha', goal: { id: 'g-prop', text: 'Updated' }, items: [{ id: 'a', ...baseItem({ allowlist: ['prop.mjs'] }) }] }, 'actor');
+    assert.equal(store.getPlan(propBatch.plan.id)?.state, 'superseded');
+    store.updateItem(nextBatch.mapping.a, { priority: 'P1' }, 'actor');
+    assert.equal(store.getPlan(nextBatch.plan.id)?.state, 'superseded');
+    assert.throws(() => approvePlan(store, nextBatch.plan.id, nextBatch.sha256, 'actor'), /superseded/);
+
+    // 7. New work cannot attach to an already met goal.
+    closeGoal(store, 'alpha', 'g-solo', 'actor');
+    assert.throws(
+      () => enqueue(store, { project: 'alpha', goal_ref: 'g-solo', title: 'After met', ...baseItem({ allowlist: ['after.mjs'] }) }, 'actor'),
+      (/** @type {any} */ e) => e.code === 'foreman-goal-met',
+    );
+    assert.throws(
+      () => submitPlan(store, { project: 'alpha', goal: { id: 'g-solo', text: 'Solo goal' }, items: [{ id: 'a', ...baseItem({ allowlist: ['after2.mjs'] }) }] }, 'actor'),
+      (/** @type {any} */ e) => e.code === 'foreman-goal-met',
+    );
   } finally {
     done();
   }

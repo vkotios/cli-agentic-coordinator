@@ -256,7 +256,11 @@ export function needsReview(item) {
 
 const LOCAL_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/;
 
-const normalizeAllowlistPath = (p) => String(p).replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^(?:\.\/)+/, '');
+const normalizeAllowlistPath = (p) => {
+  const trailingSlash = /[/\\]$/.test(String(p));
+  const parts = String(p).replace(/\\/g, '/').split('/').filter((seg) => seg && seg !== '.');
+  return parts.join('/') + (trailingSlash && parts.length ? '/' : '');
+};
 
 /** Do two allowlist paths touch the same file or directory? */
 function pathsOverlap(a, b) {
@@ -319,6 +323,9 @@ export function validatePlan(raw, ctx = {}) {
       const localId = typeof id === 'string' && LOCAL_ID.test(id.trim()) && localIds.get(id.trim()) === i ? id.trim() : null;
       const label = localId ? `${at} (${localId})` : at;
       if (rest.project !== undefined && rest.project !== raw.project) errors.push(`${label}.project: the plan's project applies to every item`);
+      if (goalId && rest.goal_ref !== undefined && rest.goal_ref !== null && String(rest.goal_ref).trim() !== goalId) {
+        errors.push(`${label}.goal_ref: must match the plan's goal "${goalId}" (or be omitted)`);
+      }
       const checked = validateItem({ ...rest, project: raw.project });
       if (!checked.ok) {
         for (const e of checked.errors) errors.push(`${label}: ${e}`);

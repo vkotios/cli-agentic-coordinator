@@ -108,7 +108,12 @@ export function submitPlan(store, raw, actor) {
       if (!entry.item.task) errors.push(`items (${entry.localId}).task: a structured routing task is required for new items`);
       for (const dep of entry.item.depends_on) {
         const target = store.getItem(dep);
-        if (!target || ['done', 'archived', 'integrated'].includes(target.state) || !target.plan_id) continue;
+        if (!target) continue;
+        if (target.state === 'archived') {
+          errors.push(`items (${entry.localId}).depends_on: ${dep} is archived and cannot be satisfied`);
+          continue;
+        }
+        if (['done', 'integrated'].includes(target.state) || !target.plan_id) continue;
         const targetPlan = store.getPlan(target.plan_id);
         const supersededByThis = targetPlan?.project === checked.plan.project && targetPlan?.goal === checked.plan.goal.id && targetPlan?.state === 'approved';
         if (targetPlan?.state === 'superseded' || supersededByThis) {
