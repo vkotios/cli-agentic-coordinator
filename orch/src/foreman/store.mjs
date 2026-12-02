@@ -186,6 +186,38 @@ function rowItem(row) {
   return { ...rest, paused: !!rest.paused, spec: JSON.parse(spec) };
 }
 
+const normalizeFindingText = (value) => typeof value === 'string' ? value.trim().replace(/\s+/g, ' ').toLowerCase() : '';
+/** Deterministic fingerprint for a finding beyond its reviewer-local id: path
+ * plus normalized category, line and claim. Null when the finding carries no
+ * claim, because path alone cannot tell two defects in one file apart. */
+function secondaryFindingKey(finding) {
+  const path = typeof finding?.path === 'string' ? finding.path : '';
+  const claim = normalizeFindingText(finding?.claim);
+  if (!path || !claim) return null;
+  return [path, normalizeFindingText(finding?.category), finding?.line == null ? '' : String(finding.line), claim].join('\n');
+}
+/** Match a current blocking finding against earlier findings evidence. Sequential
+ * reviewers number findings locally (`F1`, `F2`, ...), so the reviewer-local id
+ * is only trusted when the fingerprint agrees (or when either side carries no
+ * claim to compare, as stored legacy evidence may not). Otherwise a renumbered
+ * defect matches on its fingerprint, while a genuinely new defect that happens
+ * to be labelled `F1` on the same file never aliases the old one. A fingerprint
+ * match must be unique among the earlier findings. */
+export function matchPriorFinding(previousEvidence, finding) {
+  if (!Array.isArray(previousEvidence)) return null;
+  const samePath = previousEvidence.filter(p => p?.path === finding?.path);
+  const direct = samePath.find(p => p?.id === finding?.id);
+  if (direct) {
+    const key = secondaryFindingKey(finding), priorKey = secondaryFindingKey(direct);
+    if (!key || !priorKey || priorKey === key) return direct;
+    return null;
+  }
+  const key = secondaryFindingKey(finding);
+  if (!key) return null;
+  const matches = samePath.filter(p => secondaryFindingKey(p) === key);
+  return matches.length === 1 ? matches[0] : null;
+}
+
 export class Store {
   /** @param {string} file */
   constructor(file) {
@@ -801,13 +833,13 @@ export class Store {
         const previous = [...history].reverse().find(r => r.qualityFailure && r.outcome === 'defect');
         let unknownDiff = false;
         const attempt = { outcome: 'defect', findings: lastRound.findings.blocking.map(f => {
-          const prior = previous?.findingsEvidence?.find(p => p.id === f.id && p.path === f.path);
+          const prior = matchPriorFinding(previous?.findingsEvidence, f);
           if (!prior) return { key: f.id, substantiveEdit: true };
           const file = f.path;
-          if (typeof file !== 'string' || !file || file.startsWith('/') || file.includes('\\') || /^[A-Za-z]:/.test(file) || file.split('/').some(p => !p || p === '.' || p === '..') || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(previous.tree) || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(review.snapshot_tree)) { unknownDiff = true; return { key: f.id, substantiveEdit: true }; }
+          if (typeof file !== 'string' || !file || file.startsWith('/') || file.includes('\\') || /^[A-Za-z]:/.test(file) || file.split('/').some(p => !p || p === '.' || p === '..') || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(previous.tree) || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(review.snapshot_tree)) { unknownDiff = true; return { key: prior.id, substantiveEdit: true }; }
           const diff = gitSafe(this.getProject(item.project).repo, ['diff', '--no-ext-diff', '--no-textconv', '--quiet', previous.tree, review.snapshot_tree, '--', `:(literal)${file}`]);
           if (diff.status !== 0 && diff.status !== 1) unknownDiff = true;
-          return { key: f.id, substantiveEdit: diff.status !== 0 };
+          return { key: prior.id, substantiveEdit: diff.status !== 0 };
         }),
           ...(binding?.mode === 'carry' ? { snapshot: { tree: review.snapshot_tree, carriedTree: binding.source.tree } } : {}) };
         const limit = tier === 'T0' ? (settings.maxFailedAttempts ?? 3) : (settings.escalationCorrections ?? 1) + 1;

@@ -25,6 +25,12 @@ const USAGE = `orch - launch and supervise worker CLI runs, and record the work-
   orch wait-lane [--lane local] [--timeout <s>] [--json]
   orch monitor <id> [--json]
   orch gc [--lane local] [--json]
+  orch eval run --case <id|all> --route <cli:model> [--review-route <cli:model>]
+           [--effort <e>] [--repeats <N>] [--repo <path>] [--timeout <s>] [--json]
+           pre-registered cases from orch/eval/cases; throwaway worktrees only
+  orch eval report [--case <id>] [--json]
+           per-route pass rate, median wall time, median diff delta, usage
+           coverage, reviewer-canary defects found vs false alarms
   orch usage [--refresh] [--pool <id>] [--role controller|worker|reviewer]
              [--config <private usage configuration>] [--json]
   orch quota [--quota-policy <private file>] [--refresh] [--json]

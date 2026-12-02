@@ -11,6 +11,7 @@ import {
   cmdWaitLane,
   cmdMonitor,
   cmdGc,
+  cmdEval,
 } from './commands.mjs';
 import { OrchError } from './errors.mjs';
 import { loadConfig } from './config.mjs';
@@ -70,7 +71,7 @@ export function parseArgs(argv) {
 /** Commands `runCommand` knows. `mcp` is not one of them: it is a server, started by bin/orch.mjs. */
 export const COMMANDS = [
   'run', 'status', 'result', 'log', 'cancel', 'list', 'wait-lane', 'monitor', 'gc',
-  'claim', 'release', 'claims', 'worktree', 'scope', 'review', 'gate', 'record', 'pick', 'adopt', 'cleanup', 'finish', 'maintain', 'usage', 'quota', 'modelrouter', 'setup', 'enqueue', 'foreman', 'gui',
+  'claim', 'release', 'claims', 'worktree', 'scope', 'review', 'gate', 'record', 'pick', 'adopt', 'cleanup', 'finish', 'maintain', 'usage', 'quota', 'modelrouter', 'setup', 'enqueue', 'foreman', 'gui', 'eval',
 ];
 
 /**
@@ -141,6 +142,8 @@ export async function runCommand(cmd, args, io) {
       return cmdForeman(args, io);
     case 'gui':
       return cmdGui(args, io);
+    case 'eval':
+      return cmdEval(args, io);
     default:
       throw new OrchError(`unknown command: ${cmd}`, 'unknown-command');
   }

@@ -39,6 +39,15 @@
     "LICENSE",
     "docs/**"
   ],
+  "stress": [
+    "orch/test/lane.test.mjs",
+    "orch/test/monitor.test.mjs",
+    "orch/test/keeper.test.mjs",
+    "orch/test/cancel.test.mjs",
+    "orch/test/waitlane.test.mjs",
+    "orch/test/workflow.test.mjs",
+    "orch/test/ledger.test.mjs"
+  ],
   "groups": {
     "contracts": {
       "stage": "commit",
@@ -250,6 +259,17 @@
       ],
       "inputs": [
         "hooks/**"
+      ]
+    },
+    "eval": {
+      "stage": "integration",
+      "execution": "serial",
+      "files": [
+        "orch/test/eval-harness.test.mjs"
+      ],
+      "inputs": [
+        "orch/src/eval/**",
+        "orch/eval/**"
       ]
     }
   }

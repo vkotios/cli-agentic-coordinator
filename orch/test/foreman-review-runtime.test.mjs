@@ -17,7 +17,7 @@ import { reconcileReviews } from '../src/foreman/review-dispatch.mjs';
 import { readClaim } from '../src/claims.mjs';
 import { craftFinishedRun } from './wf-helpers.mjs';
 import { DEFAULT_REVIEW_SETTINGS } from '../src/foreman/review-settings.mjs';
-import { requeueItem } from '../src/foreman/api.mjs';
+import { parkItem, requeueItem } from '../src/foreman/api.mjs';
 
 /** Shared single-reviewer setup: a claimed item whose worker run finished and whose
  * review is queued, with one T1 reviewer and no risk paths. */
@@ -292,4 +292,148 @@ test('replaced claim blocks bound reviewer launch and finish even for the same h
   assert.equal(manual.outcome, 'reviewed');
   const bound = await cmdReview({ 'state-root': c.stateRoot, finish: id, by: 'foreman', json: true }, io, { expectedClaimToken: replacement.token });
   assert.equal(bound.outcome, 'reviewed');
+});
+
+/** A claimed item parked out of reviewing while its reviewer is running. */
+async function setupParkedReview(t, name) {
+  const { c, store, item, row, snapshot, options } = await setupReviewedItem(t, name, {
+    handoff: 'Review file',
+    acceptance: [{ kind: 'command', argv: ['node', '-v'] }],
+    baselineContent: 'baseline\n',
+    snapshotContent: 'changed\n',
+  });
+  store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
+  store.kvSet(`review-run:${row.id}`, 'reviewer-1');
+  parkItem(store, item.id, 'operator parked it', 'foreman', 'needs-input');
+  assert.equal(store.getItem(item.id).state, 'parked');
+  assert.deepEqual(JSON.parse(store.kvGet(`review-cancel:${row.id}`)), { reviewId: 'rv-1', claimToken: row.claim_token });
+  return { c, store, item, row, snapshot, options };
+}
+
+test('operator park cancels the live reviewer, closes its context and releases only its claim', async (t) => {
+  const { c, store, item, row, snapshot, options } = await setupParkedReview(t, 'review-park-cancel');
+  const calls = [];
+  const call = async (argv, opts) => {
+    calls.push(argv.join(' ') + (opts?.inspectOnly ? ' [inspect]' : ''));
+    if (argv[0] === 'review' && opts?.inspectOnly) return { ok: false, exitCode: 2, out: null, text: '', error: 'the reviewer run reviewer-1 has not finished', code: 'review-still-running' };
+    if (argv[0] === 'cancel') return { ok: true, exitCode: 0, out: { id: 'reviewer-1', cancel_state: 'cancelled' }, text: '', error: null, code: null };
+    if (argv[0] === 'review') return { ok: true, exitCode: 0, out: { id: 'rv-1', status: 'finished', implementer_run: 'worker-1', ref: snapshot, commit: snapshot, run_id: 'reviewer-1', reviewer_cli: 'fake', reviewer_model: 'model-a', containment: 'clean', outcome: 'not-reviewed' }, text: '', error: null, code: null };
+    throw new Error(`unexpected call ${argv[0]}`);
+  };
+  const dispatcher = new Dispatcher(options(call));
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  assert.deepEqual(calls, ['review --finish rv-1 --by foreman --json [inspect]', 'cancel reviewer-1', 'review --finish rv-1 --by foreman --json']);
+  assert.equal(store.kvGet(`review-cancel:${row.id}`), null);
+  assert.equal(store.kvGet(`review-run:${row.id}`), null);
+  assert.equal(readClaim(loadConfig(c.stateRoot), item.id).state, 'absent');
+  assert.equal(store.getItem(item.id).state, 'parked');
+  assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row.id).state, 'abandoned');
+});
+
+/** A claimed item requeued out of reviewing while its reviewer is running. */
+async function setupRequeuedReview(t, name) {
+  const { c, store, item, row, snapshot, options } = await setupReviewedItem(t, name, {
+    handoff: 'Review file',
+    acceptance: [{ kind: 'command', argv: ['node', '-v'] }],
+    baselineContent: 'baseline\n',
+    snapshotContent: 'changed\n',
+  });
+  store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
+  store.kvSet(`review-run:${row.id}`, 'reviewer-1');
+  requeueItem(store, item.id, 'foreman', 'manual requeue');
+  assert.equal(store.getItem(item.id).state, 'ready');
+  assert.deepEqual(JSON.parse(store.kvGet(`review-cancel:${row.id}`)), { reviewId: 'rv-1', claimToken: row.claim_token });
+  return { c, store, item, row, snapshot, options };
+}
+
+test('operator requeue cancels the live reviewer, closes its context and releases only its claim', async (t) => {
+  const { c, store, item, row, snapshot, options } = await setupRequeuedReview(t, 'review-requeue-cancel');
+  const calls = [];
+  const call = async (argv, opts) => {
+    calls.push(argv.join(' ') + (opts?.inspectOnly ? ' [inspect]' : ''));
+    if (argv[0] === 'review' && opts?.inspectOnly) return { ok: false, exitCode: 2, out: null, text: '', error: 'the reviewer run reviewer-1 has not finished', code: 'review-still-running' };
+    if (argv[0] === 'cancel') return { ok: true, exitCode: 0, out: { id: 'reviewer-1', cancel_state: 'cancelled' }, text: '', error: null, code: null };
+    if (argv[0] === 'review') return { ok: true, exitCode: 0, out: { id: 'rv-1', status: 'finished', implementer_run: 'worker-1', ref: snapshot, commit: snapshot, run_id: 'reviewer-1', reviewer_cli: 'fake', reviewer_model: 'model-a', containment: 'clean', outcome: 'not-reviewed' }, text: '', error: null, code: null };
+    throw new Error(`unexpected call ${argv[0]}`);
+  };
+  const dispatcher = new Dispatcher(options(call));
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  assert.deepEqual(calls, ['review --finish rv-1 --by foreman --json [inspect]', 'cancel reviewer-1', 'review --finish rv-1 --by foreman --json']);
+  assert.equal(store.kvGet(`review-cancel:${row.id}`), null);
+  assert.equal(store.kvGet(`review-run:${row.id}`), null);
+  assert.equal(readClaim(loadConfig(c.stateRoot), item.id).state, 'absent');
+  assert.equal(store.getItem(item.id).state, 'ready');
+  assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row.id).state, 'abandoned');
+});
+
+test('a park followed by a requeue before the daemon tick still cancels the live reviewer', async (t) => {
+  const { c, store, item, row, snapshot, options } = await setupParkedReview(t, 'review-park-then-requeue');
+  requeueItem(store, item.id, 'foreman', 'manual requeue');
+  assert.equal(store.getItem(item.id).state, 'ready');
+  assert.deepEqual(JSON.parse(store.kvGet(`review-cancel:${row.id}`)), { reviewId: 'rv-1', claimToken: row.claim_token });
+  const calls = [];
+  const call = async (argv, opts) => {
+    calls.push(argv.join(' ') + (opts?.inspectOnly ? ' [inspect]' : ''));
+    if (argv[0] === 'review' && opts?.inspectOnly) return { ok: false, exitCode: 2, out: null, text: '', error: 'the reviewer run reviewer-1 has not finished', code: 'review-still-running' };
+    if (argv[0] === 'cancel') return { ok: true, exitCode: 0, out: { id: 'reviewer-1', cancel_state: 'cancelled' }, text: '', error: null, code: null };
+    if (argv[0] === 'review') return { ok: true, exitCode: 0, out: { id: 'rv-1', status: 'finished', implementer_run: 'worker-1', ref: snapshot, commit: snapshot, run_id: 'reviewer-1', reviewer_cli: 'fake', reviewer_model: 'model-a', containment: 'clean', outcome: 'not-reviewed' }, text: '', error: null, code: null };
+    throw new Error(`unexpected call ${argv[0]}`);
+  };
+  const dispatcher = new Dispatcher(options(call));
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  assert.deepEqual(calls, ['review --finish rv-1 --by foreman --json [inspect]', 'cancel reviewer-1', 'review --finish rv-1 --by foreman --json']);
+  assert.equal(store.kvGet(`review-cancel:${row.id}`), null);
+  assert.equal(store.kvGet(`review-run:${row.id}`), null);
+  assert.equal(readClaim(loadConfig(c.stateRoot), item.id).state, 'absent');
+  assert.equal(store.getItem(item.id).state, 'ready');
+  assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row.id).state, 'abandoned');
+});
+
+test('an unconfirmed reviewer cancel keeps the request and the claim for the next tick', async (t) => {
+  const { c, store, item, row, options } = await setupParkedReview(t, 'review-park-cancel-fail');
+  const calls = [];
+  const call = async (argv, opts) => {
+    calls.push(argv.join(' ') + (opts?.inspectOnly ? ' [inspect]' : ''));
+    if (argv[0] === 'review' && opts?.inspectOnly) return { ok: false, exitCode: 2, out: null, text: '', error: 'the reviewer run reviewer-1 has not finished', code: 'review-still-running' };
+    if (argv[0] === 'cancel') return { ok: false, exitCode: 3, out: { id: 'reviewer-1', cancel_state: 'unconfirmed-survivors' }, text: '', error: null, code: null };
+    throw new Error(`unexpected call ${argv[0]}`);
+  };
+  const dispatcher = new Dispatcher(options(call));
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  assert.deepEqual(calls, ['review --finish rv-1 --by foreman --json [inspect]', 'cancel reviewer-1']);
+  assert.notEqual(store.kvGet(`review-cancel:${row.id}`), null);
+  assert.equal(readClaim(loadConfig(c.stateRoot), item.id).state, 'ok');
+  assert.equal(store.getItem(item.id).state, 'parked');
+  assert.equal(store.events({ item: item.id }).some(e => e.kind === 'review-cancel-failed'), true);
+});
+
+test('a reviewer that already ended is closed without a cancel, and an archived item is left alone', async (t) => {
+  const { c, store, item, row, snapshot, options } = await setupParkedReview(t, 'review-park-finished');
+  const calls = [];
+  const call = async (argv, opts) => {
+    calls.push(argv.join(' ') + (opts?.inspectOnly ? ' [inspect]' : ''));
+    if (argv[0] === 'review' && opts?.inspectOnly) return { ok: true, exitCode: 0, out: { id: 'rv-1', status: 'finished', implementer_run: 'worker-1', ref: snapshot, commit: snapshot, run_id: 'reviewer-1', reviewer_cli: 'fake', reviewer_model: 'model-a', containment: 'clean', outcome: 'reviewed' }, text: '', error: null, code: null };
+    if (argv[0] === 'review') return { ok: true, exitCode: 0, out: { id: 'rv-1', status: 'finished', implementer_run: 'worker-1', ref: snapshot, commit: snapshot, run_id: 'reviewer-1', reviewer_cli: 'fake', reviewer_model: 'model-a', containment: 'clean', outcome: 'reviewed' }, text: '', error: null, code: null };
+    throw new Error(`unexpected call ${argv[0]}`);
+  };
+  const dispatcher = new Dispatcher(options(call));
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  assert.deepEqual(calls, ['review --finish rv-1 --by foreman --json [inspect]', 'review --finish rv-1 --by foreman --json']);
+  assert.equal(store.kvGet(`review-cancel:${row.id}`), null);
+  assert.equal(readClaim(loadConfig(c.stateRoot), item.id).state, 'absent');
+
+  // Once the operator has archived the item, the sweep drops the request
+  // without touching the item or its claim. (A requeue is not "moved on":
+  // it shares the park path and still cancels the live reviewer, as the
+  // tests above prove.)
+  const second = await setupParkedReview(t, 'review-park-archived');
+  second.store.transition(second.item.id, 'archived', { actor: 'foreman' });
+  assert.equal(second.store.getItem(second.item.id).state, 'archived');
+  const movedCalls = [];
+  const movedCall = async (argv, opts) => { movedCalls.push(argv.join(' ')); throw new Error(`unexpected call ${argv[0]}`); };
+  const moved = new Dispatcher(second.options(movedCall));
+  await reconcileReviews(moved, moved.settings);
+  assert.deepEqual(movedCalls, []);
+  assert.equal(second.store.kvGet(`review-cancel:${second.row.id}`), null);
+  assert.equal(readClaim(loadConfig(second.c.stateRoot), second.item.id).state, 'ok');
 });

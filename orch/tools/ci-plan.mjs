@@ -19,9 +19,31 @@ export function testInventory(root = ROOT) { const out = []; function walk(dir) 
 export function sourceInventory(root = ROOT) {
     return git(root, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']).split('\0').filter(f => f && fs.existsSync(path.join(root, f)));
 }
+/** Test files that actually call the repetition helper: the stress-bearing
+ * inventory. Parsed as code, so a `testReps(` mention inside a string or a
+ * comment (for example a synthetic fixture written by a test) does not count. */
+export function stressCallers(root = ROOT) {
+    const callers = [];
+    for (const file of testInventory(root)) {
+        const ast = ts.createSourceFile(file, fs.readFileSync(path.join(root, file), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+        let calls = false;
+        const walk = (n) => { if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === 'testReps') calls = true; ts.forEachChild(n, walk); };
+        walk(ast);
+        if (calls) callers.push(file);
+    }
+    return callers.sort();
+}
 export function validatePolicy(policy, files, inputs = undefined) {
-    if (policy.version !== 1 || !policy.groups || !Array.isArray(policy.critical) || !Array.isArray(policy.shared) || !Array.isArray(policy.ignored))
+    if (policy.version !== 1 || !policy.groups || !Array.isArray(policy.critical) || !Array.isArray(policy.shared) || !Array.isArray(policy.ignored) || !Array.isArray(policy.stress))
         throw Error('Invalid CI policy');
+    const stressSeen = new Set();
+    for (const f of policy.stress) {
+        if (!safe(f))
+            throw Error('Unsafe stress test path ' + f);
+        if (stressSeen.has(f))
+            throw Error('duplicate stress test ' + f);
+        stressSeen.add(f);
+    }
     const seen = new Set();
     let commit = 0;
     for (const [id, g] of Object.entries(policy.groups)) {
@@ -49,6 +71,9 @@ export function validatePolicy(policy, files, inputs = undefined) {
     for (const f of seen)
         if (!files.includes(f))
             throw Error('missing test ' + f);
+    for (const f of stressSeen)
+        if (!seen.has(f))
+            throw Error('unregistered stress test ' + f);
     if (inputs)
         for (const pattern of policy.critical)
             if (!inputs.some(f => matches(f, pattern)))
