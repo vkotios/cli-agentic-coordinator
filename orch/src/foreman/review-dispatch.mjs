@@ -253,9 +253,20 @@ export async function launchReview(d, settings) {
     let launch;
     try { launch = await d.call(argv, { expectedClaimToken: row.claim_token }); } catch { return; }
     if (launch.out?.review_id && ['running', 'still-running'].includes(launch.out.status) && launch.out.run_id) {
-      // Keep the reviewer run id with the row so an operator park or requeue can ask for that
-      // exact run to be cancelled instead of guessing over live runs.
-      if (d.store.attachReview(item.id, row, launch.out.review_id).status === 'running') d.store.kvSet(`review-run:${row.id}`, launch.out.run_id);
+      const { review_id: reviewId, run_id: runId } = launch.out;
+      d.store.tx(() => {
+        if (d.store.attachReview(item.id, row, reviewId).status !== 'running') {
+          const current = d.store.getItem(item.id);
+          const review = latest(d, item);
+          if (!['parked', 'ready'].includes(current?.state) || current.attempt !== row.attempt ||
+              review?.id !== row.id || review.state !== 'abandoned' || review.review_id !== null ||
+              review.attempt !== row.attempt || review.claim_token !== row.claim_token) return;
+          // The operator moved the item while the launch was pending. Record the session for the cancel sweep.
+          d.store.q('UPDATE reviews SET review_id = ? WHERE id = ?').run(reviewId, row.id);
+          d.store.kvSet(`review-cancel:${row.id}`, JSON.stringify({ reviewId, claimToken: row.claim_token }));
+        }
+        d.store.kvSet(`review-run:${row.id}`, runId);
+      });
     }
     else if (launch.out?.id && launch.out.status === 'finished' && launch.out.implementer_run === row.run_id &&
       launch.out.commit === row.snapshot && launch.out.ref === row.snapshot && launch.out.reviewer_cli === route.cli && launch.out.reviewer_model === route.model)
