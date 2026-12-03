@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { TEST_ROOT, makeCase, orch, idFrom, waitFor } from './helpers.mjs';
+import { TEST_ROOT, KIT, makeCase, orch, idFrom, waitFor } from './helpers.mjs';
 import { makeRepo } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
 import { startGui } from '../src/gui/server.mjs';
@@ -224,6 +224,16 @@ test('gui static pages: security headers, a fixed file list and no traversal', a
   assert.match(await page.text(), /orch control plane/);
   for (const p of ['/app.js', '/style.css', '/favicon.svg']) assert.equal((await fetch(base + p)).status, 200, p);
   for (const p of ['/../package.json', '/..%2fpackage.json', '/package.json', '/gui/app.js', '/%2e%2e/src/config.mjs']) assert.equal((await fetch(base + p)).status, 404, p);
+});
+
+// The browser test harness cannot run app.js (it needs a DOM), so the Requeue notice is
+// asserted on the served source, the same file the static test above fetches as /app.js.
+test('the Requeue button shows the warning a requeue returns', () => {
+  const app = fs.readFileSync(path.join(KIT, 'gui', 'app.js'), 'utf8');
+  assert.ok(app.includes("notice(typeof label === 'function' ? label(result) : label)"), 'act accepts a label computed from the result');
+  assert.ok(app.includes("act((result) => result?.warning ? `Back in the queue. Warning: ${result.warning}` : 'Back in the queue.', () => post('requeue'))"),
+    'the Requeue notice carries the requeue warning');
+  assert.equal(app.includes("act('Back in the queue.', () => post('requeue'))"), false, 'the fixed Requeue label is gone');
 });
 
 test('gui actions: add an item, approve a goal, park with a reason, and every action is audited with the session', async (t) => {

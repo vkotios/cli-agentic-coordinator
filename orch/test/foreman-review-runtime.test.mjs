@@ -826,16 +826,43 @@ for (const { scenario, slug, statusResult } of [
     const parked = store.getItem(item.id);
     assert.equal(parked.state, 'parked');
     assert.equal(parked.park_tag, 'needs-input');
-    assert.match(parked.park_reason, /could not be cancelled after 5 attempts/);
+    assert.match(parked.park_reason, /could not be cleaned up after 5 attempts because its format repair run repair-1 did not finish/);
     assert.equal(store.kvGet(marker), null);
     assert.equal(store.kvGet(counter), null);
     const [event] = store.events({ item: item.id }).filter(e => e.kind === 'review-cancel-gave-up');
     assert.deepEqual({ item: event.item, run: event.run, actor: event.actor, data: event.data }, {
-      item: item.id, run: 'worker-1', actor: 'foreman', data: { review: 'rv-1', reviewRun: 'reviewer-1', failures: 5 },
+      item: item.id, run: 'worker-1', actor: 'foreman', data: { review: 'rv-1', reviewRun: 'repair-1', failures: 5, blockedBy: 'format-repair' },
     });
     assert.equal(readClaim(loadConfig(c.stateRoot), item.id).value.token, row.claim_token);
   });
 }
+
+test('a repair-blocked give-up names the repair run and the requeue warning points at it', async (t) => {
+  const { c, store, item, row, options } = await setupParkedReview(t, 'review-cancel-repair-give-up-warning');
+  requeueItem(store, item.id, 'foreman');
+  store.kvSet(`format-repair:reviewer:${row.run_row_id}:${row.id}:1`,
+    JSON.stringify({ state: 'running', repairRun: 'repair-1' }));
+  const dispatcher = new Dispatcher(options(async (argv) => {
+    if (argv[0] === 'cancel') return { ok: true, out: null };
+    if (argv[0] === 'status') return { out: { runs: [{ status: 'running' }] } };
+    throw new Error(`unexpected call ${argv[0]}`);
+  }));
+  for (let failures = 1; failures < 5; failures++) await reconcileReviews(dispatcher, dispatcher.settings);
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  const parked = store.getItem(item.id);
+  assert.equal(parked.state, 'parked');
+  assert.equal(parked.park_tag, 'needs-input');
+  assert.equal(parked.park_reason,
+    'abandoned reviewer rv-1 could not be cleaned up after 5 attempts because its format repair run repair-1 did not finish; cancel that run and release the claim by hand; requeueing before it is cancelled leaves it running');
+  const [event] = store.events({ item: item.id }).filter(e => e.kind === 'review-cancel-gave-up');
+  assert.deepEqual(event.data, { review: 'rv-1', reviewRun: 'repair-1', failures: 5, blockedBy: 'format-repair' });
+  const requeued = requeueItem(store, item.id, 'foreman');
+  assert.equal(requeued.state, 'ready');
+  assert.equal(requeued.warning, 'The reviewer of the previous attempt could not be cancelled and may still be running. Cancel its run by hand.');
+  const [warning] = store.events({ item: item.id }).filter(e => e.kind === 'requeue-orphan-reviewer-warning');
+  assert.deepEqual(warning.data, { review: 'rv-1', reviewRun: 'repair-1' });
+  assert.equal(readClaim(loadConfig(c.stateRoot), item.id).value.token, row.claim_token);
+});
 
 for (const [name, value] of [['started', '{"state":"started"}'], ['unparseable', '{']]) {
   test(`a ${name} format repair record blocks abandoned review cleanup and counts a failure`, async (t) => {

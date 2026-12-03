@@ -322,23 +322,30 @@ async function cancelAbandonedReviews(d, settings) {
       clearRequest();
       continue;
     }
-    const recordFailure = () => d.store.tx(() => {
+    // A blocking format-repair run is named instead of the stored reviewer run, so the
+    // operator is sent to the run that actually blocks the cleanup.
+    const recordFailure = (blockedRun = null) => d.store.tx(() => {
       if (d.store.kvGet(key) !== value) return;
       const failures = Number(d.store.kvGet(failureKey) ?? 0) + 1;
       if (failures < REVIEW_CANCEL_MAX_FAILURES) {
         d.store.kvSet(failureKey, String(failures));
         return;
       }
+      const blocked = blockedRun && blockedRun !== d.store.kvGet(runKey) ? blockedRun : null;
       const current = d.store.getItem(row.item);
       if (current?.state === 'ready' && current.attempt === row.attempt && latest(d, current)?.id === row.id) {
         d.store.transition(row.item, 'parked', {
           actor: settings.actor, parkTag: 'needs-input',
-          reason: `abandoned reviewer ${row.review_id} could not be cancelled after ${REVIEW_CANCEL_MAX_FAILURES} attempts; cancel its run and release the claim by hand; requeueing before the reviewer run is cancelled leaves it running`,
+          reason: blocked
+            ? `abandoned reviewer ${row.review_id} could not be cleaned up after ${REVIEW_CANCEL_MAX_FAILURES} attempts because its format repair run ${blocked} did not finish; cancel that run and release the claim by hand; requeueing before it is cancelled leaves it running`
+            : `abandoned reviewer ${row.review_id} could not be cancelled after ${REVIEW_CANCEL_MAX_FAILURES} attempts; cancel its run and release the claim by hand; requeueing before the reviewer run is cancelled leaves it running`,
         });
       }
       d.store.event('review-cancel-gave-up', {
         item: row.item, run: row.run_id, actor: settings.actor,
-        data: { review: row.review_id, reviewRun: d.store.kvGet(runKey), failures: REVIEW_CANCEL_MAX_FAILURES },
+        data: blocked
+          ? { review: row.review_id, reviewRun: blocked, failures: REVIEW_CANCEL_MAX_FAILURES, blockedBy: 'format-repair' }
+          : { review: row.review_id, reviewRun: d.store.kvGet(runKey), failures: REVIEW_CANCEL_MAX_FAILURES },
       });
       clearRequest(true);
     });
@@ -346,7 +353,7 @@ async function cancelAbandonedReviews(d, settings) {
       const cancelled = await d.call(['cancel', runId]);
       if (cancelled.ok || cancelled.code === 'no-such-run' || cancelled.out?.cancel_state === 'already-terminal') return true;
       d.store.event('review-cancel-failed', { item: item.id, run: row.run_id, actor: settings.actor, data: { review: row.review_id, exit: cancelled.exitCode, text: (cancelled.error || cancelled.text || '').slice(0, 300) } });
-      recordFailure();
+      recordFailure(runId);
       return false;
     };
     const handleClaimChange = async () => {
@@ -383,9 +390,9 @@ async function cancelAbandonedReviews(d, settings) {
       try { view = (await d.call(['status', repairRun, '--json']))?.out?.runs?.[0] ?? null; } catch { view = null; }
       // A repair run that vanished or ignores cancellation would otherwise keep the
       // request pending forever: count a failure so the bounded give-up parks the item.
-      if (!recorded && !view) { recordFailure(); continue sweep; }
+      if (!recorded && !view) { recordFailure(repairRun); continue sweep; }
       const status = TERMINAL.has(recorded?.status) ? recorded.status : (view?.derived_status || view?.status || recorded?.status);
-      if (!TERMINAL.has(status)) { recordFailure(); continue sweep; }
+      if (!TERMINAL.has(status)) { recordFailure(repairRun); continue sweep; }
     }
     const finishArgv = ['review', '--finish', row.review_id, '--by', settings.actor, '--json'];
     const inspect = await d.call(finishArgv, { expectedClaimToken: row.claim_token, inspectOnly: true });
