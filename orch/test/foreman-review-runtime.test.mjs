@@ -410,6 +410,70 @@ for (const action of ['park', 'requeue']) {
   });
 }
 
+test('a requeued item waits for reviewer cancellation while another ready item starts', async (t) => {
+  const { c, store, item, row, snapshot, options } = await setupReviewedItem(t, 'review-requeue-waits', {
+    handoff: 'Review file',
+    acceptance: [{ kind: 'command', argv: ['node', '-v'] }],
+    baselineContent: 'baseline\n',
+    snapshotContent: 'changed\n',
+  });
+  const other = enqueueLegacyFixture(store, { project: 'alpha', title: 'Other ready item', goal_ref: 'g1', priority: 'P3',
+    handoff: 'Update file.txt', allowlist: ['file.txt'], acceptance: [{ kind: 'command', argv: ['node', '-v'] }] }, 'foreman');
+  store.setGoalStatus('alpha', 'g1', 'approved', 'foreman');
+  const cfg = loadConfig(c.stateRoot), marker = `review-cancel:${row.id}`;
+  const calls = [], launches = [];
+  let allowCancel = false;
+  const call = async (argv, opts) => {
+    if (argv[0] === 'status') return { out: { runs: [{ status: 'running' }] } };
+    if (argv[0] === 'review' && !argv.includes('--finish')) {
+      requeueItem(store, item.id, 'foreman', 'manual requeue');
+      return { out: { review_id: 'rv-1', run_id: 'reviewer-1', status: 'running' } };
+    }
+    if (argv[0] === 'cancel') {
+      calls.push(argv.join(' '));
+      return { ok: allowCancel, out: { cancel_state: allowCancel ? 'cancelled' : 'unconfirmed-survivors' } };
+    }
+    assert.equal(argv[0], 'review');
+    assert.equal(opts.expectedClaimToken, row.claim_token);
+    assert.equal(readClaim(cfg, item.id).value.token, row.claim_token);
+    if (opts.inspectOnly) return { ok: false, code: 'review-still-running', out: null };
+    calls.push('finish rv-1');
+    return { ok: true, out: { id: 'rv-1', status: 'finished', implementer_run: 'worker-1', ref: snapshot, commit: snapshot, run_id: 'reviewer-1', reviewer_cli: 'fake', reviewer_model: 'model-a', containment: 'clean', outcome: 'not-reviewed' } };
+  };
+  const dispatcher = new Dispatcher({ ...options(call), occupancy: async () => ({ serial: false }) });
+  store.setSetting('foreman', { ...dispatcher.settings, maxConcurrent: 2, defaultRoute: { cli: 'codex', model: 'worker' } }, 'foreman');
+  dispatcher.start = async (candidate, _project, run) => {
+    launches.push({ item: candidate.id, claim: readClaim(cfg, candidate.id).state, marker: store.kvGet(marker) });
+    store.updateRun(run.id, { state: 'running', run_id: `worker-${run.id}` });
+  };
+  await launchReview(dispatcher, dispatcher.settings);
+  const pending = store.kvGet(marker);
+  assert.notEqual(pending, null);
+
+  for (let tick = 0; tick < 2; tick++) {
+    await dispatcher.tick();
+    assert.equal(store.getItem(item.id).state, 'ready');
+    assert.equal(store.getItem(item.id).attempt, row.attempt);
+    assert.equal(store.kvGet(marker), pending);
+    assert.equal(readClaim(cfg, item.id).value.token, row.claim_token);
+    assert.equal(store.getItem(other.id).state, 'running');
+    assert.deepEqual(launches, [{ item: other.id, claim: 'absent', marker: pending }]);
+  }
+
+  allowCancel = true;
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  assert.deepEqual(calls, ['cancel reviewer-1', 'cancel reviewer-1', 'cancel reviewer-1', 'finish rv-1']);
+  assert.equal(store.kvGet(marker), null);
+  assert.equal(store.kvGet(`review-run:${row.id}`), null);
+  assert.equal(readClaim(cfg, item.id).state, 'absent');
+  assert.equal(store.getItem(item.id).state, 'ready');
+
+  await dispatcher.tick();
+  assert.deepEqual(launches[1], { item: item.id, claim: 'absent', marker: null });
+  assert.equal(store.getItem(item.id).state, 'running');
+  assert.equal(store.getItem(item.id).attempt, row.attempt + 1);
+});
+
 test('a late reviewer launch leaves a newer review and its claim alone', async (t) => {
   const { c, store, item, row, snapshot, tree, baseline, options } = await setupReviewedItem(t, 'review-launch-superseded', {
     handoff: 'Review file',

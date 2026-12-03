@@ -251,14 +251,13 @@ export function matchPriorFinding(previousEvidence, finding) {
   if (!Array.isArray(previousEvidence)) return null;
   const samePath = previousEvidence.filter(p => p?.path === finding?.path);
   const direct = samePath.find(p => p?.id === finding?.id);
+  const fingerprint = secondaryFindingKey(finding);
   if (direct) {
-    const key = secondaryFindingKey(finding), priorKey = secondaryFindingKey(direct);
-    if (!key || !priorKey || priorKey === key) return direct;
-    return null;
+    const priorFingerprint = secondaryFindingKey(direct);
+    if (!fingerprint || !priorFingerprint || priorFingerprint === fingerprint) return direct;
   }
-  const key = secondaryFindingKey(finding);
-  if (!key) return null;
-  const matches = samePath.filter(p => secondaryFindingKey(p) === key);
+  if (!fingerprint) return null;
+  const matches = samePath.filter(p => p !== direct && secondaryFindingKey(p) === fingerprint);
   return matches.length === 1 ? matches[0] : null;
 }
 
@@ -755,6 +754,7 @@ export class Store {
 
   /**
    * The next item to run: ready, dependencies done, goal approved, item and project not paused.
+   * Skip items whose abandoned reviews still have a pending cancel request.
    * Highest priority class first; inside the class, the project after the one dispatched last
    * (so no project monopolises the box), oldest item first.
    */
@@ -767,6 +767,10 @@ export class Store {
            LEFT JOIN plans pl ON pl.id = i.plan_id
           WHERE i.state = 'ready' AND i.paused = 0 AND p.paused = 0 AND g.status = 'approved'
             AND (i.plan_id IS NULL OR pl.state = 'approved')
+            AND NOT EXISTS (
+              SELECT 1 FROM reviews r JOIN kv k ON k.key = 'review-cancel:' || r.id
+              WHERE r.item = i.id
+            )
           ORDER BY i.created_at, i.seq`,
       )
       .all();
@@ -1066,14 +1070,17 @@ export class Store {
         if (!Array.isArray(history) || history.some(r => r.runRowId === run.id)) throw new OrchError('attempt already recorded', 'foreman-correction-unbound');
         const previous = [...history].reverse().find(r => r.qualityFailure && r.outcome === 'defect');
         let unknownDiff = false;
-        const attempt = { outcome: 'defect', findings: lastRound.findings.blocking.map(f => {
+        const blocking = lastRound.findings.blocking;
+        const attempt = { outcome: 'defect', findings: blocking.map(f => {
           const prior = matchPriorFinding(previous?.findingsEvidence, f);
           if (!prior) return { key: f.id, substantiveEdit: true };
+          // Older history stores the canonical key only in the corresponding findings entry.
+          const key = prior.key ?? previous.findings?.[previous.findingsEvidence.indexOf(prior)]?.key ?? prior.id;
           const file = f.path;
-          if (typeof file !== 'string' || !file || file.startsWith('/') || file.includes('\\') || /^[A-Za-z]:/.test(file) || file.split('/').some(p => !p || p === '.' || p === '..') || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(previous.tree) || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(review.snapshot_tree)) { unknownDiff = true; return { key: prior.id, substantiveEdit: true }; }
+          if (typeof file !== 'string' || !file || file.startsWith('/') || file.includes('\\') || /^[A-Za-z]:/.test(file) || file.split('/').some(p => !p || p === '.' || p === '..') || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(previous.tree) || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(review.snapshot_tree)) { unknownDiff = true; return { key, substantiveEdit: true }; }
           const diff = gitSafe(this.getProject(item.project).repo, ['diff', '--no-ext-diff', '--no-textconv', '--quiet', previous.tree, review.snapshot_tree, '--', `:(literal)${file}`]);
           if (diff.status !== 0 && diff.status !== 1) unknownDiff = true;
-          return { key: prior.id, substantiveEdit: diff.status !== 0 };
+          return { key, substantiveEdit: diff.status !== 0 };
         }),
           ...(binding?.mode === 'carry' ? { snapshot: { tree: review.snapshot_tree, carriedTree: binding.source.tree } } : {}) };
         const limit = tier === 'T0' ? (settings.maxFailedAttempts ?? 3) : (settings.escalationCorrections ?? 1) + 1;
@@ -1082,7 +1089,7 @@ export class Store {
           lastRound.outcome === 'validate-findings' ? 'validate' : evaluated.action;
         this.kvSet(historyKey, JSON.stringify([...history, { ...evaluated.record, runRowId: run.id, runId: run.run_id,
           attempt: run.attempt, reviewId: review.id, snapshot: review.snapshot, tree: review.snapshot_tree, baseline: review.baseline,
-          decision: action, findingsEvidence: lastRound.findings.blocking }]));
+          decision: action, findingsEvidence: blocking.map((f, i) => ({ ...f, key: attempt.findings[i].key })) }]));
         if (action === 'validate') decision = { state: 'awaiting-validation', waitingFor: 'findings' };
         if (action === 'park-unresolved') decision = { state: 'parked', parkTag: 'review-unresolved' };
       }

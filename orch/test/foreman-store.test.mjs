@@ -282,6 +282,50 @@ test('review attempt boundary: renumbered finding repeats, new defect at F1 does
   }
 });
 
+test('review attempt history detects a repeated finding after a renumbered correction round', () => {
+  const { root, store, repo } = fresh('attempt-renumber-chain');
+  try {
+    const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true }).trim();
+    git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid');
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    const file = 'test/parser.test.mjs';
+    fs.writeFileSync(path.join(repo, file), 'baseline');
+    git('add', '.'); git('commit', '-qm', 'baseline');
+    const baseline = git('rev-parse', 'HEAD');
+    const item = enqueueLegacyFixture(store, good(), 'test'), route = { cli: 'fake', model: 'worker' };
+    const historyKey = `review-attempts:${item.id}:T0`;
+    let intent = null;
+    for (let n = 1; n <= 3; n++) {
+      if (n <= 2) fs.writeFileSync(path.join(repo, file), `edit ${n}`);
+      fs.writeFileSync(path.join(repo, 'other'), `attempt ${n}`);
+      git('add', '.'); git('commit', '-qm', `attempt ${n}`);
+      const finding = { id: `F${n}`, kind: 'defect', path: file, line: 1, severity: 'High', in_scope: true,
+        category: 'off-spec done', claim: 'Wrong', evidence: 'Observed', expected: 'Correct' };
+      const runId = `run-${n}`, reviewId = `rv-${n}`;
+      const run = store.startRun(item.id, route, 'test', intent);
+      store.updateRun(run.id, { run_id: runId });
+      store.transition(item.id, 'verifying', { actor: 'test' });
+      const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: runId,
+        snapshot: git('rev-parse', 'HEAD'), tree: git('rev-parse', 'HEAD^{tree}'), baseline, claimToken: 'claim', autoReview: true }, 'test');
+      store.prepareReview(item.id, row); store.attachReview(item.id, row, reviewId);
+      const result = { outcome: 'send-back', containment: 'clear', unresolved: false, findings: { blocking: [finding], needsValidation: [] } };
+      store.finishReview(item.id, row, reviewId, result, {}, { autoReview: true, maxFailedAttempts: 4,
+        correction: { tier: 'local', route, findings: [{ ...finding, blocking: true }] } }, 'test');
+      intent = JSON.parse(store.kvGet(`correction:${item.id}`));
+    }
+
+    const history = JSON.parse(store.kvGet(historyKey));
+    // The fourth failure would hit the budget, so round three can only validate as a repeated finding.
+    assert.deepEqual(history.map(entry => entry.decision), ['send-back', 'send-back', 'validate']);
+    assert.deepEqual(history.map(entry => entry.findings[0]), [
+      { key: 'F1', substantiveEdit: true }, { key: 'F1', substantiveEdit: true }, { key: 'F1', substantiveEdit: false },
+    ]);
+    assert.deepEqual(history.map(entry => [entry.findingsEvidence[0].id, entry.findingsEvidence[0].key]),
+      [['F1', 'F1'], ['F2', 'F1'], ['F3', 'F1']]);
+    assert.equal(store.getItem(item.id).state, 'awaiting-validation');
+  } finally { store.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 function fresh(name) {
   const root = tempDir(name);
   const store = Store.open(root);
@@ -979,6 +1023,14 @@ test('cross-review defect matching follows a renumbered finding and never aliase
   assert.equal(matchPriorFinding([{ id: 'F1', kind: 'defect', path: 'test/parser.test.mjs', line: 1 }], { id: 'F1', kind: 'defect', path: 'test/parser.test.mjs', line: 1, claim: 'Output is wrong' })?.id, 'F1');
   assert.equal(matchPriorFinding(prior, { id: 'F2', kind: 'defect', path: 'test/parser.test.mjs', line: 1, category: 'off-spec done' }), null);
   assert.equal(matchPriorFinding(null, { id: 'F1', path: 'test/parser.test.mjs', claim: 'Output is wrong' }), null);
+});
+
+test('cross-review defect matching searches other IDs when F1 collides', () => {
+  const first = { id: 'F1', kind: 'defect', path: 'foo.mjs', line: 10, category: 'off-spec done', claim: 'Defect A' };
+  const second = { ...first, id: 'F2', line: 50, claim: 'Defect B' };
+  const renumbered = { ...second, id: 'F1' };
+  assert.equal(matchPriorFinding([first, second], renumbered), second);
+  assert.equal(matchPriorFinding([first, second, { ...second, id: 'F3' }], renumbered), null);
 });
 
 test('advice skip refuses an assessment with no actionable items or an unperformed revert', () => {
