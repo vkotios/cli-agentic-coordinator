@@ -8,6 +8,7 @@ import path from 'node:path';
 import { OrchError } from '../errors.mjs';
 import { git, isInside, samePath } from '../git.mjs';
 import { runCheck } from './acceptance.mjs';
+import { DRILL_SOURCE_HASH } from './drill.mjs';
 import { safeEnv, setupEnv } from './env.mjs';
 import { gitSafe, hardening } from './git.mjs';
 import { applyFirstMutation, isMutationCandidate } from './mutations.mjs';
@@ -635,7 +636,8 @@ export async function runAcceptanceCanary(store, cfg, projectId, options = {}) {
 
 /**
  * Return true ONLY when both the offline loop drill receipt and the project's acceptance
- * canary receipt pass, match each other's suiteHash, and match the project's current
+ * canary receipt pass, the drill receipt matches the currently installed drill sourceHash,
+ * both receipts match each other's suiteHash, and the canary matches the project's current
  * baseSha and acceptanceHash (when resolvable). Fails closed otherwise.
  *
  * @param {any} store
@@ -652,7 +654,13 @@ export function isProjectQualified(store, projectId, _review) {
   const drillReceipt = parseJsonSafe(store.kvGet('foreman:drill-receipt'));
   const canaryReceipt = parseJsonSafe(store.kvGet(`qualification:${projectId}`));
 
-  if (drillReceipt?.ok !== true || typeof drillReceipt.suiteHash !== 'string' || !drillReceipt.suiteHash) {
+  if (
+    drillReceipt?.ok !== true ||
+    typeof drillReceipt.suiteHash !== 'string' ||
+    !drillReceipt.suiteHash ||
+    typeof drillReceipt.sourceHash !== 'string' ||
+    drillReceipt.sourceHash !== DRILL_SOURCE_HASH
+  ) {
     return false;
   }
   if (canaryReceipt?.ok !== true || canaryReceipt.project !== projectId) {
