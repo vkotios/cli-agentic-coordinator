@@ -4,16 +4,30 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { decideAttempt } from './review-attempt.mjs';
 import { parseCorrectionResponses, renderCorrectionContract } from './review-contract.mjs';
 import { decideNext } from './review-decision.mjs';
 import { parseReviewReport } from './review-report.mjs';
 import { detectTamper } from './review-tamper.mjs';
 
-export const DRILL_SOURCE_HASH = createHash('sha256')
-  .update(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8'))
-  .digest('hex');
+/** @param {string} entryFile */
+export function computeDrillSourceHash(entryFile) {
+  const entryUrl = pathToFileURL(entryFile);
+  const source = fs.readFileSync(entryUrl, 'utf8');
+  const relativeImports = /^[ \t]*import\b[\w$*,{}\s]+?\bfrom\s*(['"])(\.{1,2}\/[^'"\r\n]+)\1/gm;
+  const specifiers = [...source.matchAll(relativeImports)].map((match) => match[2]).sort();
+
+  // Encode each component separately to preserve the boundaries between names and source text.
+  const hash = createHash('sha256').update(JSON.stringify(source));
+  for (const specifier of specifiers) {
+    const importedSource = fs.readFileSync(new URL(specifier, entryUrl), 'utf8');
+    hash.update(JSON.stringify([specifier, importedSource]));
+  }
+  return hash.digest('hex');
+}
+
+export const DRILL_SOURCE_HASH = computeDrillSourceHash(fileURLToPath(import.meta.url));
 const NO_HOOKS = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
 const REVIEW_HANDOFF = 'Implement validateInput in src/target.mjs so callers receive a structured result.';

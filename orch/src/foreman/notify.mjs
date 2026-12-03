@@ -559,8 +559,7 @@ export async function notifyTick(store, cfg, settings, opts = {}) {
     }
 
     // Daily digest: once per local day, at or after digestTime, never during quiet hours.
-    // When digestTime comes due inside quiet hours, persist attention:pending-digest-date so it
-    // is delivered once quiet hours end (even after midnight on the next local day).
+    // Persist the due date when quiet hours or the deadline defer delivery, including across midnight.
     if (channelsOn && attention.digestTime !== null) {
       const digestNow = clock();
       const digestMinutes = parseHHMM(attention.digestTime);
@@ -576,15 +575,17 @@ export async function notifyTick(store, cfg, settings, opts = {}) {
           store.kvDelete('attention:pending-digest-date');
         }
         const duePending = Boolean(pendingDate) && lastDigestDate !== pendingDate;
-        if ((duePending || dueToday) && Date.now() < deadlineAt) {
+        if (duePending || dueToday) {
+          const digestDate = dueToday ? digestNow.date : pendingDate;
           try {
-            const digest = await buildDigest(store, cfg, { since: '24h', now: digestNow.ms });
-            const digestDate = dueToday ? digestNow.date : pendingDate;
-            if (clock().quiet) {
+            const digest = Date.now() < deadlineAt
+              ? await buildDigest(store, cfg, { since: '24h', now: digestNow.ms })
+              : null;
+            if (digest === null || clock().quiet || Date.now() >= deadlineAt) {
               if (digestDate && pendingDate !== digestDate) {
                 store.kvSet('attention:pending-digest-date', digestDate);
               }
-            } else if (Date.now() < deadlineAt) {
+            } else {
               const payload = {
                 kind: 'digest',
                 digest,

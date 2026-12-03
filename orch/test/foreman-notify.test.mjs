@@ -913,10 +913,11 @@ test('notifyTick rechecks quiet hours before each delivery and queues remaining 
   }
 });
 
-test('notifyTick rechecks quiet hours and deadline after a slow digest build', async () => {
+test('notifyTick rechecks quiet hours and deadline after a slow digest build', async (t) => {
   const { root, store } = fresh('digest-post-build');
   try {
-    const wait = new Int32Array(new SharedArrayBuffer(4));
+    let wallClock = Date.now();
+    t.mock.method(Date, 'now', () => wallClock);
     let digestDelayHits = 0;
     const slowStore = (delayMs) => new Proxy(store, {
       get(target, prop) {
@@ -924,7 +925,7 @@ test('notifyTick rechecks quiet hours and deadline after a slow digest build', a
           return (sql) => {
             if (typeof sql === 'string' && sql.includes("'item-done'")) {
               digestDelayHits += 1;
-              Atomics.wait(wait, 0, 0, delayMs);
+              wallClock += delayMs;
             }
             return target.q(sql);
           };
@@ -954,15 +955,15 @@ test('notifyTick rechecks quiet hours and deadline after a slow digest build', a
     assert.equal(store.kvGet('attention:pending-digest-date'), '2026-12-01');
     assert.equal(store.kvGet('attention:last-digest-date'), null);
 
-    // Clear pending date, then run outside quiet hours with a digest build that overruns deadlineMs.
+    // The next digest build runs outside quiet hours and crosses both the deadline and midnight.
     store.kvDelete('attention:pending-digest-date');
     const daySettings = withAttention(store, {
       notify: { command: ['node', 'sink.mjs'] },
-      quietHours: '22:00-06:00',
+      quietHours: null,
       digestTime: '08:00',
     });
-    const deadlineRes = await notifyTick(slowStore(450), { stateRoot: root }, daySettings, {
-      now: atLocal(2026, 12, 1, 12, 0),
+    const deadlineRes = await notifyTick(slowStore(600), { stateRoot: root }, daySettings, {
+      now: new Date(2026, 11, 1, 23, 59, 59, 500),
       deadlineMs: 300,
       foremanRunning: true,
       runCommand,
@@ -971,17 +972,55 @@ test('notifyTick rechecks quiet hours and deadline after a slow digest build', a
     assert.equal(deadlineRes.digestSent, false);
     assert.equal(sent.length, 0);
     assert.equal(store.kvGet('attention:last-digest-date'), null);
+    assert.equal(store.kvGet('attention:pending-digest-date'), '2026-12-01');
+
+    // The next tick runs before the new local day's scheduled digest.
+    const nextOptions = { now: atLocal(2026, 12, 2, 0, 5), foremanRunning: true, runCommand };
+    const nextRes = await notifyTick(store, { stateRoot: root }, daySettings, nextOptions);
+    assert.equal(nextRes.digestSent, true);
+    assert.equal(sent.filter((p) => p.kind === 'digest').length, 1);
+    assert.equal(store.kvGet('attention:last-digest-date'), '2026-12-01');
     assert.equal(store.kvGet('attention:pending-digest-date'), null);
 
-    // Next tick with enough budget delivers the due digest.
-    const nextRes = await notifyTick(store, { stateRoot: root }, daySettings, {
-      now: atLocal(2026, 12, 1, 12, 5),
+    const later = await notifyTick(store, { stateRoot: root }, daySettings, nextOptions);
+    assert.equal(later.digestSent, false);
+    assert.equal(sent.filter((p) => p.kind === 'digest').length, 1);
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('notifyTick records a due digest when the deadline has already expired', async () => {
+  const { root, store } = fresh('digest-expired-before-build');
+  try {
+    const settings = withAttention(store, {
+      notify: { command: ['node', 'sink.mjs'] },
+      digestTime: '08:00',
+    });
+    const sent = [];
+    const runCommand = async (payload) => { sent.push(payload); };
+    const cfg = { stateRoot: root };
+    const held = await notifyTick(store, cfg, settings, {
+      now: atLocal(2026, 12, 1, 12, 0),
+      deadlineMs: 0,
+      foremanRunning: true,
+      runCommand,
+    });
+    assert.equal(held.digestSent, false);
+    assert.equal(sent.length, 0);
+    assert.equal(store.kvGet('attention:pending-digest-date'), '2026-12-01');
+    assert.equal(store.kvGet('attention:last-digest-date'), null);
+
+    const nextRes = await notifyTick(store, cfg, settings, {
+      now: atLocal(2026, 12, 2, 0, 5),
       foremanRunning: true,
       runCommand,
     });
     assert.equal(nextRes.digestSent, true);
     assert.equal(sent.filter((p) => p.kind === 'digest').length, 1);
     assert.equal(store.kvGet('attention:last-digest-date'), '2026-12-01');
+    assert.equal(store.kvGet('attention:pending-digest-date'), null);
   } finally {
     store.close();
     fs.rmSync(root, { recursive: true, force: true });

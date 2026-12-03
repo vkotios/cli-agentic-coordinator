@@ -4,8 +4,9 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ORCH_BIN } from './helpers.mjs';
-import { runLoopDrills } from '../src/foreman/drill.mjs';
+import { computeDrillSourceHash, DRILL_SOURCE_HASH, runLoopDrills } from '../src/foreman/drill.mjs';
 import { cmdForeman } from '../src/foreman/commands.mjs';
 import { Store } from '../src/foreman/store.mjs';
 
@@ -18,6 +19,46 @@ function tempStateRoot(t, prefix = 'orch-drill-state-') {
 function drillTempEntries(dir = os.tmpdir()) {
   return fs.readdirSync(dir).filter((name) => name.startsWith('orch-drill-tamper-'));
 }
+
+test('computeDrillSourceHash hashes static relative imports with their specifiers', (t) => {
+  const dir = tempStateRoot(t, 'orch-drill-source-');
+  const suiteDir = path.join(dir, 'suite');
+  fs.mkdirSync(suiteDir);
+  const entry = path.join(suiteDir, 'drill.mjs');
+  const guardrail = path.join(dir, 'guardrail.mjs');
+  const unrelated = path.join(suiteDir, 'unrelated.mjs');
+  const entrySource = [
+    "import fs from 'node:fs';",
+    'import {',
+    '  guardrail,',
+    '} from "../guardrail.mjs";',
+    "const dynamic = () => import('./not-installed.mjs');",
+  ].join('\n');
+  fs.writeFileSync(entry, entrySource);
+  fs.writeFileSync(unrelated, 'export const unrelated = true;\n');
+  fs.writeFileSync(guardrail, 'export const guardrail = true;\n');
+  const first = computeDrillSourceHash(entry);
+  assert.match(first, /^[a-f0-9]{64}$/);
+
+  fs.writeFileSync(unrelated, 'export const unrelated = false;\n');
+  assert.equal(computeDrillSourceHash(entry), first);
+
+  fs.writeFileSync(guardrail, 'export const guardrail = false;\n');
+  const changed = computeDrillSourceHash(entry);
+  assert.notEqual(changed, first);
+
+  fs.renameSync(guardrail, path.join(dir, 'renamed.mjs'));
+  fs.writeFileSync(entry, entrySource.replace('../guardrail.mjs', '../renamed.mjs'));
+  assert.notEqual(computeDrillSourceHash(entry), changed);
+
+  fs.writeFileSync(entry, entrySource);
+  assert.throws(() => computeDrillSourceHash(entry), { code: 'ENOENT' });
+});
+
+test('DRILL_SOURCE_HASH matches a source hash computed from the installed drill entry', () => {
+  const entry = fileURLToPath(new URL('../src/foreman/drill.mjs', import.meta.url));
+  assert.equal(DRILL_SOURCE_HASH, computeDrillSourceHash(entry));
+});
 
 test('runLoopDrills passes all curated positive and negative Phase 1 guardrail cases offline', (t) => {
   const tmpDir = tempStateRoot(t, 'orch-drill-tmp-');
