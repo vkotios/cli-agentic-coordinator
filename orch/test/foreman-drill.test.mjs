@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ORCH_BIN } from './helpers.mjs';
-import { computeDrillSourceHash, DRILL_SOURCE_HASH, runLoopDrills } from '../src/foreman/drill.mjs';
+import { computeDrillSourceHash, drillSourceFiles, DRILL_SOURCE_HASH, runLoopDrills } from '../src/foreman/drill.mjs';
 import { cmdForeman } from '../src/foreman/commands.mjs';
 import { Store } from '../src/foreman/store.mjs';
 
@@ -53,7 +53,8 @@ test('computeDrillSourceHash hashes static relative imports with their specifier
   assert.notEqual(computeDrillSourceHash(entry), changed);
 
   fs.writeFileSync(entry, entrySource);
-  assert.throws(() => computeDrillSourceHash(entry), { code: 'ENOENT' });
+  assert.doesNotThrow(() => computeDrillSourceHash(entry));
+  assert.ok(!drillSourceFiles(entry).includes('../guardrail.mjs'));
 });
 
 test('computeDrillSourceHash covers transitive imports one level down', (t) => {
@@ -124,10 +125,91 @@ test('computeDrillSourceHash follows re-exports and side-effect imports', async 
   assert.deepEqual(drillSourceFiles(entry), ['d.mjs', 'entry.mjs', 'setup.mjs']);
 
   fs.writeFileSync(path.join(dir, 'd.mjs'), 'export const d = 2;\n');
-  assert.notEqual(computeDrillSourceHash(entry), first);
+  const afterD = computeDrillSourceHash(entry);
+  assert.notEqual(afterD, first);
 
   fs.writeFileSync(path.join(dir, 'setup.mjs'), 'globalThis.__drillSetup = false;\n');
+  assert.notEqual(computeDrillSourceHash(entry), afterD);
+});
+
+test('source hash follows imports with no space after from', (t) => {
+  const dir = tempStateRoot(t, 'orch-drill-no-space-');
+  const entry = path.join(dir, 'entry.mjs');
+  const dep = path.join(dir, 'x.mjs');
+  fs.writeFileSync(entry, "import { x } from'./x.mjs';\n");
+  fs.writeFileSync(dep, 'export const x = 1;\n');
+  const first = computeDrillSourceHash(entry);
+  fs.writeFileSync(dep, 'export const x = 2;\n');
   assert.notEqual(computeDrillSourceHash(entry), first);
+});
+
+test('source hash skips missing comment and template imports but not a missing entry', (t) => {
+  const dir = tempStateRoot(t, 'orch-drill-ghost-');
+  const entry = path.join(dir, 'entry.mjs');
+  fs.writeFileSync(entry, "import './dep.mjs';\n");
+  fs.writeFileSync(path.join(dir, 'dep.mjs'), "/*\nimport './ghost.mjs';\n*/\nconst s = `\nimport './ghost.mjs';\n`;\n");
+  assert.doesNotThrow(() => computeDrillSourceHash(entry));
+  assert.deepEqual(drillSourceFiles(entry), ['dep.mjs', 'entry.mjs']);
+  assert.throws(() => computeDrillSourceHash(path.join(dir, 'missing.mjs')), { code: 'ENOENT' });
+});
+
+test('source hash resolves percent encoded module names', (t) => {
+  const dir = tempStateRoot(t, 'orch-drill-url-');
+  const entry = path.join(dir, 'entry.mjs');
+  const dep = path.join(dir, 'helper file.mjs');
+  fs.writeFileSync(entry, "import './helper%20file.mjs';\n");
+  fs.writeFileSync(dep, 'export const x = 1;\n');
+  const first = computeDrillSourceHash(entry);
+  assert.ok(drillSourceFiles(entry).includes('helper file.mjs'));
+  fs.writeFileSync(dep, 'export const x = 2;\n');
+  assert.notEqual(computeDrillSourceHash(entry), first);
+});
+
+test('source hash resolves symlinked imports from the real directory', (t) => {
+  const dir = tempStateRoot(t, 'orch-drill-link-');
+  const real = path.join(dir, 'real');
+  fs.mkdirSync(real);
+  try {
+    fs.symlinkSync(real, path.join(dir, 'alias'), 'dir');
+  } catch (error) {
+    if (error.code === 'EPERM' || error.code === 'EACCES') {
+      t.skip(`symlink unavailable: ${error.code}`);
+      return;
+    }
+    throw error;
+  }
+  const entry = path.join(dir, 'entry.mjs');
+  const dep = path.join(real, 'dep.mjs');
+  fs.writeFileSync(entry, "import './alias/module.mjs';\n");
+  fs.writeFileSync(path.join(real, 'module.mjs'), "import '../shared.mjs';\n");
+  fs.writeFileSync(path.join(dir, 'shared.mjs'), "import './real/dep.mjs';\n");
+  fs.writeFileSync(dep, 'export const x = 1;\n');
+  assert.deepEqual(drillSourceFiles(entry), ['entry.mjs', 'real/dep.mjs', 'real/module.mjs', 'shared.mjs']);
+  const first = computeDrillSourceHash(entry);
+  fs.writeFileSync(dep, 'export const x = 2;\n');
+  assert.notEqual(computeDrillSourceHash(entry), first);
+});
+
+test('real drill closure specifiers match the TypeScript AST', async () => {
+  const { default: ts } = await import('typescript');
+  const drill = await import('../src/foreman/drill.mjs');
+  assert.equal(typeof drill.extractRelativeSpecifiers, 'function');
+  const entry = fileURLToPath(new URL('../src/foreman/drill.mjs', import.meta.url));
+  const base = path.dirname(fs.realpathSync(entry));
+  for (const rel of drillSourceFiles(entry)) {
+    const source = fs.readFileSync(path.resolve(base, rel), 'utf8');
+    const ast = ts.createSourceFile(rel, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+    const found = new Set();
+    function visit(node) {
+      if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier &&
+          ts.isStringLiteral(node.moduleSpecifier) && /^\.\.?\//.test(node.moduleSpecifier.text)) {
+        found.add(node.moduleSpecifier.text);
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(ast);
+    assert.deepEqual([...new Set(drill.extractRelativeSpecifiers(source))].sort(), [...found].sort(), rel);
+  }
 });
 
 test('drillSourceFiles covers scope.mjs and git.mjs in the real drill closure', async () => {

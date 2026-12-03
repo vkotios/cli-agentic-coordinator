@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { decideAttempt } from './review-attempt.mjs';
 import { parseCorrectionResponses, renderCorrectionContract } from './review-contract.mjs';
 import { decideNext } from './review-decision.mjs';
@@ -20,9 +20,9 @@ import { detectTamper } from './review-tamper.mjs';
  * @param {string} source
  * @returns {string[]}
  */
-function extractRelativeSpecifiers(source) {
+export function extractRelativeSpecifiers(source) {
   const found = [];
-  const staticImport = /^[ \t]*import\b(?:[\w$*,{}\s]+?\bfrom\s+|\s*)(['"])(\.{1,2}\/[^'"\r\n]+)\1/gm;
+  const staticImport = /^[ \t]*import\b(?:[\w$*,{}\s]+?\bfrom\s*|\s*)(['"])(\.{1,2}\/[^'"\r\n]+)\1/gm;
   const reExport = /^[ \t]*export\b[\w$*,{}\s]+?\bfrom\s*(['"])(\.{1,2}\/[^'"\r\n]+)\1/gm;
   for (const pattern of [staticImport, reExport]) {
     for (const match of source.matchAll(pattern)) {
@@ -35,24 +35,33 @@ function extractRelativeSpecifiers(source) {
 /**
  * Collect the transitive closure of relative static imports reachable from an
  * entry file, keyed by resolved absolute path with the file source as value.
- * Cycles terminate through the visited set; a missing file throws (fail closed).
+ * Cycles terminate through the visited set; missing non-entry files are skipped.
  * @param {string} entryFile
  * @returns {{ entryAbs: string, sources: Map<string, string> }}
  */
 function collectDrillSources(entryFile) {
-  const entryAbs = path.resolve(entryFile);
+  const entryAbs = fs.realpathSync(path.resolve(entryFile));
   /** @type {Map<string, string>} */
   const sources = new Map();
   const visited = new Set();
   const stack = [entryAbs];
   while (stack.length > 0) {
-    const current = stack.pop();
-    if (current === undefined || visited.has(current)) continue;
+    const next = stack.pop();
+    if (next === undefined) continue;
+    let current;
+    let source;
+    try {
+      current = fs.realpathSync(next);
+      if (visited.has(current)) continue;
+      source = fs.readFileSync(current, 'utf8');
+    } catch (error) {
+      if (next !== entryAbs && error.code === 'ENOENT') continue;
+      throw error;
+    }
     visited.add(current);
-    const source = fs.readFileSync(current, 'utf8');
     sources.set(current, source);
     for (const specifier of extractRelativeSpecifiers(source)) {
-      const resolved = path.resolve(path.dirname(current), specifier);
+      const resolved = fileURLToPath(new URL(specifier, pathToFileURL(current)));
       if (!visited.has(resolved)) stack.push(resolved);
     }
   }

@@ -374,6 +374,36 @@ test('daily digestTime sends once per local day, at or after digestTime, never b
   }
 });
 
+test('digest final writes roll back together when clearing pending date fails', async () => {
+  const { root, store } = fresh('digest-rollback');
+  try {
+    const settings = withAttention(store, { notify: { command: ['node', 'sink.mjs'] }, digestTime: '08:00' });
+    store.kvSet('attention:last-digest-date', '2026-11-30');
+    store.kvSet('attention:pending-digest-date', '2026-12-01');
+    const wrapped = new Proxy(store, {
+      get(target, prop) {
+        if (prop === 'kvDelete') return (key) => {
+          if (key === 'attention:pending-digest-date') throw new Error('injected delete failure');
+          return target.kvDelete(key);
+        };
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const sent = [];
+    await notifyTick(wrapped, { stateRoot: root }, settings, {
+      now: atLocal(2026, 12, 2, 9, 0), foremanRunning: true,
+      runCommand: async (payload) => { sent.push(payload); },
+    });
+    assert.equal(sent.filter((payload) => payload.kind === 'digest').length, 1);
+    assert.equal(store.kvGet('attention:last-digest-date'), '2026-11-30');
+    assert.equal(store.kvGet('attention:pending-digest-date'), '2026-12-01');
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('digest is held during quiet hours even after digestTime', async () => {
   const { root, store } = fresh('digest-quiet');
   try {

@@ -595,8 +595,10 @@ export async function notifyTick(store, cfg, settings, opts = {}) {
               };
               const remainingBudget = Math.max(1, deadlineAt - Date.now());
               if (await deliverPayload(store, actor, attention, payload, opts, remainingBudget)) {
-                store.kvSet('attention:last-digest-date', digestDate);
-                if (pendingDate) store.kvDelete('attention:pending-digest-date');
+                store.tx(() => {
+                  store.kvSet('attention:last-digest-date', digestDate);
+                  if (pendingDate) store.kvDelete('attention:pending-digest-date');
+                });
                 summary.digestSent = true;
               }
             }
