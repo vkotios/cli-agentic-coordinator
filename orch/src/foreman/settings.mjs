@@ -129,7 +129,7 @@ export function validateAttentionSettings(attention) {
 }
 
 const DELIVERY_KEYS = new Set(['enabled', 'remote', 'draft', 'reviewAgents', 'prFeedbackRounds', 'seniorReviewFiles', 'merge', 'projects']);
-const DELIVERY_REMOTE = /^[A-Za-z0-9._-]{1,64}$/;
+const DELIVERY_REMOTE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const DELIVERY_AGENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,38}(\[bot\])?$/;
 
 /**
@@ -150,15 +150,28 @@ export function validateDeliverySettings(delivery) {
   }
   if (Object.hasOwn(delivery, 'remote')) {
     const remote = delivery.remote;
-    if (typeof remote !== 'string' || !DELIVERY_REMOTE.test(remote) || remote.startsWith('-')) {
-      throw new Error('delivery.remote must be a remote name of 1 to 64 letters, digits, dots, underscores or hyphens, not starting with a hyphen');
+    if (typeof remote !== 'string' || !DELIVERY_REMOTE.test(remote)) {
+      throw new Error('delivery.remote must be a remote name of 1 to 64 letters, digits, dots, underscores or hyphens, starting with a letter or digit');
     }
   }
   if (Object.hasOwn(delivery, 'reviewAgents')) {
     const agents = delivery.reviewAgents;
-    if (!Array.isArray(agents) || agents.length > 20 || new Set(agents).size !== agents.length ||
-        !agents.every((a) => typeof a === 'string' && DELIVERY_AGENT.test(a))) {
+    if (!Array.isArray(agents) || agents.length > 20) {
       throw new Error('delivery.reviewAgents must be an array of at most 20 distinct login strings (optionally [bot] logins)');
+    }
+    // A sparse array (holes) is refused: every index up to length-1 must be an own string
+    // element, and distinctness is case-insensitive (`Bot[bot]` and `bot[bot]` collide).
+    const seen = new Set();
+    for (let i = 0; i < agents.length; i++) {
+      const agent = agents[i];
+      if (!Object.hasOwn(agents, i) || typeof agent !== 'string' || !DELIVERY_AGENT.test(agent)) {
+        throw new Error('delivery.reviewAgents must be an array of at most 20 distinct login strings (optionally [bot] logins)');
+      }
+      const key = agent.toLowerCase();
+      if (seen.has(key)) {
+        throw new Error('delivery.reviewAgents must be an array of at most 20 distinct login strings (optionally [bot] logins)');
+      }
+      seen.add(key);
     }
   }
   if (Object.hasOwn(delivery, 'prFeedbackRounds')) {

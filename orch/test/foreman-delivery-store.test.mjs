@@ -151,6 +151,84 @@ test('delivery storage: upgrade from v7 preserves plans and items and adds the d
   }
 });
 
+test('delivery storage: a v7 plans table with populated delivery columns keeps them through the rebuild', () => {
+  const { root, store } = fresh('delivery-upgrade-columns');
+  store.close();
+  const raw = new DatabaseSync(path.join(root, 'foreman', 'foreman.db'));
+  raw.exec(`
+    DROP TABLE deliveries;
+    DROP TABLE plans;
+    CREATE TABLE plans(
+      id TEXT PRIMARY KEY,
+      project TEXT NOT NULL REFERENCES projects(id),
+      goal TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('proposed','approved','superseded')),
+      actor TEXT NOT NULL,
+      at TEXT NOT NULL,
+      branch TEXT,
+      base TEXT,
+      base_sha TEXT,
+      pr_number INTEGER,
+      head_sha TEXT,
+      updated_at TEXT
+    );
+    PRAGMA user_version = 7;
+  `);
+  raw.prepare('INSERT INTO plans(id, project, goal, sha256, state, actor, at, branch, base, base_sha, pr_number, head_sha, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run('alpha-plan-0001', 'alpha', 'g1', 'a'.repeat(64), 'approved', 'test', '2026-11-01T00:00:00.000Z',
+      'orch/alpha/g1', 'main', 'b'.repeat(40), 57, 'c'.repeat(40), '2026-11-02T00:00:00.000Z');
+  raw.close();
+  const upgraded = Store.open(root);
+  try {
+    const row = upgraded.q('SELECT * FROM plans WHERE id = ?').get('alpha-plan-0001');
+    assert.equal(row.branch, 'orch/alpha/g1');
+    assert.equal(row.base, 'main');
+    assert.equal(row.base_sha, 'b'.repeat(40));
+    assert.equal(row.pr_number, 57);
+    assert.equal(row.head_sha, 'c'.repeat(40));
+    assert.equal(row.updated_at, '2026-11-02T00:00:00.000Z');
+    // The rebuild put the widened CHECK in place, so the new states are accepted.
+    upgraded.q("UPDATE plans SET state = 'pr-open' WHERE id = 'alpha-plan-0001'").run();
+    assert.equal(upgraded.q('SELECT state FROM plans WHERE id = ?').get('alpha-plan-0001').state, 'pr-open');
+  } finally {
+    upgraded.close();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('delivery storage: a plans CHECK missing any one new state is rebuilt', () => {
+  const { root, store } = fresh('delivery-upgrade-partial-check');
+  store.close();
+  const raw = new DatabaseSync(path.join(root, 'foreman', 'foreman.db'));
+  raw.exec(`
+    DROP TABLE deliveries;
+    DROP TABLE plans;
+    CREATE TABLE plans(
+      id TEXT PRIMARY KEY,
+      project TEXT NOT NULL REFERENCES projects(id),
+      goal TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('proposed','approved','superseded','integrating')),
+      actor TEXT NOT NULL,
+      at TEXT NOT NULL
+    );
+    PRAGMA user_version = 7;
+  `);
+  raw.prepare('INSERT INTO plans(id, project, goal, sha256, state, actor, at) VALUES (?,?,?,?,?,?,?)')
+    .run('alpha-plan-0001', 'alpha', 'g1', 'a'.repeat(64), 'integrating', 'test', '2026-11-01T00:00:00.000Z');
+  raw.close();
+  const upgraded = Store.open(root);
+  try {
+    assert.equal(upgraded.q('SELECT state FROM plans WHERE id = ?').get('alpha-plan-0001').state, 'integrating');
+    upgraded.q("UPDATE plans SET state = 'pr-open' WHERE id = 'alpha-plan-0001'").run();
+    assert.equal(upgraded.q('SELECT state FROM plans WHERE id = ?').get('alpha-plan-0001').state, 'pr-open');
+  } finally {
+    upgraded.close();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
 test('delivery states: a dependent unblocks on integrated, not on integration-pending', () => {
   const { store, done } = fresh('delivery-deps');
   try {
@@ -306,6 +384,98 @@ test('deliveries: begin, list and finish write rows and events, and every refusa
   } finally { done(); }
 });
 
+test('deliveries: the actor is validated first and an item must belong to the plan', () => {
+  const { store, done } = fresh('delivery-actor-item');
+  try {
+    const res = submitPlan(store, plan(), 'test');
+    const other = submitPlan(store, { ...plan(), goal: { id: 'g2', text: 'Second' } }, 'test');
+    const solo = enqueueLegacyFixture(store, good(), 'test');
+    const delivery = store.beginDelivery({ plan: res.plan.id, kind: 'push', actor: 'test' });
+    // A blank or non-string actor is refused before anything is written.
+    for (const actor of /** @type {any[]} */ (['', '   ', null, undefined, 7])) {
+      assert.throws(() => store.beginDelivery({ plan: res.plan.id, kind: 'push', actor }), code('foreman-actor'));
+      assert.throws(() => store.finishDelivery(delivery.id, 'done', null, actor), code('foreman-actor'));
+    }
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM deliveries').get().n, 1);
+    assert.equal(store.events().filter((e) => e.kind === 'delivery-started').length, 1);
+    assert.equal(store.events().filter((e) => e.kind === 'delivery-finished').length, 0);
+    // Even inside an outer transaction that catches the error, nothing is committed.
+    store.tx(() => {
+      try { store.beginDelivery({ plan: res.plan.id, kind: 'push', actor: '' }); } catch { /* refused */ }
+      try { store.finishDelivery(delivery.id, 'done', null, ''); } catch { /* refused */ }
+    });
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM deliveries').get().n, 1);
+    assert.equal(store.getDelivery(delivery.id).state, 'preparing');
+    assert.equal(store.events().filter((e) => e.kind === 'delivery-started').length, 1);
+    assert.equal(store.events().filter((e) => e.kind === 'delivery-finished').length, 0);
+    // An item that is not null/undefined must exist and belong to the plan.
+    assert.throws(() => store.beginDelivery({ plan: res.plan.id, item: '', kind: 'push', actor: 'test' }), code('foreman-no-item'));
+    assert.throws(() => store.beginDelivery({ plan: res.plan.id, item: 'alpha-9999', kind: 'push', actor: 'test' }), code('foreman-no-item'));
+    assert.throws(() => store.beginDelivery({ plan: res.plan.id, item: other.mapping.a, kind: 'push', actor: 'test' }), code('foreman-bad-delivery'));
+    assert.throws(() => store.beginDelivery({ plan: res.plan.id, item: solo.id, kind: 'push', actor: 'test' }), code('foreman-bad-delivery'));
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM deliveries').get().n, 1);
+    assert.equal(store.events().filter((e) => e.kind === 'delivery-started').length, 1);
+  } finally { done(); }
+});
+
+test('deliveries: a null finish keeps the recorded data and new data replaces it', () => {
+  const { store, done } = fresh('delivery-data');
+  try {
+    const res = submitPlan(store, plan(), 'test');
+    // Begun with data, finished with null: the recorded data is preserved.
+    const kept = store.beginDelivery({ plan: res.plan.id, kind: 'push', data: { note: 'keep' }, actor: 'test' });
+    store.finishDelivery(kept.id, 'done', null, 'test');
+    assert.equal(store.getDelivery(kept.id).state, 'done');
+    assert.deepEqual(store.getDelivery(kept.id).data, { note: 'keep' });
+    // Begun with data, finished with new data: the new data replaces it.
+    const replaced = store.beginDelivery({ plan: res.plan.id, kind: 'push', data: { note: 'old' }, actor: 'test' });
+    const finished = store.finishDelivery(replaced.id, 'failed', { error: 'boom' }, 'test');
+    assert.deepEqual(finished.data, { error: 'boom' });
+    assert.deepEqual(store.getDelivery(replaced.id).data, { error: 'boom' });
+  } finally { done(); }
+});
+
+test('delivery transitions: every new move works through store.transition and refusals name the from state', () => {
+  const { store, done } = fresh('delivery-transition-moves');
+  try {
+    store.setGoalStatus('alpha', store.ensureGoal('alpha', 'g1', 'test').id, 'approved', 'test');
+    const item = enqueueLegacyFixture(store, good(), 'test');
+    const setRaw = (state) => store.q('UPDATE items SET state = ? WHERE id = ?').run(state, item.id);
+    // reviewing -> integration-pending.
+    setRaw('reviewing');
+    assert.equal(store.transition(item.id, 'integration-pending', { actor: 'test' }).state, 'integration-pending');
+    // integration-pending -> integrated, ready, parked, awaiting-validation.
+    setRaw('integration-pending');
+    assert.equal(store.transition(item.id, 'integrated', { actor: 'test' }).state, 'integrated');
+    setRaw('integration-pending');
+    assert.equal(store.transition(item.id, 'ready', { actor: 'test' }).state, 'ready');
+    setRaw('integration-pending');
+    assert.equal(store.transition(item.id, 'parked', { actor: 'test', parkTag: 'operator' }).state, 'parked');
+    setRaw('integration-pending');
+    assert.equal(store.transition(item.id, 'awaiting-validation', { actor: 'test' }).state, 'awaiting-validation');
+    // integrated -> done, ready, parked, archived.
+    setRaw('integrated');
+    assert.equal(store.transition(item.id, 'done', { actor: 'test' }).state, 'done');
+    setRaw('integrated');
+    assert.equal(store.transition(item.id, 'ready', { actor: 'test' }).state, 'ready');
+    setRaw('integrated');
+    assert.equal(store.transition(item.id, 'parked', { actor: 'test', parkTag: 'operator' }).state, 'parked');
+    setRaw('integrated');
+    assert.equal(store.transition(item.id, 'archived', { actor: 'test' }).state, 'archived');
+    // Refusals name the from state.
+    setRaw('ready');
+    assert.throws(() => store.transition(item.id, 'integrated', { actor: 'test' }), /cannot go from ready to integrated/);
+    assert.throws(() => store.transition(item.id, 'integration-pending', { actor: 'test' }), /cannot go from ready to integration-pending/);
+    setRaw('running');
+    assert.throws(() => store.transition(item.id, 'integration-pending', { actor: 'test' }), /cannot go from running to integration-pending/);
+    setRaw('integration-pending');
+    assert.throws(() => store.transition(item.id, 'done', { actor: 'test' }), /cannot go from integration-pending to done/);
+    assert.throws(() => store.transition(item.id, 'archived', { actor: 'test' }), /cannot go from integration-pending to archived/);
+    setRaw('integrated');
+    assert.throws(() => store.transition(item.id, 'needs-review', { actor: 'test' }), /cannot go from integrated to needs-review/);
+  } finally { done(); }
+});
+
 test('delivery settings: patches validate, merge and never wipe unmentioned keys', () => {
   const { store, done } = fresh('delivery-settings');
   try {
@@ -334,9 +504,9 @@ test('delivery settings: patches validate, merge and never wipe unmentioned keys
     assert.equal(alpha.prFeedbackRounds, 3);
     assert.equal(alpha.seniorReviewFiles, 20);
     assert.deepEqual(alpha.reviewAgents, ['coderabbitai[bot]', 'cubic-dev-ai[bot]']);
-    // The result is a copy: mutating it does not change the settings.
+    // The result is a copy: mutating it does not change the settings object it came from.
     alpha.reviewAgents.push('extra[bot]');
-    assert.deepEqual(readSettings(store).delivery.reviewAgents, ['coderabbitai[bot]', 'cubic-dev-ai[bot]']);
+    assert.deepEqual(settings.delivery.reviewAgents, ['coderabbitai[bot]', 'cubic-dev-ai[bot]']);
     // Unlisted projects, disabled delivery and the prototype id are all inactive.
     assert.equal(deliveryFor(settings, 'beta'), null);
     assert.equal(deliveryFor(settings, 'constructor'), null);
@@ -359,23 +529,47 @@ test('delivery settings: every invalid patch is refused with a delivery. message
     [{ surprise: true }, /delivery\.surprise/],
     [{ remote: 'bad remote' }, /delivery\.remote/],
     [{ remote: '-x' }, /delivery\.remote/],
+    [{ remote: '.' }, /delivery\.remote/],
+    [{ remote: '..' }, /delivery\.remote/],
+    [{ remote: '.x' }, /delivery\.remote/],
+    [{ enabled: 'yes' }, /delivery\.enabled/],
+    [{ draft: 1 }, /delivery\.draft/],
     [{ reviewAgents: Array.from({ length: 21 }, (_, i) => `agent-${i}`) }, /delivery\.reviewAgents/],
     [{ reviewAgents: ['bad login!'] }, /delivery\.reviewAgents/],
     [{ reviewAgents: ['same[bot]', 'same[bot]'] }, /delivery\.reviewAgents/],
+    [{ reviewAgents: ['Bot[bot]', 'bot[bot]'] }, /delivery\.reviewAgents/],
+    [{ reviewAgents: new Array(2) }, /delivery\.reviewAgents/],
+    [{ reviewAgents: [, 'a'] }, /delivery\.reviewAgents/],
     [{ prFeedbackRounds: 0 }, /delivery\.prFeedbackRounds/],
     [{ prFeedbackRounds: 11 }, /delivery\.prFeedbackRounds/],
     [{ seniorReviewFiles: 0 }, /delivery\.seniorReviewFiles/],
     [{ seniorReviewFiles: 501 }, /delivery\.seniorReviewFiles/],
     [{ merge: 'yes' }, /delivery\.merge/],
+    [{ projects: null }, /delivery\.projects must be an object/],
+    [{ projects: ['alpha'] }, /delivery\.projects must be an object/],
+    [{ projects: 'alpha' }, /delivery\.projects must be an object/],
     [{ projects: { Bad_ID: {} } }, /delivery\.projects/],
     [{ projects: { alpha: { surprise: true } } }, /delivery\.projects\.alpha/],
+    [{ projects: { alpha: null } }, /delivery\.projects\.alpha must be an object/],
+    [{ projects: { alpha: 'auto' } }, /delivery\.projects\.alpha must be an object/],
+    [{ projects: { alpha: { merge: 'yes' } } }, /delivery\.projects\.alpha\.merge/],
   ];
   for (const [patch, pattern] of cases) {
     assert.throws(() => validateDeliverySettings(patch), pattern, JSON.stringify(patch));
   }
+  // A delivery patch that is not an object is refused.
+  for (const bad of [null, ['a'], 'remote']) {
+    assert.throws(() => validateDeliverySettings(bad), /delivery must be an object/);
+  }
+  // An own `__proto__` key (as JSON.parse produces) is an unknown setting, not a prototype.
+  assert.throws(() => validateDeliverySettings(JSON.parse('{"__proto__":1}')), /__proto__/);
   // A valid patch passes and only the keys present are checked.
   const valid = { remote: 'origin', projects: { alpha: { merge: 'auto' } } };
   assert.equal(validateDeliverySettings(valid), valid);
+  for (const remote of ['origin', 'up.stream', 'a'.repeat(64)]) {
+    assert.equal(validateDeliverySettings({ remote }).remote, remote);
+  }
+  assert.throws(() => validateDeliverySettings({ remote: 'a'.repeat(65) }), /delivery\.remote/);
   // saveSettings refuses an invalid delivery patch and stores nothing.
   const { store, done } = fresh('delivery-settings-refused');
   try {

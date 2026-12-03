@@ -518,17 +518,26 @@ test('intake hardening: equivalent allowlists, replacement dep refusal, standalo
   }
 });
 
-test('intake: a replacement plan ignores live-plan items of its own goal but counts integrating items of other goals', () => {
+test('intake: a replacement plan ignores an approved plan\'s items of its own goal but counts items of any other live plan', () => {
   const { store, done } = fresh('live-plan-overlap');
   try {
     // An approved plan for g1 with one open item.
     const first = submitPlan(store, { ...plan(), goal: { id: 'g1', text: 'First' } }, 'test');
     store.setGoalStatus('alpha', 'g1', 'approved', 'test');
     approvePlan(store, first.plan.id, first.sha256, 'test');
-    // A replacement plan for the same goal may overlap the approved plan's item.
+    // A replacement plan for the same goal may overlap the approved plan's item: the
+    // replacement supersedes that plan, so its items are not dispatchable any more.
     const replacement = submitPlan(store, { ...plan(), goal: { id: 'g1', text: 'First' } }, 'test');
     assert.equal(replacement.plan.state, 'proposed');
     assert.equal(store.getPlan(first.plan.id).state, 'superseded');
+    // A same-goal plan in a live state the replacement does NOT supersede (integrating)
+    // still has dispatchable items, so an overlapping replacement item is refused.
+    approvePlan(store, replacement.plan.id, replacement.sha256, 'test');
+    store.q('UPDATE plans SET state = ? WHERE id = ?').run('integrating', replacement.plan.id);
+    assert.throws(
+      () => submitPlan(store, { ...plan(), goal: { id: 'g1', text: 'First' } }, 'test'),
+      (/** @type {any} */ e) => e.code === 'foreman-bad-plan' && /overlaps open item/.test(e.details.join('\n')),
+    );
     // An integrating plan's item under another goal is dispatchable: overlap must be ordered.
     const other = submitPlan(store, { project: 'alpha', goal: { id: 'g2', text: 'Second' }, items: [{ id: 'a', ...baseItem({ allowlist: ['z.mjs'] }) }] }, 'test');
     store.setGoalStatus('alpha', 'g2', 'approved', 'test');

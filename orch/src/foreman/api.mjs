@@ -80,13 +80,13 @@ export function enqueue(store, raw, actor) {
  * edges are inserted in one transaction and `{ plan, goal, mapping, sha256 }` is returned.
  */
 export function submitPlan(store, raw, actor) {
-  // A replacement plan for the same (project, goal) supersedes the goal's earlier plan, so
-  // those items can no longer run concurrently with the batch; only items that are actually
-  // dispatchable right now (open, approved goal, approved plan or no plan) can overlap.
+  // Only items that are actually dispatchable right now (open, approved goal) can overlap
+  // with the batch: items of an approved plan of the same goal are ignored because the
+  // replacement supersedes that plan, while items of any other live plan are counted.
   const goalId = raw && typeof raw === 'object' && !Array.isArray(raw) && raw.goal && typeof raw.goal === 'object' && typeof raw.goal.id === 'string' ? raw.goal.id.trim() : null;
   const dispatchable = (i) => {
     if (['done', 'archived', 'integrated'].includes(i.state)) return false;
-    if (goalId && i.goal_ref === goalId && i.plan_id && isLivePlanState(store.getPlan(i.plan_id)?.state)) return false;
+    if (goalId && i.goal_ref === goalId && i.plan_id && store.getPlan(i.plan_id)?.state === 'approved') return false;
     const goal = store.q('SELECT status FROM goals WHERE project = ? AND id = ?').get(i.project, i.goal_ref);
     if (goal?.status !== 'approved') return false;
     if (i.plan_id) return isLivePlanState(store.getPlan(i.plan_id)?.state);
@@ -135,7 +135,7 @@ export function approvePlan(store, id, sha256, actor) {
   return store.approvePlan(id, sha256, actor);
 }
 
-/** Close a goal as 'met' once every one of its items is done or archived; otherwise refuse with the open items. */
+/** Close a goal as 'met' once every one of its items is done, archived or integrated; otherwise refuse with the open items. */
 export function closeGoal(store, project, id, actor) {
   return store.closeGoal(project, id, actor);
 }

@@ -209,13 +209,17 @@ const MIGRATIONS = [
     }
   },
   // 8: plan delivery foundations (L1). The plans table is rebuilt because SQLite cannot
-  // alter a CHECK constraint; existing rows keep every value and gain delivery columns
-  // (NULL). The deliveries table is the crash-safety record for ref moves.
+  // alter a CHECK constraint; the rebuild triggers when the stored CREATE statement is
+  // missing any of the five new plan states, and it copies every column the old table has
+  // (so delivery columns already populated are never lost). The deliveries table is the
+  // crash-safety record for ref moves.
   // Idempotent: a database downgraded for testing may already carry the v8 tables/columns.
   (store) => {
     const db = store.db;
     const plansSql = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'plans'").get()?.sql ?? '';
-    if (!plansSql.includes('integrating')) {
+    const oldCols = new Set(db.prepare('PRAGMA table_info(plans)').all().map((c) => c.name));
+    const deliveryCols = ['branch', 'base', 'base_sha', 'pr_number', 'head_sha', 'updated_at'];
+    if (!['integrating', 'plan-review', 'pr-open', 'merged', 'failed'].every((state) => plansSql.includes(`'${state}'`))) {
       db.exec(`
       CREATE TABLE plans_v8(
         id TEXT PRIMARY KEY,
@@ -224,10 +228,16 @@ const MIGRATIONS = [
         sha256 TEXT NOT NULL,
         state TEXT NOT NULL CHECK(state IN ('proposed','approved','superseded','integrating','plan-review','pr-open','merged','failed')),
         actor TEXT NOT NULL,
-        at TEXT NOT NULL
+        at TEXT NOT NULL,
+        branch TEXT,
+        base TEXT,
+        base_sha TEXT,
+        pr_number INTEGER,
+        head_sha TEXT,
+        updated_at TEXT
       );
-      INSERT INTO plans_v8(id, project, goal, sha256, state, actor, at)
-        SELECT id, project, goal, sha256, state, actor, at FROM plans;
+      INSERT INTO plans_v8(id, project, goal, sha256, state, actor, at, branch, base, base_sha, pr_number, head_sha, updated_at)
+        SELECT id, project, goal, sha256, state, actor, at, ${deliveryCols.map((c) => (oldCols.has(c) ? c : 'NULL')).join(', ')} FROM plans;
       DROP TABLE plans;
       ALTER TABLE plans_v8 RENAME TO plans;
       `);
@@ -623,8 +633,9 @@ export class Store {
   }
 
   /**
-   * Close a goal as 'met' only when every item referencing it is done or archived (or a
-   * future 'integrated'). Otherwise refuse and list every open item with its state. On
+   * Close a goal as 'met' only when every item referencing it is done or archived, or
+   * integrated (a live item state: the work is merged but the item is not yet done).
+   * Otherwise refuse and list every open item with its state. On
    * success a completion receipt lists each item with its acceptance checks and any
    * recorded snapshot/integration sha.
    */
@@ -682,10 +693,15 @@ export class Store {
    * @param {{plan: string, item?: string|null, kind: string, beforeSha?: string|null, targetSha?: string|null, data?: any, actor: string}} param0
    */
   beginDelivery({ plan, item = null, kind, beforeSha = null, targetSha = null, data = null, actor }) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('a delivery needs an actor', 'foreman-actor');
     return this.tx(() => {
       if (!DELIVERY_KINDS.includes(kind)) throw new OrchError(`invalid delivery kind ${kind}`, 'foreman-bad-delivery');
       if (!this.getPlan(plan)) throw new OrchError(`no such plan: ${plan}`, 'foreman-no-plan');
-      if (item && !this.q('SELECT 1 FROM items WHERE id = ?').get(item)) throw new OrchError(`no such item: ${item}`, 'foreman-no-item');
+      if (item !== null && item !== undefined) {
+        const row = this.q('SELECT plan_id FROM items WHERE id = ?').get(item);
+        if (!row) throw new OrchError(`no such item: ${item}`, 'foreman-no-item');
+        if (row.plan_id !== plan) throw new OrchError(`item ${item} does not belong to plan ${plan}`, 'foreman-bad-delivery');
+      }
       for (const sha of [beforeSha, targetSha]) {
         if (sha !== null && (typeof sha !== 'string' || !/^[a-f0-9]{40}$/i.test(sha))) {
           throw new OrchError('a delivery sha must be null or 40 hex characters', 'foreman-bad-delivery');
@@ -711,6 +727,7 @@ export class Store {
    * @param {string} actor
    */
   finishDelivery(id, state, data, actor) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('a delivery needs an actor', 'foreman-actor');
     if (data === undefined || data === null) data = null;
     return this.tx(() => {
       if (!['done', 'failed', 'abandoned'].includes(state)) throw new OrchError(`invalid delivery state ${state}`, 'foreman-bad-delivery');
@@ -871,6 +888,7 @@ export class Store {
 
   /**
    * The next item to run: ready, dependencies done, goal approved, item and project not paused.
+   * A plan item is eligible only when its plan is in a live plan state (see LIVE_PLAN_STATES).
    * Skip items whose abandoned reviews still have a pending cancel request.
    * Highest priority class first; inside the class, the project after the one dispatched last
    * (so no project monopolises the box), oldest item first.
