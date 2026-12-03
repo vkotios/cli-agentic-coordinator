@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -53,6 +54,90 @@ test('computeDrillSourceHash hashes static relative imports with their specifier
 
   fs.writeFileSync(entry, entrySource);
   assert.throws(() => computeDrillSourceHash(entry), { code: 'ENOENT' });
+});
+
+test('computeDrillSourceHash covers transitive imports one level down', (t) => {
+  const dir = tempStateRoot(t, 'orch-drill-transitive-');
+  fs.writeFileSync(path.join(dir, 'c.mjs'), 'export const c = 1;\n');
+  fs.writeFileSync(path.join(dir, 'b.mjs'), "import { c } from './c.mjs';\nexport const b = c;\n");
+  const entry = path.join(dir, 'entry.mjs');
+  fs.writeFileSync(entry, "import { b } from './b.mjs';\nexport const entry = b;\n");
+  const first = computeDrillSourceHash(entry);
+  assert.match(first, /^[a-f0-9]{64}$/);
+
+  fs.writeFileSync(path.join(dir, 'c.mjs'), 'export const c = 2;\n');
+  assert.notEqual(computeDrillSourceHash(entry), first);
+});
+
+test('computeDrillSourceHash terminates on import cycles and hashes both files', async (t) => {
+  const { drillSourceFiles } = await import('../src/foreman/drill.mjs');
+  const dir = tempStateRoot(t, 'orch-drill-cycle-');
+  fs.writeFileSync(path.join(dir, 'b.mjs'), "import './c.mjs';\nexport const b = 1;\n");
+  fs.writeFileSync(path.join(dir, 'c.mjs'), "import './b.mjs';\nexport const c = 2;\n");
+  const entry = path.join(dir, 'entry.mjs');
+  fs.writeFileSync(entry, "import { b } from './b.mjs';\nexport const entry = b;\n");
+  const first = computeDrillSourceHash(entry);
+  assert.match(first, /^[a-f0-9]{64}$/);
+  assert.deepEqual(drillSourceFiles(entry), ['b.mjs', 'c.mjs', 'entry.mjs']);
+
+  fs.writeFileSync(path.join(dir, 'c.mjs'), "import './b.mjs';\nexport const c = 3;\n");
+  assert.notEqual(computeDrillSourceHash(entry), first);
+});
+
+test('computeDrillSourceHash feeds sorted relative paths with entry first', async (t) => {
+  const { drillSourceFiles } = await import('../src/foreman/drill.mjs');
+  const dir = tempStateRoot(t, 'orch-drill-order-');
+  // Discovery order (entry -> z -> a) differs from feed order (entry, a, z),
+  // so feeding in traversal order would produce a different digest.
+  fs.writeFileSync(path.join(dir, 'a.mjs'), 'export const a = 1;\n');
+  fs.writeFileSync(path.join(dir, 'z.mjs'), "import { a } from './a.mjs';\nexport const z = a;\n");
+  const entry = path.join(dir, 'entry.mjs');
+  fs.writeFileSync(
+    entry,
+    ["import fs from 'node:fs';", "import { z } from './z.mjs';", 'export const entry = z;'].join('\n'),
+  );
+  const files = drillSourceFiles(entry);
+  assert.deepEqual(files, ['a.mjs', 'entry.mjs', 'z.mjs']);
+
+  const entryRel = 'entry.mjs';
+  const ordered = [entryRel, ...files.filter((name) => name !== entryRel)];
+  const expected = createHash('sha256');
+  for (const name of ordered) {
+    expected.update(JSON.stringify([name, fs.readFileSync(path.join(dir, name), 'utf8')]));
+  }
+  const expectedHex = expected.digest('hex');
+  assert.equal(computeDrillSourceHash(entry), expectedHex);
+
+  fs.writeFileSync(path.join(dir, 'a.mjs'), 'export const a = 2;\n');
+  assert.notEqual(computeDrillSourceHash(entry), expectedHex);
+});
+
+test('computeDrillSourceHash follows re-exports and side-effect imports', async (t) => {
+  const { drillSourceFiles } = await import('../src/foreman/drill.mjs');
+  const dir = tempStateRoot(t, 'orch-drill-reexport-');
+  fs.writeFileSync(path.join(dir, 'd.mjs'), 'export const d = 1;\n');
+  fs.writeFileSync(path.join(dir, 'setup.mjs'), 'globalThis.__drillSetup = true;\n');
+  const entry = path.join(dir, 'entry.mjs');
+  fs.writeFileSync(entry, "export { d } from './d.mjs';\nimport './setup.mjs';\nexport const entry = 1;\n");
+  const first = computeDrillSourceHash(entry);
+  assert.match(first, /^[a-f0-9]{64}$/);
+  assert.deepEqual(drillSourceFiles(entry), ['d.mjs', 'entry.mjs', 'setup.mjs']);
+
+  fs.writeFileSync(path.join(dir, 'd.mjs'), 'export const d = 2;\n');
+  assert.notEqual(computeDrillSourceHash(entry), first);
+
+  fs.writeFileSync(path.join(dir, 'setup.mjs'), 'globalThis.__drillSetup = false;\n');
+  assert.notEqual(computeDrillSourceHash(entry), first);
+});
+
+test('drillSourceFiles covers scope.mjs and git.mjs in the real drill closure', async () => {
+  const { drillSourceFiles } = await import('../src/foreman/drill.mjs');
+  const entry = fileURLToPath(new URL('../src/foreman/drill.mjs', import.meta.url));
+  const basenames = drillSourceFiles(entry).map((rel) => path.basename(rel));
+  assert.ok(basenames.includes('scope.mjs'), `expected scope.mjs via review-report.mjs, got: ${basenames.join(',')}`);
+  assert.ok(basenames.includes('git.mjs'), `expected git.mjs via review-tamper.mjs, got: ${basenames.join(',')}`);
+  assert.match(DRILL_SOURCE_HASH, /^[a-f0-9]{64}$/);
+  assert.equal(DRILL_SOURCE_HASH, computeDrillSourceHash(entry));
 });
 
 test('DRILL_SOURCE_HASH matches a source hash computed from the installed drill entry', () => {

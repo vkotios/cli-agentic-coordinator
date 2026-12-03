@@ -4,25 +4,94 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { decideAttempt } from './review-attempt.mjs';
 import { parseCorrectionResponses, renderCorrectionContract } from './review-contract.mjs';
 import { decideNext } from './review-decision.mjs';
 import { parseReviewReport } from './review-report.mjs';
 import { detectTamper } from './review-tamper.mjs';
 
+/**
+ * Extract the relative static import/export specifiers from a module source.
+ * Covers `import ... from './x.mjs'`, side-effect `import './x.mjs'` and
+ * re-export `export ... from './x.mjs'`. Only `./` and `../` specifiers are
+ * returned; `node:` and bare package specifiers are ignored, as is dynamic
+ * `import('./x.mjs')` which never starts a line as a static import does.
+ * @param {string} source
+ * @returns {string[]}
+ */
+function extractRelativeSpecifiers(source) {
+  const found = [];
+  const staticImport = /^[ \t]*import\b(?:[\w$*,{}\s]+?\bfrom\s+|\s*)(['"])(\.{1,2}\/[^'"\r\n]+)\1/gm;
+  const reExport = /^[ \t]*export\b[\w$*,{}\s]+?\bfrom\s*(['"])(\.{1,2}\/[^'"\r\n]+)\1/gm;
+  for (const pattern of [staticImport, reExport]) {
+    for (const match of source.matchAll(pattern)) {
+      found.push(match[2]);
+    }
+  }
+  return found;
+}
+
+/**
+ * Collect the transitive closure of relative static imports reachable from an
+ * entry file, keyed by resolved absolute path with the file source as value.
+ * Cycles terminate through the visited set; a missing file throws (fail closed).
+ * @param {string} entryFile
+ * @returns {{ entryAbs: string, sources: Map<string, string> }}
+ */
+function collectDrillSources(entryFile) {
+  const entryAbs = path.resolve(entryFile);
+  /** @type {Map<string, string>} */
+  const sources = new Map();
+  const visited = new Set();
+  const stack = [entryAbs];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === undefined || visited.has(current)) continue;
+    visited.add(current);
+    const source = fs.readFileSync(current, 'utf8');
+    sources.set(current, source);
+    for (const specifier of extractRelativeSpecifiers(source)) {
+      const resolved = path.resolve(path.dirname(current), specifier);
+      if (!visited.has(resolved)) stack.push(resolved);
+    }
+  }
+  return { entryAbs, sources };
+}
+
+/**
+ * List every file in the transitive closure of the entry file's relative
+ * static imports (entry included) as paths relative to the entry file's
+ * directory with posix separators, sorted so the result is traversal-order
+ * independent on every platform.
+ * @param {string} entryFile
+ * @returns {string[]}
+ */
+export function drillSourceFiles(entryFile) {
+  const { entryAbs, sources } = collectDrillSources(entryFile);
+  const entryDir = path.dirname(entryAbs);
+  return [...sources.keys()]
+    .map((abs) => path.relative(entryDir, abs).split(path.sep).join('/'))
+    .sort();
+}
+
 /** @param {string} entryFile */
 export function computeDrillSourceHash(entryFile) {
-  const entryUrl = pathToFileURL(entryFile);
-  const source = fs.readFileSync(entryUrl, 'utf8');
-  const relativeImports = /^[ \t]*import\b[\w$*,{}\s]+?\bfrom\s*(['"])(\.{1,2}\/[^'"\r\n]+)\1/gm;
-  const specifiers = [...source.matchAll(relativeImports)].map((match) => match[2]).sort();
+  const { entryAbs, sources } = collectDrillSources(entryFile);
+  const entryDir = path.dirname(entryAbs);
+  const byRel = new Map(
+    [...sources.entries()].map(([abs, source]) => [
+      path.relative(entryDir, abs).split(path.sep).join('/'),
+      source,
+    ]),
+  );
+  const entryRel = path.relative(entryDir, entryAbs).split(path.sep).join('/');
+  const ordered = [entryRel, ...[...byRel.keys()].filter((rel) => rel !== entryRel).sort()];
 
   // Encode each component separately to preserve the boundaries between names and source text.
-  const hash = createHash('sha256').update(JSON.stringify(source));
-  for (const specifier of specifiers) {
-    const importedSource = fs.readFileSync(new URL(specifier, entryUrl), 'utf8');
-    hash.update(JSON.stringify([specifier, importedSource]));
+  const hash = createHash('sha256');
+  for (const rel of ordered) {
+    hash.update(JSON.stringify([rel, byRel.get(rel)]));
   }
   return hash.digest('hex');
 }
