@@ -10,7 +10,7 @@ import { Store } from '../src/foreman/store.mjs';
 import { addProject, parkItem, requeueItem } from '../src/foreman/api.mjs';
 import { enqueueLegacyFixture, fixtureTask } from './foreman-fixtures.mjs';
 import { DEFAULT_SETTINGS, readSettings, saveSettings } from '../src/foreman/settings.mjs';
-import { notifyTick, inQuietHours, NOTIFY_TIMEOUT_MS, toastProcessSpec, defaultToast } from '../src/foreman/notify.mjs';
+import { notifyTick, inQuietHours, NOTIFY_TIMEOUT_MS, NOTIFY_ENV_ALWAYS_DELETE, toastProcessSpec, defaultToast } from '../src/foreman/notify.mjs';
 import { runForeman } from '../src/foreman/daemon.mjs';
 
 const PAYLOAD_KEYS = ['kind', 'project', 'item', 'title', 'reason', 'action', 'guiUrl', 'at'];
@@ -891,13 +891,13 @@ test('notifyTick rechecks quiet hours before each delivery and queues remaining 
       digestTime: '21:00',
     });
     const sent = [];
-    const boundary = new Date(2026, 11, 1, 21, 59, 59, 920);
+    const boundary = new Date(2026, 11, 1, 21, 59, 59, 500);
     const res = await notifyTick(store, { stateRoot: root }, settings, {
       now: boundary,
       foremanRunning: true,
       runCommand: async (payload) => {
         sent.push(payload);
-        if (sent.length === 1) await new Promise((r) => setTimeout(r, 120));
+        if (sent.length === 1) await new Promise((r) => setTimeout(r, 600));
       },
     });
     assert.equal(res.sent, 1);
@@ -911,4 +911,131 @@ test('notifyTick rechecks quiet hours before each delivery and queues remaining 
     store.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('notifyTick rechecks quiet hours and deadline after a slow digest build', async () => {
+  const { root, store } = fresh('digest-post-build');
+  try {
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    let digestDelayHits = 0;
+    const slowStore = (delayMs) => new Proxy(store, {
+      get(target, prop) {
+        if (prop === 'q') {
+          return (sql) => {
+            if (typeof sql === 'string' && sql.includes("'item-done'")) {
+              digestDelayHits += 1;
+              Atomics.wait(wait, 0, 0, delayMs);
+            }
+            return target.q(sql);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const quietSettings = withAttention(store, {
+      notify: { command: ['node', 'sink.mjs'] },
+      quietHours: '22:00-06:00',
+      digestTime: '21:00',
+    });
+    const sent = [];
+    const runCommand = async (payload) => { sent.push(payload); };
+
+    // Digest starts 500ms before quiet hours and finishes inside them: nothing delivered, pending date recorded.
+    const quietRes = await notifyTick(slowStore(600), { stateRoot: root }, quietSettings, {
+      now: new Date(2026, 11, 1, 21, 59, 59, 500),
+      foremanRunning: true,
+      runCommand,
+    });
+    assert.equal(digestDelayHits, 1);
+    assert.equal(quietRes.digestSent, false);
+    assert.equal(sent.length, 0);
+    assert.equal(store.kvGet('attention:pending-digest-date'), '2026-12-01');
+    assert.equal(store.kvGet('attention:last-digest-date'), null);
+
+    // Clear pending date, then run outside quiet hours with a digest build that overruns deadlineMs.
+    store.kvDelete('attention:pending-digest-date');
+    const daySettings = withAttention(store, {
+      notify: { command: ['node', 'sink.mjs'] },
+      quietHours: '22:00-06:00',
+      digestTime: '08:00',
+    });
+    const deadlineRes = await notifyTick(slowStore(450), { stateRoot: root }, daySettings, {
+      now: atLocal(2026, 12, 1, 12, 0),
+      deadlineMs: 300,
+      foremanRunning: true,
+      runCommand,
+    });
+    assert.equal(digestDelayHits, 2);
+    assert.equal(deadlineRes.digestSent, false);
+    assert.equal(sent.length, 0);
+    assert.equal(store.kvGet('attention:last-digest-date'), null);
+    assert.equal(store.kvGet('attention:pending-digest-date'), null);
+
+    // Next tick with enough budget delivers the due digest.
+    const nextRes = await notifyTick(store, { stateRoot: root }, daySettings, {
+      now: atLocal(2026, 12, 1, 12, 5),
+      foremanRunning: true,
+      runCommand,
+    });
+    assert.equal(nextRes.digestSent, true);
+    assert.equal(sent.filter((p) => p.kind === 'digest').length, 1);
+    assert.equal(store.kvGet('attention:last-digest-date'), '2026-12-01');
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('notification children do not inherit WORKER_ENV_ALWAYS_DELETE variables such as IGM_CONTROL_KEY', async () => {
+  const { root, store } = fresh('strip-control-key');
+  const prev = process.env.IGM_CONTROL_KEY;
+  process.env.IGM_CONTROL_KEY = 'secret-gateway-control-key';
+  try {
+    const probe = path.join(root, 'probe.mjs');
+    const out = path.join(root, 'env-check.json');
+    fs.writeFileSync(
+      probe,
+      "import fs from 'node:fs';\n" +
+        "const keys = Object.keys(process.env).filter((k) => k.toUpperCase() === 'IGM_CONTROL_KEY');\n" +
+        "fs.writeFileSync(process.argv[2], JSON.stringify({ defined: process.env.IGM_CONTROL_KEY !== undefined, keys }));\n",
+    );
+    const item = makeItem(store, 'Secret check task');
+    parkItem(store, item.id, 'waiting on operator', 'test', 'needs-input');
+    const settings = withAttention(store, { notify: { command: [process.execPath, probe, out] } });
+
+    const result = await notifyTick(store, { stateRoot: root }, settings, { foremanRunning: true });
+    assert.equal(result.sent, 1);
+    assert.deepEqual(notifyErrors(store), []);
+    const seen = JSON.parse(fs.readFileSync(out, 'utf8'));
+    assert.equal(seen.defined, false);
+    assert.deepEqual(seen.keys, []);
+
+    for (const platform of ['win32', 'darwin']) {
+      const spec = toastProcessSpec(
+        { kind: 'attention', title: 'Secret check task', reason: 'parked:needs-input', action: 'requeue' },
+        platform,
+      );
+      assert.equal(
+        Object.keys(spec.env || {}).some((k) => k.toUpperCase() === 'IGM_CONTROL_KEY'),
+        false,
+        `${platform} toast env must not contain IGM_CONTROL_KEY`,
+      );
+    }
+  } finally {
+    if (prev === undefined) delete process.env.IGM_CONTROL_KEY;
+    else process.env.IGM_CONTROL_KEY = prev;
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('NOTIFY_ENV_ALWAYS_DELETE matches WORKER_ENV_ALWAYS_DELETE in keeper.mjs', () => {
+  const keeperText = fs.readFileSync(new URL('../src/keeper.mjs', import.meta.url), 'utf8');
+  const match = keeperText.match(/WORKER_ENV_ALWAYS_DELETE\s*=\s*Object\.freeze\(\s*\[([^\]]*)\]\s*\)/);
+  assert.ok(match, 'WORKER_ENV_ALWAYS_DELETE = Object.freeze([...]) must exist in keeper.mjs');
+  const keeperList = [...match[1].matchAll(/['"]([^'"]+)['"]/g)].map((m) => m[1]);
+  assert.ok(keeperList.length > 0, 'WORKER_ENV_ALWAYS_DELETE must not be empty');
+  assert.deepEqual([...NOTIFY_ENV_ALWAYS_DELETE], keeperList);
 });

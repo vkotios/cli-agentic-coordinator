@@ -9,6 +9,22 @@ import { spawn } from 'node:child_process';
 import { deriveAttention } from './attention.mjs';
 import { buildDigest, formatDigestText } from './digest.mjs';
 
+// Must equal WORKER_ENV_ALWAYS_DELETE in ../keeper.mjs (never import keeper.mjs:
+// it runs its CLI entry on import). Enforced by a drift-guard test in foreman-notify.test.mjs.
+export const NOTIFY_ENV_ALWAYS_DELETE = Object.freeze(['IGM_CONTROL_KEY']);
+
+const BLOCKED_CHILD_ENV = new Set(NOTIFY_ENV_ALWAYS_DELETE.map((name) => name.toUpperCase()));
+
+function childEnv(baseEnv) {
+  /** @type {Record<string, string|undefined>} */
+  const out = {};
+  for (const [key, value] of Object.entries(baseEnv ?? process.env)) {
+    if (BLOCKED_CHILD_ENV.has(key.toUpperCase())) continue;
+    if (value !== undefined) out[key] = value;
+  }
+  return out;
+}
+
 /** Hard timeout for a notification channel child process (command and toast). */
 export const NOTIFY_TIMEOUT_MS = 10000;
 
@@ -163,14 +179,14 @@ export function toastProcessSpec(payload, platform = process.platform) {
     return {
       platform,
       argv: ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', POWERSHELL_TOAST_SCRIPT],
-      env: { ...process.env, ORCH_NOTIFY_TITLE: title, ORCH_NOTIFY_BODY: body },
+      env: { ...childEnv(process.env), ORCH_NOTIFY_TITLE: title, ORCH_NOTIFY_BODY: body },
     };
   }
   if (platform === 'darwin') {
     return {
       platform,
       argv: ['osascript', '-e', MACOS_TOAST_SCRIPT],
-      env: { ...process.env, ORCH_NOTIFY_TITLE: title, ORCH_NOTIFY_BODY: body },
+      env: { ...childEnv(process.env), ORCH_NOTIFY_TITLE: title, ORCH_NOTIFY_BODY: body },
     };
   }
   return {
@@ -194,7 +210,7 @@ function runProcess(argv, { input = null, env = null, timeoutMs = NOTIFY_TIMEOUT
       child = spawn(argv[0], argv.slice(1), {
         shell: false,
         stdio: ['pipe', 'ignore', 'ignore'],
-        env: env ?? process.env,
+        env: childEnv(env ?? process.env),
         windowsHide: true,
       });
     } catch (error) {
@@ -563,18 +579,25 @@ export async function notifyTick(store, cfg, settings, opts = {}) {
         if ((duePending || dueToday) && Date.now() < deadlineAt) {
           try {
             const digest = await buildDigest(store, cfg, { since: '24h', now: digestNow.ms });
-            const payload = {
-              kind: 'digest',
-              digest,
-              summary: formatDigestText(digest),
-              guiUrl: attention.guiUrl ?? null,
-              at: digestNow.at,
-            };
-            const remainingBudget = Math.max(1, deadlineAt - Date.now());
-            if (await deliverPayload(store, actor, attention, payload, opts, remainingBudget)) {
-              store.kvSet('attention:last-digest-date', dueToday ? digestNow.date : pendingDate);
-              if (pendingDate) store.kvDelete('attention:pending-digest-date');
-              summary.digestSent = true;
+            const digestDate = dueToday ? digestNow.date : pendingDate;
+            if (clock().quiet) {
+              if (digestDate && pendingDate !== digestDate) {
+                store.kvSet('attention:pending-digest-date', digestDate);
+              }
+            } else if (Date.now() < deadlineAt) {
+              const payload = {
+                kind: 'digest',
+                digest,
+                summary: formatDigestText(digest),
+                guiUrl: attention.guiUrl ?? null,
+                at: digestNow.at,
+              };
+              const remainingBudget = Math.max(1, deadlineAt - Date.now());
+              if (await deliverPayload(store, actor, attention, payload, opts, remainingBudget)) {
+                store.kvSet('attention:last-digest-date', digestDate);
+                if (pendingDate) store.kvDelete('attention:pending-digest-date');
+                summary.digestSent = true;
+              }
             }
           } catch (error) {
             logNotifyError(store, actor, 'digest', error);

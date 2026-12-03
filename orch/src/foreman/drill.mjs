@@ -11,7 +11,7 @@ import { decideNext } from './review-decision.mjs';
 import { parseReviewReport } from './review-report.mjs';
 import { detectTamper } from './review-tamper.mjs';
 
-const DRILL_SOURCE_HASH = createHash('sha256')
+export const DRILL_SOURCE_HASH = createHash('sha256')
   .update(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8'))
   .digest('hex');
 const NO_HOOKS = process.platform === 'win32' ? 'NUL' : '/dev/null';
@@ -524,7 +524,7 @@ function defaultDrillCases() {
 /**
  * Run curated offline Foreman loop drills over the real Phase 1 guardrails.
  * @param {{cases?: Array<{id:string, component:string, direction:'positive'|'negative', description:string, run:(ctx:{getGit:() => ReturnType<typeof createGitFixture>}) => void}>, extraCases?: Array<{id:string, component:string, direction:'positive'|'negative', description:string, run:(ctx:{getGit:() => ReturnType<typeof createGitFixture>}) => void}>, tmpDir?: string}} [options]
- * @returns {{ok:boolean, total:number, passed:number, failed:number, suiteHash:string, ranAt:string, cases:Array<{id:string, component:string, direction:string, description:string, ok:boolean, error:string|null}>}}
+ * @returns {{ok:boolean, total:number, passed:number, failed:number, suiteHash:string, sourceHash:string, ranAt:string, cases:Array<{id:string, component:string, direction:string, description:string, ok:boolean, error:string|null}>}}
  */
 export function runLoopDrills(options = {}) {
   const suite = Array.isArray(options?.cases)
@@ -583,6 +583,7 @@ export function runLoopDrills(options = {}) {
     passed,
     failed,
     suiteHash,
+    sourceHash: DRILL_SOURCE_HASH,
     ranAt: new Date().toISOString(),
     cases: results,
   };
