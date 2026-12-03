@@ -1048,6 +1048,30 @@ for (const giveUpReview of [null, 'rv-older', 'rv-1']) {
   });
 }
 
+for (const reviewRun of ['repair-1', null]) {
+  test(`requeue warns about the blocking format repair ${reviewRun ?? 'without a run id'}`, () => {
+    const { store, done } = fresh('requeue-repair-give-up');
+    try {
+      const item = enqueueLegacyFixture(store, good(), 'test');
+      const run = store.startRun(item.id, {}, 'test');
+      store.updateRun(run.id, { run_id: 'run-1' });
+      store.transition(item.id, 'verifying', { actor: 'test' });
+      const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true }, 'test');
+      store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
+      parkItem(store, item.id, 'review needs attention', 'foreman', 'needs-input');
+      store.event('review-cancel-gave-up', {
+        item: item.id, run: 'run-1', actor: 'foreman',
+        data: { review: 'rv-1', reviewRun, failures: 5, blockedBy: 'format-repair' },
+      });
+      const result = requeueItem(store, item.id, 'operator');
+      assert.equal(result.warning, `The format repair run ${reviewRun ?? 'run'} of the previous attempt could not be cancelled and may still be running. Cancel it by hand.`);
+      const warnings = store.events({ item: item.id }).filter(e => e.kind === 'requeue-orphan-reviewer-warning');
+      assert.equal(warnings.length, 1);
+      assert.deepEqual(warnings[0].data, { review: 'rv-1', reviewRun, blockedBy: 'format-repair' });
+    } finally { done(); }
+  });
+}
+
 test('requeue after a newer attempt does not warn for an older attempt reviewer', () => {
   const { store, done } = fresh('requeue-older-attempt-give-up');
   try {

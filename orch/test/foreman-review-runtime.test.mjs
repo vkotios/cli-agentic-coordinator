@@ -858,9 +858,9 @@ test('a repair-blocked give-up names the repair run and the requeue warning poin
   assert.deepEqual(event.data, { review: 'rv-1', reviewRun: 'repair-1', failures: 5, blockedBy: 'format-repair' });
   const requeued = requeueItem(store, item.id, 'foreman');
   assert.equal(requeued.state, 'ready');
-  assert.equal(requeued.warning, 'The reviewer of the previous attempt could not be cancelled and may still be running. Cancel its run by hand.');
+  assert.equal(requeued.warning, 'The format repair run repair-1 of the previous attempt could not be cancelled and may still be running. Cancel it by hand.');
   const [warning] = store.events({ item: item.id }).filter(e => e.kind === 'requeue-orphan-reviewer-warning');
-  assert.deepEqual(warning.data, { review: 'rv-1', reviewRun: 'repair-1' });
+  assert.deepEqual(warning.data, { review: 'rv-1', reviewRun: 'repair-1', blockedBy: 'format-repair' });
   assert.equal(readClaim(loadConfig(c.stateRoot), item.id).value.token, row.claim_token);
 });
 

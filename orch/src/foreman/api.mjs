@@ -203,7 +203,7 @@ export function requeueItem(store, id, actor, reason = 'requeued') {
     // an older attempt's reviewer was already dealt with when that attempt ended.
     let orphan = null;
     if (lastReview.attempt === item.attempt) {
-      orphan = store.q(`SELECT json_extract(data_json, '$.reviewRun') AS reviewRun FROM events
+      orphan = store.q(`SELECT json_extract(data_json, '$.reviewRun') AS reviewRun, json_extract(data_json, '$.blockedBy') AS blockedBy FROM events
         WHERE item = ? AND kind = 'review-cancel-gave-up' AND json_extract(data_json, '$.review') = ?
         ORDER BY seq DESC LIMIT 1`).get(id, lastReview.review_id);
       if (!orphan) orphan = store.q(`SELECT json_extract(data_json, '$.reviewRun') AS reviewRun FROM events
@@ -212,10 +212,14 @@ export function requeueItem(store, id, actor, reason = 'requeued') {
         ORDER BY seq DESC LIMIT 1`).get(id, lastReview.review_id);
     }
     if (!orphan) return item;
+    const repairBlocked = orphan.blockedBy === 'format-repair';
     store.event('requeue-orphan-reviewer-warning', {
-      item: id, actor, data: { review: lastReview.review_id, reviewRun: orphan.reviewRun },
+      item: id, actor, data: { review: lastReview.review_id, reviewRun: orphan.reviewRun, ...(repairBlocked ? { blockedBy: 'format-repair' } : {}) },
     });
-    return { ...item, warning: 'The reviewer of the previous attempt could not be cancelled and may still be running. Cancel its run by hand.' };
+    const warning = repairBlocked
+      ? `The format repair run ${orphan.reviewRun ?? 'run'} of the previous attempt could not be cancelled and may still be running. Cancel it by hand.`
+      : 'The reviewer of the previous attempt could not be cancelled and may still be running. Cancel its run by hand.';
+    return { ...item, warning };
   });
 }
 
