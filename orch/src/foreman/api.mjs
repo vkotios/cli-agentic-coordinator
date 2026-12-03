@@ -199,12 +199,21 @@ export function requeueItem(store, id, actor, reason = 'requeued') {
     if (prevToken) store.kvSet(`manual-requeue-claim:${id}`, JSON.stringify({ attempt: item.attempt, token: prevToken }));
     else store.kvDelete(`manual-requeue-claim:${id}`);
     if (!lastReview?.review_id) return item;
-    const gaveUp = store.q(`SELECT json_extract(data_json, '$.reviewRun') AS reviewRun FROM events
-      WHERE item = ? AND kind = 'review-cancel-gave-up' AND json_extract(data_json, '$.review') = ?
-      ORDER BY seq DESC LIMIT 1`).get(id, lastReview.review_id);
-    if (!gaveUp) return item;
+    // Only a review of the current attempt can leave an orphaned reviewer behind:
+    // an older attempt's reviewer was already dealt with when that attempt ended.
+    let orphan = null;
+    if (lastReview.attempt === item.attempt) {
+      orphan = store.q(`SELECT json_extract(data_json, '$.reviewRun') AS reviewRun FROM events
+        WHERE item = ? AND kind = 'review-cancel-gave-up' AND json_extract(data_json, '$.review') = ?
+        ORDER BY seq DESC LIMIT 1`).get(id, lastReview.review_id);
+      if (!orphan) orphan = store.q(`SELECT json_extract(data_json, '$.reviewRun') AS reviewRun FROM events
+        WHERE item = ? AND kind = 'review-cancel-claim-changed' AND json_extract(data_json, '$.review') = ?
+          AND json_extract(data_json, '$.cancelled') = 0
+        ORDER BY seq DESC LIMIT 1`).get(id, lastReview.review_id);
+    }
+    if (!orphan) return item;
     store.event('requeue-orphan-reviewer-warning', {
-      item: id, actor, data: { review: lastReview.review_id, reviewRun: gaveUp.reviewRun },
+      item: id, actor, data: { review: lastReview.review_id, reviewRun: orphan.reviewRun },
     });
     return { ...item, warning: 'The reviewer of the previous attempt could not be cancelled and may still be running. Cancel its run by hand.' };
   });

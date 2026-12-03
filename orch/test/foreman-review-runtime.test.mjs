@@ -431,7 +431,7 @@ test('a late reviewer launch is cancelled when the item has moved on', async (t)
       return { out: { review_id: 'rv-1', run_id: 'reviewer-1', status: 'running' } };
     }
     calls.push(argv);
-    return { ok: false, code: 'cancel-failed' };
+    return { ok: true };
   }));
   await launchReview(dispatcher, dispatcher.settings);
   assert.deepEqual(calls, [['cancel', 'reviewer-1']]);
@@ -444,6 +444,34 @@ test('a late reviewer launch is cancelled when the item has moved on', async (t)
   assert.equal(store.kvGet(`review-run:${row.id}`), null);
   const event = store.events({ item: item.id }).find(e => e.kind === 'review-launch-superseded-cancelled');
   assert.equal(event.run, row.run_id);
+  assert.deepEqual(event.data, { review: 'rv-1', reviewRun: 'reviewer-1' });
+});
+
+test('a late reviewer launch that cannot be cancelled records the failed cancel', async (t) => {
+  const { store, item, row, options } = await setupReviewedItem(t, 'review-launch-item-moved-on-cancel-failed', {
+    handoff: 'Review file',
+    acceptance: [{ kind: 'command', argv: ['node', '-v'] }],
+    baselineContent: 'baseline\n',
+    snapshotContent: 'changed\n',
+  });
+  const calls = [];
+  const dispatcher = new Dispatcher(options(async (argv) => {
+    if (argv[0] === 'review' && !argv.includes('--finish')) {
+      parkItem(store, item.id, 'operator parked it', 'foreman', 'needs-input');
+      store.transition(item.id, 'archived', { actor: 'foreman' });
+      return { out: { review_id: 'rv-1', run_id: 'reviewer-1', status: 'running' } };
+    }
+    calls.push(argv);
+    return { ok: false, code: 'cancel-failed' };
+  }));
+  await launchReview(dispatcher, dispatcher.settings);
+  assert.deepEqual(calls, [['cancel', 'reviewer-1']]);
+  const events = store.events({ item: item.id });
+  assert.equal(events.filter(e => e.kind === 'review-launch-superseded-cancelled').length, 0);
+  const [event] = events.filter(e => e.kind === 'review-launch-superseded-cancel-failed');
+  assert.equal(event.item, item.id);
+  assert.equal(event.run, row.run_id);
+  assert.equal(event.actor, 'foreman');
   assert.deepEqual(event.data, { review: 'rv-1', reviewRun: 'reviewer-1' });
 });
 
@@ -758,7 +786,7 @@ test('the abandoned review waits for its cancelled format repair to reach termin
   cancelResult = { ok: true, code: null, out: null };
   await reconcileReviews(dispatcher, dispatcher.settings);
   assert.deepEqual(calls.splice(0), ['cancel repair-1', 'status repair-1 --json']);
-  assert.equal(store.kvGet(failure), '1');
+  assert.equal(store.kvGet(failure), '2');
   assert.notEqual(store.kvGet(marker), null);
   assert.equal(readClaim(loadConfig(c.stateRoot), item.id).value.token, row.claim_token);
 
@@ -771,6 +799,43 @@ test('the abandoned review waits for its cancelled format repair to reach termin
   assert.equal(store.kvGet(failure), null);
   assert.equal(readClaim(loadConfig(c.stateRoot), item.id).state, 'absent');
 });
+
+for (const { scenario, slug, statusResult } of [
+  { scenario: 'no run record and no status view', slug: 'missing-run', statusResult: { out: { runs: [] } } },
+  { scenario: 'a status view that stays running', slug: 'still-running', statusResult: { out: { runs: [{ status: 'running' }] } } },
+]) {
+  test(`a cancelled format repair with ${scenario} counts a failure each tick and gives up after the limit`, async (t) => {
+    const { c, store, item, row, options } = await setupParkedReview(t, `review-cancel-repair-give-up-${slug}`);
+    requeueItem(store, item.id, 'foreman');
+    store.kvSet(`format-repair:reviewer:${row.run_row_id}:${row.id}:1`,
+      JSON.stringify({ state: 'running', repairRun: 'repair-1' }));
+    const marker = `review-cancel:${row.id}`, counter = `review-cancel-fail:${row.id}`;
+    const pending = store.kvGet(marker);
+    const dispatcher = new Dispatcher(options(async (argv) => {
+      if (argv[0] === 'cancel') return { ok: true, out: null };
+      if (argv[0] === 'status') return statusResult;
+      throw new Error(`unexpected call ${argv[0]}`);
+    }));
+    for (let failures = 1; failures < 5; failures++) {
+      await reconcileReviews(dispatcher, dispatcher.settings);
+      assert.equal(store.getItem(item.id).state, 'ready');
+      assert.equal(store.kvGet(marker), pending);
+      assert.equal(store.kvGet(counter), String(failures));
+    }
+    await reconcileReviews(dispatcher, dispatcher.settings);
+    const parked = store.getItem(item.id);
+    assert.equal(parked.state, 'parked');
+    assert.equal(parked.park_tag, 'needs-input');
+    assert.match(parked.park_reason, /could not be cancelled after 5 attempts/);
+    assert.equal(store.kvGet(marker), null);
+    assert.equal(store.kvGet(counter), null);
+    const [event] = store.events({ item: item.id }).filter(e => e.kind === 'review-cancel-gave-up');
+    assert.deepEqual({ item: event.item, run: event.run, actor: event.actor, data: event.data }, {
+      item: item.id, run: 'worker-1', actor: 'foreman', data: { review: 'rv-1', reviewRun: 'reviewer-1', failures: 5 },
+    });
+    assert.equal(readClaim(loadConfig(c.stateRoot), item.id).value.token, row.claim_token);
+  });
+}
 
 for (const [name, value] of [['started', '{"state":"started"}'], ['unparseable', '{']]) {
   test(`a ${name} format repair record blocks abandoned review cleanup and counts a failure`, async (t) => {
@@ -815,7 +880,7 @@ for (const duringInspect of [true, false]) {
     assert.equal(store.kvGet(`review-run:${row.id}`), null);
     const [event] = store.events({ item: item.id }).filter(e => e.kind === 'review-cancel-claim-changed');
     assert.equal(event.run, row.run_id);
-    assert.deepEqual(event.data, { review: 'rv-1' });
+    assert.deepEqual(event.data, { review: 'rv-1', reviewRun: 'reviewer-1', cancelled: false });
   });
 }
 

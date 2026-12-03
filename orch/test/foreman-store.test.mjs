@@ -1048,6 +1048,72 @@ for (const giveUpReview of [null, 'rv-older', 'rv-1']) {
   });
 }
 
+test('requeue after a newer attempt does not warn for an older attempt reviewer', () => {
+  const { store, done } = fresh('requeue-older-attempt-give-up');
+  try {
+    const item = enqueueLegacyFixture(store, good(), 'test');
+    const run = store.startRun(item.id, {}, 'test');
+    store.updateRun(run.id, { run_id: 'run-1' });
+    store.transition(item.id, 'verifying', { actor: 'test' });
+    const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true }, 'test');
+    store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
+    parkItem(store, item.id, 'review needs attention', 'foreman', 'needs-input');
+    store.kvDelete(`review-cancel:${row.id}`);
+    requeueItem(store, item.id, 'operator');
+    const run2 = store.startRun(item.id, {}, 'test');
+    store.updateRun(run2.id, { run_id: 'run-2' });
+    store.event('review-cancel-gave-up', {
+      item: item.id, run: 'run-1', actor: 'foreman',
+      data: { review: 'rv-1', reviewRun: 'reviewer-1', failures: 5 },
+    });
+
+    const result = requeueItem(store, item.id, 'operator');
+    const stored = store.getItem(item.id);
+    assert.equal(stored.state, 'ready');
+    assert.equal(stored.attempt, run2.attempt);
+    assert.deepEqual(result, stored);
+    assert.equal(store.events({ item: item.id }).filter(e => e.kind === 'requeue-orphan-reviewer-warning').length, 0);
+  } finally { done(); }
+});
+
+for (const cancelled of [false, true, null]) {
+  test(`requeue after a claim-changed cancel (${cancelled ?? 'null'}) warns only when the cancel failed`, () => {
+    const { store, done } = fresh('requeue-claim-changed-warning');
+    try {
+      const item = enqueueLegacyFixture(store, good(), 'test');
+      const run = store.startRun(item.id, {}, 'test');
+      store.updateRun(run.id, { run_id: 'run-1' });
+      store.transition(item.id, 'verifying', { actor: 'test' });
+      const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true }, 'test');
+      store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
+      parkItem(store, item.id, 'review needs attention', 'foreman', 'needs-input');
+      store.kvDelete(`review-cancel:${row.id}`);
+      store.event('review-cancel-claim-changed', {
+        item: item.id, run: 'run-1', actor: 'foreman',
+        data: { review: 'rv-1', reviewRun: 'reviewer-1', cancelled },
+      });
+
+      const result = requeueItem(store, item.id, 'operator');
+      const stored = store.getItem(item.id);
+      assert.equal(stored.state, 'ready');
+      const warnings = store.events({ item: item.id }).filter(e => e.kind === 'requeue-orphan-reviewer-warning');
+      if (cancelled === false) {
+        assert.deepEqual(result, {
+          ...stored, warning: 'The reviewer of the previous attempt could not be cancelled and may still be running. Cancel its run by hand.',
+        });
+        assert.equal(warnings.length, 1);
+        const [event] = warnings;
+        assert.deepEqual({ item: event.item, actor: event.actor, data: event.data }, {
+          item: item.id, actor: 'operator', data: { review: 'rv-1', reviewRun: 'reviewer-1' },
+        });
+      } else {
+        assert.deepEqual(result, stored);
+        assert.equal(warnings.length, 0);
+      }
+    } finally { done(); }
+  });
+}
+
 test('cross-review defect matching follows a renumbered finding and never aliases a new defect at F1', () => {
   const prior = [{ id: 'F1', kind: 'defect', path: 'test/parser.test.mjs', line: 1, category: 'off-spec done', claim: 'Output is wrong' }];
   // The same defect renumbered by the next reviewer still matches.

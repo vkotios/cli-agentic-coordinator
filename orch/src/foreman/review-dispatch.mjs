@@ -21,10 +21,14 @@ import { setting } from '../config.mjs';
 
 export const REVIEW_CANCEL_MAX_FAILURES = 5;
 
+/** Cancel a run, reporting whether the cancel succeeded. Nothing to cancel
+ * counts as success; a failed or throwing cancel call does not. */
 async function cancelBestEffort(d, runId) {
-  if (runId) {
-    try { await d.call(['cancel', runId]); } catch { /* cancellation is best effort */ }
-  }
+  if (!runId) return true;
+  try {
+    const cancelled = await d.call(['cancel', runId]);
+    return !!(cancelled.ok || cancelled.code === 'no-such-run' || cancelled.out?.cancel_state === 'already-terminal');
+  } catch { return false; }
 }
 
 const latest = (d, item) => d.store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(item.id);
@@ -277,8 +281,8 @@ export async function launchReview(d, settings) {
         return false;
       });
       if (unrecorded) {
-        await cancelBestEffort(d, runId);
-        d.store.event('review-launch-superseded-cancelled', {
+        const cancelled = await cancelBestEffort(d, runId);
+        d.store.event(cancelled ? 'review-launch-superseded-cancelled' : 'review-launch-superseded-cancel-failed', {
           item: item.id, run: row.run_id, actor: settings.actor, data: { review: reviewId, reviewRun: runId },
         });
       }
@@ -346,7 +350,8 @@ async function cancelAbandonedReviews(d, settings) {
       return false;
     };
     const handleClaimChange = async () => {
-      await cancelBestEffort(d, d.store.kvGet(runKey));
+      const reviewRun = d.store.kvGet(runKey);
+      const cancelled = await cancelBestEffort(d, reviewRun);
       d.store.tx(() => {
         if (d.store.kvGet(key) !== value) return;
         const current = d.store.getItem(item.id);
@@ -357,7 +362,8 @@ async function cancelAbandonedReviews(d, settings) {
           });
         }
         d.store.event('review-cancel-claim-changed', {
-          item: item.id, run: row.run_id, actor: settings.actor, data: { review: row.review_id },
+          item: item.id, run: row.run_id, actor: settings.actor,
+          data: { review: row.review_id, reviewRun, cancelled: reviewRun ? cancelled : null },
         });
         clearRequest(true);
       });
@@ -375,8 +381,11 @@ async function cancelAbandonedReviews(d, settings) {
       const recorded = readRun(d.cfg, repairRun);
       let view = null;
       try { view = (await d.call(['status', repairRun, '--json']))?.out?.runs?.[0] ?? null; } catch { view = null; }
+      // A repair run that vanished or ignores cancellation would otherwise keep the
+      // request pending forever: count a failure so the bounded give-up parks the item.
+      if (!recorded && !view) { recordFailure(); continue sweep; }
       const status = TERMINAL.has(recorded?.status) ? recorded.status : (view?.derived_status || view?.status || recorded?.status);
-      if (!TERMINAL.has(status)) continue sweep;
+      if (!TERMINAL.has(status)) { recordFailure(); continue sweep; }
     }
     const finishArgv = ['review', '--finish', row.review_id, '--by', settings.actor, '--json'];
     const inspect = await d.call(finishArgv, { expectedClaimToken: row.claim_token, inspectOnly: true });
