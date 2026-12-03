@@ -548,6 +548,90 @@ test('an unconfirmed reviewer cancel keeps the request and the claim for the nex
   assert.equal(store.events({ item: item.id }).some(e => e.kind === 'review-cancel-failed'), true);
 });
 
+for (const failure of ['cancel failed', 'missing reviewer run', 'finish failed']) {
+  test(`an abandoned review gives up on the fifth sweep when ${failure}`, async (t) => {
+    const { c, store, item, row, options } = await setupParkedReview(t, `review-give-up-${failure.replaceAll(' ', '-')}`);
+    const alreadyParked = failure === 'finish failed';
+    if (!alreadyParked) requeueItem(store, item.id, 'foreman');
+    const marker = `review-cancel:${row.id}`, counter = `review-cancel-fail:${row.id}`, reviewRun = `review-run:${row.id}`;
+    if (failure === 'missing reviewer run') store.kvDelete(reviewRun);
+    const runId = store.kvGet(reviewRun), pending = store.kvGet(marker);
+    const dispatcher = new Dispatcher(options(async (argv, opts) => {
+      if (argv[0] === 'review' && opts?.inspectOnly) return { code: 'review-still-running', out: null };
+      if (argv[0] === 'cancel' && runId) return { ok: alreadyParked, out: null };
+      if (argv[0] === 'review' && alreadyParked) return { code: 'finish-failed', out: null };
+      throw new Error(`unexpected call ${argv[0]}`);
+    }));
+    for (let failures = 1; failures < 5; failures++) {
+      await reconcileReviews(dispatcher, dispatcher.settings);
+      assert.equal(store.getItem(item.id).state, alreadyParked ? 'parked' : 'ready');
+      assert.equal(store.kvGet(marker), pending);
+      assert.equal(store.kvGet(counter), String(failures));
+    }
+    await reconcileReviews(dispatcher, dispatcher.settings);
+    const parked = store.getItem(item.id);
+    assert.equal(parked.state, 'parked');
+    assert.equal(parked.park_tag, 'needs-input');
+    assert.equal(parked.park_reason, alreadyParked ? 'operator parked it' :
+      'abandoned reviewer rv-1 could not be cancelled after 5 attempts; cancel its run and release the claim by hand');
+    const [event] = store.events({ item: item.id }).filter(e => e.kind === 'review-cancel-gave-up');
+    assert.deepEqual({ item: event.item, run: event.run, actor: event.actor, data: event.data }, {
+      item: item.id, run: 'worker-1', actor: 'foreman', data: { review: 'rv-1', reviewRun: runId, failures: 5 },
+    });
+    for (const key of [marker, counter, reviewRun]) assert.equal(store.kvGet(key), null);
+
+    await reconcileReviews(new Dispatcher(options(async () => assert.fail('unexpected call after give-up'))), dispatcher.settings);
+    assert.equal(readClaim(loadConfig(c.stateRoot), item.id).value.token, row.claim_token);
+    assert.equal(store.events({ item: item.id }).filter(e => e.kind === 'review-cancel-gave-up').length, 1);
+  });
+}
+
+test('successful cancellation clears the failure count and keeps a requeued item ready', async (t) => {
+  const { c, store, item, row, options } = await setupParkedReview(t, 'review-cancel-recovers');
+  requeueItem(store, item.id, 'foreman');
+  let cancelCalls = 0;
+  const dispatcher = new Dispatcher(options(async (argv, opts) => {
+    if (argv[0] === 'review' && opts?.inspectOnly) return { code: 'review-still-running', out: null };
+    if (argv[0] === 'cancel') return { ok: ++cancelCalls > 2, out: null };
+    if (argv[0] === 'review') return { out: { status: 'finished' } };
+    throw new Error(`unexpected call ${argv[0]}`);
+  }));
+  const counter = `review-cancel-fail:${row.id}`;
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  assert.equal(store.kvGet(counter), '2');
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  assert.equal(store.kvGet(counter), null);
+  assert.equal(store.kvGet(`review-cancel:${row.id}`), null);
+  assert.equal(store.getItem(item.id).state, 'ready');
+  assert.equal(readClaim(loadConfig(c.stateRoot), item.id).state, 'absent');
+});
+
+test('the dispatcher starts another ready item after a reviewer cancel gives up', async (t) => {
+  const { store, item, row, options } = await setupParkedReview(t, 'review-give-up-next');
+  requeueItem(store, item.id, 'foreman');
+  store.kvSet(`review-cancel-fail:${row.id}`, '4');
+  const other = enqueueLegacyFixture(store, { project: 'alpha', title: 'Other ready item', goal_ref: 'g1', priority: 'P3',
+    handoff: 'Update file.txt', allowlist: ['file.txt'], acceptance: [{ kind: 'command', argv: ['node', '-v'] }] }, 'foreman');
+  store.setGoalStatus('alpha', 'g1', 'approved', 'foreman');
+  const dispatcher = new Dispatcher({ ...options(async (argv, opts) => {
+    if (argv[0] === 'review' && opts?.inspectOnly) return { code: 'review-still-running', out: null };
+    if (argv[0] === 'cancel') return { ok: false, out: null };
+    throw new Error(`unexpected call ${argv[0]}`);
+  }), occupancy: async () => ({ serial: false }) });
+  const settings = { ...dispatcher.settings, defaultRoute: { cli: 'codex', model: 'worker' } };
+  await reconcileReviews(dispatcher, settings);
+  assert.equal(store.kvGet(`review-cancel:${row.id}`), null);
+  assert.equal(store.pickNext()?.id, other.id);
+  const launches = [];
+  dispatcher.start = async (candidate) => { launches.push(candidate.id); };
+  await dispatcher.launchNext(settings);
+  assert.deepEqual(launches, [other.id]);
+  assert.equal(store.getItem(other.id).state, 'running');
+  assert.equal(store.pickNext(), null);
+  assert.equal(store.getItem(item.id).state, 'parked');
+});
+
 test('a reviewer that already ended is closed without a cancel, and an archived item is left alone', async (t) => {
   const { c, store, item, row, snapshot, options } = await setupParkedReview(t, 'review-park-finished');
   const calls = [];
