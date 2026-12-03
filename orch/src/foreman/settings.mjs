@@ -207,6 +207,17 @@ export function validateDeliverySettings(delivery) {
 }
 
 /**
+ * True only for a string that is a valid delivery remote name: the same pattern
+ * `validateDeliverySettings` enforces for `delivery.remote` (settings are untrusted
+ * data, so callers re-check before using the value).
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isDeliveryRemote(value) {
+  return typeof value === 'string' && DELIVERY_REMOTE.test(value);
+}
+
+/**
  * The delivery configuration for one project, or null when delivery is not enabled for it:
  * `delivery.enabled` must be true and `projects` must carry an own key for the project
  * (so the id `constructor` never matches through the prototype). Pure: reads only the

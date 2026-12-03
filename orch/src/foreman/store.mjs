@@ -10,7 +10,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { OrchError } from '../errors.mjs';
-import { TRANSITIONS, PRIORITIES, isProjectId, isItemId, STATES, PARK_TAGS, sha256Hex, LIVE_PLAN_STATES } from './schema.mjs';
+import { TRANSITIONS, PRIORITIES, isProjectId, isItemId, STATES, PARK_TAGS, sha256Hex, LIVE_PLAN_STATES, isLivePlanState } from './schema.mjs';
 import { decideNext } from './review-decision.mjs';
 import { decideAttempt } from './review-attempt.mjs';
 import { renderCorrectionContract } from './review-contract.mjs';
@@ -707,10 +707,13 @@ export class Store {
           throw new OrchError('a delivery sha must be null or 40 hex characters', 'foreman-bad-delivery');
         }
       }
+      // Shas are stored lower-case, so a read-back comparison never depends on the caller's case.
+      const before = beforeSha === null ? null : String(beforeSha).toLowerCase();
+      const target = targetSha === null ? null : String(targetSha).toLowerCase();
       const at = nowIso();
       const info = this
         .q("INSERT INTO deliveries(plan_id, item, kind, state, before_sha, target_sha, data_json, created_at, updated_at) VALUES (?,?,?,'preparing',?,?,?,?,?)")
-        .run(plan, item, kind, beforeSha, targetSha, data === null ? null : JSON.stringify(data), at, at);
+        .run(plan, item, kind, before, target, data === null ? null : JSON.stringify(data), at, at);
       const row = this.getDelivery(Number(info.lastInsertRowid));
       this.event('delivery-started', { item: item ?? null, actor, data: { delivery: row.id, plan, kind } });
       return row;
@@ -752,6 +755,40 @@ export class Store {
       .q(`SELECT * FROM deliveries ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id`)
       .all(...args)
       .map((row) => ({ ...row, data: row.data_json ? JSON.parse(row.data_json) : null, data_json: undefined }));
+  }
+
+  /**
+   * Record a plan's branch on the plan row (L2): `branch` must be exactly
+   * `orch/plan/<planId>`, the shas must be lower-case 40-hex ids and `base` a non-empty
+   * branch name. The plan must exist and be in a live plan state. When the plan already
+   * has a branch, identical values are a no-op; different values are refused. Otherwise
+   * the columns are set, `updated_at` is refreshed and a `plan-branch-created` event is
+   * written in the same transaction.
+   * @param {string} planId
+   * @param {{branch: string, base: string, baseSha: string, headSha: string}} param1
+   * @param {string} actor
+   */
+  setPlanBranch(planId, { branch, base, baseSha, headSha }, actor) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('a plan branch needs an actor', 'foreman-actor');
+    return this.tx(() => {
+      const plan = this.q('SELECT * FROM plans WHERE id = ?').get(planId);
+      if (!plan) throw new OrchError(`no such plan: ${planId}`, 'foreman-no-plan');
+      if (!isLivePlanState(plan.state)) throw new OrchError(`plan ${planId} is ${plan.state}; only a live plan can take a branch`, 'foreman-plan-state');
+      if (branch !== `orch/plan/${planId}`) throw new OrchError(`the plan branch of ${planId} must be orch/plan/${planId}, not ${String(branch)}`, 'foreman-bad-delivery');
+      for (const [name, sha] of [['baseSha', baseSha], ['headSha', headSha]]) {
+        if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) {
+          throw new OrchError(`${name} must be a lower-case 40-hex commit id`, 'foreman-bad-delivery');
+        }
+      }
+      if (typeof base !== 'string' || !base.trim()) throw new OrchError('base must be a non-empty branch name', 'foreman-bad-delivery');
+      if (plan.branch) {
+        if (plan.branch === branch && plan.base === base && plan.base_sha === baseSha && plan.head_sha === headSha) return this.getPlan(planId);
+        throw new OrchError(`plan ${planId} already has branch ${plan.branch} (base ${plan.base}, base_sha ${plan.base_sha}, head_sha ${plan.head_sha})`, 'foreman-plan-state');
+      }
+      this.q('UPDATE plans SET branch = ?, base = ?, base_sha = ?, head_sha = ?, updated_at = ? WHERE id = ?').run(branch, base, baseSha, headSha, nowIso(), planId);
+      this.event('plan-branch-created', { actor, data: { plan: planId, branch, base, base_sha: baseSha } });
+      return this.getPlan(planId);
+    });
   }
 
   getItem(id) {

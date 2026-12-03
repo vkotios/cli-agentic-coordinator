@@ -14,7 +14,7 @@ export const SIZES = ['XS', 'S', 'M'];
 export const LATENCIES = ['blocking', 'today', 'whenever'];
 export const PRIORITIES = ['P0', 'P1', 'P2', 'P3'];
 export const REVIEWS = ['full', 'light'];
-export const PARK_TAGS = ['spec-ambiguous', 'flaky-test', 'timeout', 'scope-violation', 'capability-wall', 'needs-input', 'check-failed', 'setup-failed', 'operator', 'review-breach', 'review-failed', 'review-unresolved'];
+export const PARK_TAGS = ['spec-ambiguous', 'flaky-test', 'timeout', 'scope-violation', 'capability-wall', 'needs-input', 'check-failed', 'setup-failed', 'operator', 'review-breach', 'review-failed', 'review-unresolved', 'base-stale'];
 export const ACCEPTANCE_KINDS = ['command', 'validator', 'rubric'];
 
 export const MAX_HANDOFF_BYTES = 64 * 1024;
@@ -86,6 +86,7 @@ export const DELIVERY_EVENT_KINDS = Object.freeze([
   'plan-merged',
   'delivery-started',
   'delivery-finished',
+  'plan-branch-created',
 ]);
 
 export function isProjectId(value) {

@@ -357,3 +357,112 @@ export function reviewTree(dir, baseline, written = [], ref = null, allowlist = 
     return { ok: false, error: String(error.message || error) };
   } finally { inspection.close(); }
 }
+
+// ---- plan-branch ref helpers (L2) -----------------------------------------------------
+//
+// These read and create refs in the project's main checkout, so they run through the same
+// hardened inspection as everything else, with one addition: the private git directory's
+// empty `refs` folder is replaced by a link to the real repository's `refs` (a junction on
+// Windows, exactly as `reviewTree` does) and `packed-refs` is copied in, so git sees the
+// repository's real refs. `inspection.close()` only removes Foreman's private directory:
+// it unlinks the link, it never follows it into the real repository.
+
+/** The only ref shape Foreman ever creates: refs/heads/orch/plan/<plan id>. */
+const PLAN_REF = /^refs\/heads\/orch\/plan\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SHA40 = /^[0-9a-f]{40}$/;
+const ZERO_SHA = '0000000000000000000000000000000000000000';
+
+/**
+ * Run `fn` with a git runner that sees the real repository's refs. The private git
+ * directory's `refs` is a link to `<common>/refs` and `packed-refs` is copied in when it
+ * is a regular file of at most PACKED_REFS_MAX bytes. Closing never touches the real
+ * repository: the link is unlinked, not followed.
+ * @param {string} repo the project's main checkout
+ * @param {(run: (args: string[], options?: {timeout?: number, maxBuffer?: number, env?: Record<string, string>}) => import('node:child_process').SpawnSyncReturns<string>) => any} fn
+ */
+function withRealRefs(repo, fn) {
+  const inspection = openInspection(repo);
+  if (!inspection.ok) {
+    // A git setup failure behaves like a failed git run, never like an empty success.
+    return fn(() => ({ status: -1, stdout: '', stderr: inspection.error, error: new Error(inspection.error) }));
+  }
+  try {
+    const refs = path.join(inspection.root, 'git', 'refs');
+    fs.rmSync(refs, { recursive: true });
+    fs.symlinkSync(path.join(inspection.common, 'refs'), refs, process.platform === 'win32' ? 'junction' : 'dir');
+    try {
+      const packed = readSmall(path.join(inspection.common, 'packed-refs'), PACKED_REFS_MAX);
+      fs.writeFileSync(path.join(inspection.root, 'git', 'packed-refs'), packed);
+    } catch { /* no packed-refs, or not a regular file of a sensible size: loose refs still resolve */ }
+    return fn(inspection.run);
+  } finally {
+    inspection.close();
+  }
+}
+
+/**
+ * The commit `ref` names, as a lower-case hex id, or null: unknown ref, not a commit,
+ * empty, longer than 256 characters, starting with `-`, or a git setup failure.
+ * @param {string} repo the project's main checkout
+ * @param {string} ref a branch name, a full ref, or a sha
+ * @returns {string|null}
+ */
+export function resolveCommit(repo, ref) {
+  if (typeof ref !== 'string' || !ref || ref.length > 256 || ref.startsWith('-')) return null;
+  return withRealRefs(repo, (run) => {
+    const r = run(['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`]);
+    if (r.status !== 0) return null;
+    const sha = r.stdout.trim().toLowerCase();
+    return SHA.test(sha) ? sha : null;
+  });
+}
+
+/**
+ * True when `ancestor` is an ancestor of `descendant`. Both must be 40-hex ids
+ * (anything else throws a TypeError); any git exit status other than 0 (true) and
+ * 1 (false) throws an Error carrying the stderr.
+ * @param {string} repo the project's main checkout
+ * @param {string} ancestor
+ * @param {string} descendant
+ * @returns {boolean}
+ */
+export function isAncestor(repo, ancestor, descendant) {
+  for (const sha of [ancestor, descendant]) {
+    if (typeof sha !== 'string' || !/^[0-9a-fA-F]{40}$/.test(sha)) throw new TypeError('isAncestor needs 40-hex commit ids');
+  }
+  return withRealRefs(repo, (run) => {
+    const r = run(['merge-base', '--is-ancestor', ancestor, descendant]);
+    if (r.status === 0) return true;
+    if (r.status === 1) return false;
+    throw new Error(r.stderr?.trim() || `git merge-base --is-ancestor failed (exit ${r.status})`);
+  });
+}
+
+/**
+ * Create `ref` at `sha` and nothing else. `ref` must be the one plan-branch shape
+ * (refs/heads/orch/plan/<plan id>, no `..`, not ending in `.lock` or `.`) and `sha`
+ * must be a 40-hex id naming an existing commit. The all-zero old value makes git
+ * refuse an existing ref, leaving it untouched; a refusal is a normal return.
+ * @param {string} repo the project's main checkout
+ * @param {string} ref
+ * @param {string} sha
+ * @returns {{ok: true} | {ok: false, error: string}}
+ */
+export function createRef(repo, ref, sha) {
+  if (typeof ref !== 'string' || !PLAN_REF.test(ref) || ref.includes('..') || ref.endsWith('.lock') || ref.endsWith('.')) {
+    return { ok: false, error: `refused: "${String(ref)}" is not a plan branch ref (refs/heads/orch/plan/<plan id>)` };
+  }
+  if (typeof sha !== 'string' || !/^[0-9a-fA-F]{40}$/.test(sha)) {
+    return { ok: false, error: 'refused: the target must be a 40-hex commit id' };
+  }
+  const target = sha.toLowerCase();
+  return withRealRefs(repo, (run) => {
+    const type = run(['cat-file', '-t', target]);
+    if (type.status !== 0 || type.stdout.trim() !== 'commit') {
+      return { ok: false, error: `refused: ${target} is not a commit in ${repo}` };
+    }
+    const r = run(['update-ref', ref, target, ZERO_SHA]);
+    if (r.status !== 0) return { ok: false, error: r.stderr?.trim() || `git update-ref refused ${ref} (exit ${r.status})` };
+    return { ok: true };
+  });
+}

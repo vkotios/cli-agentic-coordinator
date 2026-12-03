@@ -13,7 +13,7 @@ import { Store, SCHEMA_VERSION } from '../src/foreman/store.mjs';
 import { TRANSITIONS, STATES, LIVE_PLAN_STATES, isLivePlanState, DELIVERY_EVENT_KINDS } from '../src/foreman/schema.mjs';
 import { addProject, submitPlan, approvePlan } from '../src/foreman/api.mjs';
 import { enqueueLegacyFixture, fixtureTask } from './foreman-fixtures.mjs';
-import { DEFAULT_SETTINGS, readSettings, saveSettings, validateDeliverySettings, deliveryFor } from '../src/foreman/settings.mjs';
+import { DEFAULT_SETTINGS, readSettings, saveSettings, validateDeliverySettings, deliveryFor, isDeliveryRemote } from '../src/foreman/settings.mjs';
 
 function tempDir(name) {
   const dir = path.join(TEST_ROOT, `fm-${name}-${crypto.randomBytes(3).toString('hex')}`);
@@ -319,7 +319,7 @@ test('delivery plans: pickNext dispatches items of live plans only', () => {
 
 test('delivery events: the vocabulary is exact and ASCII kebab-case', () => {
   assert.deepEqual([...DELIVERY_EVENT_KINDS], ['item-integration-pending', 'item-integrated', 'integration-ci-failed', 'ci-failed', 'ci-passed',
-    'pr-feedback-limit', 'plan-review', 'plan-merged', 'delivery-started', 'delivery-finished']);
+    'pr-feedback-limit', 'plan-review', 'plan-merged', 'delivery-started', 'delivery-finished', 'plan-branch-created']);
   for (const kind of DELIVERY_EVENT_KINDS) assert.match(kind, /^[a-z0-9]+(-[a-z0-9]+)*$/);
 });
 
@@ -577,4 +577,38 @@ test('delivery settings: every invalid patch is refused with a delivery. message
     assert.throws(() => saveSettings(store, { delivery: { merge: 'yes' } }, 'test'), /delivery\.merge/);
     assert.deepEqual(store.getSetting('foreman', {}), before);
   } finally { done(); }
+});
+
+test('deliveries: beginDelivery lower-cases the shas before inserting them', () => {
+  const { store, done } = fresh('delivery-sha-case');
+  try {
+    const res = submitPlan(store, plan(), 'test');
+    const upper = 'A'.repeat(20) + 'B'.repeat(20);
+    const delivery = store.beginDelivery({ plan: res.plan.id, kind: 'push', beforeSha: upper, targetSha: upper, actor: 'test' });
+    assert.equal(delivery.before_sha, 'a'.repeat(20) + 'b'.repeat(20));
+    assert.equal(delivery.target_sha, 'a'.repeat(20) + 'b'.repeat(20));
+    const row = store.getDelivery(delivery.id);
+    assert.equal(row.before_sha, 'a'.repeat(20) + 'b'.repeat(20));
+    assert.equal(row.target_sha, 'a'.repeat(20) + 'b'.repeat(20));
+    // Mixed case is lower-cased too, and a lower-case sha is stored as it is.
+    const mixed = store.beginDelivery({ plan: res.plan.id, kind: 'push', beforeSha: 'aAbB'.repeat(10), targetSha: 'c'.repeat(40), actor: 'test' });
+    assert.equal(mixed.before_sha, 'aabb'.repeat(10));
+    assert.equal(mixed.target_sha, 'c'.repeat(40));
+    // Non-hex input is still refused before anything is written.
+    assert.throws(() => store.beginDelivery({ plan: res.plan.id, kind: 'push', beforeSha: 'Z'.repeat(40), actor: 'test' }), code('foreman-bad-delivery'));
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM deliveries').get().n, 2);
+  } finally { done(); }
+});
+
+test('delivery settings: isDeliveryRemote accepts exactly what the remote setting accepts', () => {
+  const accepted = ['origin', 'up.stream', 'a'.repeat(64), 'A9._-', '0'];
+  const refused = ['', '.', '..', '.x', '-x', 'a'.repeat(65), 'bad remote', 'a/b', 'a b', null, undefined, 7, {}, ['origin'], 'origin\n'];
+  for (const remote of accepted) {
+    assert.equal(isDeliveryRemote(remote), true, JSON.stringify(remote));
+    assert.equal(validateDeliverySettings({ remote }).remote, remote, 'the setting validator agrees');
+  }
+  for (const remote of refused) {
+    assert.equal(isDeliveryRemote(/** @type {any} */ (remote)), false, JSON.stringify(remote));
+    assert.throws(() => validateDeliverySettings({ remote: /** @type {any} */ (remote) }), /delivery\.remote/, 'the setting validator refuses it too');
+  }
 });

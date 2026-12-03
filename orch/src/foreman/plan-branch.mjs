@@ -1,0 +1,130 @@
+// L2: a delivery-enabled plan gets its own git branch, `orch/plan/<plan id>`, created once
+// from a fetched, fast-forwarded start point through hardened git (git.mjs), and every item
+// of the plan launches from the plan branch tip. A plan whose base cannot be brought up to
+// date parks its items with the `base-stale` tag (dispatcher.mjs).
+//
+// The fetch itself is an injected function (`fetchBase`): no real network fetch exists in
+// this slice, and with none configured a delivery-enabled plan cannot get a branch. All git
+// access goes through the hardened inspection in git.mjs; the owner's branches (the default
+// branch, `origin/*`, every other ref) are never touched: only the one new plan branch ref
+// is ever created.
+import { resolveCommit, isAncestor, createRef } from './git.mjs';
+import { isDeliveryRemote } from './settings.mjs';
+import { isLivePlanState } from './schema.mjs';
+
+/** A plan id as insertPlanBatch generates them fits this pattern (project id + "-plan-" + 4 digits). */
+const PLAN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SHA40 = /^[0-9a-f]{40}$/;
+
+/** The plan branch name and full ref of a plan. */
+export function planBranchName(planId) {
+  return `orch/plan/${planId}`;
+}
+export function planBranchRef(planId) {
+  return `refs/heads/${planBranchName(planId)}`;
+}
+
+/**
+ * The contract of the injected fetch: after a fetch, the remote's `branch` points to `sha`
+ * and its objects are already present in `repo`.
+ * @typedef {(input: {repo: string, remote: string, branch: string}) => Promise<{ok: true, sha: string} | {ok: false, reason: string}>} FetchBase
+ */
+
+/**
+ * Make sure the plan has its branch, creating it once from the fetched start point when it
+ * does not. Never throws for an expected failure. Steps, in order:
+ *   1. the plan must exist and be in a live plan state;
+ *   2. an existing branch is used as it is (its tip must still contain the recorded base);
+ *   3. a `preparing` plan-branch delivery row is reconciled against the actual refs first;
+ *   4. the start point is the fetched remote tip, but only when the local default branch is
+ *      contained in it (the local default branch ref itself is never moved);
+ *   5. the ref is created through hardened git, read back, and only then recorded.
+ * @param {{store: any, planId: string, project: {repo: string, default_branch: string}, delivery: any, fetchBase: FetchBase|null, actor: string}} param0
+ * @returns {Promise<{ok: true, sha: string, created: boolean} | {ok: false, reason: string}>}
+ */
+export async function ensurePlanBranch({ store, planId, project, delivery, fetchBase, actor }) {
+  const repo = project.repo;
+  // 1. The plan must exist and be live.
+  const plan = store.getPlan(planId);
+  if (!plan) return { ok: false, reason: `no such plan: ${planId}` };
+  if (!isLivePlanState(plan.state)) return { ok: false, reason: `plan ${planId} is ${plan.state}; only a live plan gets a branch` };
+
+  // 2. An existing branch is used as it is; the fetch is not called.
+  if (plan.branch) {
+    const tip = resolveCommit(repo, `refs/heads/${plan.branch}`);
+    if (!tip) return { ok: false, reason: 'plan branch is missing' };
+    if (plan.base_sha && (!SHA40.test(plan.base_sha) || !SHA40.test(tip) || !isAncestor(repo, plan.base_sha, tip))) {
+      return { ok: false, reason: 'plan branch no longer contains its base' };
+    }
+    return { ok: true, sha: tip, created: false };
+  }
+
+  // 3. Reconcile a `preparing` plan-branch delivery against the actual refs, never redo it blindly.
+  for (const row of store.listDeliveries({ plan: planId, state: 'preparing' })) {
+    if (row.kind !== 'plan-branch') continue;
+    const ref = row.data?.ref;
+    const target = typeof row.target_sha === 'string' ? row.target_sha.toLowerCase() : null;
+    const current = typeof ref === 'string' && ref ? resolveCommit(repo, ref) : null;
+    if (current && target && SHA40.test(target) && current === target) {
+      // (a) the ref landed exactly where the row said: record it and finish the row.
+      try {
+        store.setPlanBranch(planId, {
+          branch: ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref,
+          base: typeof row.data?.base === 'string' && row.data.base ? row.data.base : project.default_branch,
+          baseSha: target,
+          headSha: current,
+        }, actor);
+        store.finishDelivery(row.id, 'done', null, actor);
+        return { ok: true, sha: current, created: false };
+      } catch (error) {
+        store.finishDelivery(row.id, 'failed', { error: String(error && error.message ? error.message : error) }, actor);
+        return { ok: false, reason: `could not record the reconciled plan branch: ${String(error && error.message ? error.message : error)}` };
+      }
+    }
+    if (!current) {
+      // (b) the ref was never created: abandon the row and continue with a fresh start point.
+      store.finishDelivery(row.id, 'abandoned', { reason: 'ref was not created' }, actor);
+      continue;
+    }
+    // (c) the ref exists at another commit: fail and leave the ref untouched.
+    store.finishDelivery(row.id, 'failed', { ref, expected: target, actual: current }, actor);
+    return { ok: false, reason: 'plan branch ref exists at an unexpected commit' };
+  }
+
+  // 4. The start point: the fetched remote tip, only when the local default branch is contained in it.
+  if (!isDeliveryRemote(delivery?.remote)) return { ok: false, reason: `invalid delivery remote: ${JSON.stringify(delivery?.remote ?? null)}` };
+  if (typeof fetchBase !== 'function') return { ok: false, reason: 'no fetch configured' };
+  let fetched;
+  try {
+    fetched = await fetchBase({ repo, remote: delivery.remote, branch: project.default_branch });
+  } catch (error) {
+    return { ok: false, reason: `fetch failed: ${String(error && error.message ? error.message : error)}` };
+  }
+  if (!fetched || fetched.ok !== true) return { ok: false, reason: String(fetched?.reason ?? 'fetch failed') };
+  const sha = typeof fetched.sha === 'string' ? fetched.sha.toLowerCase() : '';
+  if (!SHA40.test(sha)) return { ok: false, reason: `fetch returned an invalid sha: ${JSON.stringify(fetched.sha ?? null)}` };
+  if (resolveCommit(repo, sha) !== sha) return { ok: false, reason: `the fetched commit ${sha} is not present in the repository` };
+  const local = resolveCommit(repo, `refs/heads/${project.default_branch}`);
+  if (!local) return { ok: false, reason: `the local base branch ${project.default_branch} does not resolve to a commit` };
+  const start = local === sha || (SHA40.test(local) && isAncestor(repo, local, sha)) ? sha : null;
+  if (!start) return { ok: false, reason: 'base is stale: the local default branch has commits the remote does not (or the two diverged)' };
+
+  // 5. Create the ref: the delivery row is written before any ref exists, the ref is
+  // created and read back, and only a matching read-back is recorded on the plan.
+  if (!PLAN_ID.test(planId)) return { ok: false, reason: `plan id ${JSON.stringify(planId)} does not fit the plan branch pattern` };
+  const ref = planBranchRef(planId);
+  const row = store.beginDelivery({ plan: planId, kind: 'plan-branch', beforeSha: null, targetSha: start, data: { ref, base: project.default_branch, remote: delivery.remote }, actor });
+  const created = createRef(repo, ref, start);
+  if (!created.ok) {
+    store.finishDelivery(row.id, 'failed', { error: created.error }, actor);
+    return { ok: false, reason: created.error };
+  }
+  const tip = resolveCommit(repo, ref);
+  if (tip !== start) {
+    store.finishDelivery(row.id, 'failed', { error: `read-back mismatch: expected ${start}, got ${String(tip)}` }, actor);
+    return { ok: false, reason: 'plan branch read-back mismatch' };
+  }
+  store.setPlanBranch(planId, { branch: planBranchName(planId), base: project.default_branch, baseSha: start, headSha: start }, actor);
+  store.finishDelivery(row.id, 'done', null, actor);
+  return { ok: true, sha: start, created: true };
+}
