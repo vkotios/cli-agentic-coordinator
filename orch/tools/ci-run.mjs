@@ -71,6 +71,9 @@ export async function executeFiles(root, files, { quiet = false, label = 'files'
         console.log('CI_RESULT ' + JSON.stringify(result));
     return result;
 }
+export function runStressMode(root, policy, options = {}) {
+    return executeFiles(root, policy.stress, { label: 'stress', stress: true, ...options });
+}
 export function saveResult(root, result) { const dir = path.join(root, 'orch/.state-test/ci-results'); fs.mkdirSync(dir, { recursive: true }); const file = path.join(dir, `${result.scope}-${Date.now()}-${process.pid}.json`); fs.writeFileSync(file, JSON.stringify(result, null, 2) + '\n'); if (process.env.GITHUB_STEP_SUMMARY) {
     const rows = result.phases.map(p => `| ${p.groups.join(', ')} | ${p.counts.tests ?? 'unavailable'} | ${p.counts.pass ?? 'unavailable'} | ${p.counts.fail ?? 'unavailable'} | ${p.counts.skipped ?? 'unavailable'} | ${(p.elapsedMs / 1000).toFixed(1)} |`);
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\n### ${result.scope} checks (${result.code === 0 ? 'passed' : 'failed'})\n\nThis reports only the selected groups; full acceptance is a separate result.\n\n| Groups | Tests | Passed | Failed | Skipped | Seconds |\n|---|---:|---:|---:|---:|---:|\n${rows.join('\n')}\n`);
@@ -97,7 +100,7 @@ async function main() {
     else if (mode === 'full')
         ids = Object.keys(policy.groups);
     else if (mode === 'stress') {
-        const result = await executeFiles(ROOT, policy.stress, { label: 'stress', stress: true });
+        const result = await runStressMode(ROOT, policy);
         saveResult(ROOT, result);
         process.exitCode = result.code;
         return;

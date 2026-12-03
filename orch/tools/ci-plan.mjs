@@ -26,8 +26,17 @@ export function stressCallers(root = ROOT) {
     const callers = [];
     for (const file of testInventory(root)) {
         const ast = ts.createSourceFile(file, fs.readFileSync(path.join(root, file), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+        const localNames = new Set(['testReps']);
+        for (const statement of ast.statements) {
+            if (!ts.isImportDeclaration(statement)) continue;
+            const bindings = statement.importClause?.namedBindings;
+            if (!bindings || !ts.isNamedImports(bindings)) continue;
+            for (const { propertyName, name } of bindings.elements) {
+                if ((propertyName ?? name).text === 'testReps') localNames.add(name.text);
+            }
+        }
         let calls = false;
-        const walk = (n) => { if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === 'testReps') calls = true; ts.forEachChild(n, walk); };
+        const walk = (n) => { if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && localNames.has(n.expression.text)) calls = true; ts.forEachChild(n, walk); };
         walk(ast);
         if (calls) callers.push(file);
     }

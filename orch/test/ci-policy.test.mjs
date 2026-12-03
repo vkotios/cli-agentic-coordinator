@@ -129,3 +129,32 @@ test('stress mode runs only the registered stress files, serially, with repetiti
     assert.equal(fs.existsSync(path.join(root, 'orch/plain.ran')), false);
     await assert.rejects(executeFiles(root, [], { quiet: true, label: 'stress', stress: true }), /No CI files/);
 });
+
+test('runStressMode selects the stress inventory from policy', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-stress-mode-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
+    const stress = 'orch/test/stress.test.mjs', plain = 'orch/test/plain.test.mjs';
+    fs.writeFileSync(path.join(root, stress), "import {test} from 'node:test';import assert from 'node:assert/strict';test('stress enabled',()=>assert.equal(process.env.ORCH_TEST_REPS,'stress'));");
+    fs.writeFileSync(path.join(root, plain), "throw new Error('non-stress file ran');");
+    const { runStressMode } = await import('../tools/ci-run.mjs');
+    const out = await runStressMode(root, {
+        stress: [stress], groups: { all: { execution: 'parallel', files: [stress, plain] } },
+    }, { quiet: true });
+    assert.equal(out.scope, 'stress');
+    assert.equal(out.code, 0);
+    assert.deepEqual(out.files, [stress]);
+    assert.equal(out.phases[0].concurrency, 1);
+    assert.equal(out.phases[0].counts.pass, 1);
+});
+
+test('stress inventory finds aliased calls and ignores strings and comments', t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-stress-alias-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
+    const aliased = 'orch/test/aliased.test.mjs', plain = 'orch/test/plain.test.mjs';
+    const imported = "import { testReps as reps } from './helpers.mjs';\n";
+    fs.writeFileSync(path.join(root, aliased), imported + "reps(20, 'ORCH_TEST_REPS');\n");
+    fs.writeFileSync(path.join(root, plain), imported + "// reps(20);\nconst text = 'reps(20)';\n");
+    assert.deepEqual(stressCallers(root), [aliased]);
+});
