@@ -8,7 +8,7 @@
 import crypto from 'node:crypto';
 import { validateTask } from '../routing.mjs';
 
-export const STATES = ['ready', 'blocked', 'running', 'verifying', 'reviewing', 'awaiting-validation', 'needs-review', 'parked', 'done', 'archived'];
+export const STATES = ['ready', 'blocked', 'running', 'verifying', 'reviewing', 'awaiting-validation', 'needs-review', 'integration-pending', 'integrated', 'parked', 'done', 'archived'];
 export const DOMAINS = ['code', 'academic', 'work'];
 export const SIZES = ['XS', 'S', 'M'];
 export const LATENCIES = ['blocking', 'today', 'whenever'];
@@ -55,14 +55,38 @@ export const TRANSITIONS = {
   ready: ['running', 'blocked', 'parked', 'archived'],
   blocked: ['ready', 'parked', 'archived'],
   running: ['verifying', 'parked', 'ready'],
-  verifying: ['needs-review', 'reviewing', 'done', 'parked', 'ready', 'awaiting-validation'],
-  reviewing: ['needs-review', 'ready', 'parked', 'awaiting-validation'],
+  verifying: ['needs-review', 'reviewing', 'done', 'parked', 'ready', 'awaiting-validation', 'integration-pending'],
+  reviewing: ['needs-review', 'ready', 'parked', 'awaiting-validation', 'integration-pending'],
   'awaiting-validation': ['needs-review', 'ready', 'parked'],
   'needs-review': ['done', 'parked', 'ready', 'archived', 'reviewing'],
+  'integration-pending': ['integrated', 'ready', 'parked', 'awaiting-validation'],
+  integrated: ['done', 'ready', 'parked', 'archived'],
   parked: ['ready', 'archived', 'reviewing', 'needs-review'],
   done: ['archived'],
   archived: [],
 };
+
+/** Plan states whose items may still dispatch: the plan is approved or being delivered. */
+export const LIVE_PLAN_STATES = Object.freeze(['approved', 'integrating', 'plan-review', 'pr-open']);
+
+/** True only for a plan state whose items are still live (dispatchable). */
+export function isLivePlanState(state) {
+  return LIVE_PLAN_STATES.includes(state);
+}
+
+/** The delivery event vocabulary (L1): every event kind plan delivery may write. */
+export const DELIVERY_EVENT_KINDS = Object.freeze([
+  'item-integration-pending',
+  'item-integrated',
+  'integration-ci-failed',
+  'ci-failed',
+  'ci-passed',
+  'pr-feedback-limit',
+  'plan-review',
+  'plan-merged',
+  'delivery-started',
+  'delivery-finished',
+]);
 
 export function isProjectId(value) {
   return typeof value === 'string' && ID.test(value);

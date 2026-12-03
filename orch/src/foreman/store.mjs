@@ -10,7 +10,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { OrchError } from '../errors.mjs';
-import { TRANSITIONS, PRIORITIES, isProjectId, isItemId, STATES, PARK_TAGS, sha256Hex } from './schema.mjs';
+import { TRANSITIONS, PRIORITIES, isProjectId, isItemId, STATES, PARK_TAGS, sha256Hex, LIVE_PLAN_STATES } from './schema.mjs';
 import { decideNext } from './review-decision.mjs';
 import { decideAttempt } from './review-attempt.mjs';
 import { renderCorrectionContract } from './review-contract.mjs';
@@ -18,7 +18,7 @@ import { gitSafe } from './git.mjs';
 import { verifyRestoredSnapshot } from './review-restore.mjs';
 import { loadConfig } from '../config.mjs';
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 const QUEUE_REVIEW = Symbol('queueReview');
 const OVERRIDE_REVIEW = Symbol('overrideReview');
 
@@ -208,9 +208,56 @@ const MIGRATIONS = [
       if (!row.text_sha256) db.prepare('UPDATE goals SET text_sha256 = ? WHERE project = ? AND id = ?').run(sha256Hex(row.text), row.project, row.id);
     }
   },
+  // 8: plan delivery foundations (L1). The plans table is rebuilt because SQLite cannot
+  // alter a CHECK constraint; existing rows keep every value and gain delivery columns
+  // (NULL). The deliveries table is the crash-safety record for ref moves.
+  // Idempotent: a database downgraded for testing may already carry the v8 tables/columns.
+  (store) => {
+    const db = store.db;
+    const plansSql = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'plans'").get()?.sql ?? '';
+    if (!plansSql.includes('integrating')) {
+      db.exec(`
+      CREATE TABLE plans_v8(
+        id TEXT PRIMARY KEY,
+        project TEXT NOT NULL REFERENCES projects(id),
+        goal TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('proposed','approved','superseded','integrating','plan-review','pr-open','merged','failed')),
+        actor TEXT NOT NULL,
+        at TEXT NOT NULL
+      );
+      INSERT INTO plans_v8(id, project, goal, sha256, state, actor, at)
+        SELECT id, project, goal, sha256, state, actor, at FROM plans;
+      DROP TABLE plans;
+      ALTER TABLE plans_v8 RENAME TO plans;
+      `);
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS plans_project_goal ON plans(project, goal, state);');
+    const planCols = new Set(db.prepare('PRAGMA table_info(plans)').all().map((c) => c.name));
+    for (const column of ['branch TEXT', 'base TEXT', 'base_sha TEXT', 'pr_number INTEGER', 'head_sha TEXT', 'updated_at TEXT']) {
+      if (!planCols.has(column.split(' ')[0])) db.exec(`ALTER TABLE plans ADD COLUMN ${column};`);
+    }
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS deliveries(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      plan_id TEXT NOT NULL REFERENCES plans(id),
+      item TEXT REFERENCES items(id),
+      kind TEXT NOT NULL CHECK(kind IN ('plan-branch','integrate','push','pr')),
+      state TEXT NOT NULL CHECK(state IN ('preparing','done','failed','abandoned')),
+      before_sha TEXT,
+      target_sha TEXT,
+      data_json TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS deliveries_plan_state ON deliveries(plan_id, state);
+    `);
+  },
 ];
 
 const PRIORITY_RANK = Object.fromEntries(PRIORITIES.map((p, i) => [p, i]));
+/** The kinds of ref move a delivery row records. */
+const DELIVERY_KINDS = ['plan-branch', 'integrate', 'push', 'pr'];
 
 export function foremanDir(stateRoot) {
   return path.join(stateRoot, 'foreman');
@@ -475,7 +522,7 @@ export class Store {
       const goal = this.ensureGoal(item.project, item.goal_ref, actor);
       if (goal?.status === 'met') throw new OrchError(`goal ${item.project}/${item.goal_ref} is already met; reopen it before adding items`, 'foreman-goal-met');
     }
-    const unmet = item.depends_on.filter((dep) => this.q('SELECT state FROM items WHERE id = ?').get(dep)?.state !== 'done');
+    const unmet = item.depends_on.filter((dep) => !['done', 'integrated'].includes(this.q('SELECT state FROM items WHERE id = ?').get(dep)?.state));
     const state = unmet.length ? 'blocked' : 'ready';
     const at = nowIso();
     const { handoff, notes, out_of_scope: outOfScope, ...rest } = item;
@@ -620,6 +667,76 @@ export class Store {
     });
   }
 
+  // ---- deliveries ---------------------------------------------------------------------
+
+  /** One delivery row with `data` parsed, or null. */
+  getDelivery(id) {
+    const row = this.q('SELECT * FROM deliveries WHERE id = ?').get(id);
+    return row ? { ...row, data: row.data_json ? JSON.parse(row.data_json) : null, data_json: undefined } : null;
+  }
+
+  /**
+   * Record the start of a ref move as a `preparing` row before any side effect, so a crash
+   * leaves evidence to reconcile against the actual refs. The actor is required (the event
+   * needs one). Returns the inserted row with `data` parsed.
+   * @param {{plan: string, item?: string|null, kind: string, beforeSha?: string|null, targetSha?: string|null, data?: any, actor: string}} param0
+   */
+  beginDelivery({ plan, item = null, kind, beforeSha = null, targetSha = null, data = null, actor }) {
+    return this.tx(() => {
+      if (!DELIVERY_KINDS.includes(kind)) throw new OrchError(`invalid delivery kind ${kind}`, 'foreman-bad-delivery');
+      if (!this.getPlan(plan)) throw new OrchError(`no such plan: ${plan}`, 'foreman-no-plan');
+      if (item && !this.q('SELECT 1 FROM items WHERE id = ?').get(item)) throw new OrchError(`no such item: ${item}`, 'foreman-no-item');
+      for (const sha of [beforeSha, targetSha]) {
+        if (sha !== null && (typeof sha !== 'string' || !/^[a-f0-9]{40}$/i.test(sha))) {
+          throw new OrchError('a delivery sha must be null or 40 hex characters', 'foreman-bad-delivery');
+        }
+      }
+      const at = nowIso();
+      const info = this
+        .q("INSERT INTO deliveries(plan_id, item, kind, state, before_sha, target_sha, data_json, created_at, updated_at) VALUES (?,?,?,'preparing',?,?,?,?,?)")
+        .run(plan, item, kind, beforeSha, targetSha, data === null ? null : JSON.stringify(data), at, at);
+      const row = this.getDelivery(Number(info.lastInsertRowid));
+      this.event('delivery-started', { item: item ?? null, actor, data: { delivery: row.id, plan, kind } });
+      return row;
+    });
+  }
+
+  /**
+   * Finish a `preparing` delivery as `done`, `failed` or `abandoned`. Only a preparing row
+   * can be finished (a second finish changes nothing and throws). `data`, when not null,
+   * replaces the recorded `data_json`.
+   * @param {number|string} id
+   * @param {string} state
+   * @param {any} data null leaves the recorded data_json unchanged
+   * @param {string} actor
+   */
+  finishDelivery(id, state, data, actor) {
+    if (data === undefined || data === null) data = null;
+    return this.tx(() => {
+      if (!['done', 'failed', 'abandoned'].includes(state)) throw new OrchError(`invalid delivery state ${state}`, 'foreman-bad-delivery');
+      const row = this.q('SELECT * FROM deliveries WHERE id = ?').get(id);
+      if (!row) throw new OrchError(`no such delivery: ${id}`, 'foreman-no-delivery');
+      if (row.state !== 'preparing') throw new OrchError(`delivery ${id} is ${row.state}; only a preparing delivery can be finished`, 'foreman-delivery-state');
+      this.q('UPDATE deliveries SET state = ?, data_json = ?, updated_at = ? WHERE id = ?')
+        .run(state, data === null ? row.data_json : JSON.stringify(data), nowIso(), id);
+      this.event('delivery-finished', { item: row.item, actor, data: { delivery: Number(id), plan: row.plan_id, kind: row.kind, from: row.state, to: state } });
+      return this.getDelivery(Number(id));
+    });
+  }
+
+  /** Deliveries ordered by id, filtered by plan and/or state, each with `data` parsed. */
+  /** @param {{plan?: string, state?: string}} [param0] */
+  listDeliveries({ plan, state } = {}) {
+    const where = [];
+    const args = [];
+    if (plan) { where.push('plan_id = ?'); args.push(plan); }
+    if (state) { where.push('state = ?'); args.push(state); }
+    return this
+      .q(`SELECT * FROM deliveries ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id`)
+      .all(...args)
+      .map((row) => ({ ...row, data: row.data_json ? JSON.parse(row.data_json) : null, data_json: undefined }));
+  }
+
   getItem(id) {
     const item = rowItem(this.q('SELECT * FROM items WHERE id = ?').get(id));
     if (!item) return null;
@@ -675,7 +792,7 @@ export class Store {
       const sets = Object.keys(columns).map((k) => `${k} = ?`).join(', ');
       this.q(`UPDATE items SET ${sets} WHERE id = ?`).run(...Object.values(columns).map((v) => (typeof v === 'boolean' ? (v ? 1 : 0) : v)), id);
       this.event('item-' + to, { item: id, run: columns.run_id ?? item.run_id, actor, data: { from: item.state, reason, park_tag: parkTag, ...(data || {}) } });
-      if (to === 'done') this.refreshBlocked(actor);
+      if (to === 'done' || to === 'integrated') this.refreshBlocked(actor);
       return this.getItem(id);
     });
   }
@@ -711,12 +828,12 @@ export class Store {
     });
   }
 
-  /** Items whose dependencies are all done become ready. Returns the ids promoted. */
+  /** Items whose dependencies are all done or integrated become ready. Returns the ids promoted. */
   refreshBlocked(actor) {
     const rows = this
       .q(
         `SELECT i.id FROM items i WHERE i.state = 'blocked' AND NOT EXISTS (
-           SELECT 1 FROM deps d JOIN items x ON x.id = d.depends_on WHERE d.item = i.id AND x.state <> 'done')`,
+           SELECT 1 FROM deps d JOIN items x ON x.id = d.depends_on WHERE d.item = i.id AND x.state NOT IN ('done', 'integrated'))`,
       )
       .all();
     for (const { id } of rows) {
@@ -759,6 +876,8 @@ export class Store {
    * (so no project monopolises the box), oldest item first.
    */
   pickNext() {
+    // The quoted list is built from the frozen constant in code, never from user input.
+    const liveStates = LIVE_PLAN_STATES.map((s) => `'${s}'`).join(', ');
     const rows = this
       .q(
         `SELECT i.* FROM items i
@@ -766,7 +885,7 @@ export class Store {
            JOIN goals g ON g.project = i.project AND g.id = i.goal_ref
            LEFT JOIN plans pl ON pl.id = i.plan_id
           WHERE i.state = 'ready' AND i.paused = 0 AND p.paused = 0 AND g.status = 'approved'
-            AND (i.plan_id IS NULL OR pl.state = 'approved')
+            AND (i.plan_id IS NULL OR pl.state IN (${liveStates}))
             AND NOT EXISTS (
               SELECT 1 FROM reviews r JOIN kv k ON k.key = 'review-cancel:' || r.id
               WHERE r.item = i.id

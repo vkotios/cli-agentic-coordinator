@@ -7,6 +7,7 @@ import { loadQuotaPolicy } from '../quota.mjs';
 import { validateRoutingPolicy } from '../routing.mjs';
 import { DEFAULT_REVIEW_SETTINGS, validateReviewSettings } from './review-settings.mjs';
 import { isProjectQualified } from './canary.mjs';
+import { isProjectId } from './schema.mjs';
 
 export const DEFAULT_SETTINGS = {
   tickSeconds: 60,
@@ -30,6 +31,8 @@ export const DEFAULT_SETTINGS = {
   progress: {},
   /** Owner attention notifications (P2B-S2): opt-in toast/command channels, quiet hours, daily digest time, GUI base URL. */
   attention: { notify: { toast: false, command: null }, quietHours: null, digestTime: null, guiUrl: null },
+  /** Plan delivery (L1): off until `enabled` is true and `projects` names the project. */
+  delivery: { enabled: false, remote: 'origin', draft: false, reviewAgents: ['coderabbitai[bot]', 'cubic-dev-ai[bot]'], prFeedbackRounds: 3, seniorReviewFiles: 20, merge: 'owner', projects: {} },
   review: DEFAULT_REVIEW_SETTINGS,
 };
 
@@ -42,6 +45,7 @@ export function readSettings(store) {
     storedAttention.notify && typeof storedAttention.notify === 'object' && !Array.isArray(storedAttention.notify)
       ? storedAttention.notify
       : {};
+  const storedDelivery = isPlainObject(stored.delivery) ? stored.delivery : {};
   return {
     ...DEFAULT_SETTINGS,
     ...stored,
@@ -51,6 +55,7 @@ export function readSettings(store) {
       ...storedAttention,
       notify: { ...DEFAULT_SETTINGS.attention.notify, ...storedNotify },
     },
+    delivery: { ...structuredClone(DEFAULT_SETTINGS.delivery), ...storedDelivery },
   };
 }
 
@@ -123,6 +128,95 @@ export function validateAttentionSettings(attention) {
   return attention;
 }
 
+const DELIVERY_KEYS = new Set(['enabled', 'remote', 'draft', 'reviewAgents', 'prFeedbackRounds', 'seniorReviewFiles', 'merge', 'projects']);
+const DELIVERY_REMOTE = /^[A-Za-z0-9._-]{1,64}$/;
+const DELIVERY_AGENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,38}(\[bot\])?$/;
+
+/**
+ * Strictly validate a `delivery` settings patch (L1). Only keys present in the patch are
+ * checked, so a partial patch is fine; unknown keys and malformed values are rejected.
+ * @param {any} delivery
+ */
+export function validateDeliverySettings(delivery) {
+  if (!isPlainObject(delivery)) throw new Error('delivery must be an object');
+  for (const key of Object.keys(delivery)) {
+    if (!DELIVERY_KEYS.has(key)) throw new Error(`delivery.${key}: unknown delivery setting`);
+  }
+  if (Object.hasOwn(delivery, 'enabled') && typeof delivery.enabled !== 'boolean') {
+    throw new Error('delivery.enabled must be a boolean');
+  }
+  if (Object.hasOwn(delivery, 'draft') && typeof delivery.draft !== 'boolean') {
+    throw new Error('delivery.draft must be a boolean');
+  }
+  if (Object.hasOwn(delivery, 'remote')) {
+    const remote = delivery.remote;
+    if (typeof remote !== 'string' || !DELIVERY_REMOTE.test(remote) || remote.startsWith('-')) {
+      throw new Error('delivery.remote must be a remote name of 1 to 64 letters, digits, dots, underscores or hyphens, not starting with a hyphen');
+    }
+  }
+  if (Object.hasOwn(delivery, 'reviewAgents')) {
+    const agents = delivery.reviewAgents;
+    if (!Array.isArray(agents) || agents.length > 20 || new Set(agents).size !== agents.length ||
+        !agents.every((a) => typeof a === 'string' && DELIVERY_AGENT.test(a))) {
+      throw new Error('delivery.reviewAgents must be an array of at most 20 distinct login strings (optionally [bot] logins)');
+    }
+  }
+  if (Object.hasOwn(delivery, 'prFeedbackRounds')) {
+    const rounds = delivery.prFeedbackRounds;
+    if (!Number.isInteger(rounds) || rounds < 1 || rounds > 10) {
+      throw new Error('delivery.prFeedbackRounds must be a whole number from 1 to 10');
+    }
+  }
+  if (Object.hasOwn(delivery, 'seniorReviewFiles')) {
+    const files = delivery.seniorReviewFiles;
+    if (!Number.isInteger(files) || files < 1 || files > 500) {
+      throw new Error('delivery.seniorReviewFiles must be a whole number from 1 to 500');
+    }
+  }
+  if (Object.hasOwn(delivery, 'merge') && !['owner', 'auto'].includes(delivery.merge)) {
+    throw new Error('delivery.merge must be "owner" or "auto"');
+  }
+  if (Object.hasOwn(delivery, 'projects')) {
+    const projects = delivery.projects;
+    if (!isPlainObject(projects)) throw new Error('delivery.projects must be an object keyed by project id');
+    for (const [id, value] of Object.entries(projects)) {
+      if (!isProjectId(id)) throw new Error(`delivery.projects: ${id} is not a project id`);
+      if (!isPlainObject(value)) throw new Error(`delivery.projects.${id} must be an object`);
+      for (const key of Object.keys(value)) {
+        if (key !== 'merge') throw new Error(`delivery.projects.${id}.${key}: unknown project delivery setting`);
+      }
+      if (Object.hasOwn(value, 'merge') && !['owner', 'auto'].includes(value.merge)) {
+        throw new Error(`delivery.projects.${id}.merge must be "owner" or "auto"`);
+      }
+    }
+  }
+  return delivery;
+}
+
+/**
+ * The delivery configuration for one project, or null when delivery is not enabled for it:
+ * `delivery.enabled` must be true and `projects` must carry an own key for the project
+ * (so the id `constructor` never matches through the prototype). Pure: reads only the
+ * settings object it is given.
+ * @param {any} settings
+ * @param {string} projectId
+ */
+export function deliveryFor(settings, projectId) {
+  const delivery = isPlainObject(settings?.delivery) ? settings.delivery : null;
+  if (!delivery || delivery.enabled !== true) return null;
+  const projects = isPlainObject(delivery.projects) ? delivery.projects : null;
+  if (!projects || !Object.hasOwn(projects, projectId)) return null;
+  const project = isPlainObject(projects[projectId]) ? projects[projectId] : {};
+  return {
+    remote: delivery.remote,
+    draft: delivery.draft,
+    reviewAgents: [...(Array.isArray(delivery.reviewAgents) ? delivery.reviewAgents : [])],
+    prFeedbackRounds: delivery.prFeedbackRounds,
+    seniorReviewFiles: delivery.seniorReviewFiles,
+    merge: project.merge ?? delivery.merge,
+  };
+}
+
 // The seam is supplied by trusted application code, never by the settings patch.
 // By default, activation requires passing loop drills and project acceptance canary.
 export function loadReviewFacts(store, review) {
@@ -164,6 +258,7 @@ export function saveSettings(store, patch, actor, trusted = {}) {
     throw new Error('purgeIgnored must be a JSON array of strings');
   }
   if (Object.hasOwn(patch, 'attention')) validateAttentionSettings(patch.attention);
+  if (Object.hasOwn(patch, 'delivery')) validateDeliverySettings(patch.delivery);
   return store.tx(() => {
     const current = store.getSetting('foreman', {}).value || {};
     const next = { ...current, ...patch };
@@ -177,6 +272,18 @@ export function saveSettings(store, patch, actor, trusted = {}) {
         ...currentAttention,
         ...patch.attention,
         notify: { ...DEFAULT_SETTINGS.attention.notify, ...currentNotify, ...patchNotify },
+      };
+    }
+    if (Object.hasOwn(patch, 'delivery')) {
+      // Deep-merge so a partial delivery patch never wipes the keys it does not mention;
+      // projects and reviewAgents replace, so a project or an agent can be removed.
+      const currentDelivery = isPlainObject(current.delivery) ? current.delivery : {};
+      next.delivery = {
+        ...DEFAULT_SETTINGS.delivery,
+        ...currentDelivery,
+        ...patch.delivery,
+        projects: { ...(patch.delivery.projects ?? currentDelivery.projects ?? {}) },
+        reviewAgents: [...(patch.delivery.reviewAgents ?? currentDelivery.reviewAgents ?? DEFAULT_SETTINGS.delivery.reviewAgents)],
       };
     }
     if (Object.hasOwn(patch, 'review')) {

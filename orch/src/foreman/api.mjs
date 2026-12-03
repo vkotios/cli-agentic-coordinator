@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { OrchError } from '../errors.mjs';
 import { loadConfig } from '../config.mjs';
 import { Store } from './store.mjs';
-import { validateItem, validatePlan, planSha256, isProjectId, validateSetup, PARK_TAGS } from './schema.mjs';
+import { validateItem, validatePlan, planSha256, isProjectId, validateSetup, PARK_TAGS, isLivePlanState } from './schema.mjs';
 import { VERDICTS } from './progress.mjs';
 import { readRun } from '../store.mjs';
 import { reviewTree, gitSafe } from './git.mjs';
@@ -86,10 +86,10 @@ export function submitPlan(store, raw, actor) {
   const goalId = raw && typeof raw === 'object' && !Array.isArray(raw) && raw.goal && typeof raw.goal === 'object' && typeof raw.goal.id === 'string' ? raw.goal.id.trim() : null;
   const dispatchable = (i) => {
     if (['done', 'archived', 'integrated'].includes(i.state)) return false;
-    if (goalId && i.goal_ref === goalId && i.plan_id && store.getPlan(i.plan_id)?.state === 'approved') return false;
+    if (goalId && i.goal_ref === goalId && i.plan_id && isLivePlanState(store.getPlan(i.plan_id)?.state)) return false;
     const goal = store.q('SELECT status FROM goals WHERE project = ? AND id = ?').get(i.project, i.goal_ref);
     if (goal?.status !== 'approved') return false;
-    if (i.plan_id) return store.getPlan(i.plan_id)?.state === 'approved';
+    if (i.plan_id) return isLivePlanState(store.getPlan(i.plan_id)?.state);
     return true;
   };
   const ctx = {

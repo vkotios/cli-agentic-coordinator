@@ -58,6 +58,7 @@
         "orch/test/keeper-control.test.mjs",
         "orch/test/queuedriver.test.mjs",
         "orch/test/foreman-store.test.mjs",
+        "orch/test/foreman-delivery-store.test.mjs",
         "orch/test/foreman-intake.test.mjs",
         "orch/test/foreman-review-decision.test.mjs",
         "orch/test/foreman-review-report.test.mjs",

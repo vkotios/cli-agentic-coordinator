@@ -517,3 +517,28 @@ test('intake hardening: equivalent allowlists, replacement dep refusal, standalo
     done();
   }
 });
+
+test('intake: a replacement plan ignores live-plan items of its own goal but counts integrating items of other goals', () => {
+  const { store, done } = fresh('live-plan-overlap');
+  try {
+    // An approved plan for g1 with one open item.
+    const first = submitPlan(store, { ...plan(), goal: { id: 'g1', text: 'First' } }, 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, first.plan.id, first.sha256, 'test');
+    // A replacement plan for the same goal may overlap the approved plan's item.
+    const replacement = submitPlan(store, { ...plan(), goal: { id: 'g1', text: 'First' } }, 'test');
+    assert.equal(replacement.plan.state, 'proposed');
+    assert.equal(store.getPlan(first.plan.id).state, 'superseded');
+    // An integrating plan's item under another goal is dispatchable: overlap must be ordered.
+    const other = submitPlan(store, { project: 'alpha', goal: { id: 'g2', text: 'Second' }, items: [{ id: 'a', ...baseItem({ allowlist: ['z.mjs'] }) }] }, 'test');
+    store.setGoalStatus('alpha', 'g2', 'approved', 'test');
+    approvePlan(store, other.plan.id, other.sha256, 'test');
+    store.q('UPDATE plans SET state = ? WHERE id = ?').run('integrating', other.plan.id);
+    assert.throws(
+      () => submitPlan(store, { project: 'alpha', goal: { id: 'g3', text: 'Third' }, items: [{ id: 'x', ...baseItem({ allowlist: ['z.mjs'] }) }] }, 'test'),
+      (/** @type {any} */ e) => e.code === 'foreman-bad-plan' && /overlaps open item/.test(e.details.join('\n')),
+    );
+  } finally {
+    done();
+  }
+});
