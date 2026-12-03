@@ -418,6 +418,7 @@ export async function cmdForeman(args, io = console, options = {}) {
       case 'requeue': {
         const item = requeueItem(store, a1, actor);
         out(args, io, item, `${item.id} is ready again`);
+        if (!args.json && item.warning) io.log(item.warning);
         return { ...item, exitCode: 0 };
       }
       case 'archive': {

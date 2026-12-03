@@ -329,7 +329,7 @@ async function cancelAbandonedReviews(d, settings) {
       if (current?.state === 'ready' && current.attempt === row.attempt && latest(d, current)?.id === row.id) {
         d.store.transition(row.item, 'parked', {
           actor: settings.actor, parkTag: 'needs-input',
-          reason: `abandoned reviewer ${row.review_id} could not be cancelled after ${REVIEW_CANCEL_MAX_FAILURES} attempts; cancel its run and release the claim by hand`,
+          reason: `abandoned reviewer ${row.review_id} could not be cancelled after ${REVIEW_CANCEL_MAX_FAILURES} attempts; cancel its run and release the claim by hand; requeueing before the reviewer run is cancelled leaves it running`,
         });
       }
       d.store.event('review-cancel-gave-up', {
@@ -395,6 +395,16 @@ async function cancelAbandonedReviews(d, settings) {
     }
     const finished = await d.call(finishArgv, { expectedClaimToken: row.claim_token });
     if (finished.code === 'claim-changed') { await handleClaimChange(); continue; }
+    const removeError = finished.out?.worktree_remove_error;
+    const errorText = typeof removeError === 'string' ? removeError : '';
+    if (finished.out?.worktree_removed === false || errorText) {
+      d.store.event('review-cancel-failed', {
+        item: item.id, run: row.run_id, actor: settings.actor,
+        data: { review: row.review_id, exit: finished.exitCode, text: (errorText || finished.error || 'review worktree could not be removed').slice(0, 300) },
+      });
+      recordFailure();
+      continue;
+    }
     if (!finished.out && finished.code !== 'review-context-unavailable') { recordFailure(); continue; }
     await d.releaseBoundClaim(item, settings, row.claim_token, () => {
       const current = d.store.getItem(row.item), review = current && latest(d, current);

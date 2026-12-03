@@ -168,7 +168,7 @@ export function requeueItem(store, id, actor, reason = 'requeued') {
     const prevRun = store.currentRun(id);
     let prevCorrection = null;
     try { prevCorrection = JSON.parse(store.kvGet(`correction:${id}`) || 'null'); } catch { prevCorrection = null; }
-    const lastReview = store.q('SELECT attempt, run_row_id, claim_token FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
+    const lastReview = store.q('SELECT attempt, run_row_id, claim_token, review_id FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
     const item = store.transition(id, 'ready', { actor, reason, patch: { failed_reviews: 0, improvement_rounds: 0, phase: 'local', carry: null, waiting_for: null } });
     const readyCorrectionToken = prevCorrection?.status === 'ready' && prevCorrection.attempt === item.attempt && typeof prevCorrection.claimToken === 'string' && prevCorrection.claimToken ? prevCorrection.claimToken : null;
     const reviewToken = lastReview?.attempt === item.attempt && (!prevRun || lastReview.run_row_id === prevRun.id) && typeof lastReview.claim_token === 'string' && lastReview.claim_token ? lastReview.claim_token : null;
@@ -198,7 +198,15 @@ export function requeueItem(store, id, actor, reason = 'requeued') {
     store.kvSet(`manual-requeue:${id}`, String(item.attempt));
     if (prevToken) store.kvSet(`manual-requeue-claim:${id}`, JSON.stringify({ attempt: item.attempt, token: prevToken }));
     else store.kvDelete(`manual-requeue-claim:${id}`);
-    return item;
+    if (!lastReview?.review_id) return item;
+    const gaveUp = store.q(`SELECT json_extract(data_json, '$.reviewRun') AS reviewRun FROM events
+      WHERE item = ? AND kind = 'review-cancel-gave-up' AND json_extract(data_json, '$.review') = ?
+      ORDER BY seq DESC LIMIT 1`).get(id, lastReview.review_id);
+    if (!gaveUp) return item;
+    store.event('requeue-orphan-reviewer-warning', {
+      item: id, actor, data: { review: lastReview.review_id, reviewRun: gaveUp.reviewRun },
+    });
+    return { ...item, warning: 'The reviewer of the previous attempt could not be cancelled and may still be running. Cancel its run by hand.' };
   });
 }
 
