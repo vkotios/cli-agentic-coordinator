@@ -79,7 +79,7 @@ async function act(label, fn) {
   const my = epoch;
   try {
     const result = await fn();
-    if (my === epoch) { notice(label); await refresh(true); }
+    if (my === epoch) { notice(typeof label === 'function' ? label(result) : label); await refresh(true); }
     return result;
   } catch (error) {
     if (my === epoch) notice(error.details?.length ? `${error.message}` : error.message);
@@ -390,7 +390,7 @@ function itemDetail({ item, events, checks, runs, review, superseded }) {
     const r = await ask({ title: `Park ${item.id}?`, text: 'It will not start until you requeue it.', action: 'Park', reason: true });
     if (r) await act('Parked.', () => post('park', { reason: r.reason }));
   }));
-  if (['parked', 'needs-review'].includes(item.state)) a.push(button('Requeue', () => act('Back in the queue.', () => post('requeue'))));
+  if (['parked', 'needs-review'].includes(item.state)) a.push(button('Requeue', () => act((result) => result?.warning ? `Back in the queue. Warning: ${result.warning}` : 'Back in the queue.', () => post('requeue'))));
   if (item.state === 'needs-review') a.push(button('Accept…', async () => {
     const r = await ask({ title: `Accept ${item.id}?`, text: 'Use this after you have reviewed and merged the work yourself. The Foreman does not merge. Its worktree is kept until you clean it up.', action: 'Accept' });
     if (r) await act('Accepted.', () => post('accept'));

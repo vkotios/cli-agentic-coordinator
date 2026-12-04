@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { TEST_ROOT, orch } from './helpers.mjs';
 import { validateItem } from '../src/foreman/schema.mjs';
-import { Store, SCHEMA_VERSION } from '../src/foreman/store.mjs';
+import { Store, SCHEMA_VERSION, matchPriorFinding } from '../src/foreman/store.mjs';
 import { acquireForemanLock, foremanHolder } from '../src/foreman/lock.mjs';
 import { addProject, parkItem, requeueItem, showOperatorReview, validateOperatorReview, skipOperatorAdvice, readOperatorReviewDiff, overrideOperatorReviewPass, acceptItem, addProjectLearning, listProjectLearnings, promoteProjectLearning } from '../src/foreman/api.mjs';
 import { enqueueLegacyFixture, fixtureTask } from './foreman-fixtures.mjs';
@@ -233,6 +233,96 @@ for (const scenario of ['unchanged finding file', 'unprovable finding path', 'T3
         assert.equal(history[1].decision, 'validate');
       }
     }
+  } finally { store.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('review attempt boundary: renumbered finding repeats, new defect at F1 does not', () => {
+  for (const scenario of ['renumbered', 'new-defect']) {
+    const { root, store, repo } = fresh(`attempt-renumber-${scenario}`);
+    try {
+      const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true }).trim();
+      git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid');
+      fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+      fs.writeFileSync(path.join(repo, 'test/parser.test.mjs'), 'same');
+      fs.writeFileSync(path.join(repo, 'other'), 'baseline');
+      git('add', '.'); git('commit', '-qm', 'baseline');
+      const baseline = git('rev-parse', 'HEAD');
+      const item = enqueueLegacyFixture(store, good(), 'test'), route = { cli: 'fake', model: 'worker' };
+      const first = { id: 'F1', kind: 'defect', severity: 'High', in_scope: true, path: 'test/parser.test.mjs', line: 1, claim: 'Wrong', evidence: 'Observed', expected: 'Correct', category: 'off-spec done' };
+      const second = scenario === 'renumbered'
+        ? { ...first, id: 'F2' }
+        : { ...first, claim: 'A different fault' };
+      let intent = null;
+      for (let n = 1; n <= 2; n++) {
+        fs.writeFileSync(path.join(repo, 'other'), `attempt ${n}`);
+        git('add', '.'); git('commit', '-qm', `attempt ${n}`);
+        const run = store.startRun(item.id, route, 'test', intent);
+        store.updateRun(run.id, { run_id: `run-${n}` });
+        store.transition(item.id, 'verifying', { actor: 'test' });
+        const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: `run-${n}`, snapshot: git('rev-parse', 'HEAD'), tree: git('rev-parse', 'HEAD^{tree}'), baseline, claimToken: 'claim', autoReview: true }, 'test');
+        store.prepareReview(item.id, row); store.attachReview(item.id, row, `rv-${n}`);
+        store.finishReview(item.id, row, `rv-${n}`, { outcome: 'send-back', containment: 'clear', unresolved: false, findings: { blocking: [n === 1 ? first : second], needsValidation: [] } }, {}, { autoReview: true, escalationCorrections: 0, correction: { tier: 'local', route, findings: [{ ...(n === 1 ? first : second), blocking: true }] } }, 'test');
+        if (n === 1) intent = JSON.parse(store.kvGet(`correction:${item.id}`));
+        else {
+          const history = JSON.parse(store.kvGet(`review-attempts:${item.id}:T0`));
+          if (scenario === 'renumbered') {
+            assert.equal(history[1].findings[0].key, 'F1');
+            assert.equal(history[1].findings[0].substantiveEdit, false);
+            assert.equal(history[1].decision, 'validate');
+            assert.equal(store.getItem(item.id).state, 'awaiting-validation');
+          } else {
+            assert.equal(history[1].findings[0].key, 'F1');
+            assert.equal(history[1].findings[0].substantiveEdit, true);
+            assert.equal(history[1].decision, 'send-back');
+            assert.equal(store.getItem(item.id).state, 'ready');
+          }
+        }
+      }
+    } finally { store.close(); fs.rmSync(root, { recursive: true, force: true }); }
+  }
+});
+
+test('review attempt history detects a repeated finding after a renumbered correction round', () => {
+  const { root, store, repo } = fresh('attempt-renumber-chain');
+  try {
+    const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true }).trim();
+    git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid');
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    const file = 'test/parser.test.mjs';
+    fs.writeFileSync(path.join(repo, file), 'baseline');
+    git('add', '.'); git('commit', '-qm', 'baseline');
+    const baseline = git('rev-parse', 'HEAD');
+    const item = enqueueLegacyFixture(store, good(), 'test'), route = { cli: 'fake', model: 'worker' };
+    const historyKey = `review-attempts:${item.id}:T0`;
+    let intent = null;
+    for (let n = 1; n <= 3; n++) {
+      if (n <= 2) fs.writeFileSync(path.join(repo, file), `edit ${n}`);
+      fs.writeFileSync(path.join(repo, 'other'), `attempt ${n}`);
+      git('add', '.'); git('commit', '-qm', `attempt ${n}`);
+      const finding = { id: `F${n}`, kind: 'defect', path: file, line: 1, severity: 'High', in_scope: true,
+        category: 'off-spec done', claim: 'Wrong', evidence: 'Observed', expected: 'Correct' };
+      const runId = `run-${n}`, reviewId = `rv-${n}`;
+      const run = store.startRun(item.id, route, 'test', intent);
+      store.updateRun(run.id, { run_id: runId });
+      store.transition(item.id, 'verifying', { actor: 'test' });
+      const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: runId,
+        snapshot: git('rev-parse', 'HEAD'), tree: git('rev-parse', 'HEAD^{tree}'), baseline, claimToken: 'claim', autoReview: true }, 'test');
+      store.prepareReview(item.id, row); store.attachReview(item.id, row, reviewId);
+      const result = { outcome: 'send-back', containment: 'clear', unresolved: false, findings: { blocking: [finding], needsValidation: [] } };
+      store.finishReview(item.id, row, reviewId, result, {}, { autoReview: true, maxFailedAttempts: 4,
+        correction: { tier: 'local', route, findings: [{ ...finding, blocking: true }] } }, 'test');
+      intent = JSON.parse(store.kvGet(`correction:${item.id}`));
+    }
+
+    const history = JSON.parse(store.kvGet(historyKey));
+    // The fourth failure would hit the budget, so round three can only validate as a repeated finding.
+    assert.deepEqual(history.map(entry => entry.decision), ['send-back', 'send-back', 'validate']);
+    assert.deepEqual(history.map(entry => entry.findings[0]), [
+      { key: 'F1', substantiveEdit: true }, { key: 'F1', substantiveEdit: true }, { key: 'F1', substantiveEdit: false },
+    ]);
+    assert.deepEqual(history.map(entry => [entry.findingsEvidence[0].id, entry.findingsEvidence[0].key]),
+      [['F1', 'F1'], ['F2', 'F1'], ['F3', 'F1']]);
+    assert.equal(store.getItem(item.id).state, 'awaiting-validation');
   } finally { store.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -857,6 +947,221 @@ test('requeue and park out of reviewing abandon leftover review rows so queueRev
     assert.equal(store.getItem(item.id).state, 'parked');
     assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row2.id).state, 'abandoned');
   } finally { done(); }
+});
+
+test('park out of reviewing records a cancel request for a live reviewer and a late finish stays stale', () => {
+  const { store, done } = fresh('park-records-review-cancel');
+  try {
+    const item = enqueueLegacyFixture(store, good(), 'test');
+    const run = store.startRun(item.id, {}, 'test');
+    store.updateRun(run.id, { run_id: 'run-1' });
+    store.transition(item.id, 'verifying', { actor: 'test' });
+    const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true }, 'test');
+    store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
+    assert.equal(store.getItem(item.id).state, 'reviewing');
+    parkItem(store, item.id, 'operator parked it', 'test', 'needs-input');
+    assert.equal(store.getItem(item.id).state, 'parked');
+    assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row.id).state, 'abandoned');
+    assert.deepEqual(JSON.parse(store.kvGet(`review-cancel:${row.id}`)), { reviewId: 'rv-1', claimToken: 'claim' });
+    // A late finishReview for the abandoned review cannot overwrite the parked state.
+    assert.equal(store.finishReview(item.id, row, 'rv-1', { outcome: 'pass', containment: 'clear', unresolved: false, verdict: 'pass' }, {}, { autoReview: true }, 'test').status, 'stale');
+    assert.equal(store.getItem(item.id).state, 'parked');
+    assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row.id).state, 'abandoned');
+    // A queued review with no live session leaves no cancel request behind.
+    const item2 = enqueueLegacyFixture(store, good(), 'test');
+    const run2 = store.startRun(item2.id, {}, 'test');
+    store.updateRun(run2.id, { run_id: 'run-2' });
+    store.transition(item2.id, 'verifying', { actor: 'test' });
+    const row2 = store.queueReview(item2.id, { attempt: run2.attempt, runId: run2.id, run: 'run-2', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim2', autoReview: true }, 'test');
+    parkItem(store, item2.id, 'operator parked it', 'test', 'needs-input');
+    assert.equal(store.kvGet(`review-cancel:${row2.id}`), null);
+  } finally { done(); }
+});
+
+test('requeue out of reviewing records a cancel request for a live reviewer and a late finish stays stale', () => {
+  const { store, done } = fresh('requeue-records-review-cancel');
+  try {
+    const item = enqueueLegacyFixture(store, good(), 'test');
+    const run = store.startRun(item.id, {}, 'test');
+    store.updateRun(run.id, { run_id: 'run-1' });
+    store.transition(item.id, 'verifying', { actor: 'test' });
+    const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true }, 'test');
+    store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
+    assert.equal(store.getItem(item.id).state, 'reviewing');
+    requeueItem(store, item.id, 'test', 'manual requeue');
+    assert.equal(store.getItem(item.id).state, 'ready');
+    assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row.id).state, 'abandoned');
+    assert.deepEqual(JSON.parse(store.kvGet(`review-cancel:${row.id}`)), { reviewId: 'rv-1', claimToken: 'claim' });
+    // A late finishReview for the abandoned review cannot overwrite the ready state.
+    assert.equal(store.finishReview(item.id, row, 'rv-1', { outcome: 'pass', containment: 'clear', unresolved: false, verdict: 'pass' }, {}, { autoReview: true }, 'test').status, 'stale');
+    assert.equal(store.getItem(item.id).state, 'ready');
+    assert.equal(store.q('SELECT state FROM reviews WHERE id = ?').get(row.id).state, 'abandoned');
+    // A queued review with no live session leaves no cancel request behind.
+    const item2 = enqueueLegacyFixture(store, good(), 'test');
+    const run2 = store.startRun(item2.id, {}, 'test');
+    store.updateRun(run2.id, { run_id: 'run-2' });
+    store.transition(item2.id, 'verifying', { actor: 'test' });
+    const row2 = store.queueReview(item2.id, { attempt: run2.attempt, runId: run2.id, run: 'run-2', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim2', autoReview: true }, 'test');
+    requeueItem(store, item2.id, 'test', 'manual requeue');
+    assert.equal(store.kvGet(`review-cancel:${row2.id}`), null);
+  } finally { done(); }
+});
+
+for (const giveUpReview of [null, 'rv-older', 'rv-1']) {
+  test(`requeue with ${giveUpReview ?? 'no'} give-up event warns only for the latest review`, () => {
+    const { store, done } = fresh('requeue-review-give-up');
+    try {
+      const item = enqueueLegacyFixture(store, good(), 'test');
+      const run = store.startRun(item.id, {}, 'test');
+      store.updateRun(run.id, { run_id: 'run-1' });
+      store.transition(item.id, 'verifying', { actor: 'test' });
+      const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true }, 'test');
+      store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
+      parkItem(store, item.id, 'review needs attention', 'foreman', 'needs-input');
+      if (giveUpReview) {
+        store.kvDelete(`review-cancel:${row.id}`);
+        store.event('review-cancel-gave-up', {
+          item: item.id, run: 'run-1', actor: 'foreman',
+          data: { review: giveUpReview, reviewRun: 'reviewer-1', failures: 5 },
+        });
+      }
+
+      const result = requeueItem(store, item.id, 'operator');
+      const stored = store.getItem(item.id);
+      assert.equal(stored.state, 'ready');
+      const warnings = store.events({ item: item.id }).filter(e => e.kind === 'requeue-orphan-reviewer-warning');
+      if (giveUpReview === 'rv-1') {
+        assert.deepEqual(result, {
+          ...stored, warning: 'The reviewer of the previous attempt could not be cancelled and may still be running. Cancel its run by hand.',
+        });
+        assert.equal(warnings.length, 1);
+        const [event] = warnings;
+        assert.deepEqual({ item: event.item, actor: event.actor, data: event.data }, {
+          item: item.id, actor: 'operator', data: { review: 'rv-1', reviewRun: 'reviewer-1' },
+        });
+        assert.deepEqual(JSON.parse(store.kvGet(`manual-requeue-claim:${item.id}`)), { attempt: row.attempt, token: 'claim' });
+      } else {
+        assert.deepEqual(result, stored);
+        assert.equal(warnings.length, 0);
+      }
+    } finally { done(); }
+  });
+}
+
+for (const reviewRun of ['repair-1', null]) {
+  test(`requeue warns about the blocking format repair ${reviewRun ?? 'without a run id'}`, () => {
+    const { store, done } = fresh('requeue-repair-give-up');
+    try {
+      const item = enqueueLegacyFixture(store, good(), 'test');
+      const run = store.startRun(item.id, {}, 'test');
+      store.updateRun(run.id, { run_id: 'run-1' });
+      store.transition(item.id, 'verifying', { actor: 'test' });
+      const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true }, 'test');
+      store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
+      parkItem(store, item.id, 'review needs attention', 'foreman', 'needs-input');
+      store.event('review-cancel-gave-up', {
+        item: item.id, run: 'run-1', actor: 'foreman',
+        data: { review: 'rv-1', reviewRun, failures: 5, blockedBy: 'format-repair' },
+      });
+      const result = requeueItem(store, item.id, 'operator');
+      assert.equal(result.warning, `The format repair run ${reviewRun ?? 'run'} of the previous attempt could not be cancelled and may still be running. Cancel it by hand.`);
+      const warnings = store.events({ item: item.id }).filter(e => e.kind === 'requeue-orphan-reviewer-warning');
+      assert.equal(warnings.length, 1);
+      assert.deepEqual(warnings[0].data, { review: 'rv-1', reviewRun, blockedBy: 'format-repair' });
+    } finally { done(); }
+  });
+}
+
+test('requeue after a newer attempt does not warn for an older attempt reviewer', () => {
+  const { store, done } = fresh('requeue-older-attempt-give-up');
+  try {
+    const item = enqueueLegacyFixture(store, good(), 'test');
+    const run = store.startRun(item.id, {}, 'test');
+    store.updateRun(run.id, { run_id: 'run-1' });
+    store.transition(item.id, 'verifying', { actor: 'test' });
+    const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true }, 'test');
+    store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
+    parkItem(store, item.id, 'review needs attention', 'foreman', 'needs-input');
+    store.kvDelete(`review-cancel:${row.id}`);
+    requeueItem(store, item.id, 'operator');
+    const run2 = store.startRun(item.id, {}, 'test');
+    store.updateRun(run2.id, { run_id: 'run-2' });
+    store.event('review-cancel-gave-up', {
+      item: item.id, run: 'run-1', actor: 'foreman',
+      data: { review: 'rv-1', reviewRun: 'reviewer-1', failures: 5 },
+    });
+
+    const result = requeueItem(store, item.id, 'operator');
+    const stored = store.getItem(item.id);
+    assert.equal(stored.state, 'ready');
+    assert.equal(stored.attempt, run2.attempt);
+    assert.deepEqual(result, stored);
+    assert.equal(store.events({ item: item.id }).filter(e => e.kind === 'requeue-orphan-reviewer-warning').length, 0);
+  } finally { done(); }
+});
+
+for (const cancelled of [false, true, null]) {
+  test(`requeue after a claim-changed cancel (${cancelled ?? 'null'}) warns only when the cancel failed`, () => {
+    const { store, done } = fresh('requeue-claim-changed-warning');
+    try {
+      const item = enqueueLegacyFixture(store, good(), 'test');
+      const run = store.startRun(item.id, {}, 'test');
+      store.updateRun(run.id, { run_id: 'run-1' });
+      store.transition(item.id, 'verifying', { actor: 'test' });
+      const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'run-1', snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40), claimToken: 'claim', autoReview: true }, 'test');
+      store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
+      parkItem(store, item.id, 'review needs attention', 'foreman', 'needs-input');
+      store.kvDelete(`review-cancel:${row.id}`);
+      store.event('review-cancel-claim-changed', {
+        item: item.id, run: 'run-1', actor: 'foreman',
+        data: { review: 'rv-1', reviewRun: 'reviewer-1', cancelled },
+      });
+
+      const result = requeueItem(store, item.id, 'operator');
+      const stored = store.getItem(item.id);
+      assert.equal(stored.state, 'ready');
+      const warnings = store.events({ item: item.id }).filter(e => e.kind === 'requeue-orphan-reviewer-warning');
+      if (cancelled === false) {
+        assert.deepEqual(result, {
+          ...stored, warning: 'The reviewer of the previous attempt could not be cancelled and may still be running. Cancel its run by hand.',
+        });
+        assert.equal(warnings.length, 1);
+        const [event] = warnings;
+        assert.deepEqual({ item: event.item, actor: event.actor, data: event.data }, {
+          item: item.id, actor: 'operator', data: { review: 'rv-1', reviewRun: 'reviewer-1' },
+        });
+      } else {
+        assert.deepEqual(result, stored);
+        assert.equal(warnings.length, 0);
+      }
+    } finally { done(); }
+  });
+}
+
+test('cross-review defect matching follows a renumbered finding and never aliases a new defect at F1', () => {
+  const prior = [{ id: 'F1', kind: 'defect', path: 'test/parser.test.mjs', line: 1, category: 'off-spec done', claim: 'Output is wrong' }];
+  // The same defect renumbered by the next reviewer still matches.
+  assert.equal(matchPriorFinding(prior, { id: 'F2', kind: 'defect', path: 'test/parser.test.mjs', line: 1, category: 'off-spec done', claim: 'Output is wrong' })?.id, 'F1');
+  // Whitespace and case in the claim do not break the match.
+  assert.equal(matchPriorFinding(prior, { id: 'F2', kind: 'defect', path: 'test/parser.test.mjs', line: 1, category: 'Off-Spec Done', claim: '  output   is wrong ' })?.id, 'F1');
+  // A genuinely new defect that happens to be labelled F1 on the same file does not alias the old one.
+  assert.equal(matchPriorFinding(prior, { id: 'F1', kind: 'defect', path: 'test/parser.test.mjs', line: 1, category: 'off-spec done', claim: 'A different fault' }), null);
+  // A defect in another file never matches, even with the same wording.
+  assert.equal(matchPriorFinding(prior, { id: 'F2', kind: 'defect', path: 'test/other.test.mjs', line: 1, category: 'off-spec done', claim: 'Output is wrong' }), null);
+  // An ambiguous fingerprint (the same defect recorded twice) matches nothing rather than guessing.
+  assert.equal(matchPriorFinding([...prior, { ...prior[0] }], { id: 'F2', kind: 'defect', path: 'test/parser.test.mjs', line: 1, category: 'off-spec done', claim: 'Output is wrong' }), null);
+  // Legacy evidence without a claim keeps the reviewer-local id match.
+  assert.equal(matchPriorFinding([{ id: 'F1', kind: 'defect', path: 'test/parser.test.mjs', line: 1 }], { id: 'F1', kind: 'defect', path: 'test/parser.test.mjs', line: 1, claim: 'Output is wrong' })?.id, 'F1');
+  assert.equal(matchPriorFinding(prior, { id: 'F2', kind: 'defect', path: 'test/parser.test.mjs', line: 1, category: 'off-spec done' }), null);
+  assert.equal(matchPriorFinding(null, { id: 'F1', path: 'test/parser.test.mjs', claim: 'Output is wrong' }), null);
+});
+
+test('cross-review defect matching searches other IDs when F1 collides', () => {
+  const first = { id: 'F1', kind: 'defect', path: 'foo.mjs', line: 10, category: 'off-spec done', claim: 'Defect A' };
+  const second = { ...first, id: 'F2', line: 50, claim: 'Defect B' };
+  const renumbered = { ...second, id: 'F1' };
+  assert.equal(matchPriorFinding([first, second], renumbered), second);
+  assert.equal(matchPriorFinding([first, second, { ...second, id: 'F3' }], renumbered), null);
 });
 
 test('advice skip refuses an assessment with no actionable items or an unperformed revert', () => {

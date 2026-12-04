@@ -495,8 +495,9 @@ pipes and kill paths, so it comes in two sizes, switched by one variable:
 
 - `npm test` - the fast default: every test runs, and the process-level stress tests (lane contention,
   keeper death, monitor kill, cancel, wait-lane, claim race, ledger concurrency) run their scenario once.
-- `npm run test:stress` - the same tests at their full repetition counts (20x for most); about
-  25 minutes. Run it after changing the lane, keeper, monitor, cancel or claim code.
+- `npm run test:stress` - runs only the stress-bearing test files registered under `stress` in
+  `orch/tools/ci-policy.json`, one file at a time, at full repetition counts (20x for most).
+  It takes about 25 minutes. Run it after changing the lane, keeper, monitor, cancel or claim code.
 
 The switch is `ORCH_TEST_REPS`: unset = 1 (or the full counts when started as `npm run test:stress`),
 `stress` = full counts, a number = that many repetitions. CI runs typecheck + `npm test` on every push

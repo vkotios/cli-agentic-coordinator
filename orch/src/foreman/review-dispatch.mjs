@@ -19,6 +19,18 @@ import { effectiveTask } from './task-routing.mjs';
 import { validateRoutingPolicy, validateTask } from '../routing.mjs';
 import { setting } from '../config.mjs';
 
+export const REVIEW_CANCEL_MAX_FAILURES = 5;
+
+/** Cancel a run, reporting whether the cancel succeeded. Nothing to cancel
+ * counts as success; a failed or throwing cancel call does not. */
+async function cancelBestEffort(d, runId) {
+  if (!runId) return true;
+  try {
+    const cancelled = await d.call(['cancel', runId]);
+    return !!(cancelled.ok || cancelled.code === 'no-such-run' || cancelled.out?.cancel_state === 'already-terminal');
+  } catch { return false; }
+}
+
 const latest = (d, item) => d.store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(item.id);
 const receiptProvenance = (rec) => ({
   reviewerCli: rec.reviewer_cli,
@@ -252,7 +264,29 @@ export async function launchReview(d, settings) {
     if (!prepared) return;
     let launch;
     try { launch = await d.call(argv, { expectedClaimToken: row.claim_token }); } catch { return; }
-    if (launch.out?.review_id && ['running', 'still-running'].includes(launch.out.status) && launch.out.run_id) d.store.attachReview(item.id, row, launch.out.review_id);
+    if (launch.out?.review_id && ['running', 'still-running'].includes(launch.out.status) && launch.out.run_id) {
+      const { review_id: reviewId, run_id: runId } = launch.out;
+      const unrecorded = d.store.tx(() => {
+        if (d.store.attachReview(item.id, row, reviewId).status !== 'running') {
+          const current = d.store.getItem(item.id);
+          const review = latest(d, item);
+          if (!['parked', 'ready'].includes(current?.state) || current.attempt !== row.attempt ||
+              review?.id !== row.id || review.state !== 'abandoned' || review.review_id !== null ||
+              review.attempt !== row.attempt || review.claim_token !== row.claim_token) return true;
+          // The operator moved the item while the launch was pending. Record the session for the cancel sweep.
+          d.store.q('UPDATE reviews SET review_id = ? WHERE id = ?').run(reviewId, row.id);
+          d.store.kvSet(`review-cancel:${row.id}`, JSON.stringify({ reviewId, claimToken: row.claim_token }));
+        }
+        d.store.kvSet(`review-run:${row.id}`, runId);
+        return false;
+      });
+      if (unrecorded) {
+        const cancelled = await cancelBestEffort(d, runId);
+        d.store.event(cancelled ? 'review-launch-superseded-cancelled' : 'review-launch-superseded-cancel-failed', {
+          item: item.id, run: row.run_id, actor: settings.actor, data: { review: reviewId, reviewRun: runId },
+        });
+      }
+    }
     else if (launch.out?.id && launch.out.status === 'finished' && launch.out.implementer_run === row.run_id &&
       launch.out.commit === row.snapshot && launch.out.ref === row.snapshot && launch.out.reviewer_cli === route.cli && launch.out.reviewer_model === route.model)
       d.store.attachReview(item.id, row, launch.out.id);
@@ -260,17 +294,167 @@ export async function launchReview(d, settings) {
     return;
   }
 }
+/** Close reviewer sessions abandoned by an operator park or requeue out of `reviewing`.
+ * For each durable cancel request: cancel the live reviewer run while it is
+ * still running, finish its review context without applying the result, then
+ * release only the abandoned row's bound claim. After repeated failures, park
+ * the item and leave the claim for the operator. */
+async function cancelAbandonedReviews(d, settings) {
+  const markers = d.store.q("SELECT key, value FROM kv WHERE key LIKE 'review-cancel:%'").all();
+  sweep: for (const { key, value } of markers) {
+    const rowId = Number(key.slice('review-cancel:'.length));
+    const failureKey = `review-cancel-fail:${rowId}`, runKey = `review-run:${rowId}`;
+    const clearRequest = (clearRun = false) => d.store.tx(() => {
+      if (d.store.kvGet(key) !== value) return;
+      d.store.kvDelete(key);
+      d.store.kvDelete(failureKey);
+      if (clearRun) d.store.kvDelete(runKey);
+    });
+    let marker;
+    try { marker = JSON.parse(value); } catch { clearRequest(); continue; }
+    const row = d.store.q('SELECT * FROM reviews WHERE id = ?').get(rowId);
+    const item = row && d.store.getItem(row.item);
+    // Only the parked or requeued item the request was recorded for may be
+    // cancelled: once the operator has moved the item on past those states, a
+    // replacement claim or review owns it.
+    if (!row || row.state !== 'abandoned' || !row.review_id || row.review_id !== marker?.reviewId ||
+        !item || !['parked', 'ready'].includes(item.state) || item.attempt !== row.attempt || latest(d, item)?.id !== row.id) {
+      clearRequest();
+      continue;
+    }
+    // A blocking format-repair run is named instead of the stored reviewer run, so the
+    // operator is sent to the run that actually blocks the cleanup.
+    const recordFailure = (blockedRun = null) => d.store.tx(() => {
+      if (d.store.kvGet(key) !== value) return;
+      const failures = Number(d.store.kvGet(failureKey) ?? 0) + 1;
+      if (failures < REVIEW_CANCEL_MAX_FAILURES) {
+        d.store.kvSet(failureKey, String(failures));
+        return;
+      }
+      const blocked = blockedRun && blockedRun !== d.store.kvGet(runKey) ? blockedRun : null;
+      const current = d.store.getItem(row.item);
+      if (current?.state === 'ready' && current.attempt === row.attempt && latest(d, current)?.id === row.id) {
+        d.store.transition(row.item, 'parked', {
+          actor: settings.actor, parkTag: 'needs-input',
+          reason: blocked
+            ? `abandoned reviewer ${row.review_id} could not be cleaned up after ${REVIEW_CANCEL_MAX_FAILURES} attempts because its format repair run ${blocked} did not finish; cancel that run and release the claim by hand; requeueing before it is cancelled leaves it running`
+            : `abandoned reviewer ${row.review_id} could not be cancelled after ${REVIEW_CANCEL_MAX_FAILURES} attempts; cancel its run and release the claim by hand; requeueing before the reviewer run is cancelled leaves it running`,
+        });
+      }
+      d.store.event('review-cancel-gave-up', {
+        item: row.item, run: row.run_id, actor: settings.actor,
+        data: blocked
+          ? { review: row.review_id, reviewRun: blocked, failures: REVIEW_CANCEL_MAX_FAILURES, blockedBy: 'format-repair' }
+          : { review: row.review_id, reviewRun: d.store.kvGet(runKey), failures: REVIEW_CANCEL_MAX_FAILURES },
+      });
+      clearRequest(true);
+    });
+    const cancel = async (runId) => {
+      const cancelled = await d.call(['cancel', runId]);
+      if (cancelled.ok || cancelled.code === 'no-such-run' || cancelled.out?.cancel_state === 'already-terminal') return true;
+      d.store.event('review-cancel-failed', { item: item.id, run: row.run_id, actor: settings.actor, data: { review: row.review_id, exit: cancelled.exitCode, text: (cancelled.error || cancelled.text || '').slice(0, 300) } });
+      recordFailure(runId);
+      return false;
+    };
+    const handleClaimChange = async () => {
+      const reviewRun = d.store.kvGet(runKey);
+      const cancelled = await cancelBestEffort(d, reviewRun);
+      d.store.tx(() => {
+        if (d.store.kvGet(key) !== value) return;
+        const current = d.store.getItem(item.id);
+        if (current?.state === 'ready' && current.attempt === row.attempt && latest(d, current)?.id === row.id) {
+          d.store.transition(item.id, 'parked', {
+            actor: settings.actor, parkTag: 'needs-input',
+            reason: 'abandoned reviewer context could not be closed because the claim changed; inspect the replacement claim and the review worktree',
+          });
+        }
+        d.store.event('review-cancel-claim-changed', {
+          item: item.id, run: row.run_id, actor: settings.actor,
+          data: { review: row.review_id, reviewRun, cancelled: reviewRun ? cancelled : null },
+        });
+        clearRequest(true);
+      });
+    };
+    const repairRows = d.store.q("SELECT value FROM kv WHERE key LIKE ?").all(`format-repair:reviewer:${row.run_row_id}:${row.id}:%`);
+    let repairs;
+    try { repairs = repairRows.map(r => JSON.parse(r.value)).filter(r => ['started', 'running'].includes(r.state)); }
+    catch { recordFailure(); continue; }
+    if (repairs.some(r => r.state === 'started' || typeof r.repairRun !== 'string' || !r.repairRun)) {
+      recordFailure();
+      continue;
+    }
+    for (const { repairRun } of repairs) {
+      if (!await cancel(repairRun)) continue sweep;
+      const recorded = readRun(d.cfg, repairRun);
+      let view = null;
+      try { view = (await d.call(['status', repairRun, '--json']))?.out?.runs?.[0] ?? null; } catch { view = null; }
+      // A repair run that vanished or ignores cancellation would otherwise keep the
+      // request pending forever: count a failure so the bounded give-up parks the item.
+      if (!recorded && !view) { recordFailure(repairRun); continue sweep; }
+      const status = TERMINAL.has(recorded?.status) ? recorded.status : (view?.derived_status || view?.status || recorded?.status);
+      if (!TERMINAL.has(status)) { recordFailure(repairRun); continue sweep; }
+    }
+    const finishArgv = ['review', '--finish', row.review_id, '--by', settings.actor, '--json'];
+    const inspect = await d.call(finishArgv, { expectedClaimToken: row.claim_token, inspectOnly: true });
+    if (inspect.code === 'claim-changed') { await handleClaimChange(); continue; }
+    if (inspect.code === 'no-such-review') {
+      // No review record is left to finish, but the reviewer run may still be
+      // alive: a failed cancel must count so the bounded give-up applies.
+      const runId = d.store.kvGet(runKey);
+      if (runId && !await cancel(runId)) continue;
+      clearRequest();
+      continue;
+    }
+    const closed = inspect.code === 'review-context-unavailable' ||
+      (!!inspect.out && !['running', 'still-running'].includes(inspect.out.status));
+    if (!closed) {
+      const runId = d.store.kvGet(runKey);
+      if (!runId) { recordFailure(); continue; }
+      if (!await cancel(runId)) continue;
+    }
+    const finished = await d.call(finishArgv, { expectedClaimToken: row.claim_token });
+    if (finished.code === 'claim-changed') { await handleClaimChange(); continue; }
+    const removeError = finished.out?.worktree_remove_error;
+    const errorText = typeof removeError === 'string' ? removeError : '';
+    if (finished.out?.worktree_removed === false || errorText) {
+      d.store.event('review-cancel-failed', {
+        item: item.id, run: row.run_id, actor: settings.actor,
+        data: { review: row.review_id, exit: finished.exitCode, text: (errorText || finished.error || 'review worktree could not be removed').slice(0, 300) },
+      });
+      recordFailure();
+      continue;
+    }
+    if (!finished.out && finished.code !== 'review-context-unavailable') { recordFailure(); continue; }
+    await d.releaseBoundClaim(item, settings, row.claim_token, () => {
+      const current = d.store.getItem(row.item), review = current && latest(d, current);
+      return d.store.kvGet(key) === value && ['parked', 'ready'].includes(current?.state) &&
+        current.attempt === row.attempt && review?.id === row.id && review.state === 'abandoned';
+    });
+    clearRequest(true);
+  }
+}
 export async function reconcileReviews(d, settings) {
+  // Close reviewer sessions an operator park or requeue abandoned, before the
+  // claim release below: finishing the review context still needs the bound claim.
+  await cancelAbandonedReviews(d, settings);
   // Finish the release after a crash between the committed decision and release.
   const completed = d.store.q(`SELECT r.* FROM reviews r JOIN items i ON i.id = r.item
     WHERE r.state IN ('finished','abandoned') AND i.state IN ('needs-review','parked')
       AND r.id = (SELECT id FROM reviews WHERE item = r.item ORDER BY round DESC LIMIT 1)`).all();
   for (const row of completed) {
+    // Pending requests still need the claim to finish. Give-up and changed
+    // claims require operator attention, including on later ticks.
+    const releaseBlocked = () => d.store.kvGet(`review-cancel:${row.id}`) ||
+      (row.state === 'abandoned' && d.store.q(`SELECT 1 FROM events
+        WHERE item = ? AND run IS ? AND kind IN ('review-cancel-gave-up', 'review-cancel-claim-changed')
+          AND json_extract(data_json, '$.review') = ?`)
+        .get(row.item, row.run_id, row.review_id));
+    if (releaseBlocked()) continue;
     const item = d.store.getItem(row.item), run = d.store.currentRun(row.item);
     if (item?.attempt !== row.attempt || run?.id !== row.run_row_id || run?.run_id !== row.run_id) continue;
     await d.releaseBoundClaim(item, settings, row.claim_token, () => {
       const current = d.store.getItem(row.item), active = d.store.currentRun(row.item), review = latest(d, current);
-      return current?.state === item.state && current.attempt === row.attempt && active?.id === row.run_row_id && review?.id === row.id && review.state === row.state;
+      return !releaseBlocked() && current?.state === item.state && current.attempt === row.attempt && active?.id === row.run_row_id && review?.id === row.id && review.state === row.state;
     });
   }
   for (const item of d.store.reviewingItems()) {
