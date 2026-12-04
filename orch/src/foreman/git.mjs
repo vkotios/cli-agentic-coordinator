@@ -376,13 +376,13 @@ const FOREMAN_EMAIL = 'foreman@orch.invalid';
  * is not a well-formed id or not a commit in `repo`. Hardened: `cat-file` only.
  * @param {string} repo the project's main checkout
  * @param {string} sha a lower-case 40-hex id
- * @returns {{ok: true, tree: string, parents: string[]} | {ok: false, error: string}}
+ * @returns {{ok: true, tree: string, parents: string[]} | {ok: false, setup?: true, error: string}}
  */
 export function readCommitFacts(repo, sha) {
   if (typeof sha !== 'string' || !HEX40.test(sha)) return { ok: false, error: 'refused: sha must be a lower-case 40-hex id' };
   return withRealRefs(repo, (run) => {
     const type = run(['cat-file', '-t', sha]);
-    if (type.status === -1) return { ok: false, error: (type.stderr || 'the worktree could not be set up for inspection').split(/\r?\n/)[0] };
+    if (type.status === -1) return { ok: false, setup: true, error: (type.stderr || 'the worktree could not be set up for inspection').split(/\r?\n/)[0] };
     if (type.status !== 0 || type.stdout.trim() !== 'commit') return { ok: false, error: `refused: ${sha} is not a commit in the repository` };
     const body = run(['cat-file', '-p', sha]);
     if (body.status !== 0) return { ok: false, error: (body.stderr || 'git cat-file failed').split(/\r?\n/)[0] };
@@ -419,7 +419,7 @@ export function assembleSnapshot(repo, { tip, baseline, snapshot, message }) {
   if ('error' in inspection) return { ok: false, error: inspection.error };
   try {
     const store = { GIT_OBJECT_DIRECTORY: path.join(inspection.common, 'objects') };
-    const at = (args, env) => inspection.run(args, { env: env || store });
+    const at = (args, env = store, options = {}) => inspection.run(args, { ...options, env });
     const failure = (result, what) => (((result.error && result.error.message) || result.stderr || `git ${what} failed`).split(/\r?\n/)[0] || `git ${what} failed`);
     for (const [name, sha] of [['tip', tip], ['baseline', baseline], ['snapshot', snapshot]]) {
       const type = at(['cat-file', '-t', sha]);
@@ -435,19 +435,16 @@ export function assembleSnapshot(repo, { tip, baseline, snapshot, message }) {
       if (parsed.status !== 0 || !SHA.test(tree)) return { ok: false, error: 'the snapshot tree could not be resolved' };
       mode = 'fast-forward';
     } else {
-      const merged = at(['merge-tree', '--write-tree', `--merge-base=${baseline}`, tip, snapshot]);
+      const merged = at(['merge-tree', '--write-tree', '--name-only', '--no-messages', '-z', `--merge-base=${baseline}`, tip, snapshot], store, { maxBuffer: 64 * 1024 * 1024 });
+      const parts = merged.stdout.split('\0');
+      const first = parts[0];
+      if (!first || !SHA.test(first)) return { ok: false, error: failure(merged, 'merge-tree') };
       if (merged.status === 1) {
-        const listed = at(['merge-tree', '--write-tree', '--name-only', `--merge-base=${baseline}`, tip, snapshot]);
-        const rows = (listed.status === 1 ? listed.stdout : merged.stdout).split(/\r?\n/);
-        const files = [];
-        for (const row of rows.slice(1)) {
-          if (!row) break; // a blank line separates the conflicted paths from the messages
-          files.push(row);
-        }
+        const files = parts.slice(1).filter((p) => p !== '');
         return { ok: false, conflict: true, files };
       }
-      const first = merged.stdout.split(/\r?\n/)[0];
-      if (merged.status !== 0 || !first || !SHA.test(first)) return { ok: false, error: failure(merged, 'merge-tree') };
+      if (merged.status !== 0) return { ok: false, error: failure(merged, 'merge-tree') };
+      if (parts.slice(1).some((p) => p !== '')) return { ok: false, error: 'the merge result carries unexpected paths' };
       const kind = at(['cat-file', '-t', first]);
       if (kind.status !== 0 || kind.stdout.trim() !== 'tree') return { ok: false, error: 'the merge result is not a tree in the repository' };
       tree = first;

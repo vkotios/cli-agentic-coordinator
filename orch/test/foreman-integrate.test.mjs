@@ -57,8 +57,9 @@ test('fast-forward: tip == baseline keeps the snapshot tree with one parent and 
   assert.equal(g(repo, 'log', '-1', '--format=%cn %ce', res.commit).trim(), IDENTITY, 'committer');
   assert.deepEqual(refsState(repo), before, 'no ref moved and the worktree is untouched');
   assert.equal(g(repo, 'cat-file', '-t', res.commit).trim(), 'commit', 'the object persists in the real repository');
-  const fsck = g(repo, 'fsck', '--no-dangling');
-  assert.ok(!fsck.includes(res.commit), 'fsck reports no error about the new objects');
+  g(repo, 'cat-file', '-e', res.commit);
+  g(repo, 'cat-file', '-e', res.tree);
+  g(repo, 'fsck', '--no-dangling');
 });
 
 test('merge: a moved tip merges both changes with one parent and moves no ref', (t) => {
@@ -179,4 +180,41 @@ test('git failure injection: a throwing isAncestor becomes git-failure, not an e
   assert.equal(res.ok, false);
   assert.equal(res.reason, 'git-failure');
   assert.match(res.error, /boom/);
+});
+
+test('conflict: non-ASCII and space names come back unquoted', (t) => {
+  const { repo, B } = setup(t, 'conflict-names');
+  const accented = 'caf\u00e9.txt';
+  const spaced = 'with space.txt';
+  const S = side(repo, 'snap', B, { [accented]: 'snapshot side\n', [spaced]: 'snapshot side\n' });
+  const P = side(repo, 'tipb', B, { [accented]: 'tip side\n', [spaced]: 'tip side\n' });
+  const before = refsState(repo);
+  const res = assembleItem({ repo, tip: P, snapshot: snapshotOf(repo, S, B), itemId: 'alpha-0008', receiptId: 'r8' });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'conflict');
+  assert.equal(res.conflict, true);
+  assert.deepEqual([...res.files].sort(), [accented, spaced].sort(), 'exactly the two real names, not quoted forms');
+  assert.deepEqual(refsState(repo), before, 'the plan ref, every ref, HEAD, worktree and index are identical');
+});
+
+test('setup failure: a missing repository path is git-failure, not snapshot-mismatch', (t) => {
+  const { base, repo, B } = setup(t, 'missing-repo');
+  const S = side(repo, 'snap', B, { 'item.txt': 'item change\n' });
+  const missing = path.join(base, 'no-such-repo');
+  const facts = readCommitFacts(missing, S);
+  assert.equal(facts.ok, false);
+  assert.equal(facts.setup, true);
+  const res = assembleItem({ repo: missing, tip: B, snapshot: snapshotOf(repo, S, B), itemId: 'alpha-0009', receiptId: 'r9' });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'git-failure');
+});
+
+test('unresolvable tip: an unknown 40-hex id is git-failure', (t) => {
+  const { repo, B } = setup(t, 'bad-tip');
+  const S = side(repo, 'snap', B, { 'item.txt': 'item change\n' });
+  const tip = '0123456789abcdef0123456789abcdef01234567';
+  assert.equal(resolveCommit(repo, tip), null, 'the fixture id really names no commit');
+  const res = assembleItem({ repo, tip, snapshot: snapshotOf(repo, S, B), itemId: 'alpha-0010', receiptId: 'r10' });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'git-failure');
 });

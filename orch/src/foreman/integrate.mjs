@@ -44,6 +44,9 @@ export function assembleItem({ repo, tip, snapshot, itemId, receiptId, git = { a
   } catch (error) {
     return gitFailure(error);
   }
+  if (facts && facts.ok !== true && facts.setup === true) {
+    return { ok: false, reason: 'git-failure', error: facts.error || 'the repository could not be opened for inspection' };
+  }
   if (!facts || facts.ok !== true || facts.tree !== snapshot.tree || !Array.isArray(facts.parents) || facts.parents.length !== 1 || facts.parents[0] !== snapshot.baseline) {
     const detail = (facts && facts.error) || `snapshot ${snapshot.sha} is not a single-parent commit of ${snapshot.baseline} with tree ${snapshot.tree}`;
     return { ok: false, reason: 'snapshot-mismatch', error: detail };
