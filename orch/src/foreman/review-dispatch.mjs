@@ -398,7 +398,10 @@ async function cancelAbandonedReviews(d, settings) {
     const inspect = await d.call(finishArgv, { expectedClaimToken: row.claim_token, inspectOnly: true });
     if (inspect.code === 'claim-changed') { await handleClaimChange(); continue; }
     if (inspect.code === 'no-such-review') {
-      await cancelBestEffort(d, d.store.kvGet(runKey));
+      // No review record is left to finish, but the reviewer run may still be
+      // alive: a failed cancel must count so the bounded give-up applies.
+      const runId = d.store.kvGet(runKey);
+      if (runId && !await cancel(runId)) continue;
       clearRequest();
       continue;
     }

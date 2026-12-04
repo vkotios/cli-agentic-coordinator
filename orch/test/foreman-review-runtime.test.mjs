@@ -921,15 +921,80 @@ for (const code of ['review-context-unavailable', 'no-such-review']) {
       if (argv[0] === 'cancel') return { ok: false, code: 'cancel-failed' };
       return { out: { status: 'finished' } };
     }));
+    const pending = store.kvGet(`review-cancel:${row.id}`);
     await reconcileReviews(dispatcher, dispatcher.settings);
     const finalized = code === 'review-context-unavailable';
     assert.deepEqual(calls, ['review --finish rv-1 --by foreman --json [inspect]',
       finalized ? 'review --finish rv-1 --by foreman --json' : 'cancel reviewer-1']);
-    assert.equal(store.kvGet(`review-cancel:${row.id}`), null);
-    assert.equal(store.kvGet(`review-cancel-fail:${row.id}`), null);
+    assert.equal(store.kvGet(`review-cancel:${row.id}`), finalized ? null : pending);
+    assert.equal(store.kvGet(`review-cancel-fail:${row.id}`), finalized ? null : '1');
     assert.equal(readClaim(loadConfig(c.stateRoot), item.id).state, finalized ? 'absent' : 'ok');
   });
 }
+
+test('a no-such-review with a stored reviewer run clears the request once the cancel succeeds', async (t) => {
+  const { c, store, item, row, options } = await setupRequeuedReview(t, 'review-cancel-no-such-review-run');
+  const calls = [];
+  const dispatcher = new Dispatcher(options(async (argv, opts) => {
+    calls.push(argv.join(' ') + (opts?.inspectOnly ? ' [inspect]' : ''));
+    if (opts?.inspectOnly) return { code: 'no-such-review', out: null };
+    if (argv[0] === 'cancel') return { ok: true, out: { id: 'reviewer-1', cancel_state: 'cancelled' } };
+    throw new Error(`unexpected call ${argv[0]}`);
+  }));
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  assert.deepEqual(calls, ['review --finish rv-1 --by foreman --json [inspect]', 'cancel reviewer-1']);
+  assert.equal(store.kvGet(`review-cancel:${row.id}`), null);
+  assert.equal(store.kvGet(`review-cancel-fail:${row.id}`), null);
+  assert.equal(readClaim(loadConfig(c.stateRoot), item.id).state, 'ok');
+});
+
+test('a no-such-review without a stored reviewer run clears the request without a cancel', async (t) => {
+  const { c, store, item, row, options } = await setupRequeuedReview(t, 'review-cancel-no-such-review-no-run');
+  store.kvDelete(`review-run:${row.id}`);
+  const calls = [];
+  const dispatcher = new Dispatcher(options(async (argv, opts) => {
+    calls.push(argv.join(' ') + (opts?.inspectOnly ? ' [inspect]' : ''));
+    if (opts?.inspectOnly) return { code: 'no-such-review', out: null };
+    throw new Error(`unexpected call ${argv[0]}`);
+  }));
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  assert.deepEqual(calls, ['review --finish rv-1 --by foreman --json [inspect]']);
+  assert.equal(store.kvGet(`review-cancel:${row.id}`), null);
+  assert.equal(store.kvGet(`review-cancel-fail:${row.id}`), null);
+});
+
+test('a no-such-review cancel that keeps failing parks the ready item after the limit', async (t) => {
+  const { c, store, item, row, options } = await setupRequeuedReview(t, 'review-cancel-no-such-review-give-up');
+  const marker = `review-cancel:${row.id}`, counter = `review-cancel-fail:${row.id}`, reviewRun = `review-run:${row.id}`;
+  const runId = store.kvGet(reviewRun), pending = store.kvGet(marker);
+  const dispatcher = new Dispatcher(options(async (argv, opts) => {
+    if (opts?.inspectOnly) return { code: 'no-such-review', out: null };
+    if (argv[0] === 'cancel') return { ok: false, code: 'cancel-failed' };
+    throw new Error(`unexpected call ${argv[0]}`);
+  }));
+  for (let failures = 1; failures < 5; failures++) {
+    await reconcileReviews(dispatcher, dispatcher.settings);
+    assert.equal(store.getItem(item.id).state, 'ready');
+    assert.equal(store.kvGet(marker), pending);
+    assert.equal(store.kvGet(counter), String(failures));
+  }
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  const parked = store.getItem(item.id);
+  assert.equal(parked.state, 'parked');
+  assert.equal(parked.park_tag, 'needs-input');
+  assert.equal(parked.park_reason,
+    'abandoned reviewer rv-1 could not be cancelled after 5 attempts; cancel its run and release the claim by hand; requeueing before the reviewer run is cancelled leaves it running');
+  const events = store.events({ item: item.id });
+  assert.equal(events.filter(e => e.kind === 'review-cancel-failed').length, 5);
+  const [event] = events.filter(e => e.kind === 'review-cancel-gave-up');
+  assert.deepEqual({ item: event.item, run: event.run, actor: event.actor, data: event.data }, {
+    item: item.id, run: 'worker-1', actor: 'foreman', data: { review: 'rv-1', reviewRun: runId, failures: 5 },
+  });
+  for (const key of [marker, counter, reviewRun]) assert.equal(store.kvGet(key), null);
+  await reconcileReviews(new Dispatcher(options(async () => assert.fail('unexpected call after give-up'))), dispatcher.settings);
+  assert.equal(readClaim(loadConfig(c.stateRoot), item.id).value.token, row.claim_token);
+  assert.equal(store.events({ item: item.id }).filter(e => e.kind === 'review-cancel-gave-up').length, 1);
+});
 
 test('a reviewer that already ended is closed without a cancel, and an archived item is left alone', async (t) => {
   const { c, store, item, row, snapshot, options } = await setupParkedReview(t, 'review-park-finished');
