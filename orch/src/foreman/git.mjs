@@ -358,6 +358,111 @@ export function reviewTree(dir, baseline, written = [], ref = null, allowlist = 
   } finally { inspection.close(); }
 }
 
+// ---- integration assembly (L3a) ---------------------------------------------------------
+//
+// assembleSnapshot builds the object that would become the next plan-branch tip, without
+// moving any ref. Reads and writes run through the hardened openInspection below; new
+// objects are written straight into the real object store (GIT_OBJECT_DIRECTORY, exactly
+// as reviewTree persists its snapshot) so they survive the private directory's removal.
+
+/** Assembly inputs are lower-case 40-hex ids only. */
+const HEX40 = /^[0-9a-f]{40}$/;
+
+const FOREMAN_NAME = 'Orch Foreman';
+const FOREMAN_EMAIL = 'foreman@orch.invalid';
+
+/**
+ * The tree and parent list of the commit `sha`, or `{ok: false, error}` when `sha`
+ * is not a well-formed id or not a commit in `repo`. Hardened: `cat-file` only.
+ * @param {string} repo the project's main checkout
+ * @param {string} sha a lower-case 40-hex id
+ * @returns {{ok: true, tree: string, parents: string[]} | {ok: false, error: string}}
+ */
+export function readCommitFacts(repo, sha) {
+  if (typeof sha !== 'string' || !HEX40.test(sha)) return { ok: false, error: 'refused: sha must be a lower-case 40-hex id' };
+  return withRealRefs(repo, (run) => {
+    const type = run(['cat-file', '-t', sha]);
+    if (type.status === -1) return { ok: false, error: (type.stderr || 'the worktree could not be set up for inspection').split(/\r?\n/)[0] };
+    if (type.status !== 0 || type.stdout.trim() !== 'commit') return { ok: false, error: `refused: ${sha} is not a commit in the repository` };
+    const body = run(['cat-file', '-p', sha]);
+    if (body.status !== 0) return { ok: false, error: (body.stderr || 'git cat-file failed').split(/\r?\n/)[0] };
+    const lines = body.stdout.split('\n');
+    const tree = /^tree ([0-9a-f]{40}(?:[0-9a-f]{24})?)$/.exec(lines[0] || '');
+    if (!tree) return { ok: false, error: `refused: ${sha} has no tree line` };
+    const parents = [];
+    for (const line of lines.slice(1)) {
+      const parent = /^parent ([0-9a-f]{40}(?:[0-9a-f]{24})?)$/.exec(line);
+      if (!parent) break;
+      parents.push(parent[1]);
+    }
+    return { ok: true, tree: tree[1], parents };
+  });
+}
+
+/**
+ * Assemble the commit that would become the next plan tip: parent is `tip`, content is
+ * the item's change from the snapshot. Fast-forward when `tip === baseline`, otherwise
+ * a real merge of the snapshot onto the tip. Creates objects only: no ref is created,
+ * updated or deleted, and the worktree and index are untouched.
+ * @param {string} repo the project's main checkout
+ * @param {{tip: string, baseline: string, snapshot: string, message: string}} ids
+ * @returns {{ok: true, commit: string, tree: string, mode: 'fast-forward'|'merge'} | {ok: false, conflict: true, files: string[]} | {ok: false, error: string}}
+ */
+export function assembleSnapshot(repo, { tip, baseline, snapshot, message }) {
+  for (const [name, sha] of [['tip', tip], ['baseline', baseline], ['snapshot', snapshot]]) {
+    if (typeof sha !== 'string' || !HEX40.test(sha)) return { ok: false, error: `refused: ${name} must be a lower-case 40-hex commit id` };
+  }
+  if (typeof message !== 'string' || message.length < 1 || message.length > 500 || message.includes('\0')) {
+    return { ok: false, error: 'refused: message must be a non-empty string of at most 500 characters without NUL' };
+  }
+  const inspection = openInspection(repo);
+  if ('error' in inspection) return { ok: false, error: inspection.error };
+  try {
+    const store = { GIT_OBJECT_DIRECTORY: path.join(inspection.common, 'objects') };
+    const at = (args, env) => inspection.run(args, { env: env || store });
+    const failure = (result, what) => (((result.error && result.error.message) || result.stderr || `git ${what} failed`).split(/\r?\n/)[0] || `git ${what} failed`);
+    for (const [name, sha] of [['tip', tip], ['baseline', baseline], ['snapshot', snapshot]]) {
+      const type = at(['cat-file', '-t', sha]);
+      if (type.status !== 0 || type.stdout.trim() !== 'commit') return { ok: false, error: `refused: ${name} is not a commit in the repository` };
+    }
+    /** @type {string} */
+    let tree = '';
+    /** @type {'fast-forward'|'merge'} */
+    let mode = 'fast-forward';
+    if (tip === baseline) {
+      const parsed = at(['rev-parse', '--verify', '--quiet', '--end-of-options', `${snapshot}^{tree}`]);
+      tree = parsed.stdout.trim();
+      if (parsed.status !== 0 || !SHA.test(tree)) return { ok: false, error: 'the snapshot tree could not be resolved' };
+      mode = 'fast-forward';
+    } else {
+      const merged = at(['merge-tree', '--write-tree', `--merge-base=${baseline}`, tip, snapshot]);
+      if (merged.status === 1) {
+        const listed = at(['merge-tree', '--write-tree', '--name-only', `--merge-base=${baseline}`, tip, snapshot]);
+        const rows = (listed.status === 1 ? listed.stdout : merged.stdout).split(/\r?\n/);
+        const files = [];
+        for (const row of rows.slice(1)) {
+          if (!row) break; // a blank line separates the conflicted paths from the messages
+          files.push(row);
+        }
+        return { ok: false, conflict: true, files };
+      }
+      const first = merged.stdout.split(/\r?\n/)[0];
+      if (merged.status !== 0 || !first || !SHA.test(first)) return { ok: false, error: failure(merged, 'merge-tree') };
+      const kind = at(['cat-file', '-t', first]);
+      if (kind.status !== 0 || kind.stdout.trim() !== 'tree') return { ok: false, error: 'the merge result is not a tree in the repository' };
+      tree = first;
+      mode = 'merge';
+    }
+    const identity = { ...store, GIT_AUTHOR_NAME: FOREMAN_NAME, GIT_AUTHOR_EMAIL: FOREMAN_EMAIL, GIT_COMMITTER_NAME: FOREMAN_NAME, GIT_COMMITTER_EMAIL: FOREMAN_EMAIL };
+    const made = at(['commit-tree', tree, '-p', tip, '-m', message], identity);
+    const commit = made.stdout.trim();
+    if (made.status !== 0 || !SHA.test(commit)) return { ok: false, error: failure(made, 'commit-tree') };
+    return { ok: true, commit, tree, mode };
+  } finally {
+    inspection.close();
+  }
+}
+
 // ---- plan-branch ref helpers (L2) -----------------------------------------------------
 //
 // These read and create refs in the project's main checkout, so they run through the same
