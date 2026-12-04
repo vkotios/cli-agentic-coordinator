@@ -1,0 +1,103 @@
+# kodus-config.yml — cli-agentic-coordinator (Node.js ESM + vanilla JS GUI)
+# Pair with custom agents in the Kodus UI for async lifecycle/cancellation and drill/qualification logic.
+# Turn ON "Prefer kodus-config.yml settings" in Kodus (Code review -> General) or this file is ignored.
+version: "2.0"
+
+automatedReviewActive: true
+kodusConfigFileOverridesWebPreferences: true
+codeReviewVersion: "v2"
+reviewMode: balanced            # balanced = generalist single pass (default); heavy = + specialist lenses
+runOnDraft: false               # drafts are gated locally before push; Kody reviews opened PRs
+
+# Kody reads AGENTS.md / CLAUDE.md / ORCHESTRATOR.md covering the changed files and flags breaks.
+repoInstructionsEnabled: true
+
+# Deterministic scanners run first; the model verifies findings on added lines only.
+deterministicEvidence:
+  ciChecks: true                # read GitHub Actions results as evidence across ubuntu, macos, windows
+  tools:
+    secrets: true               # committed credentials in changed files
+    dependencies: true          # known CVEs in deps this PR adds/bumps
+
+ignorePaths:
+  - "**/node_modules/**"
+  - "**/.git/**"
+  - "**/dist/**"
+  - "**/build/**"
+  - "**/coverage/**"
+  - "**/*.min.js"
+  - "**/*.lock"
+  - "**/package-lock.json"
+  - "**/yarn.lock"
+  - "**/pnpm-lock.yaml"
+  - "**/generated/**"
+  - "**/__snapshots__/**"
+  - "orch/.state/**"
+  - "orch/.state-test/**"
+  - "orch/.lane/**"
+ignoredTitleKeywords:
+  - "wip"
+  - "WIP"
+
+# All four categories on. business_logic needs a connected task tracker; without one it stays quiet.
+reviewOptions:
+  bug: true
+  performance: true
+  security: true
+  business_logic: true
+
+suggestionControl:
+  severityLevelFilter: medium   # Kodus default; raise to high only if medium floods after a week.
+  applyFiltersToKodyRules: false  # team-written rules always post, whatever severity they land on. Leave off.
+  maxSuggestions: 10
+
+v2PromptOverrides:
+  categories:
+    descriptions:
+      # Each description REPLACES the shipped bullet list for that category, so keep < 2,000 chars each.
+      bug: >-
+        Look for real defects in changed code, not style. Priority order:
+        (1) async/state lifecycle: overlapping or out-of-order operations restoring stale
+        state — a later cancel, timeout, retry or completion must never overwrite a newer
+        intent, selection or result; every async flow needs one owner of current state and a
+        guard (generation, token, per-run lock) checked before applying its outcome.
+        (2) uncertain vs clean/passed: treating unreadable files, failed JSON parses, null
+        markers, or missing evidence as "absent", "clean", or "passed"; TOCTOU gaps between
+        selection/validation and atomic SQLite/git execution; unhandled promise rejections and
+        missing error paths around process IO, git calls, and Windows/PowerShell invocations.
+        (3) wrong condition, off-by-one, wrong variable, or vacuous tests/checks that cannot
+        fail or miss the target code. Also: truthiness checks on values that can be falsy
+        (0, false, '', null); closures capturing mutable or loop variables by reference; dead
+        computations whose result is never used. Only flag what the diff makes reachable; quote
+        the lines that prove the path. Ignore naming, formatting, and behaviour-preserving refactors.
+      performance: >-
+        Look for work that scales badly with input size or repetition: the same file read,
+        command run, or query executed once per item instead of once (batch it or load the
+        set once); unbounded lists, timers or watchers with no cleanup; synchronous blocking
+        calls on a GUI request path; output of a command or listing that grows with repo or
+        data size and hits a fixed buffer cap (stream it or size the budget to the input).
+        Only flag it when the diff puts the work on a hot or repeated path — name that path
+        and say what grows (items, files, retries). Ignore micro-optimisations and anything
+        already covered by Bug or Security.
+      security: >-
+        Look for trust-boundary breaks in changed code: untrusted CLI, GUI, PR feedback, or
+        file input reaching child_process (must use shell: false), git, SQL, URL, path, or
+        eval without validation or parameterisation; a worker-controlled git config, path,
+        symlink, or junction followed before checking trusted metadata/worktree bounds;
+        secrets, tokens, or URL userinfo leaked in code, logs, API responses, or cloud review
+        prompts; missing password, CSRF, or operator proof on GUI, CLI, or MCP mutations;
+        prototype pollution or `__proto__`/`constructor` collisions on dynamic object lookups
+        (use null-prototype maps or Object.hasOwn); unsafe deserialisation or path traversal.
+        For each finding show the path from source to sink. Ignore generic hardening advice
+        with no concrete sink in the diff.
+  generation:
+    main: >-
+      Each suggestion is shown as a title, then this text. The title already names the
+      problem, so do not repeat it: open with why it matters, in plain words (what breaks,
+      for whom), then what to change. Two sentences at most. No code blocks: the fix is
+      shown separately; name identifiers in `inline code` only. No jargon, no line numbers,
+      no conversational filler. Strictly technical, active voice. If the fix is uncertain,
+      say so and name the check that would settle it instead of guessing an edit.
+  # NOTE: no severity.flags block on purpose — custom flags would replace Kodus's
+  # eval-calibrated severity classifier with the cruder criteria prompt and risk dropping
+  # the shipped race-condition lines (critical/high). Omitting restores the shipped defaults.
