@@ -10,7 +10,7 @@ import { addProject, enqueue, startOperatorReview } from '../src/foreman/api.mjs
 import { Dispatcher } from '../src/foreman/dispatcher.mjs';
 import { isProjectQualified, runAcceptanceCanary } from '../src/foreman/canary.mjs';
 import { cmdForeman } from '../src/foreman/commands.mjs';
-import { runLoopDrills } from '../src/foreman/drill.mjs';
+import { DRILL_SOURCE_HASH, runLoopDrills } from '../src/foreman/drill.mjs';
 import { applyFirstMutation, isMutationCandidate, MUTATION_OPERATORS } from '../src/foreman/mutations.mjs';
 import { saveSettings, readSettings } from '../src/foreman/settings.mjs';
 import { Store } from '../src/foreman/store.mjs';
@@ -543,7 +543,7 @@ test('canary reads all project items (limit MAX_SAFE_INTEGER) and rejects dirty 
       return [validItemSpec('demo', ['node', '--test', 'test/app.test.mjs'])];
     },
     kvGet: (k) => {
-      if (k === 'foreman:drill-receipt') return JSON.stringify({ ok: true, suiteHash: 'a'.repeat(64) });
+      if (k === 'foreman:drill-receipt') return JSON.stringify({ ok: true, suiteHash: 'a'.repeat(64), sourceHash: DRILL_SOURCE_HASH });
       if (k === 'qualification:demo') {
         return JSON.stringify({
           ok: true,
@@ -632,6 +632,55 @@ test('startOperatorReview and Dispatcher default to receipt-backed isProjectQual
     assert.equal(dispatcher.reviewQualified('demo', review), false);
     const missingGate = await startOperatorReview(store, item.id, { attempt: 99, snapshot: 'bad' }, 'operator', stateRoot);
     assert.equal(missingGate.status, 'qualification-required');
+  } finally {
+    store.close();
+  }
+});
+
+test('isProjectQualified requires drill receipt sourceHash to match installed drill suite', async (t) => {
+  const stateRoot = makeTempDir(t, 'orch-canary-drill-source-');
+  const { repo } = createProjectRepo(t, {
+    'src/app.mjs': 'export function same(a, b) {\n  return a === b;\n}\n',
+    'test/app.test.mjs': [
+      "import { test } from 'node:test';",
+      "import assert from 'node:assert/strict';",
+      "import { same } from '../src/app.mjs';",
+      "test('ok', () => { assert.equal(same(1, 1), true); assert.equal(same(1, 2), false); });",
+    ].join('\n'),
+  });
+
+  const store = Store.open(stateRoot);
+  try {
+    addProject(store, { id: 'demo', repo }, 'owner');
+    enqueue(store, validItemSpec('demo', ['node', '--test', 'test/app.test.mjs']), 'owner');
+    const cfg = loadConfig(stateRoot);
+
+    const drillCmd = await cmdForeman(
+      { _: ['drill'], json: true, 'state-root': stateRoot },
+      { log: () => {} },
+    );
+    assert.equal(drillCmd.ok, true);
+    assert.equal(drillCmd.exitCode, 0);
+    const storedDrill = JSON.parse(store.kvGet('foreman:drill-receipt') || 'null');
+    assert.equal(storedDrill.sourceHash, DRILL_SOURCE_HASH);
+
+    const canary = await runAcceptanceCanary(store, cfg, 'demo', { actor: 'owner' });
+    assert.equal(canary.ok, true, canary.error || '');
+    assert.equal(isProjectQualified(store, 'demo', {}), true);
+
+    // Mismatched sourceHash (e.g. after orch upgrade) fails closed even with matching suiteHash.
+    store.kvSet('foreman:drill-receipt', JSON.stringify({ ...storedDrill, sourceHash: 'f'.repeat(64) }));
+    assert.equal(isProjectQualified(store, 'demo', {}), false);
+
+    // Missing sourceHash (legacy receipt from before this change) fails closed.
+    const legacyDrill = { ...storedDrill };
+    delete legacyDrill.sourceHash;
+    store.kvSet('foreman:drill-receipt', JSON.stringify(legacyDrill));
+    assert.equal(isProjectQualified(store, 'demo', {}), false);
+
+    // Restoring the matching receipt qualifies again.
+    store.kvSet('foreman:drill-receipt', JSON.stringify(storedDrill));
+    assert.equal(isProjectQualified(store, 'demo', {}), true);
   } finally {
     store.close();
   }

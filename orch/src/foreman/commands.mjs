@@ -11,7 +11,7 @@ import { operatorRouteResolver } from './operator-route.mjs';
 import { compileSafePattern } from './task-routing.mjs';
 import { deriveAttention, formatAttentionText } from './attention.mjs';
 import { buildDigest, formatDigestText } from './digest.mjs';
-import { runLoopDrills } from './drill.mjs';
+import { DRILL_SOURCE_HASH, runLoopDrills } from './drill.mjs';
 import { runAcceptanceCanary } from './canary.mjs';
 
 function actorOf(args) {
@@ -137,7 +137,7 @@ export async function cmdForeman(args, io = console, options = {}) {
         return { ...digest, exitCode: 0 };
       }
       case 'drill': {
-        const receipt = runLoopDrills(options?.drillOptions);
+        const receipt = { ...runLoopDrills(options?.drillOptions), sourceHash: DRILL_SOURCE_HASH };
         store.kvSet('foreman:drill-receipt', JSON.stringify(receipt));
         out(args, io, receipt, `foreman drill: ${receipt.passed}/${receipt.total} passed (ok=${receipt.ok}, suiteHash=${receipt.suiteHash})`);
         return { ...receipt, exitCode: receipt.ok ? 0 : 1 };

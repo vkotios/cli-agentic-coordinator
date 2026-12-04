@@ -10,7 +10,7 @@ import { Store } from '../src/foreman/store.mjs';
 import { addProject, parkItem, requeueItem } from '../src/foreman/api.mjs';
 import { enqueueLegacyFixture, fixtureTask } from './foreman-fixtures.mjs';
 import { DEFAULT_SETTINGS, readSettings, saveSettings } from '../src/foreman/settings.mjs';
-import { notifyTick, inQuietHours, NOTIFY_TIMEOUT_MS, toastProcessSpec, defaultToast } from '../src/foreman/notify.mjs';
+import { notifyTick, inQuietHours, NOTIFY_TIMEOUT_MS, NOTIFY_ENV_ALWAYS_DELETE, toastProcessSpec, defaultToast } from '../src/foreman/notify.mjs';
 import { runForeman } from '../src/foreman/daemon.mjs';
 
 const PAYLOAD_KEYS = ['kind', 'project', 'item', 'title', 'reason', 'action', 'guiUrl', 'at'];
@@ -368,6 +368,36 @@ test('daily digestTime sends once per local day, at or after digestTime, never b
     assert.equal(nextDay.digestSent, true);
     assert.equal(digests().length, 2);
     assert.equal(store.kvGet('attention:last-digest-date'), '2026-12-02');
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('digest final writes roll back together when clearing pending date fails', async () => {
+  const { root, store } = fresh('digest-rollback');
+  try {
+    const settings = withAttention(store, { notify: { command: ['node', 'sink.mjs'] }, digestTime: '08:00' });
+    store.kvSet('attention:last-digest-date', '2026-11-30');
+    store.kvSet('attention:pending-digest-date', '2026-12-01');
+    const wrapped = new Proxy(store, {
+      get(target, prop) {
+        if (prop === 'kvDelete') return (key) => {
+          if (key === 'attention:pending-digest-date') throw new Error('injected delete failure');
+          return target.kvDelete(key);
+        };
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const sent = [];
+    await notifyTick(wrapped, { stateRoot: root }, settings, {
+      now: atLocal(2026, 12, 2, 9, 0), foremanRunning: true,
+      runCommand: async (payload) => { sent.push(payload); },
+    });
+    assert.equal(sent.filter((payload) => payload.kind === 'digest').length, 1);
+    assert.equal(store.kvGet('attention:last-digest-date'), '2026-11-30');
+    assert.equal(store.kvGet('attention:pending-digest-date'), '2026-12-01');
   } finally {
     store.close();
     fs.rmSync(root, { recursive: true, force: true });
@@ -891,13 +921,13 @@ test('notifyTick rechecks quiet hours before each delivery and queues remaining 
       digestTime: '21:00',
     });
     const sent = [];
-    const boundary = new Date(2026, 11, 1, 21, 59, 59, 920);
+    const boundary = new Date(2026, 11, 1, 21, 59, 59, 500);
     const res = await notifyTick(store, { stateRoot: root }, settings, {
       now: boundary,
       foremanRunning: true,
       runCommand: async (payload) => {
         sent.push(payload);
-        if (sent.length === 1) await new Promise((r) => setTimeout(r, 120));
+        if (sent.length === 1) await new Promise((r) => setTimeout(r, 600));
       },
     });
     assert.equal(res.sent, 1);
@@ -911,4 +941,170 @@ test('notifyTick rechecks quiet hours before each delivery and queues remaining 
     store.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('notifyTick rechecks quiet hours and deadline after a slow digest build', async (t) => {
+  const { root, store } = fresh('digest-post-build');
+  try {
+    let wallClock = Date.now();
+    t.mock.method(Date, 'now', () => wallClock);
+    let digestDelayHits = 0;
+    const slowStore = (delayMs) => new Proxy(store, {
+      get(target, prop) {
+        if (prop === 'q') {
+          return (sql) => {
+            if (typeof sql === 'string' && sql.includes("'item-done'")) {
+              digestDelayHits += 1;
+              wallClock += delayMs;
+            }
+            return target.q(sql);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const quietSettings = withAttention(store, {
+      notify: { command: ['node', 'sink.mjs'] },
+      quietHours: '22:00-06:00',
+      digestTime: '21:00',
+    });
+    const sent = [];
+    const runCommand = async (payload) => { sent.push(payload); };
+
+    // Digest starts 500ms before quiet hours and finishes inside them: nothing delivered, pending date recorded.
+    const quietRes = await notifyTick(slowStore(600), { stateRoot: root }, quietSettings, {
+      now: new Date(2026, 11, 1, 21, 59, 59, 500),
+      foremanRunning: true,
+      runCommand,
+    });
+    assert.equal(digestDelayHits, 1);
+    assert.equal(quietRes.digestSent, false);
+    assert.equal(sent.length, 0);
+    assert.equal(store.kvGet('attention:pending-digest-date'), '2026-12-01');
+    assert.equal(store.kvGet('attention:last-digest-date'), null);
+
+    // The next digest build runs outside quiet hours and crosses both the deadline and midnight.
+    store.kvDelete('attention:pending-digest-date');
+    const daySettings = withAttention(store, {
+      notify: { command: ['node', 'sink.mjs'] },
+      quietHours: null,
+      digestTime: '08:00',
+    });
+    const deadlineRes = await notifyTick(slowStore(600), { stateRoot: root }, daySettings, {
+      now: new Date(2026, 11, 1, 23, 59, 59, 500),
+      deadlineMs: 300,
+      foremanRunning: true,
+      runCommand,
+    });
+    assert.equal(digestDelayHits, 2);
+    assert.equal(deadlineRes.digestSent, false);
+    assert.equal(sent.length, 0);
+    assert.equal(store.kvGet('attention:last-digest-date'), null);
+    assert.equal(store.kvGet('attention:pending-digest-date'), '2026-12-01');
+
+    // The next tick runs before the new local day's scheduled digest.
+    const nextOptions = { now: atLocal(2026, 12, 2, 0, 5), foremanRunning: true, runCommand };
+    const nextRes = await notifyTick(store, { stateRoot: root }, daySettings, nextOptions);
+    assert.equal(nextRes.digestSent, true);
+    assert.equal(sent.filter((p) => p.kind === 'digest').length, 1);
+    assert.equal(store.kvGet('attention:last-digest-date'), '2026-12-01');
+    assert.equal(store.kvGet('attention:pending-digest-date'), null);
+
+    const later = await notifyTick(store, { stateRoot: root }, daySettings, nextOptions);
+    assert.equal(later.digestSent, false);
+    assert.equal(sent.filter((p) => p.kind === 'digest').length, 1);
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('notifyTick records a due digest when the deadline has already expired', async () => {
+  const { root, store } = fresh('digest-expired-before-build');
+  try {
+    const settings = withAttention(store, {
+      notify: { command: ['node', 'sink.mjs'] },
+      digestTime: '08:00',
+    });
+    const sent = [];
+    const runCommand = async (payload) => { sent.push(payload); };
+    const cfg = { stateRoot: root };
+    const held = await notifyTick(store, cfg, settings, {
+      now: atLocal(2026, 12, 1, 12, 0),
+      deadlineMs: 0,
+      foremanRunning: true,
+      runCommand,
+    });
+    assert.equal(held.digestSent, false);
+    assert.equal(sent.length, 0);
+    assert.equal(store.kvGet('attention:pending-digest-date'), '2026-12-01');
+    assert.equal(store.kvGet('attention:last-digest-date'), null);
+
+    const nextRes = await notifyTick(store, cfg, settings, {
+      now: atLocal(2026, 12, 2, 0, 5),
+      foremanRunning: true,
+      runCommand,
+    });
+    assert.equal(nextRes.digestSent, true);
+    assert.equal(sent.filter((p) => p.kind === 'digest').length, 1);
+    assert.equal(store.kvGet('attention:last-digest-date'), '2026-12-01');
+    assert.equal(store.kvGet('attention:pending-digest-date'), null);
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('notification children do not inherit WORKER_ENV_ALWAYS_DELETE variables such as IGM_CONTROL_KEY', async () => {
+  const { root, store } = fresh('strip-control-key');
+  const prev = process.env.IGM_CONTROL_KEY;
+  process.env.IGM_CONTROL_KEY = 'secret-gateway-control-key';
+  try {
+    const probe = path.join(root, 'probe.mjs');
+    const out = path.join(root, 'env-check.json');
+    fs.writeFileSync(
+      probe,
+      "import fs from 'node:fs';\n" +
+        "const keys = Object.keys(process.env).filter((k) => k.toUpperCase() === 'IGM_CONTROL_KEY');\n" +
+        "fs.writeFileSync(process.argv[2], JSON.stringify({ defined: process.env.IGM_CONTROL_KEY !== undefined, keys }));\n",
+    );
+    const item = makeItem(store, 'Secret check task');
+    parkItem(store, item.id, 'waiting on operator', 'test', 'needs-input');
+    const settings = withAttention(store, { notify: { command: [process.execPath, probe, out] } });
+
+    const result = await notifyTick(store, { stateRoot: root }, settings, { foremanRunning: true });
+    assert.equal(result.sent, 1);
+    assert.deepEqual(notifyErrors(store), []);
+    const seen = JSON.parse(fs.readFileSync(out, 'utf8'));
+    assert.equal(seen.defined, false);
+    assert.deepEqual(seen.keys, []);
+
+    for (const platform of ['win32', 'darwin']) {
+      const spec = toastProcessSpec(
+        { kind: 'attention', title: 'Secret check task', reason: 'parked:needs-input', action: 'requeue' },
+        platform,
+      );
+      assert.equal(
+        Object.keys(spec.env || {}).some((k) => k.toUpperCase() === 'IGM_CONTROL_KEY'),
+        false,
+        `${platform} toast env must not contain IGM_CONTROL_KEY`,
+      );
+    }
+  } finally {
+    if (prev === undefined) delete process.env.IGM_CONTROL_KEY;
+    else process.env.IGM_CONTROL_KEY = prev;
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('NOTIFY_ENV_ALWAYS_DELETE matches WORKER_ENV_ALWAYS_DELETE in keeper.mjs', () => {
+  const keeperText = fs.readFileSync(new URL('../src/keeper.mjs', import.meta.url), 'utf8');
+  const match = keeperText.match(/WORKER_ENV_ALWAYS_DELETE\s*=\s*Object\.freeze\(\s*\[([^\]]*)\]\s*\)/);
+  assert.ok(match, 'WORKER_ENV_ALWAYS_DELETE = Object.freeze([...]) must exist in keeper.mjs');
+  const keeperList = [...match[1].matchAll(/['"]([^'"]+)['"]/g)].map((m) => m[1]);
+  assert.ok(keeperList.length > 0, 'WORKER_ENV_ALWAYS_DELETE must not be empty');
+  assert.deepEqual([...NOTIFY_ENV_ALWAYS_DELETE], keeperList);
 });

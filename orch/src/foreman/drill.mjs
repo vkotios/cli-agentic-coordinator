@@ -4,16 +4,108 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { decideAttempt } from './review-attempt.mjs';
 import { parseCorrectionResponses, renderCorrectionContract } from './review-contract.mjs';
 import { decideNext } from './review-decision.mjs';
 import { parseReviewReport } from './review-report.mjs';
 import { detectTamper } from './review-tamper.mjs';
 
-const DRILL_SOURCE_HASH = createHash('sha256')
-  .update(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8'))
-  .digest('hex');
+/**
+ * Extract the relative static import/export specifiers from a module source.
+ * Covers `import ... from './x.mjs'`, side-effect `import './x.mjs'` and
+ * re-export `export ... from './x.mjs'`. Only `./` and `../` specifiers are
+ * returned; `node:` and bare package specifiers are ignored, as is dynamic
+ * `import('./x.mjs')` which never starts a line as a static import does.
+ * @param {string} source
+ * @returns {string[]}
+ */
+export function extractRelativeSpecifiers(source) {
+  const found = [];
+  const staticImport = /^[ \t]*import\b(?:[\w$*,{}\s]+?\bfrom\s*|\s*)(['"])(\.{1,2}\/[^'"\r\n]+)\1/gm;
+  const reExport = /^[ \t]*export\b[\w$*,{}\s]+?\bfrom\s*(['"])(\.{1,2}\/[^'"\r\n]+)\1/gm;
+  for (const pattern of [staticImport, reExport]) {
+    for (const match of source.matchAll(pattern)) {
+      found.push(match[2]);
+    }
+  }
+  return found;
+}
+
+/**
+ * Collect the transitive closure of relative static imports reachable from an
+ * entry file, keyed by resolved absolute path with the file source as value.
+ * Cycles terminate through the visited set; missing non-entry files are skipped.
+ * @param {string} entryFile
+ * @returns {{ entryAbs: string, sources: Map<string, string> }}
+ */
+function collectDrillSources(entryFile) {
+  const entryAbs = fs.realpathSync(path.resolve(entryFile));
+  /** @type {Map<string, string>} */
+  const sources = new Map();
+  const visited = new Set();
+  const stack = [entryAbs];
+  while (stack.length > 0) {
+    const next = stack.pop();
+    if (next === undefined) continue;
+    let current;
+    let source;
+    try {
+      current = fs.realpathSync(next);
+      if (visited.has(current)) continue;
+      source = fs.readFileSync(current, 'utf8');
+    } catch (error) {
+      if (next !== entryAbs && error.code === 'ENOENT') continue;
+      throw error;
+    }
+    visited.add(current);
+    sources.set(current, source);
+    for (const specifier of extractRelativeSpecifiers(source)) {
+      const resolved = fileURLToPath(new URL(specifier, pathToFileURL(current)));
+      if (!visited.has(resolved)) stack.push(resolved);
+    }
+  }
+  return { entryAbs, sources };
+}
+
+/**
+ * List every file in the transitive closure of the entry file's relative
+ * static imports (entry included) as paths relative to the entry file's
+ * directory with posix separators, sorted so the result is traversal-order
+ * independent on every platform.
+ * @param {string} entryFile
+ * @returns {string[]}
+ */
+export function drillSourceFiles(entryFile) {
+  const { entryAbs, sources } = collectDrillSources(entryFile);
+  const entryDir = path.dirname(entryAbs);
+  return [...sources.keys()]
+    .map((abs) => path.relative(entryDir, abs).split(path.sep).join('/'))
+    .sort();
+}
+
+/** @param {string} entryFile */
+export function computeDrillSourceHash(entryFile) {
+  const { entryAbs, sources } = collectDrillSources(entryFile);
+  const entryDir = path.dirname(entryAbs);
+  const byRel = new Map(
+    [...sources.entries()].map(([abs, source]) => [
+      path.relative(entryDir, abs).split(path.sep).join('/'),
+      source,
+    ]),
+  );
+  const entryRel = path.relative(entryDir, entryAbs).split(path.sep).join('/');
+  const ordered = [entryRel, ...[...byRel.keys()].filter((rel) => rel !== entryRel).sort()];
+
+  // Encode each component separately to preserve the boundaries between names and source text.
+  const hash = createHash('sha256');
+  for (const rel of ordered) {
+    hash.update(JSON.stringify([rel, byRel.get(rel)]));
+  }
+  return hash.digest('hex');
+}
+
+export const DRILL_SOURCE_HASH = computeDrillSourceHash(fileURLToPath(import.meta.url));
 const NO_HOOKS = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
 const REVIEW_HANDOFF = 'Implement validateInput in src/target.mjs so callers receive a structured result.';
@@ -524,7 +616,7 @@ function defaultDrillCases() {
 /**
  * Run curated offline Foreman loop drills over the real Phase 1 guardrails.
  * @param {{cases?: Array<{id:string, component:string, direction:'positive'|'negative', description:string, run:(ctx:{getGit:() => ReturnType<typeof createGitFixture>}) => void}>, extraCases?: Array<{id:string, component:string, direction:'positive'|'negative', description:string, run:(ctx:{getGit:() => ReturnType<typeof createGitFixture>}) => void}>, tmpDir?: string}} [options]
- * @returns {{ok:boolean, total:number, passed:number, failed:number, suiteHash:string, ranAt:string, cases:Array<{id:string, component:string, direction:string, description:string, ok:boolean, error:string|null}>}}
+ * @returns {{ok:boolean, total:number, passed:number, failed:number, suiteHash:string, sourceHash:string, ranAt:string, cases:Array<{id:string, component:string, direction:string, description:string, ok:boolean, error:string|null}>}}
  */
 export function runLoopDrills(options = {}) {
   const suite = Array.isArray(options?.cases)
@@ -583,6 +675,7 @@ export function runLoopDrills(options = {}) {
     passed,
     failed,
     suiteHash,
+    sourceHash: DRILL_SOURCE_HASH,
     ranAt: new Date().toISOString(),
     cases: results,
   };
