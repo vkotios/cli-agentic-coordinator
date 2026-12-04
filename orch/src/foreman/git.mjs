@@ -382,9 +382,9 @@ const ZERO_SHA = '0000000000000000000000000000000000000000';
  */
 function withRealRefs(repo, fn) {
   const inspection = openInspection(repo);
-  if (!inspection.ok) {
+  if ('error' in inspection) {
     // A git setup failure behaves like a failed git run, never like an empty success.
-    return fn(() => ({ status: -1, stdout: '', stderr: inspection.error, error: new Error(inspection.error) }));
+    return fn(/** @type {any} */ (() => ({ status: -1, stdout: '', stderr: inspection.error, error: new Error(inspection.error) })));
   }
   try {
     const refs = path.join(inspection.root, 'git', 'refs');
@@ -446,7 +446,7 @@ export function isAncestor(repo, ancestor, descendant) {
  * @param {string} repo the project's main checkout
  * @param {string} ref
  * @param {string} sha
- * @returns {{ok: true} | {ok: false, error: string}}
+ * @returns {{ok: boolean, error?: string}}
  */
 export function createRef(repo, ref, sha) {
   if (typeof ref !== 'string' || !PLAN_REF.test(ref) || ref.includes('..') || ref.endsWith('.lock') || ref.endsWith('.')) {

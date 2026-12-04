@@ -82,7 +82,7 @@ test('git helpers: isAncestor answers from merge-base and throws a TypeError for
   assert.equal(isAncestor(repo, A, B), true);
   assert.equal(isAncestor(repo, B, A), false);
   assert.equal(isAncestor(repo, A, A), true);
-  for (const bad of ['xyz', 'a'.repeat(39), 'a'.repeat(41), '', null, undefined, 7, ['a'.repeat(40)], ` ${A}`]) {
+  for (const bad of /** @type {any[]} */ (['xyz', 'a'.repeat(39), 'a'.repeat(41), '', null, undefined, 7, ['a'.repeat(40)], ` ${A}`])) {
     assert.throws(() => isAncestor(repo, bad, B), TypeError, String(bad));
     assert.throws(() => isAncestor(repo, A, bad), TypeError, String(bad));
   }
@@ -263,6 +263,7 @@ test('ensurePlanBranch: a local-ahead base and a diverged base fail with no ref 
 });
 
 test('ensurePlanBranch: fetch failures, bad shas and an invalid remote each fail without a ref', async (t) => {
+  /** @type {Array<[string, import('../src/foreman/plan-branch.mjs').FetchBase | null, RegExp | null]>} */
   const cases = [
     ['no fetch configured', null, null],
     ['fetch throws', async () => { throw new Error('boom'); }, /fetch failed: boom/],
@@ -413,6 +414,42 @@ test('ensurePlanBranch: a preparing delivery is reconciled against the actual re
   }
 });
 
+test('ensurePlanBranch: a crash between recording the branch and finishing its delivery row is healed on the next call', async (t) => {
+  const { repo, store, A, project, delivery } = pbSetup(t, 'crash-heal');
+  const res = livePlan(store);
+  const ref = planBranchRef(res.plan.id);
+  const first = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test' });
+  assert.deepEqual(first, { ok: true, sha: A, created: true });
+  const rows = store.listDeliveries({ plan: res.plan.id });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].state, 'done');
+  // The crash window: the branch is recorded on the plan, but the row is preparing again.
+  store.q("UPDATE deliveries SET state = 'preparing' WHERE id = ?").run(rows[0].id);
+  let called = 0;
+  const fetchBase = async () => { called++; return { ok: true, sha: A }; };
+  const second = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase, actor: 'test' });
+  assert.deepEqual(second, { ok: true, sha: A, created: false });
+  assert.equal(called, 0, 'fetchBase is not called when the branch exists');
+  assert.equal(store.getDelivery(rows[0].id).state, 'done', 'the preparing row is finished');
+  // A preparing plan-branch row for a different target is left untouched.
+  const other = store.beginDelivery({ plan: res.plan.id, kind: 'plan-branch', beforeSha: null, targetSha: 'b'.repeat(40), data: { ref, base: 'main', remote: 'origin' }, actor: 'test' });
+  const third = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase, actor: 'test' });
+  assert.deepEqual(third, { ok: true, sha: A, created: false });
+  assert.equal(store.getDelivery(other.id).state, 'preparing', 'a row for another target stays preparing');
+});
+
+test('ensurePlanBranch: a plan id outside the pattern fails before the plan is read or the fetch is called', async (t) => {
+  const { store, A, project, delivery } = pbSetup(t, 'bad-plan-id');
+  let called = 0;
+  const fetchBase = async () => { called++; return { ok: true, sha: A }; };
+  const result = await ensurePlanBranch({ store, planId: 'Bad Id', project, delivery, fetchBase, actor: 'test' });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /does not fit the plan branch pattern/);
+  assert.doesNotMatch(result.reason, /no such plan/);
+  assert.equal(called, 0, 'fetchBase is never called');
+  assert.equal(store.listDeliveries({}).length, 0, 'no delivery row was written');
+});
+
 test('setPlanBranch: refusals with the stated codes, idempotence, different values and the event', (t) => {
   const { store, A } = pbSetup(t, 'setplanbranch');
   const res = submitPlan(store, plan(), 'test');
@@ -420,7 +457,7 @@ test('setPlanBranch: refusals with the stated codes, idempotence, different valu
   const branch = planBranchName(id);
   const good = { branch, base: 'main', baseSha: A, headSha: A };
   // The actor is checked first and nothing is written.
-  for (const actor of ['', '   ', null, undefined, 7]) {
+  for (const actor of /** @type {any[]} */ (['', '   ', null, undefined, 7])) {
     assert.throws(() => store.setPlanBranch(id, good, actor), code('foreman-actor'));
   }
   assert.equal(store.getPlan(id).branch, null);

@@ -27,12 +27,13 @@ export function planBranchRef(planId) {
 /**
  * The contract of the injected fetch: after a fetch, the remote's `branch` points to `sha`
  * and its objects are already present in `repo`.
- * @typedef {(input: {repo: string, remote: string, branch: string}) => Promise<{ok: true, sha: string} | {ok: false, reason: string}>} FetchBase
+ * @typedef {(input: {repo: string, remote: string, branch: string}) => Promise<{ok: boolean, sha?: string, reason?: string}>} FetchBase
  */
 
 /**
  * Make sure the plan has its branch, creating it once from the fetched start point when it
  * does not. Never throws for an expected failure. Steps, in order:
+ *   0. the plan id must fit the one plan branch pattern;
  *   1. the plan must exist and be in a live plan state;
  *   2. an existing branch is used as it is (its tip must still contain the recorded base);
  *   3. a `preparing` plan-branch delivery row is reconciled against the actual refs first;
@@ -40,10 +41,13 @@ export function planBranchRef(planId) {
  *      contained in it (the local default branch ref itself is never moved);
  *   5. the ref is created through hardened git, read back, and only then recorded.
  * @param {{store: any, planId: string, project: {repo: string, default_branch: string}, delivery: any, fetchBase: FetchBase|null, actor: string}} param0
- * @returns {Promise<{ok: true, sha: string, created: boolean} | {ok: false, reason: string}>}
+ * @returns {Promise<{ok: boolean, sha?: string, created?: boolean, reason?: string}>}
  */
 export async function ensurePlanBranch({ store, planId, project, delivery, fetchBase, actor }) {
   const repo = project.repo;
+  // 0. The plan id must fit the plan branch pattern before anything is read or fetched.
+  if (!PLAN_ID.test(planId)) return { ok: false, reason: `plan id ${JSON.stringify(planId)} does not fit the plan branch pattern` };
+
   // 1. The plan must exist and be live.
   const plan = store.getPlan(planId);
   if (!plan) return { ok: false, reason: `no such plan: ${planId}` };
@@ -55,6 +59,16 @@ export async function ensurePlanBranch({ store, planId, project, delivery, fetch
     if (!tip) return { ok: false, reason: 'plan branch is missing' };
     if (plan.base_sha && (!SHA40.test(plan.base_sha) || !SHA40.test(tip) || !isAncestor(repo, plan.base_sha, tip))) {
       return { ok: false, reason: 'plan branch no longer contains its base' };
+    }
+    // A crash between recording the branch on the plan and finishing its delivery row
+    // leaves a `preparing` plan-branch row that nothing else finishes (this step returns
+    // early, so the reconcile of step 3 never runs): finish it here when it matches.
+    for (const row of store.listDeliveries({ plan: planId, state: 'preparing' })) {
+      if (row.kind !== 'plan-branch') continue;
+      const target = typeof row.target_sha === 'string' ? row.target_sha.toLowerCase() : null;
+      if (target !== null && target === plan.base_sha && row.data?.ref === planBranchRef(planId)) {
+        store.finishDelivery(row.id, 'done', null, actor);
+      }
     }
     return { ok: true, sha: tip, created: false };
   }
@@ -111,9 +125,9 @@ export async function ensurePlanBranch({ store, planId, project, delivery, fetch
 
   // 5. Create the ref: the delivery row is written before any ref exists, the ref is
   // created and read back, and only a matching read-back is recorded on the plan.
-  if (!PLAN_ID.test(planId)) return { ok: false, reason: `plan id ${JSON.stringify(planId)} does not fit the plan branch pattern` };
   const ref = planBranchRef(planId);
   const row = store.beginDelivery({ plan: planId, kind: 'plan-branch', beforeSha: null, targetSha: start, data: { ref, base: project.default_branch, remote: delivery.remote }, actor });
+  /** @type {{ok: boolean, error?: string}} */
   const created = createRef(repo, ref, start);
   if (!created.ok) {
     store.finishDelivery(row.id, 'failed', { error: created.error }, actor);
