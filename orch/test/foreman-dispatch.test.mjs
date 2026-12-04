@@ -292,7 +292,7 @@ test('superseded cleanup requires current preview and retains a replacement clai
   const { c, store, make } = setup(t, 'fm-old-worktree');
   const it = enqueueLegacyFixture(store, item(), 'test'), d = make();
   await drive(d, store, it.id, ['needs-review', 'parked']);
-  assert.equal(store.getItem(it.id).state, 'needs-review');
+  assert.equal(store.getItem(it.id).state, 'needs-review', store.getItem(it.id).park_reason);
   requeueItem(store, it.id, 'operator'); await d.tick();
   const view = listSupersededAttempts(store, it.id, c.stateRoot);
   assert.equal(view.attempts.length, 1);
@@ -303,7 +303,7 @@ test('superseded cleanup requires current preview and retains a replacement clai
   assert.equal(retained.status, 'retained');
   assert.equal(fs.existsSync(target.path), true);
   await drive(d, store, it.id, ['needs-review', 'parked']);
-  assert.equal(store.getItem(it.id).state, 'needs-review');
+  assert.equal(store.getItem(it.id).state, 'needs-review', store.getItem(it.id).park_reason);
   // The real liveness guard may be inconclusive under the test runner; supply a
   // deterministic completed fake-run observation rather than weakening it.
   const oldRun = store.getRun(target.runId);
