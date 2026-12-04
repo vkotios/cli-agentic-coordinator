@@ -27,7 +27,11 @@ const gitFailure = (error) => ({
  * @param {{repo: string, tip: string, snapshot: {sha: string, tree: string, baseline: string}, itemId: string, receiptId: string, git?: any}} input
  * @returns {{ok: true, commit: string, tree: string, mode: string, parent: string} | {ok: false, reason: string, error?: string, conflict?: true, files?: string[]}}
  */
-export function assembleItem({ repo, tip, snapshot, itemId, receiptId, git = { assembleSnapshot: defaultAssembleSnapshot, resolveCommit: defaultResolveCommit, isAncestor: defaultIsAncestor, readCommitFacts: defaultReadCommitFacts } }) {
+export function assembleItem(input) {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return { ok: false, reason: 'invalid-input', error: 'refused: assembleItem needs an input object' };
+  }
+  const { repo, tip, snapshot, itemId, receiptId, git = { assembleSnapshot: defaultAssembleSnapshot, resolveCommit: defaultResolveCommit, isAncestor: defaultIsAncestor, readCommitFacts: defaultReadCommitFacts } } = input;
   if (!snapshot || typeof snapshot !== 'object') {
     return { ok: false, reason: 'invalid-input', error: 'refused: snapshot must carry sha, tree and baseline' };
   }

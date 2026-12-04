@@ -171,6 +171,26 @@ test('invalid input: refused before any git call', (t) => {
   }
 });
 
+test('assembleItem refuses a missing or non-object input instead of throwing', () => {
+  /** @type {any} */
+  let missing = null;
+  assert.doesNotThrow(() => {
+    // @ts-expect-error: a missing input must be refused, not throw
+    missing = assembleItem();
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.reason, 'invalid-input');
+  /** @type {any[]} */
+  const bad = [null, 'x', []];
+  for (const input of bad) {
+    /** @type {any} */
+    let res = null;
+    assert.doesNotThrow(() => { res = assembleItem(input); });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'invalid-input');
+  }
+});
+
 test('git failure injection: a throwing isAncestor becomes git-failure, not an exception', (t) => {
   const { repo, B } = setup(t, 'inject');
   const S = side(repo, 'snap', B, { 'item.txt': 'item change\n' });
