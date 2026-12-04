@@ -530,13 +530,13 @@ test('intake: a replacement plan ignores an approved plan\'s items of its own go
     const replacement = submitPlan(store, { ...plan(), goal: { id: 'g1', text: 'First' } }, 'test');
     assert.equal(replacement.plan.state, 'proposed');
     assert.equal(store.getPlan(first.plan.id).state, 'superseded');
-    // A same-goal plan in a live state the replacement does NOT supersede (integrating)
-    // still has dispatchable items, so an overlapping replacement item is refused.
+    // A same-goal plan that is being delivered (integrating) is not superseded by a
+    // replacement: the replacement is refused until the delivering plan is abandoned.
     approvePlan(store, replacement.plan.id, replacement.sha256, 'test');
     store.q('UPDATE plans SET state = ? WHERE id = ?').run('integrating', replacement.plan.id);
     assert.throws(
       () => submitPlan(store, { ...plan(), goal: { id: 'g1', text: 'First' } }, 'test'),
-      (/** @type {any} */ e) => e.code === 'foreman-bad-plan' && /overlaps open item/.test(e.details.join('\n')),
+      (/** @type {any} */ e) => e.code === 'foreman-plan-delivering' && e.message.includes(replacement.plan.id) && /abandon/.test(e.message),
     );
     // An integrating plan's item under another goal is dispatchable: overlap must be ordered.
     const other = submitPlan(store, { project: 'alpha', goal: { id: 'g2', text: 'Second' }, items: [{ id: 'a', ...baseItem({ allowlist: ['z.mjs'] }) }] }, 'test');

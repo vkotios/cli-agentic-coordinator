@@ -10,8 +10,8 @@ import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { TEST_ROOT } from './helpers.mjs';
 import { Store, SCHEMA_VERSION } from '../src/foreman/store.mjs';
-import { TRANSITIONS, STATES, LIVE_PLAN_STATES, isLivePlanState, DELIVERY_EVENT_KINDS } from '../src/foreman/schema.mjs';
-import { addProject, submitPlan, approvePlan } from '../src/foreman/api.mjs';
+import { TRANSITIONS, STATES, LIVE_PLAN_STATES, isLivePlanState, DELIVERING_PLAN_STATES, isDeliveringPlanState, DELIVERY_EVENT_KINDS, validatePlan, planSha256 } from '../src/foreman/schema.mjs';
+import { addProject, submitPlan, approvePlan, abandonPlan } from '../src/foreman/api.mjs';
 import { enqueueLegacyFixture, fixtureTask } from './foreman-fixtures.mjs';
 import { DEFAULT_SETTINGS, readSettings, saveSettings, validateDeliverySettings, deliveryFor, isDeliveryRemote } from '../src/foreman/settings.mjs';
 
@@ -319,7 +319,7 @@ test('delivery plans: pickNext dispatches items of live plans only', () => {
 
 test('delivery events: the vocabulary is exact and ASCII kebab-case', () => {
   assert.deepEqual([...DELIVERY_EVENT_KINDS], ['item-integration-pending', 'item-integrated', 'integration-ci-failed', 'ci-failed', 'ci-passed',
-    'pr-feedback-limit', 'plan-review', 'plan-merged', 'delivery-started', 'delivery-finished', 'plan-branch-created']);
+    'pr-feedback-limit', 'plan-review', 'plan-merged', 'delivery-started', 'delivery-finished', 'plan-branch-created', 'plan-abandoned']);
   for (const kind of DELIVERY_EVENT_KINDS) assert.match(kind, /^[a-z0-9]+(-[a-z0-9]+)*$/);
 });
 
@@ -611,4 +611,298 @@ test('delivery settings: isDeliveryRemote accepts exactly what the remote settin
     assert.equal(isDeliveryRemote(/** @type {any} */ (remote)), false, JSON.stringify(remote));
     assert.throws(() => validateDeliverySettings({ remote: /** @type {any} */ (remote) }), /delivery\.remote/, 'the setting validator refuses it too');
   }
+});
+
+test('delivery plans: DELIVERING_PLAN_STATES is exact and isDeliveringPlanState agrees', () => {
+  assert.deepEqual([...DELIVERING_PLAN_STATES], ['integrating', 'plan-review', 'pr-open']);
+  for (const state of ['integrating', 'plan-review', 'pr-open']) assert.equal(isDeliveringPlanState(state), true, state);
+  for (const state of ['approved', 'proposed', 'superseded', 'merged', 'failed', undefined, null]) {
+    assert.equal(isDeliveringPlanState(state), false, String(state));
+  }
+});
+
+test('abandonPlan: every live state becomes failed with one event and its items stop dispatching', () => {
+  const { store, done } = fresh('abandon-live');
+  try {
+    const states = ['approved', 'integrating', 'plan-review', 'pr-open'];
+    states.forEach((state, i) => {
+      const goal = `g${i + 1}`;
+      const sub = submitPlan(store, { ...plan(), goal: { id: goal, text: `Goal ${i + 1}` } }, 'test');
+      store.setGoalStatus('alpha', goal, 'approved', 'test');
+      approvePlan(store, sub.plan.id, sub.sha256, 'test');
+      store.q('UPDATE plans SET state = ? WHERE id = ?').run(state, sub.plan.id);
+      // Only the three delivering states are reported, ordered by id.
+      assert.deepEqual(store.deliveringPlans('alpha', goal), isDeliveringPlanState(state) ? [{ id: sub.plan.id, state }] : []);
+      assert.equal(store.pickNext()?.id, sub.mapping.a, `${state} items still dispatch before the abandon`);
+      const branch = `orch/plan/${sub.plan.id}`;
+      if (state === 'integrating') {
+        store.setPlanBranch(sub.plan.id, { branch, base: 'main', baseSha: 'a'.repeat(40), headSha: 'b'.repeat(40) }, 'test');
+      }
+      const reason = state === 'pr-open' ? null : 'not wanted';
+      const abandoned = i === 0 ? abandonPlan(store, sub.plan.id, 'test', reason) : store.abandonPlan(sub.plan.id, 'test', reason);
+      assert.equal(abandoned.state, 'failed');
+      assert.equal(store.getPlan(sub.plan.id).state, 'failed');
+      assert.equal(store.pickNext(), null, 'a failed plan gates its items');
+      const events = store.events().filter((e) => e.kind === 'plan-abandoned');
+      assert.equal(events.length, i + 1, 'exactly one plan-abandoned event per abandon');
+      assert.deepEqual(events.at(-1).data, {
+        plan: sub.plan.id, project: 'alpha', goal, from: state,
+        branch: state === 'integrating' ? branch : null, reason,
+      });
+      // The items and the goal are exactly as they were.
+      const a = store.getItem(sub.mapping.a);
+      assert.equal(a.state, 'ready');
+      assert.equal(a.priority, 'P2');
+      assert.equal(a.paused, false);
+      const b = store.getItem(sub.mapping.b);
+      assert.equal(b.state, 'blocked');
+      assert.deepEqual(b.depends_on, [sub.mapping.a]);
+      assert.equal(store.q('SELECT status FROM goals WHERE project = ? AND id = ?').get('alpha', goal).status, 'approved');
+    });
+  } finally { done(); }
+});
+
+test('abandonPlan: refusals carry the stated codes and write nothing', () => {
+  const { store, done } = fresh('abandon-refusals');
+  try {
+    const res = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, res.plan.id, res.sha256, 'test');
+    const eventsBefore = store.events().length;
+    // The actor is validated first, before anything is written.
+    for (const actor of /** @type {any[]} */ (['', '   ', null, undefined, 7])) {
+      assert.throws(() => store.abandonPlan(res.plan.id, actor), code('foreman-actor'));
+    }
+    assert.throws(() => store.abandonPlan('alpha-plan-9999', 'test'), code('foreman-no-plan'));
+    // Only a live plan can be abandoned; the message names the state.
+    for (const state of ['proposed', 'superseded', 'merged', 'failed']) {
+      store.q('UPDATE plans SET state = ? WHERE id = ?').run(state, res.plan.id);
+      assert.throws(() => store.abandonPlan(res.plan.id, 'test'), (/** @type {any} */ e) => e.code === 'foreman-plan-state' && e.message.includes(state));
+      assert.equal(store.getPlan(res.plan.id).state, state);
+    }
+    store.q("UPDATE plans SET state = 'approved' WHERE id = ?").run(res.plan.id);
+    // The reason must be one line of at most 200 characters.
+    assert.throws(() => store.abandonPlan(res.plan.id, 'test', 'two\nlines'), code('foreman-reason'));
+    assert.throws(() => store.abandonPlan(res.plan.id, 'test', 'x'.repeat(201)), code('foreman-reason'));
+    assert.throws(() => store.abandonPlan(res.plan.id, 'test', /** @type {any} */ (7)), code('foreman-reason'));
+    assert.equal(store.getPlan(res.plan.id).state, 'approved');
+    assert.equal(store.events().length, eventsBefore, 'no refusal wrote an event');
+  } finally { done(); }
+});
+
+test('setGoalStatus: a goal text change is refused while a plan of the goal is delivering', () => {
+  const { store, done } = fresh('goal-text-delivering');
+  try {
+    for (const state of ['integrating', 'plan-review', 'pr-open']) {
+      const goal = `g-${state}`;
+      const sub = submitPlan(store, { ...plan(), goal: { id: goal, text: `Goal ${state}` } }, 'test');
+      store.setGoalStatus('alpha', goal, 'approved', 'test');
+      approvePlan(store, sub.plan.id, sub.sha256, 'test');
+      store.q('UPDATE plans SET state = ? WHERE id = ?').run(state, sub.plan.id);
+      const before = store.q('SELECT * FROM goals WHERE project = ? AND id = ?').get('alpha', goal);
+      const eventsBefore = store.events().length;
+      assert.throws(
+        () => store.setGoalStatus('alpha', goal, 'approved', 'test', `Goal ${state}, revised`),
+        (/** @type {any} */ e) => e.code === 'foreman-plan-delivering' && e.message.includes(sub.plan.id) && /abandon/.test(e.message),
+      );
+      const after = store.q('SELECT * FROM goals WHERE project = ? AND id = ?').get('alpha', goal);
+      assert.equal(after.text, before.text);
+      assert.equal(after.status, before.status);
+      assert.equal(after.text_sha256, before.text_sha256);
+      assert.equal(store.getPlan(sub.plan.id).state, state);
+      assert.equal(store.events().length, eventsBefore, 'the refusal wrote nothing');
+      // The same call with unchanged text, or with no text at all, behaves as before.
+      assert.equal(store.setGoalStatus('alpha', goal, 'approved', 'test', `Goal ${state}`).status, 'approved');
+      assert.equal(store.setGoalStatus('alpha', goal, 'approved', 'test').status, 'approved');
+      // After abandonPlan the text change succeeds.
+      store.abandonPlan(sub.plan.id, 'test');
+      const revised = store.setGoalStatus('alpha', goal, 'approved', 'test', `Goal ${state}, revised`);
+      assert.equal(revised.status, 'proposed');
+      assert.equal(revised.text, `Goal ${state}, revised`);
+    }
+    // A plan in approved is still superseded by a text change exactly as before.
+    const app = submitPlan(store, { ...plan(), goal: { id: 'g-approved', text: 'Approved goal' } }, 'test');
+    store.setGoalStatus('alpha', 'g-approved', 'approved', 'test');
+    approvePlan(store, app.plan.id, app.sha256, 'test');
+    const revised = store.setGoalStatus('alpha', 'g-approved', 'approved', 'test', 'Approved goal, revised');
+    assert.equal(revised.status, 'proposed');
+    assert.equal(store.getPlan(app.plan.id).state, 'superseded');
+  } finally { done(); }
+});
+
+test('submitPlan: a replacement plan is refused while a plan of the goal is delivering', () => {
+  const { store, done } = fresh('replacement-delivering');
+  try {
+    for (const state of ['integrating', 'plan-review', 'pr-open']) {
+      const goal = `g-${state}`;
+      const first = submitPlan(store, { ...plan(), goal: { id: goal, text: `Goal ${state}` } }, 'test');
+      store.setGoalStatus('alpha', goal, 'approved', 'test');
+      approvePlan(store, first.plan.id, first.sha256, 'test');
+      store.q('UPDATE plans SET state = ? WHERE id = ?').run(state, first.plan.id);
+      assert.deepEqual(store.deliveringPlans('alpha', goal), [{ id: first.plan.id, state }]);
+      const plansBefore = store.listPlans({}).length;
+      const itemsBefore = store.q('SELECT COUNT(*) AS n FROM items').get().n;
+      const goalBefore = store.q('SELECT * FROM goals WHERE project = ? AND id = ?').get('alpha', goal);
+      const eventsBefore = store.events().length;
+      // The refusal fires whether or not the replacement changes the goal text.
+      assert.throws(
+        () => submitPlan(store, { ...plan(), goal: { id: goal, text: `Goal ${state}, revised` } }, 'test'),
+        (/** @type {any} */ e) => e.code === 'foreman-plan-delivering' && e.message.includes(first.plan.id) && /abandon/.test(e.message),
+      );
+      assert.equal(store.listPlans({}).length, plansBefore, 'no new plan row');
+      assert.equal(store.q('SELECT COUNT(*) AS n FROM items').get().n, itemsBefore, 'no new item rows');
+      const goalAfter = store.q('SELECT * FROM goals WHERE project = ? AND id = ?').get('alpha', goal);
+      assert.equal(goalAfter.text, goalBefore.text);
+      assert.equal(goalAfter.text_sha256, goalBefore.text_sha256);
+      assert.equal(goalAfter.status, goalBefore.status);
+      assert.equal(store.events().length, eventsBefore, 'the refusal wrote nothing');
+      // After abandonPlan the replacement is allowed again.
+      store.abandonPlan(first.plan.id, 'test');
+      const replacement = submitPlan(store, { ...plan(), goal: { id: goal, text: `Goal ${state}, revised` } }, 'test');
+      assert.equal(replacement.plan.state, 'proposed');
+      assert.equal(store.getPlan(first.plan.id).state, 'failed');
+    }
+    // An approved same-goal plan is still superseded by a replacement as before.
+    const app = submitPlan(store, { ...plan(), goal: { id: 'g-approved', text: 'Approved goal' } }, 'test');
+    store.setGoalStatus('alpha', 'g-approved', 'approved', 'test');
+    approvePlan(store, app.plan.id, app.sha256, 'test');
+    const repl = submitPlan(store, { ...plan(), goal: { id: 'g-approved', text: 'Approved goal' } }, 'test');
+    assert.equal(repl.plan.state, 'proposed');
+    assert.equal(store.getPlan(app.plan.id).state, 'superseded');
+    // A delivering plan of another goal does not block.
+    const other = submitPlan(store, { ...plan(), goal: { id: 'g-other', text: 'Other goal' } }, 'test');
+    store.setGoalStatus('alpha', 'g-other', 'approved', 'test');
+    approvePlan(store, other.plan.id, other.sha256, 'test');
+    store.q('UPDATE plans SET state = ? WHERE id = ?').run('integrating', other.plan.id);
+    const free = submitPlan(store, {
+      project: 'alpha',
+      goal: { id: 'g-free', text: 'Free goal' },
+      items: [
+        { id: 'a', ...baseItem({ allowlist: ['free-a.mjs'] }) },
+        { id: 'b', ...baseItem({ title: 'Free b', allowlist: ['free-b.mjs'], depends_on: ['a'] }) },
+      ],
+    }, 'test');
+    assert.equal(free.plan.state, 'proposed');
+  } finally { done(); }
+});
+
+test('insertPlanBatch: a direct batch is refused while a plan of the goal is delivering', () => {
+  const { store, done } = fresh('insert-delivering');
+  try {
+    const first = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, first.plan.id, first.sha256, 'test');
+    store.q('UPDATE plans SET state = ? WHERE id = ?').run('integrating', first.plan.id);
+    const checked = validatePlan(plan(), {});
+    assert.equal(checked.ok, true, checked.errors.join('\n'));
+    const eventsBefore = store.events().length;
+    assert.throws(
+      () => store.insertPlanBatch(checked.plan, planSha256(checked.plan), 'test'),
+      (/** @type {any} */ e) => e.code === 'foreman-plan-delivering' && e.message.includes(first.plan.id) && /abandon/.test(e.message),
+    );
+    assert.equal(store.listPlans({}).length, 1, 'the refused batch inserted no plan row');
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM items').get().n, 2, 'the refused batch inserted no item rows');
+    assert.equal(store.events().length, eventsBefore, 'the refusal wrote nothing');
+  } finally { done(); }
+});
+
+test('approvePlan: a second plan of a goal cannot be approved while another is delivering', () => {
+  const { store, done } = fresh('approve-delivering');
+  try {
+    // Three proposed plans of one goal: none supersedes another while all are proposed.
+    const first = submitPlan(store, plan(), 'test');
+    const second = submitPlan(store, { ...plan(), goal: { id: 'g1', text: 'Ship the intake' } }, 'test');
+    const third = submitPlan(store, { ...plan(), goal: { id: 'g1', text: 'Ship the intake' } }, 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, first.plan.id, first.sha256, 'test');
+    store.q('UPDATE plans SET state = ? WHERE id = ?').run('integrating', first.plan.id);
+    store.q('UPDATE plans SET state = ? WHERE id = ?').run('pr-open', second.plan.id);
+    // The refusal lists every delivering plan of the goal, comma separated.
+    assert.throws(
+      () => approvePlan(store, third.plan.id, third.sha256, 'test'),
+      (/** @type {any} */ e) => e.code === 'foreman-plan-delivering'
+        && e.message.includes(first.plan.id) && e.message.includes(second.plan.id)
+        && /abandon/.test(e.message),
+    );
+    assert.equal(store.getPlan(third.plan.id).state, 'proposed');
+    // After the delivering plans are abandoned the approval works.
+    store.abandonPlan(first.plan.id, 'test');
+    assert.throws(() => approvePlan(store, third.plan.id, third.sha256, 'test'), code('foreman-plan-delivering'));
+    store.abandonPlan(second.plan.id, 'test');
+    const approved = approvePlan(store, third.plan.id, third.sha256, 'test');
+    assert.equal(approved.state, 'approved');
+  } finally { done(); }
+});
+
+test('updateItem: an edit on an item of a delivering plan applies and does not supersede it', () => {
+  const { store, done } = fresh('edit-delivering');
+  try {
+    for (const state of ['integrating', 'plan-review', 'pr-open']) {
+      const goal = `g-${state}`;
+      // Distinct allowlists per state: every earlier plan of this test stays live.
+      const sub = submitPlan(store, {
+        project: 'alpha',
+        goal: { id: goal, text: `Goal ${state}` },
+        items: [
+          { id: 'a', ...baseItem({ allowlist: [`edit-${state}-a.mjs`] }) },
+          { id: 'b', ...baseItem({ title: 'Edit b', allowlist: [`edit-${state}-b.mjs`], depends_on: ['a'] }) },
+        ],
+      }, 'test');
+      store.setGoalStatus('alpha', goal, 'approved', 'test');
+      approvePlan(store, sub.plan.id, sub.sha256, 'test');
+      store.q('UPDATE plans SET state = ? WHERE id = ?').run(state, sub.plan.id);
+      const edited = store.updateItem(sub.mapping.a, { priority: 'P1' }, 'test');
+      assert.equal(edited.priority, 'P1');
+      const paused = store.updateItem(sub.mapping.a, { paused: true }, 'test');
+      assert.equal(paused.paused, true);
+      assert.equal(store.getPlan(sub.plan.id).state, state, 'a delivering plan is not superseded by an item edit');
+      assert.equal(store.events().filter((e) => e.kind === 'plan-superseded').length, 0);
+    }
+  } finally { done(); }
+});
+
+test('submitPlan: depends_on refuses items of failed and merged plans', () => {
+  const { store, done } = fresh('deps-failed-merged');
+  try {
+    // Three plans whose first item stays ready while the plan itself is dead.
+    const dead = {};
+    for (const [name, state, goal] of /** @type {any[]} */ ([['failed', 'failed', 'g1'], ['merged', 'merged', 'g2'], ['superseded', 'superseded', 'g3']])) {
+      const sub = submitPlan(store, { ...plan(), goal: { id: goal, text: `Goal ${goal}` } }, 'test');
+      store.setGoalStatus('alpha', goal, 'approved', 'test');
+      approvePlan(store, sub.plan.id, sub.sha256, 'test');
+      store.q('UPDATE plans SET state = ? WHERE id = ?').run(state, sub.plan.id);
+      dead[name] = sub.mapping.a;
+    }
+    // A new plan may not depend on any of them.
+    assert.throws(
+      () => submitPlan(store, {
+        project: 'alpha',
+        goal: { id: 'g4', text: 'Fourth' },
+        items: [
+          { id: 'f', ...baseItem({ allowlist: ['f.mjs'], depends_on: [dead.failed] }) },
+          { id: 'm', ...baseItem({ allowlist: ['m.mjs'], depends_on: [dead.merged] }) },
+          { id: 's', ...baseItem({ allowlist: ['s.mjs'], depends_on: [dead.superseded] }) },
+        ],
+      }, 'test'),
+      (/** @type {any} */ e) => {
+        assert.equal(e.code, 'foreman-bad-plan');
+        const all = e.details.join('\n');
+        assert.match(all, new RegExp(`items \\(f\\)\\.depends_on: ${dead.failed} belongs to a failed plan and will never run`));
+        assert.match(all, new RegExp(`items \\(m\\)\\.depends_on: ${dead.merged} belongs to a merged plan and will never run`));
+        assert.match(all, new RegExp(`items \\(s\\)\\.depends_on: ${dead.superseded} belongs to a superseded plan and will not run`));
+        return true;
+      },
+    );
+    // A done item of a failed plan is still accepted as a dependency.
+    store.transition(dead.failed, 'running', { actor: 'test' });
+    store.transition(dead.failed, 'verifying', { actor: 'test' });
+    store.transition(dead.failed, 'done', { actor: 'test' });
+    const ok = submitPlan(store, {
+      project: 'alpha',
+      goal: { id: 'g5', text: 'Fifth' },
+      items: [{ id: 'd', ...baseItem({ allowlist: ['d.mjs'], depends_on: [dead.failed] }) }],
+    }, 'test');
+    assert.equal(ok.plan.state, 'proposed');
+    assert.equal(store.getItem(ok.mapping.d).state, 'ready', 'a done dependency does not block');
+  } finally { done(); }
 });

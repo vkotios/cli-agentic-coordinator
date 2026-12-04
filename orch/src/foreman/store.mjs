@@ -10,7 +10,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { OrchError } from '../errors.mjs';
-import { TRANSITIONS, PRIORITIES, isProjectId, isItemId, STATES, PARK_TAGS, sha256Hex, LIVE_PLAN_STATES, isLivePlanState } from './schema.mjs';
+import { TRANSITIONS, PRIORITIES, isProjectId, isItemId, STATES, PARK_TAGS, sha256Hex, LIVE_PLAN_STATES, isLivePlanState, DELIVERING_PLAN_STATES } from './schema.mjs';
 import { decideNext } from './review-decision.mjs';
 import { decideAttempt } from './review-attempt.mjs';
 import { renderCorrectionContract } from './review-contract.mjs';
@@ -467,6 +467,7 @@ export class Store {
       let effective = status;
       if (newHash !== oldHash && goal.status === 'approved' && status === 'approved') effective = 'proposed';
       if (newHash !== oldHash) {
+        this.assertNoDeliveringPlan(project, id, 'changing the goal text');
         // Invalidate previously proposed or approved plans whenever goal text changes so
         // approving or re-approving the goal never dispatches a plan tied to prior goal text.
         const superseded = this.q("SELECT id FROM plans WHERE project = ? AND goal = ? AND state IN ('proposed', 'approved')").all(project, id);
@@ -575,6 +576,7 @@ export class Store {
     return this.tx(() => {
       const project = this.getProject(plan.project);
       if (!project) throw new OrchError(`project ${plan.project} is not registered (orch foreman project add ...)`, 'foreman-no-project');
+      this.assertNoDeliveringPlan(plan.project, plan.goal.id, 'a replacement plan');
       // The goal exists or is created proposed; changed text re-hashes and un-approves it.
       let goal = this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal.id);
       let goalTextChanged = false;
@@ -625,6 +627,7 @@ export class Store {
       if (!plan) throw new OrchError(`no such plan: ${id}`, 'foreman-no-plan');
       if (typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(sha256)) throw new OrchError('plan approval needs the plan sha256 (64 hex characters)', 'foreman-bad-sha');
       if (plan.state !== 'proposed') throw new OrchError(`plan ${id} is ${plan.state}; only a proposed plan can be approved`, 'foreman-plan-state');
+      this.assertNoDeliveringPlan(plan.project, plan.goal, 'approving a second plan', id);
       if (plan.sha256 !== sha256.toLowerCase()) throw new OrchError(`sha256 mismatch for plan ${id}: the plan is ${plan.sha256}, not ${sha256.toLowerCase()}`, 'foreman-plan-sha-mismatch');
       this.q("UPDATE plans SET state = 'approved' WHERE id = ?").run(id);
       this.event('plan-approved', { actor, data: { plan: id, project: plan.project, goal: plan.goal, sha256: plan.sha256 } });
@@ -791,6 +794,53 @@ export class Store {
     });
   }
 
+  /** Plans of one (project, goal) that are being delivered, ordered by id. */
+  deliveringPlans(project, goal) {
+    // The quoted list is built from the frozen constant in code, never from an argument.
+    const states = DELIVERING_PLAN_STATES.map((s) => `'${s}'`).join(', ');
+    const rows = this.q(`SELECT id, state FROM plans WHERE project = ? AND goal = ? AND state IN (${states}) ORDER BY id`).all(project, goal);
+    return rows.map((r) => ({ id: r.id, state: r.state }));
+  }
+
+  /**
+   * Refuse `what` while a plan of this (project, goal) is being delivered: the plan branch
+   * is protected until the plan is explicitly abandoned. `exceptPlanId` never blocks itself.
+   */
+  assertNoDeliveringPlan(project, goal, what, exceptPlanId = null) {
+    const delivering = this.deliveringPlans(project, goal).filter((p) => p.id !== exceptPlanId);
+    if (delivering.length) {
+      const listed = delivering.map((p) => `plan ${p.id} (${p.state})`).join(', ');
+      throw new OrchError(`${what} refused: ${listed} of goal ${project}/${goal} is being delivered; abandon it first`, 'foreman-plan-delivering');
+    }
+  }
+
+  /**
+   * Abandon a live plan: it becomes `failed`, so its items stop dispatching and its goal
+   * accepts a replacement. The plan branch ref, if any, is left where it is (removing it is
+   * not part of abandoning). Items, deliveries, goals and git refs are not touched.
+   * @param {string} id
+   * @param {string} actor
+   * @param {string|null} [reason] one line, at most 200 characters
+   */
+  abandonPlan(id, actor, reason = null) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('abandoning a plan needs an actor', 'foreman-actor');
+    return this.tx(() => {
+      const plan = this.q('SELECT * FROM plans WHERE id = ?').get(id);
+      if (!plan) throw new OrchError(`no such plan: ${id}`, 'foreman-no-plan');
+      if (!isLivePlanState(plan.state)) throw new OrchError(`plan ${id} is ${plan.state}; only a live plan can be abandoned`, 'foreman-plan-state');
+      let why = null;
+      if (reason !== null && reason !== undefined) {
+        if (typeof reason !== 'string' || reason.length > 200 || /[\r\n]/.test(reason)) {
+          throw new OrchError('the abandon reason must be one line of at most 200 characters', 'foreman-reason');
+        }
+        why = reason.trim();
+      }
+      this.q("UPDATE plans SET state = 'failed', updated_at = ? WHERE id = ?").run(nowIso(), id);
+      this.event('plan-abandoned', { actor, data: { plan: id, project: plan.project, goal: plan.goal, from: plan.state, branch: plan.branch ?? null, reason: why } });
+      return this.getPlan(id);
+    });
+  }
+
   getItem(id) {
     const item = rowItem(this.q('SELECT * FROM items WHERE id = ?').get(id));
     if (!item) return null;
@@ -909,6 +959,7 @@ export class Store {
         else if (allowed[key]?.includes(value)) this.q(`UPDATE items SET ${key} = ?, updated_at = ? WHERE id = ?`).run(value, nowIso(), id);
         else throw new OrchError(`cannot set ${key} to ${value}`, 'foreman-bad-edit');
       }
+      // Only proposed and approved plans are superseded by an item edit; a delivering plan deliberately is not.
       // Editing an item of a proposed or approved plan supersedes the plan so stale digests
       // cannot approve or dispatch unreviewed edits.
       if (item.plan_id) {

@@ -74,6 +74,14 @@ export function isLivePlanState(state) {
   return LIVE_PLAN_STATES.includes(state);
 }
 
+/** Plan states of a plan that is being delivered: its branch exists or is about to. */
+export const DELIVERING_PLAN_STATES = Object.freeze(['integrating', 'plan-review', 'pr-open']);
+
+/** True only for a plan state that is being delivered (its branch exists or is about to). */
+export function isDeliveringPlanState(state) {
+  return DELIVERING_PLAN_STATES.includes(state);
+}
+
 /** The delivery event vocabulary (L1): every event kind plan delivery may write. */
 export const DELIVERY_EVENT_KINDS = Object.freeze([
   'item-integration-pending',
@@ -87,6 +95,7 @@ export const DELIVERY_EVENT_KINDS = Object.freeze([
   'delivery-started',
   'delivery-finished',
   'plan-branch-created',
+  'plan-abandoned',
 ]);
 
 export function isProjectId(value) {

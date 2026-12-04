@@ -84,6 +84,10 @@ export function submitPlan(store, raw, actor) {
   // with the batch: items of an approved plan of the same goal are ignored because the
   // replacement supersedes that plan, while items of any other live plan are counted.
   const goalId = raw && typeof raw === 'object' && !Array.isArray(raw) && raw.goal && typeof raw.goal === 'object' && typeof raw.goal.id === 'string' ? raw.goal.id.trim() : null;
+  const projectId = raw && typeof raw === 'object' && !Array.isArray(raw) && typeof raw.project === 'string' ? raw.project.trim() : null;
+  // A plan that is being delivered protects its goal: refuse the replacement up front so
+  // the clear refusal is not hidden behind an allowlist-overlap error.
+  if (projectId && goalId) store.assertNoDeliveringPlan(projectId, goalId, 'a replacement plan');
   const dispatchable = (i) => {
     if (['done', 'archived', 'integrated'].includes(i.state)) return false;
     if (goalId && i.goal_ref === goalId && i.plan_id && store.getPlan(i.plan_id)?.state === 'approved') return false;
@@ -119,6 +123,8 @@ export function submitPlan(store, raw, actor) {
         const supersededByThis = targetPlan?.project === checked.plan.project && targetPlan?.goal === checked.plan.goal.id && targetPlan?.state === 'approved';
         if (targetPlan?.state === 'superseded' || supersededByThis) {
           errors.push(`items (${entry.localId}).depends_on: ${dep} belongs to a superseded plan and will not run; complete it or include it in this plan`);
+        } else if (targetPlan?.state === 'failed' || targetPlan?.state === 'merged') {
+          errors.push(`items (${entry.localId}).depends_on: ${dep} belongs to a ${targetPlan.state} plan and will never run`);
         }
       }
     }
@@ -133,6 +139,11 @@ export function submitPlan(store, raw, actor) {
 /** Approve a plan by naming the exact sha256 of its canonical JSON. */
 export function approvePlan(store, id, sha256, actor) {
   return store.approvePlan(id, sha256, actor);
+}
+
+/** Abandon a live plan: it becomes failed and stops dispatching; its branch ref is left alone. */
+export function abandonPlan(store, id, actor, reason = null) {
+  return store.abandonPlan(id, actor, reason);
 }
 
 /** Close a goal as 'met' once every one of its items is done, archived or integrated; otherwise refuse with the open items. */
