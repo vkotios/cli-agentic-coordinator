@@ -854,7 +854,7 @@ export class Dispatcher {
         }
         this.store.tx(() => {
           this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { plan_base: 'stale', reason: ensured.reason } });
-          this.store.transition(item.id, 'parked', { actor, parkTag: 'base-stale', reason: ensured.reason });
+          if (this.store.getItem(item.id).state === 'running') this.store.transition(item.id, 'parked', { actor, parkTag: 'base-stale', reason: ensured.reason });
         });
         return;
       }
@@ -895,7 +895,7 @@ export class Dispatcher {
       const setup = await this.runSetup(item, project, run, wt.out.path, settings);
       if (!setup.ok) {
         this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { setup: 'failed', log: setup.log } });
-        this.store.transition(item.id, 'parked', { actor, parkTag: 'setup-failed', reason: setup.reason });
+        if (this.store.getItem(item.id).state === 'running') this.store.transition(item.id, 'parked', { actor, parkTag: 'setup-failed', reason: setup.reason });
         if (correction) await this.releaseBoundClaim(item, settings, correction.claimToken);
         else await this.releaseRunClaim(item, run, settings);
         return;

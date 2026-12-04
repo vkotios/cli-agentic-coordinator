@@ -465,3 +465,17 @@ export function createRef(repo, ref, sha) {
     return { ok: true };
   });
 }
+
+/**
+ * Whether the repository at `repo` can be opened for inspection at all. A missing or
+ * unreadable `.git` is reported here instead of masquerading as an unknown ref later;
+ * no git command is run.
+ * @param {string} repo the project's main checkout
+ * @returns {{ok: true} | {ok: false, error: string}}
+ */
+export function checkRepo(repo) {
+  const inspection = openInspection(repo);
+  if ('error' in inspection) return { ok: false, error: inspection.error };
+  inspection.close();
+  return { ok: true };
+}

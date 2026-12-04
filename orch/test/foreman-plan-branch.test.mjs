@@ -15,7 +15,7 @@ import { Store } from '../src/foreman/store.mjs';
 import { addProject, submitPlan, approvePlan } from '../src/foreman/api.mjs';
 import { fixtureTask } from './foreman-fixtures.mjs';
 import { readSettings, saveSettings, deliveryFor } from '../src/foreman/settings.mjs';
-import { resolveCommit, isAncestor, createRef } from '../src/foreman/git.mjs';
+import { resolveCommit, isAncestor, createRef, checkRepo } from '../src/foreman/git.mjs';
 import { ensurePlanBranch, planBranchName, planBranchRef } from '../src/foreman/plan-branch.mjs';
 
 const code = (name) => (/** @type {any} */ e) => e.code === name;
@@ -132,6 +132,23 @@ test('git helpers: createRef creates exactly one plan ref and refuses everything
   assert.equal(createRef(repo, 'refs/heads/orch/plan/alpha-plan-0002', 'xyz').ok, false, 'not hex');
   assert.equal(createRef(repo, 'refs/heads/orch/plan/alpha-plan-0002', 'a'.repeat(39)).ok, false, 'not 40 hex');
   assertRefsUnchanged(repo, afterPack);
+});
+
+test('git helpers: a packed-refs that is a directory is skipped, loose refs still resolve and nothing throws', (t) => {
+  const { repo, A } = gitSetup(t, 'packed-dir');
+  // One ref that will exist only in the packed file, then pack everything.
+  g(repo, 'update-ref', 'refs/heads/packed-only', A);
+  g(repo, 'pack-refs', '--all');
+  // A loose ref created after packing, with HEAD moved onto it: HEAD resolves without packed-refs.
+  g(repo, 'update-ref', 'refs/heads/loose', A);
+  g(repo, 'symbolic-ref', 'HEAD', 'refs/heads/loose');
+  // The repository is this test's own: replace packed-refs by a directory.
+  const packedPath = path.join(repo, '.git', 'packed-refs');
+  fs.rmSync(packedPath, { force: true });
+  fs.mkdirSync(packedPath);
+  assert.equal(resolveCommit(repo, 'refs/heads/loose'), A, 'the loose ref still resolves');
+  assert.equal(resolveCommit(repo, 'refs/heads/packed-only'), null, 'a ref that existed only in the packed file does not');
+  assert.equal(resolveCommit(repo, 'refs/heads/main'), null, 'main was packed too');
 });
 
 // ---- ensurePlanBranch fixtures ---------------------------------------------------------
@@ -591,4 +608,82 @@ test('ensurePlanBranch: only the no-such-plan and not-live failures carry notLiv
   const badSha = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: async () => ({ ok: true, sha: 'zz' }), actor: 'test' });
   assert.equal(badSha.ok, false);
   assert.equal(badSha.notLive, undefined, 'bad sha');
+});
+
+// ---- L2b: a plan that leaves its live states mid-flight, an unopenable repository ------
+
+test('ensurePlanBranch: a plan that leaves its live states during the fetch keeps the ref and abandons the delivery row', async (t) => {
+  const { repo, store, A, project, delivery } = pbSetup(t, 'flip-in-fetch');
+  const res = livePlan(store);
+  const ref = planBranchRef(res.plan.id);
+  const before = snapshotRefs(repo);
+  // The plan is superseded while the fetch of step 4 is awaited (a replacement plan
+  // submitted from another process); the fetch still returns a valid start point.
+  const fetchBase = async () => {
+    store.q("UPDATE plans SET state = 'superseded' WHERE id = ?").run(res.plan.id);
+    return { ok: true, sha: A };
+  };
+  const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase, actor: 'test' });
+  assert.equal(result.ok, false);
+  assert.equal(result.notLive, true);
+  assert.match(result.reason, /left its live states/);
+  assert.ok(result.reason.includes(ref), 'the reason names the ref that was left in place');
+  const rows = store.listDeliveries({ plan: res.plan.id });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].state, 'abandoned');
+  assert.equal(rows[0].data.reason, 'plan left its live states');
+  assert.equal(rows[0].data.ref, ref);
+  assert.equal(typeof rows[0].data.error, 'string');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref exists at the start point');
+  assertRefsUnchanged(repo, before, `${ref} ${A}`);
+  assert.equal(store.getPlan(res.plan.id).branch, null, 'plans.branch is NULL');
+});
+
+test('checkRepo: ok for a real repository, an error for a plain directory; ensurePlanBranch names an unopenable repository', async (t) => {
+  const { base, repo, store, A, project, delivery } = pbSetup(t, 'checkrepo');
+  const plain = path.join(base, 'not-a-repo');
+  fs.mkdirSync(plain, { recursive: true });
+  assert.deepEqual(checkRepo(repo), { ok: true });
+  const bad = checkRepo(plain);
+  assert.equal(bad.ok, false);
+  assert.equal(typeof bad.error, 'string');
+  // A plan that already has a recorded branch: the unopenable repository is the reason.
+  {
+    const res = livePlan(store);
+    store.setPlanBranch(res.plan.id, { branch: planBranchName(res.plan.id), base: 'main', baseSha: A, headSha: A }, 'test');
+    const result = await ensurePlanBranch({ store, planId: res.plan.id, project: { ...project, repo: plain }, delivery, fetchBase: fetchReturning(A), actor: 'test' });
+    assert.equal(result.ok, false);
+    assert.match(result.reason, /could not open the repository/);
+  }
+  // A new branch: the same reason, and no delivery row is left done.
+  {
+    const res = livePlan(store);
+    const result = await ensurePlanBranch({ store, planId: res.plan.id, project: { ...project, repo: plain }, delivery, fetchBase: fetchReturning(A), actor: 'test' });
+    assert.equal(result.ok, false);
+    assert.match(result.reason, /could not open the repository/);
+    assert.equal(store.listDeliveries({ plan: res.plan.id }).filter((r) => r.state === 'done').length, 0, 'no delivery row is left done');
+    assert.equal(store.getPlan(res.plan.id).branch, null);
+  }
+  // With a real repository the old reasons are unchanged.
+  {
+    const res = livePlan(store);
+    store.setPlanBranch(res.plan.id, { branch: planBranchName(res.plan.id), base: 'main', baseSha: A, headSha: A }, 'test');
+    g(repo, 'update-ref', '-d', planBranchRef(res.plan.id));
+    const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test' });
+    assert.equal(result.ok, false);
+    assert.match(result.reason, /plan branch is missing/);
+  }
+});
+
+test('ensurePlanBranch: a default branch that does not exist locally fails naming the branch, with no ref', async (t) => {
+  const { repo, store, A, project, delivery } = pbSetup(t, 'bad-default-branch');
+  const res = livePlan(store);
+  const before = snapshotRefs(repo);
+  const result = await ensurePlanBranch({ store, planId: res.plan.id, project: { ...project, default_branch: 'nope' }, delivery, fetchBase: fetchReturning(A), actor: 'test' });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /the local base branch nope does not resolve to a commit/);
+  assert.equal(resolveCommit(repo, planBranchRef(res.plan.id)), null, 'no ref was created');
+  assert.equal(store.getPlan(res.plan.id).branch, null);
+  assert.equal(store.listDeliveries({ plan: res.plan.id }).length, 0, 'no delivery row was written');
+  assertRefsUnchanged(repo, before);
 });

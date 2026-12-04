@@ -1553,3 +1553,161 @@ test('dispatcher L2: a plan that left its live states before start abandons the 
   assert.equal(store.getPlan(res.plan.id).branch, null);
   assert.equal(store.listDeliveries({ plan: res.plan.id }).length, 0);
 });
+
+// ---- L2b: mid-flight plan and item changes, and the base failures the re-review found untested ----
+
+test('dispatcher L2: a plan that leaves its live states during the fetch abandons the delivery and returns the item to ready', { timeout: 150000 }, async (t) => {
+  const { repo, store, call, make } = setup(t, 'fm-l2b-not-live-in-fetch', { settings: DELIVERY_ON });
+  const res = addPlan(store, [{ id: 'a', ...planItem() }]);
+  const head = gitOut(repo, 'rev-parse', 'HEAD');
+  const { bases, wrapped } = baseRecorder(call);
+  const it = store.getItem(res.mapping.a);
+  const route = it.spec.route;
+  const run = store.startRun(it.id, route, 'foreman');
+  const d = make({ call: wrapped, fetchBase: async () => {
+    store.q("UPDATE plans SET state = 'superseded' WHERE id = ?").run(res.plan.id);
+    return { ok: true, sha: head };
+  } });
+  await d.start(store.getItem(it.id), store.getProject('alpha'), run, route, d.settings, null);
+  const after = store.getItem(res.mapping.a);
+  assert.equal(after.state, 'ready', 'the item is back to ready, not parked');
+  assert.equal(after.park_tag, null);
+  const runRow = store.currentRun(it.id);
+  assert.equal(runRow.state, 'abandoned');
+  assert.equal(runRow.result.plan_base, 'not-live');
+  assert.match(runRow.result.reason, /left its live states/);
+  assert.equal(typeof runRow.ended_at, 'string');
+  assert.deepEqual(bases, [], 'no worktree was created');
+  assert.equal(readClaim(d.cfg, it.id).state, 'absent', 'no claim is held');
+  const deliveries = store.listDeliveries({ plan: res.plan.id });
+  assert.equal(deliveries.length, 1);
+  assert.equal(deliveries[0].state, 'abandoned');
+  assert.equal(gitOut(repo, 'rev-parse', `refs/heads/orch/plan/${res.plan.id}`), head, 'the ref was created and left in place');
+  assert.equal(store.getPlan(res.plan.id).branch, null, 'the plan has no recorded branch');
+});
+
+test('dispatcher L2: an operator park during the fetch leaves the item parked and only abandons the run', { timeout: 150000 }, async (t) => {
+  const { store, call, make } = setup(t, 'fm-l2b-park-in-fetch', { settings: DELIVERY_ON });
+  const res = addPlan(store, [{ id: 'a', ...planItem() }]);
+  const { bases, wrapped } = baseRecorder(call);
+  const it = store.getItem(res.mapping.a);
+  const route = it.spec.route;
+  const run = store.startRun(it.id, route, 'foreman');
+  const d = make({ call: wrapped, fetchBase: async () => {
+    store.transition(it.id, 'parked', { actor: 'test', parkTag: 'operator', reason: 'by hand' });
+    return { ok: false, reason: 'boom' };
+  } });
+  await d.start(store.getItem(it.id), store.getProject('alpha'), run, route, d.settings, null);
+  const after = store.getItem(it.id);
+  assert.equal(after.state, 'parked');
+  assert.equal(after.park_tag, 'operator');
+  assert.equal(after.park_reason, 'by hand');
+  const runRow = store.currentRun(it.id);
+  assert.equal(runRow.state, 'abandoned');
+  assert.equal(runRow.result.plan_base, 'stale');
+  assert.match(runRow.result.reason, /boom/);
+  assert.deepEqual(bases, [], 'no worktree was created');
+  assert.equal(readClaim(d.cfg, it.id).state, 'absent', 'no claim is held');
+});
+
+test('dispatcher L2: an operator park during project setup leaves the item parked and only abandons the run', { timeout: 150000 }, async (t) => {
+  const { c, store, make } = setup(t, 'fm-l2b-park-in-setup');
+  const it = enqueueLegacyFixture(store, item(), 'test');
+  // The project's setup command parks the running item from a child process and then fails,
+  // the way an operator would park it by hand while the setup runs.
+  const script = [
+    "const { pathToFileURL } = require('url');",
+    "import(pathToFileURL(process.argv[1]).href).then((m) => {",
+    "  const s = m.Store.open(process.argv[2]);",
+    "  s.transition(process.argv[3], 'parked', { actor: 'test', parkTag: 'operator', reason: 'by hand' });",
+    "  s.close();",
+    "  process.exit(3);",
+    "}).catch(() => process.exit(4));",
+  ].join('\n');
+  store.q("UPDATE projects SET setup_json = ? WHERE id = 'alpha'").run(JSON.stringify({
+    argv: ['node', '-e', script, path.join(path.dirname(TEST_ROOT), 'src', 'foreman', 'store.mjs'), c.stateRoot, it.id],
+    timeout_s: 60,
+  }));
+  const d = make({});
+  await d.launchNext(d.settings);
+  const after = store.getItem(it.id);
+  assert.equal(after.state, 'parked');
+  assert.equal(after.park_tag, 'operator');
+  assert.equal(after.park_reason, 'by hand');
+  const runRow = store.currentRun(it.id);
+  assert.equal(runRow.state, 'abandoned');
+  assert.equal(runRow.result.setup, 'failed');
+  assert.equal(readClaim(d.cfg, it.id).state, 'absent', 'the claim was released');
+});
+
+test('dispatcher L2: a correction of a plan item never ensures the plan branch', { timeout: 150000 }, async (t) => {
+  const { store, call, make } = setup(t, 'fm-l2b-correction-no-ensure');
+  const res = addPlan(store, [{ id: 'a', ...planItem() }]);
+  const repo = store.getProject('alpha').repo;
+  const head = gitOut(repo, 'rev-parse', 'HEAD');
+  let fetchCalls = 0;
+  const fetchBase = async () => { fetchCalls++; return { ok: true, sha: head }; };
+  const { bases, wrapped } = baseRecorder(call);
+  // Review settings only: delivery stays off for the first run, so the plan never gets a branch.
+  const s = store.getSetting('foreman', {}).value;
+  s.review = { ...structuredClone(DEFAULT_REVIEW_SETTINGS), enabled: true, projects: ['alpha'], riskPaths: { alpha: [] },
+    tiers: { T1: { implementers: [], reviewers: [] }, T2: { implementers: [], reviewers: [] }, T3: { implementers: [], reviewers: [] } } };
+  store.setSetting('foreman', s, 'test');
+  const d = make({ call: wrapped, fetchBase, reviewQualified: () => true });
+  const it = store.getItem(res.mapping.a);
+  await drive(d, store, it.id, ['reviewing', 'parked']);
+  assert.equal(store.getItem(it.id).state, 'reviewing', store.getItem(it.id).park_reason);
+  assert.deepEqual(bases, ['main'], 'the first launch used the default branch (delivery was off)');
+  assert.equal(fetchCalls, 0, 'no fetch while delivery is off');
+  const row = store.q('SELECT * FROM reviews WHERE item = ?').get(it.id);
+  store.prepareReview(it.id, row); store.attachReview(it.id, row, 'rv-l2b');
+  const finding = { id: 'F1', kind: 'defect', severity: 'High', in_scope: true, path: 'out.txt', line: 1,
+    claim: 'Output is wrong', expected: 'Correct output', evidence: 'Observed output' };
+  const route = store.getRun(row.run_row_id).route;
+  store.finishReview(it.id, row, 'rv-l2b', { outcome: 'send-back', containment: 'clear', unresolved: false, verdict: 'changes-required',
+    findings: { blocking: [finding], needsValidation: [] } }, {}, { autoReview: true, maxFailedAttempts: 3,
+    correction: { tier: 'local', route, findings: [{ ...finding, blocking: true }], attempt: { outcome: 'defect', findings: [{ key: 'F1', substantiveEdit: true }] } } }, 'foreman');
+  const intent = JSON.parse(store.kvGet(`correction:${it.id}`));
+  assert.equal(intent.source.baseline, head, 'the recorded baseline is the commit the first run used');
+  assert.equal(store.getPlan(res.plan.id).branch, null, 'the plan has NO recorded branch');
+  // Delivery is enabled only now: the correction must still not ensure the branch.
+  saveSettings(store, DELIVERY_ON, 'test');
+  await d.launchNext(d.settings);
+  assert.equal(fetchCalls, 0, 'the correction never calls fetchBase');
+  assert.deepEqual(bases, ['main', head], 'the correction launches from its recorded baseline');
+  assert.equal(store.getPlan(res.plan.id).branch, null, 'still no recorded branch');
+  assert.equal(store.listDeliveries({ plan: res.plan.id }).length, 0, 'no deliveries row exists');
+  assert.equal(JSON.parse(store.kvGet(`correction:${it.id}`)).status, 'consumed');
+});
+
+test('dispatcher L2: a throwing fetch, a refused fetch and a diverged base each park base-stale with their reason', { timeout: 150000 }, async (t) => {
+  /** @type {Array<[string, (o: {repo: string, head: string}) => any, RegExp]>} */
+  const cases = [
+    ['fetch-throws', () => async () => { throw new Error('boom'); }, /fetch failed: boom/],
+    ['fetch-refuses', () => async () => ({ ok: false, reason: 'no network' }), /no network/],
+    ['diverged', ({ repo, head }) => {
+      fs.writeFileSync(path.join(repo, 'c.txt'), 'three\n');
+      gitOut(repo, 'add', '-A');
+      gitOut(repo, 'commit', '-m', 'local advance'); // the local default branch moves past the fetched tip
+      return async () => ({ ok: true, sha: head });
+    }, /base is stale/],
+  ];
+  for (const [name, makeFetch, pattern] of cases) {
+    const { repo, store, call, make } = setup(t, `fm-l2b-stale-${name}`, { settings: DELIVERY_ON });
+    const res = addPlan(store, [{ id: 'a', ...planItem() }]);
+    const head = gitOut(repo, 'rev-parse', 'HEAD');
+    const fetchBase = makeFetch({ repo, head });
+    const { bases, wrapped } = baseRecorder(call);
+    const d = make({ call: wrapped, fetchBase });
+    await d.launchNext(d.settings);
+    const it = store.getItem(res.mapping.a);
+    assert.equal(it.state, 'parked', name);
+    assert.equal(it.park_tag, 'base-stale', name);
+    assert.match(it.park_reason, pattern, name);
+    const run = store.currentRun(it.id);
+    assert.equal(run.state, 'abandoned', name);
+    assert.equal(run.result.plan_base, 'stale', name);
+    assert.deepEqual(bases, [], `${name}: no worktree was created`);
+    assert.equal(readClaim(d.cfg, it.id).state, 'absent', `${name}: no claim is held`);
+  }
+});
