@@ -506,3 +506,89 @@ test('setPlanBranch: refusals with the stated codes, idempotence, different valu
   store.q("UPDATE plans SET state = 'merged' WHERE id = ?").run(id);
   assert.throws(() => store.setPlanBranch(id, good, 'test'), code('foreman-plan-state'));
 });
+
+// ---- correction round 2: git-failure seam, read-back, notLive ---------------------------
+
+test('ensurePlanBranch: a git failure of the base containment comparison (step 2) is a failure, not a throw', async (t) => {
+  const { store, A, project, delivery } = pbSetup(t, 'r1-step2');
+  const res = livePlan(store);
+  const first = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test' });
+  assert.deepEqual(first, { ok: true, sha: A, created: true }, 'the branch exists now');
+  let fetchCalls = 0;
+  const fetchBase = async () => { fetchCalls++; return { ok: true, sha: A }; };
+  const throwing = {
+    resolveCommit,
+    isAncestor: () => { throw new Error('merge-base exploded'); },
+    createRef,
+  };
+  const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase, actor: 'test', git: throwing });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /could not compare/);
+  assert.equal(fetchCalls, 0, 'fetchBase is not called when the branch exists');
+});
+
+test('ensurePlanBranch: a git failure of the local containment comparison (step 4) is a failure with no ref and no delivery', async (t) => {
+  const { repo, store, A, project, delivery } = pbSetup(t, 'r1-step4');
+  const res = livePlan(store);
+  fs.writeFileSync(path.join(repo, 'c.txt'), 'three\n');
+  const B = commitAll(repo, 'upstream');
+  g(repo, 'update-ref', 'refs/heads/main', A); // the local default branch stays at A
+  const throwing = {
+    resolveCommit,
+    isAncestor: () => { throw new Error('merge-base exploded'); },
+    createRef,
+  };
+  const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(B), actor: 'test', git: throwing });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /could not compare/);
+  assert.equal(resolveCommit(repo, planBranchRef(res.plan.id)), null, 'no ref was created');
+  assert.equal(store.listDeliveries({ plan: res.plan.id }).length, 0, 'no delivery row was written, none left done');
+  assert.equal(store.getPlan(res.plan.id).branch, null);
+});
+
+test('ensurePlanBranch: a read-back mismatch after createRef fails and leaves the plan without a branch', async (t) => {
+  const { repo, store, A, project, delivery } = pbSetup(t, 'r1-readback');
+  const res = livePlan(store);
+  fs.writeFileSync(path.join(repo, 'c.txt'), 'three\n');
+  const B = commitAll(repo, 'other'); // a different existing commit
+  g(repo, 'update-ref', 'refs/heads/main', A); // the local default branch is at A again
+  const ref = planBranchRef(res.plan.id);
+  const sneaky = {
+    resolveCommit,
+    isAncestor,
+    createRef: (r, target, sha) => {
+      const created = createRef(r, target, sha);
+      if (created.ok) execFileSync('git', ['-C', r, 'update-ref', target, B], { windowsHide: true }); // move the new ref elsewhere
+      return created;
+    },
+  };
+  const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test', git: sneaky });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /read-back/);
+  const rows = store.listDeliveries({ plan: res.plan.id });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].state, 'failed', 'the delivery row is failed');
+  assert.match(String(rows[0].data?.error), /read-back mismatch/);
+  assert.equal(store.getPlan(res.plan.id).branch, null, 'plans.branch stays NULL');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), B, 'the moved ref is left where the test put it');
+});
+
+test('ensurePlanBranch: only the no-such-plan and not-live failures carry notLive', async (t) => {
+  const { store, A, project, delivery } = pbSetup(t, 'notlive-flags');
+  const missing = await ensurePlanBranch({ store, planId: 'alpha-plan-9999', project, delivery, fetchBase: fetchReturning(A), actor: 'test' });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.notLive, true, 'no such plan');
+  const proposed = submitPlan(store, plan(), 'test');
+  const notLive = await ensurePlanBranch({ store, planId: proposed.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test' });
+  assert.equal(notLive.ok, false);
+  assert.equal(notLive.notLive, true, 'plan is not live');
+  const res = submitPlan(store, plan({ goal: { id: 'g2', text: 'Ship another intake' } }), 'test');
+  store.setGoalStatus('alpha', 'g2', 'approved', 'test');
+  approvePlan(store, res.plan.id, res.sha256, 'test');
+  const noFetch = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: null, actor: 'test' });
+  assert.equal(noFetch.ok, false);
+  assert.equal(noFetch.notLive, undefined, 'no fetch configured');
+  const badSha = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: async () => ({ ok: true, sha: 'zz' }), actor: 'test' });
+  assert.equal(badSha.ok, false);
+  assert.equal(badSha.notLive, undefined, 'bad sha');
+});

@@ -369,7 +369,6 @@ export function reviewTree(dir, baseline, written = [], ref = null, allowlist = 
 
 /** The only ref shape Foreman ever creates: refs/heads/orch/plan/<plan id>. */
 const PLAN_REF = /^refs\/heads\/orch\/plan\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const SHA40 = /^[0-9a-f]{40}$/;
 const ZERO_SHA = '0000000000000000000000000000000000000000';
 
 /**

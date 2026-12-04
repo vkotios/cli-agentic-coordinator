@@ -31,8 +31,33 @@ export function planBranchRef(planId) {
  */
 
 /**
+ * The git functions `ensurePlanBranch` uses, injectable for tests; by default the
+ * hardened helpers of git.mjs.
+ * @typedef {{resolveCommit: (repo: string, ref: string) => string|null, isAncestor: (repo: string, ancestor: string, descendant: string) => boolean, createRef: (repo: string, ref: string, sha: string) => {ok: boolean, error?: string}}} PlanBranchGit
+ */
+
+/**
+ * Compare two commits through the injected git without ever throwing: a git failure of
+ * the comparison (a missing object after a history rewrite, a timeout) comes back as a
+ * failure result.
+ * @param {PlanBranchGit} git
+ * @param {string} repo
+ * @param {string} ancestor
+ * @param {string} descendant
+ * @returns {{ok: true, value: boolean} | {ok: false, reason: string}}
+ */
+function compareCommits(git, repo, ancestor, descendant) {
+  try {
+    return { ok: true, value: git.isAncestor(repo, ancestor, descendant) };
+  } catch (error) {
+    return { ok: false, reason: `git could not compare commits: ${String(error && error.message ? error.message : error)}` };
+  }
+}
+
+/**
  * Make sure the plan has its branch, creating it once from the fetched start point when it
- * does not. Never throws for an expected failure. Steps, in order:
+ * does not. Never throws for an expected failure; a git failure of a commit comparison is
+ * returned as a failure, not thrown. Steps, in order:
  *   0. the plan id must fit the one plan branch pattern;
  *   1. the plan must exist and be in a live plan state;
  *   2. an existing branch is used as it is (its tip must still contain the recorded base);
@@ -40,25 +65,30 @@ export function planBranchRef(planId) {
  *   4. the start point is the fetched remote tip, but only when the local default branch is
  *      contained in it (the local default branch ref itself is never moved);
  *   5. the ref is created through hardened git, read back, and only then recorded.
- * @param {{store: any, planId: string, project: {repo: string, default_branch: string}, delivery: any, fetchBase: FetchBase|null, actor: string}} param0
- * @returns {Promise<{ok: boolean, sha?: string, created?: boolean, reason?: string}>}
+ * @param {{store: any, planId: string, project: {repo: string, default_branch: string}, delivery: any, fetchBase: FetchBase|null, actor: string, git?: PlanBranchGit}} param0
+ * @returns {Promise<{ok: boolean, sha?: string, created?: boolean, reason?: string, notLive?: boolean}>}
  */
-export async function ensurePlanBranch({ store, planId, project, delivery, fetchBase, actor }) {
+export async function ensurePlanBranch({ store, planId, project, delivery, fetchBase, actor, git = { resolveCommit, isAncestor, createRef } }) {
   const repo = project.repo;
   // 0. The plan id must fit the plan branch pattern before anything is read or fetched.
   if (!PLAN_ID.test(planId)) return { ok: false, reason: `plan id ${JSON.stringify(planId)} does not fit the plan branch pattern` };
 
   // 1. The plan must exist and be live.
   const plan = store.getPlan(planId);
-  if (!plan) return { ok: false, reason: `no such plan: ${planId}` };
-  if (!isLivePlanState(plan.state)) return { ok: false, reason: `plan ${planId} is ${plan.state}; only a live plan gets a branch` };
+  if (!plan) return { ok: false, notLive: true, reason: `no such plan: ${planId}` };
+  if (!isLivePlanState(plan.state)) return { ok: false, notLive: true, reason: `plan ${planId} is ${plan.state}; only a live plan gets a branch` };
 
   // 2. An existing branch is used as it is; the fetch is not called.
   if (plan.branch) {
-    const tip = resolveCommit(repo, `refs/heads/${plan.branch}`);
+    const tip = git.resolveCommit(repo, `refs/heads/${plan.branch}`);
     if (!tip) return { ok: false, reason: 'plan branch is missing' };
-    if (plan.base_sha && (!SHA40.test(plan.base_sha) || !SHA40.test(tip) || !isAncestor(repo, plan.base_sha, tip))) {
+    if (plan.base_sha && (!SHA40.test(plan.base_sha) || !SHA40.test(tip))) {
       return { ok: false, reason: 'plan branch no longer contains its base' };
+    }
+    if (plan.base_sha) {
+      const contains = compareCommits(git, repo, plan.base_sha, tip);
+      if (contains.ok === false) return { ok: false, reason: contains.reason };
+      if (!contains.value) return { ok: false, reason: 'plan branch no longer contains its base' };
     }
     // A crash between recording the branch on the plan and finishing its delivery row
     // leaves a `preparing` plan-branch row that nothing else finishes (this step returns
@@ -78,7 +108,7 @@ export async function ensurePlanBranch({ store, planId, project, delivery, fetch
     if (row.kind !== 'plan-branch') continue;
     const ref = row.data?.ref;
     const target = typeof row.target_sha === 'string' ? row.target_sha.toLowerCase() : null;
-    const current = typeof ref === 'string' && ref ? resolveCommit(repo, ref) : null;
+    const current = typeof ref === 'string' && ref ? git.resolveCommit(repo, ref) : null;
     if (current && target && SHA40.test(target) && current === target) {
       // (a) the ref landed exactly where the row said: record it and finish the row.
       try {
@@ -117,10 +147,16 @@ export async function ensurePlanBranch({ store, planId, project, delivery, fetch
   if (!fetched || fetched.ok !== true) return { ok: false, reason: String(fetched?.reason ?? 'fetch failed') };
   const sha = typeof fetched.sha === 'string' ? fetched.sha.toLowerCase() : '';
   if (!SHA40.test(sha)) return { ok: false, reason: `fetch returned an invalid sha: ${JSON.stringify(fetched.sha ?? null)}` };
-  if (resolveCommit(repo, sha) !== sha) return { ok: false, reason: `the fetched commit ${sha} is not present in the repository` };
-  const local = resolveCommit(repo, `refs/heads/${project.default_branch}`);
+  if (git.resolveCommit(repo, sha) !== sha) return { ok: false, reason: `the fetched commit ${sha} is not present in the repository` };
+  const local = git.resolveCommit(repo, `refs/heads/${project.default_branch}`);
   if (!local) return { ok: false, reason: `the local base branch ${project.default_branch} does not resolve to a commit` };
-  const start = local === sha || (SHA40.test(local) && isAncestor(repo, local, sha)) ? sha : null;
+  let start = null;
+  if (local === sha) start = sha;
+  else if (SHA40.test(local)) {
+    const contained = compareCommits(git, repo, local, sha);
+    if (contained.ok === false) return { ok: false, reason: contained.reason };
+    if (contained.value) start = sha;
+  }
   if (!start) return { ok: false, reason: 'base is stale: the local default branch has commits the remote does not (or the two diverged)' };
 
   // 5. Create the ref: the delivery row is written before any ref exists, the ref is
@@ -128,12 +164,12 @@ export async function ensurePlanBranch({ store, planId, project, delivery, fetch
   const ref = planBranchRef(planId);
   const row = store.beginDelivery({ plan: planId, kind: 'plan-branch', beforeSha: null, targetSha: start, data: { ref, base: project.default_branch, remote: delivery.remote }, actor });
   /** @type {{ok: boolean, error?: string}} */
-  const created = createRef(repo, ref, start);
+  const created = git.createRef(repo, ref, start);
   if (!created.ok) {
     store.finishDelivery(row.id, 'failed', { error: created.error }, actor);
     return { ok: false, reason: created.error };
   }
-  const tip = resolveCommit(repo, ref);
+  const tip = git.resolveCommit(repo, ref);
   if (tip !== start) {
     store.finishDelivery(row.id, 'failed', { error: `read-back mismatch: expected ${start}, got ${String(tip)}` }, actor);
     return { ok: false, reason: 'plan branch read-back mismatch' };

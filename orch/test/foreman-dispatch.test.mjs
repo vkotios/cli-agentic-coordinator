@@ -1526,3 +1526,30 @@ test('dispatcher L2: a fresh correction of a plan item also launches from its re
   assert.deepEqual(bases, [head, head], 'fresh mode of a plan item of a delivery-enabled project uses the recorded baseline, not the default branch');
   assert.equal(JSON.parse(store.kvGet(`correction:${it.id}`)).status, 'consumed');
 });
+
+test('dispatcher L2: a plan that left its live states before start abandons the run and returns the item to ready', { timeout: 150000 }, async (t) => {
+  const { store, call, make } = setup(t, 'fm-l2-not-live', { settings: DELIVERY_ON });
+  const res = addPlan(store, [{ id: 'a', ...planItem() }]);
+  // The plan leaves its live states between pickNext and start (a replacement plan or a
+  // goal change submitted from another process). pickNext would not pick it any more, so
+  // start() is called directly with a run row, the way the returnLaneBusy test calls it.
+  store.q("UPDATE plans SET state = 'superseded' WHERE id = ?").run(res.plan.id);
+  const { bases, wrapped } = baseRecorder(call);
+  const d = make({ call: wrapped, fetchBase: async () => ({ ok: true, sha: 'f'.repeat(40) }) });
+  const it = store.getItem(res.mapping.a);
+  const route = it.spec.route;
+  const run = store.startRun(it.id, route, 'foreman');
+  await d.start(store.getItem(it.id), store.getProject('alpha'), run, route, d.settings, null);
+  const after = store.getItem(res.mapping.a);
+  assert.equal(after.state, 'ready', 'the item is back to ready, not parked');
+  assert.equal(after.park_tag, null);
+  const runRow = store.currentRun(it.id);
+  assert.equal(runRow.state, 'abandoned');
+  assert.equal(runRow.result.plan_base, 'not-live');
+  assert.match(runRow.result.reason, /superseded/);
+  assert.equal(typeof runRow.ended_at, 'string');
+  assert.deepEqual(bases, [], 'no worktree was created');
+  assert.equal(readClaim(d.cfg, it.id).state, 'absent', 'no claim is held');
+  assert.equal(store.getPlan(res.plan.id).branch, null);
+  assert.equal(store.listDeliveries({ plan: res.plan.id }).length, 0);
+});
