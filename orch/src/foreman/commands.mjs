@@ -378,7 +378,7 @@ export async function cmdForeman(args, io = console, options = {}) {
         }
         if (a1 === 'abandon' && a2) {
           try {
-            const plan = abandonPlan(store, a2, actor, args.reason === undefined ? null : String(args.reason));
+            const plan = abandonPlan(store, a2, actor, args.reason === undefined ? null : String(args.reason), { force: !!args.force });
             out(args, io, plan, `plan ${plan.id} abandoned (${plan.state})`);
             return { ...plan, exitCode: 0 };
           } catch (error) {
@@ -390,7 +390,7 @@ export async function cmdForeman(args, io = console, options = {}) {
             throw error;
           }
         }
-        throw new OrchError('usage: orch foreman plan list [--project <id>] [--goal <id>] | approve <plan> --sha <sha256> | abandon <plan> [--reason <r>]', 'missing-arg');
+        throw new OrchError('usage: orch foreman plan list [--project <id>] [--goal <id>] | approve <plan> --sha <sha256> | abandon <plan> [--reason <r>] [--force]', 'missing-arg');
       }
       case 'items': {
         const items = store.listItems({ project: args.project, state: args.state }).map(({ spec, ...rest }) => rest);
@@ -450,7 +450,7 @@ export async function cmdForeman(args, io = console, options = {}) {
         return { ...item, exitCode: 0 };
       }
       default:
-        throw new OrchError('usage: orch foreman start [--once] [--tick <s>] | stop | pause | resume | settings | status | attention [--json] | digest [--since 24h] [--json] | drill [--json] | canary <project> [--target <file>] [--json] | checks | verdict <check-id> --verdict <v> --reason <r> | check-now <item> | project ... | goal ... | plan list | plan approve <plan> --sha <sha256> | plan abandon <plan> [--reason <r>] | items | item <id> | park <id> --reason <r> | accept <id> | requeue <id> | archive <id> | edit <id> --priority P1', 'missing-arg');
+        throw new OrchError('usage: orch foreman start [--once] [--tick <s>] | stop | pause | resume | settings | status | attention [--json] | digest [--since 24h] [--json] | drill [--json] | canary <project> [--target <file>] [--json] | checks | verdict <check-id> --verdict <v> --reason <r> | check-now <item> | project ... | goal ... | plan list | plan approve <plan> --sha <sha256> | plan abandon <plan> [--reason <r>] [--force] | items | item <id> | park <id> --reason <r> | accept <id> | requeue <id> | archive <id> | edit <id> --priority P1', 'missing-arg');
     }
   } finally {
     store.close();

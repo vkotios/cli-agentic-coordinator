@@ -142,9 +142,9 @@ export function approvePlan(store, id, sha256, actor) {
   return store.approvePlan(id, sha256, actor);
 }
 
-/** Abandon a live plan: it becomes failed and stops dispatching; its branch ref is left alone. */
-export function abandonPlan(store, id, actor, reason = null) {
-  return store.abandonPlan(id, actor, reason);
+/** Abandon a live plan: it becomes failed and stops dispatching; its branch ref is left alone. `options.force` also abandons a preparing delivery in flight. */
+export function abandonPlan(store, id, actor, reason = null, options = {}) {
+  return store.abandonPlan(id, actor, reason, options);
 }
 
 /** Close a goal as 'met' once every one of its items is done, archived or integrated; otherwise refuse with the open items. */

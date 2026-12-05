@@ -953,13 +953,18 @@ export class Store {
    * not part of abandoning). Items, deliveries, goals and git refs are not touched.
    * Refused with `foreman-delivery-in-flight` while the plan still has a `preparing`
    * delivery: reconcileIntegrations must resolve that row first (it needs a live plan),
-   * otherwise the recorded head could stay behind a ref that already moved.
+   * otherwise the recorded head could stay behind a ref that already moved. With
+   * `options.force` the operator can abandon anyway: each `preparing` delivery of the plan
+   * is finished as `abandoned` in the same transaction, before the plan update, and the
+   * `plan-abandoned` event data carries `forced: true` and the abandoned delivery ids.
    * @param {string} id
    * @param {string} actor
    * @param {string|null} [reason] one line, at most 200 characters
+   * @param {{force?: boolean}} [options] `force: true` abandons a plan with a preparing delivery in flight
    */
-  abandonPlan(id, actor, reason = null) {
+  abandonPlan(id, actor, reason = null, options = {}) {
     if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('abandoning a plan needs an actor', 'foreman-actor');
+    const force = !!options && options.force === true;
     return this.tx(() => {
       const plan = this.q('SELECT * FROM plans WHERE id = ?').get(id);
       if (!plan) throw new OrchError(`no such plan: ${id}`, 'foreman-no-plan');
@@ -971,12 +976,23 @@ export class Store {
         }
         why = reason.trim();
       }
-      // Before any write: a plan with an unresolved `preparing` delivery cannot be abandoned.
-      if (this.q("SELECT 1 FROM deliveries WHERE plan_id = ? AND state = 'preparing' LIMIT 1").get(id)) {
+      // Before any write: a plan with an unresolved `preparing` delivery cannot be abandoned
+      // unless the operator forces it.
+      const preparing = this.q("SELECT * FROM deliveries WHERE plan_id = ? AND state = 'preparing' ORDER BY id").all(id);
+      if (preparing.length && !force) {
         throw new OrchError(`plan ${id} has a preparing delivery; reconcile it first`, 'foreman-delivery-in-flight');
       }
+      const abandonedDeliveries = [];
+      for (const row of preparing) {
+        this.finishDelivery(row.id, 'abandoned', { reason: 'plan abandoned by the operator with the delivery in flight', forced: true }, actor);
+        abandonedDeliveries.push(Number(row.id));
+      }
       this.q("UPDATE plans SET state = 'failed', updated_at = ? WHERE id = ?").run(nowIso(), id);
-      this.event('plan-abandoned', { actor, data: { plan: id, project: plan.project, goal: plan.goal, from: plan.state, branch: plan.branch ?? null, reason: why } });
+      const data = {
+        plan: id, project: plan.project, goal: plan.goal, from: plan.state, branch: plan.branch ?? null, reason: why,
+        ...(force && abandonedDeliveries.length ? { forced: true, deliveries: abandonedDeliveries } : {}),
+      };
+      this.event('plan-abandoned', { actor, data });
       return this.getPlan(id);
     });
   }

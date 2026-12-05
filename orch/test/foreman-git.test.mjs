@@ -12,7 +12,7 @@ import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { TEST_ROOT } from './helpers.mjs';
 import { makeRepo } from './wf-helpers.mjs';
-import { gitSafe, openInspection, carryReviewTree, reviewTree as inspectReviewTree } from '../src/foreman/git.mjs';
+import { gitSafe, openInspection, carryReviewTree, reviewTree as inspectReviewTree, refAbsent } from '../src/foreman/git.mjs';
 import { IGNORED_LISTING_BUDGET, ignoredOutsideAllowlist } from '../src/foreman/acceptance.mjs';
 import { worktreeFingerprint } from '../src/foreman/progress.mjs';
 
@@ -429,4 +429,29 @@ test('git: line-ending settings from the user\'s global config are honoured (a C
   process.env.GIT_CONFIG_GLOBAL = path.join(base, 'no-such-global');
   touch();
   assert.match(gitSafe(dir, ['status', '--porcelain']).stdout, /M a\.txt/, 'control: without the setting every CRLF file would look modified');
+});
+
+test('git: refAbsent is true only when git positively says the ref is missing', (t) => {
+  const c = setup(t, 'refabsent');
+  const head = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  const ref = 'refs/heads/orch/plan/alpha-plan-0001';
+  assert.equal(refAbsent(c.dir, 'refs/heads/main'), false, 'an existing ref is not absent');
+  assert.equal(refAbsent(c.dir, 'refs/heads/nope'), true, 'a missing ref is absent');
+  assert.equal(refAbsent(c.dir, ref), true, 'a missing plan ref is absent');
+  sh(c.dir, 'update-ref', ref, head);
+  assert.equal(refAbsent(c.dir, ref), false, 'the existing plan ref is not absent');
+  sh(c.dir, 'pack-refs', '--all');
+  assert.equal(refAbsent(c.dir, ref), false, 'a packed existing ref is not absent');
+  assert.equal(refAbsent(c.dir, 'refs/heads/also-nope'), true, 'a missing ref stays absent when everything is packed');
+  // Refused shapes are never reported absent: they are unknown, not missing.
+  for (const bad of /** @type {any[]} */ (['', '-x', 'a'.repeat(257), null, undefined, 7])) {
+    assert.equal(refAbsent(c.dir, bad), false, String(bad));
+  }
+  // An inspection that cannot be set up is unknown, not absent.
+  const plain = path.join(c.base, 'notarepo');
+  fs.mkdirSync(plain, { recursive: true });
+  assert.equal(openInspection(plain).ok, false, 'the control: the inspection fails on a plain directory');
+  assert.equal(refAbsent(plain, 'refs/heads/main'), false, 'a setup failure is not absence');
+  fs.writeFileSync(path.join(plain, '.git'), 'gitdir: ../nowhere\n');
+  assert.equal(refAbsent(plain, 'refs/heads/main'), false, 'a broken .git file is not absence either');
 });

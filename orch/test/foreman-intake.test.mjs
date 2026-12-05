@@ -406,6 +406,50 @@ test('cli: foreman plan abandon returns the abandoned plan; refused with foreman
   }
 });
 
+test('cli: foreman plan abandon --force abandons a preparing delivery and fails the plan', async () => {
+  const root = tempDir('cli-plan-abandon-force');
+  const stateRoot = path.join(root, 'state');
+  const env = { ...process.env, ORCH_STATE_ROOT: stateRoot };
+  try {
+    const repo = gitRepo(path.join(root, 'repo'));
+    const added = await orch(['foreman', 'project', 'add', '--id', 'alpha', '--repo', repo, '--json'], env);
+    assert.equal(added.code, 0, added.stdout + added.stderr);
+    const file = path.join(root, 'plan.json');
+    fs.writeFileSync(file, JSON.stringify(plan()));
+    const submitted = await orch(['enqueue', '--plan', file, '--json', '--by', 'cli'], env);
+    assert.equal(submitted.code, 0, submitted.stdout + submitted.stderr);
+    const sub = JSON.parse(submitted.stdout);
+    const goal = await orch(['foreman', 'goal', 'approve', 'g1', '--project', 'alpha', '--json'], env);
+    assert.equal(goal.code, 0, goal.stdout + goal.stderr);
+    const approved = await orch(['foreman', 'plan', 'approve', sub.plan.id, '--sha', sub.sha256, '--json'], env);
+    assert.equal(approved.code, 0, approved.stdout + approved.stderr);
+
+    const seed = Store.open(stateRoot);
+    const row = seed.beginDelivery({ plan: sub.plan.id, kind: 'plan-branch', actor: 'test' });
+    seed.close();
+    // Without --force the abandonment is refused with foreman-delivery-in-flight.
+    const refused = await orch(['foreman', 'plan', 'abandon', sub.plan.id, '--json'], env);
+    assert.equal(refused.code, 2, refused.stdout + refused.stderr);
+    assert.equal(JSON.parse(refused.stdout).code, 'foreman-delivery-in-flight');
+    // With --force it succeeds: the plan is failed and the preparing delivery is abandoned.
+    const ok = await orch(['foreman', 'plan', 'abandon', sub.plan.id, '--reason', 'not wanted', '--force', '--json'], env);
+    assert.equal(ok.code, 0, ok.stdout + ok.stderr);
+    const abandoned = JSON.parse(ok.stdout);
+    assert.equal(abandoned.id, sub.plan.id);
+    assert.equal(abandoned.state, 'failed');
+    const seed2 = Store.open(stateRoot);
+    const delivery = seed2.getDelivery(row.id);
+    assert.equal(delivery.state, 'abandoned');
+    assert.deepEqual(delivery.data, { reason: 'plan abandoned by the operator with the delivery in flight', forced: true });
+    const ev = seed2.events().filter((e) => e.kind === 'plan-abandoned').at(-1);
+    assert.equal(ev.data.forced, true);
+    assert.deepEqual(ev.data.deliveries, [row.id]);
+    seed2.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('mcp: foreman_plan_submit submits a plan and refuses an invalid one atomically', async () => {
   const root = tempDir('mcp-plan');
   const stateRoot = path.join(root, 'state');

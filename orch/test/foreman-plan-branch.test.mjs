@@ -877,3 +877,42 @@ test('ensurePlanBranch: a default branch that does not exist locally fails namin
   assert.equal(store.listDeliveries({ plan: res.plan.id }).length, 0, 'no delivery row was written');
   assertRefsUnchanged(repo, before);
 });
+
+// ---- review round 2, F3: a null ref read is only proof of absence when git positively says so ----
+
+test('ensurePlanBranch: a null ref read with unknown ref existence (refAbsent false) leaves the row preparing and creates no ref', async (t) => {
+  const { repo, store, A, project, delivery } = pbSetup(t, 'reconcile-refabsent-false');
+  const res = livePlan(store);
+  const ref = planBranchRef(res.plan.id);
+  const row = store.beginDelivery({ plan: res.plan.id, kind: 'plan-branch', beforeSha: null, targetSha: A, data: { ref, base: 'main', remote: 'origin' }, actor: 'test' });
+  let created = 0;
+  const git = {
+    resolveCommit: () => null, // the read cannot say whether the ref exists (timeout or failure)
+    isAncestor,
+    createRef: (r, target, sha) => { created++; return createRef(r, target, sha); },
+    checkRepo,
+    refAbsent: () => false, // git cannot positively say the ref is absent
+  };
+  const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test', git });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'the plan ref could not be read; retry later');
+  assert.equal(store.getDelivery(row.id).state, 'preparing', 'the row stays preparing for a retry to adopt the ref');
+  assert.equal(created, 0, 'createRef was never called');
+  assert.equal(resolveCommit(repo, ref), null, 'no ref was created');
+  assert.equal(store.getPlan(res.plan.id).branch, null);
+});
+
+test('ensurePlanBranch: a null ref read with a positively absent ref (refAbsent true) abandons the row as before', async (t) => {
+  const { repo, store, A, project, delivery } = pbSetup(t, 'reconcile-refabsent-true');
+  const res = livePlan(store);
+  const ref = planBranchRef(res.plan.id);
+  const row = store.beginDelivery({ plan: res.plan.id, kind: 'plan-branch', beforeSha: null, targetSha: A, data: { ref, base: 'main', remote: 'origin' }, actor: 'test' });
+  // The ref genuinely does not exist, so the real resolveCommit reads null; only refAbsent is faked.
+  const git = { resolveCommit, isAncestor, createRef, checkRepo, refAbsent: () => true };
+  const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test', git });
+  assert.deepEqual(result, { ok: true, sha: A, created: true }, 'the flow continues with a fresh start point');
+  const abandoned = store.getDelivery(row.id);
+  assert.equal(abandoned.state, 'abandoned');
+  assert.deepEqual(abandoned.data, { reason: 'ref was not created' });
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'a fresh ref was created at the start point');
+});

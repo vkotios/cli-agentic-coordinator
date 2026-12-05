@@ -557,6 +557,24 @@ export function resolveCommit(repo, ref) {
 }
 
 /**
+ * True only when git positively says `ref` does not exist: `show-ref --verify --quiet`
+ * exits 1 exactly for a missing ref. Every other outcome (an existing ref, a git setup
+ * failure, a timeout, any other exit status) is false, because absence is never inferred
+ * from an error. Refs that are empty, longer than 256 characters or start with `-` are
+ * refused the way resolveCommit refuses them (false).
+ * @param {string} repo the project's main checkout
+ * @param {string} ref a full ref (refs/heads/...)
+ * @returns {boolean}
+ */
+export function refAbsent(repo, ref) {
+  if (typeof ref !== 'string' || !ref || ref.length > 256 || ref.startsWith('-')) return false;
+  return withRealRefs(repo, (run) => {
+    const r = run(['show-ref', '--verify', '--quiet', '--', ref]);
+    return r.status === 1;
+  });
+}
+
+/**
  * True when `ancestor` is an ancestor of `descendant`. Both must be 40-hex ids
  * (anything else throws a TypeError); any git exit status other than 0 (true) and
  * 1 (false) throws an Error carrying the stderr.

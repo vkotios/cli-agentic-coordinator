@@ -8,7 +8,7 @@
 // access goes through the hardened inspection in git.mjs; the owner's branches (the default
 // branch, `origin/*`, every other ref) are never touched: only the one new plan branch ref
 // is ever created.
-import { resolveCommit, isAncestor, createRef, checkRepo } from './git.mjs';
+import { resolveCommit, isAncestor, createRef, checkRepo, refAbsent } from './git.mjs';
 import { isDeliveryRemote } from './settings.mjs';
 import { isLivePlanState } from './schema.mjs';
 
@@ -45,7 +45,7 @@ function fullRef(branch) {
  * The git functions `ensurePlanBranch` uses, injectable for tests; by default the
  * hardened helpers of git.mjs. `checkRepo` is optional: a partial `git` object without
  * it keeps working through the hardened default.
- * @typedef {{resolveCommit: (repo: string, ref: string) => string|null, isAncestor: (repo: string, ancestor: string, descendant: string) => boolean, createRef: (repo: string, ref: string, sha: string) => {ok: boolean, error?: string}, checkRepo?: (repo: string) => {ok: boolean, error?: string}}} PlanBranchGit
+ * @typedef {{resolveCommit: (repo: string, ref: string) => string|null, isAncestor: (repo: string, ancestor: string, descendant: string) => boolean, createRef: (repo: string, ref: string, sha: string) => {ok: boolean, error?: string}, checkRepo?: (repo: string) => {ok: boolean, error?: string}, refAbsent?: (repo: string, ref: string) => boolean}} PlanBranchGit
  */
 
 /**
@@ -99,7 +99,7 @@ function nullReason(git, repo, fallback) {
  * @param {{store: any, planId: string, project: {repo: string, default_branch: string}, delivery: any, fetchBase: FetchBase|null, actor: string, git?: PlanBranchGit}} param0
  * @returns {Promise<{ok: boolean, sha?: string, created?: boolean, reason?: string, notLive?: boolean}>}
  */
-export async function ensurePlanBranch({ store, planId, project, delivery, fetchBase, actor, git = { resolveCommit, isAncestor, createRef, checkRepo } }) {
+export async function ensurePlanBranch({ store, planId, project, delivery, fetchBase, actor, git = { resolveCommit, isAncestor, createRef, checkRepo, refAbsent } }) {
   const repo = project.repo;
   // 0. The plan id must fit the plan branch pattern before anything is read or fetched.
   if (!PLAN_ID.test(planId)) return { ok: false, reason: `plan id ${JSON.stringify(planId)} does not fit the plan branch pattern` };
@@ -165,16 +165,21 @@ export async function ensurePlanBranch({ store, planId, project, delivery, fetch
       }
     }
     if (!current) {
-      // (b) A null read is proof that the ref was never created only when git could really
-      // run: an unopenable repository (or a failed inspection) is inconclusive, and the ref
-      // may exist, so the row stays `preparing` for a retry to adopt instead of being abandoned.
+      // (b) A null read is proof that the ref was never created only when git positively
+      // says the ref is absent: `checkRepo` only opens the inspection and runs no git
+      // command, and resolveCommit also returns null for a rev-parse timeout or failure,
+      // so the ref may exist. Abandon the row only on a positive absence; otherwise the
+      // row stays `preparing` for a retry to adopt the ref instead of being abandoned.
       /** @type {{ok: boolean, error?: string}} */
       const check = (git.checkRepo ?? checkRepo)(repo);
       if (!check.ok) {
         return { ok: false, reason: `git could not open the repository: ${check.error}` };
       }
-      store.finishDelivery(row.id, 'abandoned', { reason: 'ref was not created' }, actor);
-      continue;
+      if ((git.refAbsent ?? refAbsent)(repo, ref)) {
+        store.finishDelivery(row.id, 'abandoned', { reason: 'ref was not created' }, actor);
+        continue;
+      }
+      return { ok: false, reason: 'the plan ref could not be read; retry later' };
     }
     // (c) the ref exists at another commit: fail and leave the ref untouched.
     store.finishDelivery(row.id, 'failed', { ref, expected: target, actual: current }, actor);

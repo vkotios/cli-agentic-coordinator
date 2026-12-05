@@ -1032,3 +1032,49 @@ test('submitPlan: depends_on refuses items of failed and merged plans', () => {
     assert.equal(store.getItem(ok.mapping.d).state, 'ready', 'a done dependency does not block');
   } finally { done(); }
 });
+
+test('abandonPlan: forced abandons every preparing delivery in the same transaction and records it in the event; unforced still refuses and writes nothing', () => {
+  const { store, done } = fresh('abandon-forced');
+  try {
+    const res = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, res.plan.id, res.sha256, 'test');
+    const row = store.beginDelivery({ plan: res.plan.id, kind: 'plan-branch', actor: 'test' });
+    const row2 = store.beginDelivery({ plan: res.plan.id, kind: 'push', actor: 'test' });
+    // Unforced (store and api wrapper) still refuses with foreman-delivery-in-flight and writes nothing.
+    const eventsBefore = store.events().length;
+    assert.throws(() => store.abandonPlan(res.plan.id, 'test', 'not wanted'), code('foreman-delivery-in-flight'));
+    assert.throws(() => abandonPlan(store, res.plan.id, 'test', 'not wanted'), code('foreman-delivery-in-flight'));
+    assert.throws(() => store.abandonPlan(res.plan.id, 'test', 'not wanted', {}), code('foreman-delivery-in-flight'), 'an empty options object is not forced');
+    assert.equal(store.getPlan(res.plan.id).state, 'approved');
+    assert.equal(store.getDelivery(row.id).state, 'preparing');
+    assert.equal(store.getDelivery(row2.id).state, 'preparing');
+    assert.equal(store.events().length, eventsBefore, 'the refusals wrote nothing');
+    // Forced: both preparing rows are finished abandoned, the plan becomes failed, and the
+    // plan-abandoned event carries forced and the abandoned delivery ids.
+    const abandoned = store.abandonPlan(res.plan.id, 'test', 'not wanted', { force: true });
+    assert.equal(abandoned.state, 'failed');
+    assert.equal(store.getPlan(res.plan.id).state, 'failed');
+    for (const id of [row.id, row2.id]) {
+      const d = store.getDelivery(id);
+      assert.equal(d.state, 'abandoned', `delivery ${id}`);
+      assert.deepEqual(d.data, { reason: 'plan abandoned by the operator with the delivery in flight', forced: true });
+    }
+    const finished = store.events().filter((e) => e.kind === 'delivery-finished' && e.data.to === 'abandoned');
+    assert.deepEqual(finished.map((e) => e.data.delivery).sort((a, b) => a - b), [row.id, row2.id].sort((a, b) => a - b), 'each row went through finishDelivery');
+    const events = store.events().filter((e) => e.kind === 'plan-abandoned');
+    assert.equal(events.length, 1);
+    assert.deepEqual(events[0].data, {
+      plan: res.plan.id, project: 'alpha', goal: 'g1', from: 'approved', branch: null, reason: 'not wanted',
+      forced: true, deliveries: [row.id, row2.id],
+    });
+    // Force without a preparing row behaves like a plain abandon: no forced key in the event.
+    const res2 = submitPlan(store, { ...plan(), goal: { id: 'g2', text: 'Another goal' } }, 'test');
+    store.setGoalStatus('alpha', 'g2', 'approved', 'test');
+    approvePlan(store, res2.plan.id, res2.sha256, 'test');
+    const plain = abandonPlan(store, res2.plan.id, 'test', null, { force: true });
+    assert.equal(plain.state, 'failed');
+    const ev = store.events().filter((e) => e.kind === 'plan-abandoned').at(-1);
+    assert.deepEqual(ev.data, { plan: res2.plan.id, project: 'alpha', goal: 'g2', from: 'approved', branch: null, reason: null });
+  } finally { done(); }
+});
