@@ -574,7 +574,9 @@ export function createRef(repo, ref, sha) {
  * must be 40-hex in either case, lower-cased internally, and not all zeros: this function
  * never creates or deletes a ref. `newSha` must be an existing commit whose only parent is
  * `oldSha` (a linear step), so a merge commit or a commit built on another tip is refused
- * before git is asked. git itself refuses the update when the ref is not at `oldSha`
+ * before git is asked. A symbolic ref is refused before git is asked (`symbolic-ref -q`),
+ * and the update itself runs with `--no-deref`, so the branch a symbolic ref points to can
+ * never be moved through it. git itself refuses the update when the ref is not at `oldSha`
  * (including a missing ref); every refusal is a normal return, never a throw. The worktree
  * and the index are never touched.
  * @param {string} repo the project's main checkout
@@ -618,7 +620,14 @@ export function advanceRef(repo, ref, newSha, oldSha) {
     if (parents.length !== 1 || parents[0] !== expected) {
       return { ok: false, error: `refused: ${target} is not a single-parent commit of ${expected}` };
     }
-    const r = run(['update-ref', ref, target, expected]);
+    // `update-ref` follows a symbolic ref and would move the branch it points to, so a
+    // symbolic ref is refused outright; `--no-deref` below is the second layer.
+    const sym = run(['symbolic-ref', '-q', ref]);
+    if (sym.status === 0) return { ok: false, error: `refused: ${ref} is a symbolic ref` };
+    if (sym.status !== 1) {
+      return { ok: false, error: (sym.stderr?.trim() || `git symbolic-ref failed for ${ref} (exit ${sym.status})`).split(/\r?\n/)[0] };
+    }
+    const r = run(['update-ref', '--no-deref', ref, target, expected]);
     if (r.status !== 0) return { ok: false, error: (r.stderr?.trim() || `git update-ref refused ${ref} (exit ${r.status})`).split(/\r?\n/)[0] };
     return { ok: true };
   });

@@ -432,7 +432,7 @@ test('integrateItem: a real ref that differs from plan.head_sha is plan-head-mis
   assert.deepEqual(store.listDeliveries({ plan: planId }), [], 'no delivery row exists');
 });
 
-test('integrateItem: a lost compare-and-swap race is ref-advance-failed and fails the delivery row', async (t) => {
+test('integrateItem: a lost compare-and-swap race is ref-advance-failed and leaves the row preparing for reconcile', async (t) => {
   const { repo, store, A } = setup(t, 'ii-race');
   const { planId, itemId, ref } = livePlan(store, repo, A);
   pending(store, itemId);
@@ -450,8 +450,9 @@ test('integrateItem: a lost compare-and-swap race is ref-advance-failed and fail
   assert.equal(res.ok, false);
   assert.equal(res.reason, 'ref-advance-failed');
   assert.equal(typeof res.error, 'string');
-  assert.equal(store.getDelivery(res.delivery).state, 'failed');
-  assert.deepEqual(store.getDelivery(res.delivery).data, { error: res.error });
+  assert.equal(res.ref_moved, 'unknown', 'the ref moved to the racer, so it is not proven unmoved');
+  assert.equal(store.getDelivery(res.delivery).state, 'preparing', 'the row stays preparing for reconcile');
+  assert.deepEqual(store.getDelivery(res.delivery).data, { ref, receipt: 'r9', mode: 'fast-forward' }, 'no failure was recorded on the row');
   assert.equal(store.getItem(itemId).state, 'integration-pending', 'the item stays integration-pending');
   assert.equal(store.getPlan(planId).head_sha, A, 'head_sha is unchanged');
   assert.equal(g(repo, 'rev-parse', ref).trim(), racer, 'the ref is where the racer put it');
@@ -546,6 +547,136 @@ test('integrateItem: a failing final record is record-failed with ref_moved, and
   const ev = store.events().filter((e) => e.kind === 'plan-head-advanced');
   assert.equal(ev.length, 1);
   assert.deepEqual(ev[0].data, { plan: planId, from: A, to: commit, item: itemId, delivery: res.delivery });
+});
+
+// ---- review fixes F2/F3/F4/F8 (correction attempt 2) ---------------------------------
+
+test('F2: a throwing read-back after a real ref advance leaves the row preparing and reconcile completes it', async (t) => {
+  const { repo, store, A } = setup(t, 'f2-readback-throw');
+  const { planId, itemId, ref } = livePlan(store, repo, A);
+  pending(store, itemId);
+  const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+  let commit = null;
+  let moved = false;
+  const throwing = {
+    ...realGit,
+    advanceRef: (r, refName, newSha, oldSha) => { const r2 = advanceRef(r, refName, newSha, oldSha); if (r2.ok) moved = true; return r2; },
+    readCommitFacts: (r, sha) => {
+      if (moved && sha === commit) throw new Error('read-back exploded');
+      return readCommitFacts(r, sha);
+    },
+  };
+  const seam = async (input) => { commit = input.commit; return { ok: true }; };
+  const res = await integrateItem({ store, repo, plan: planId, item: itemId, snapshot: snapshotOf(repo, S, A), receiptId: 'f2', seam, actor: 'test', git: throwing });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'read-back-mismatch');
+  assert.equal(res.ref_moved, true);
+  assert.equal(res.actual, null);
+  assert.equal(g(repo, 'rev-parse', ref).trim(), commit, 'the ref WAS moved');
+  assert.equal(store.getDelivery(res.delivery).state, 'preparing', 'no finishDelivery on a throwing read-back');
+  assert.equal(store.getPlan(planId).head_sha, A);
+  assert.equal(store.getItem(itemId).state, 'integration-pending');
+  const rec = /** @type {any} */ (reconcileIntegrations({ store, repo, plan: planId, actor: 'test' }));
+  if (!rec.ok) assert.fail(`reconcile refused: ${rec.reason}`);
+  assert.deepEqual(rec.results.map((r) => r.outcome), ['completed']);
+  assert.equal(store.getDelivery(res.delivery).state, 'done');
+  assert.equal(store.getItem(itemId).state, 'integrated');
+  assert.equal(store.getPlan(planId).head_sha, commit);
+  assert.equal(g(repo, 'rev-parse', ref).trim(), commit);
+});
+
+test('F3: an advanceRef that really moved the ref and then threw leaves the row preparing (ref_moved true) and reconcile completes it; a not-ok advance that did not move the ref fails the row', async (t) => {
+  {
+    const { repo, store, A } = setup(t, 'f3-moved-throw');
+    const { planId, itemId, ref } = livePlan(store, repo, A);
+    pending(store, itemId);
+    const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+    let commit = null;
+    const seam = async (input) => { commit = input.commit; return { ok: true }; };
+    const throwing = {
+      ...realGit,
+      advanceRef: (r, refName, newSha, oldSha) => {
+        const r2 = advanceRef(r, refName, newSha, oldSha);
+        assert.equal(r2.ok, true, 'the injected advance really moved the ref');
+        throw new Error('crash after the move');
+      },
+    };
+    const res = await integrateItem({ store, repo, plan: planId, item: itemId, snapshot: snapshotOf(repo, S, A), receiptId: 'f3a', seam, actor: 'test', git: throwing });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'ref-advance-failed');
+    assert.equal(res.ref_moved, true, 'the ref resolves to the assembled commit');
+    assert.equal(g(repo, 'rev-parse', ref).trim(), commit, 'the ref WAS moved');
+    assert.equal(store.getDelivery(res.delivery).state, 'preparing', 'the row stays preparing');
+    assert.equal(store.getPlan(planId).head_sha, A);
+    assert.equal(store.getItem(itemId).state, 'integration-pending');
+    const rec = /** @type {any} */ (reconcileIntegrations({ store, repo, plan: planId, actor: 'test' }));
+    if (!rec.ok) assert.fail(`reconcile refused: ${rec.reason}`);
+    assert.deepEqual(rec.results.map((r) => r.outcome), ['completed']);
+    assert.equal(store.getDelivery(res.delivery).state, 'done');
+    assert.equal(store.getItem(itemId).state, 'integrated');
+    assert.equal(store.getPlan(planId).head_sha, commit);
+  }
+  {
+    const { repo, store, A } = setup(t, 'f3-not-moved');
+    const { planId, itemId, ref } = livePlan(store, repo, A);
+    pending(store, itemId);
+    const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+    const noMove = { ...realGit, advanceRef: () => ({ ok: false, error: 'update-ref refused' }) };
+    const res = await integrateItem({ store, repo, plan: planId, item: itemId, snapshot: snapshotOf(repo, S, A), receiptId: 'f3b', seam: okSeam, actor: 'test', git: noMove });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'ref-advance-failed');
+    assert.equal(res.ref_moved, undefined, 'no ref_moved claim when the ref is proven unmoved');
+    assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref never moved');
+    assert.equal(store.getDelivery(res.delivery).state, 'failed', 'proven not moved: the row fails');
+    assert.deepEqual(store.getDelivery(res.delivery).data, { error: 'update-ref refused' });
+    assert.equal(store.getItem(itemId).state, 'integration-pending');
+    assert.equal(store.getPlan(planId).head_sha, A);
+  }
+});
+
+test('F4: advanceRef refuses a symbolic plan ref and leaves the branch it points to unchanged', (t) => {
+  const { repo, store, A } = setup(t, 'f4-symbolic');
+  const { ref } = livePlan(store, repo, A);
+  g(repo, 'symbolic-ref', ref, 'refs/heads/main');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the plan ref and main share the tip');
+  const C = commitTree(repo, treeOf(repo, A), A, 'step');
+  const res = advanceRef(repo, ref, C, A);
+  assert.equal(res.ok, false);
+  assert.equal(res.error, `refused: ${ref} is a symbolic ref`);
+  assert.equal(g(repo, 'rev-parse', 'refs/heads/main').trim(), A, 'main is unchanged');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the symbolic ref still resolves through main');
+  assert.equal(g(repo, 'symbolic-ref', ref).trim(), 'refs/heads/main', 'the ref is still symbolic');
+});
+
+test('F8: a completeIntegration that throws while the ref is at target leaves the row preparing (retry-pending); a second reconcile completes it', async (t) => {
+  const { repo, store, A } = setup(t, 'f8-retry');
+  const { planId, itemId, ref } = livePlan(store, repo, A);
+  pending(store, itemId);
+  const C = commitTree(repo, treeOf(repo, A), A, 'integrate');
+  const row = store.beginDelivery({ plan: planId, item: itemId, kind: 'integrate', beforeSha: A, targetSha: C, data: { ref, receipt: 'f8', mode: 'fast-forward' }, actor: 'test' });
+  g(repo, 'update-ref', ref, C); // the ref landed before the crash
+  let once = true;
+  const wrapped = Object.create(store);
+  wrapped.completeIntegration = (...args) => {
+    if (once) { once = false; throw new OrchError('database is busy', 'foreman-record'); }
+    return store.completeIntegration(args[0]);
+  };
+  const first = /** @type {any} */ (reconcileIntegrations({ store: wrapped, repo, plan: planId, actor: 'test' }));
+  if (!first.ok) assert.fail(`reconcile refused: ${first.reason}`);
+  assert.equal(first.results.length, 1);
+  assert.equal(first.results[0].delivery, row.id);
+  assert.equal(first.results[0].outcome, 'retry-pending');
+  assert.match(first.results[0].error, /database is busy/);
+  assert.equal(store.getDelivery(row.id).state, 'preparing', 'the row is NOT failed');
+  assert.equal(store.getPlan(planId).head_sha, A);
+  assert.equal(store.getItem(itemId).state, 'integration-pending');
+  const second = /** @type {any} */ (reconcileIntegrations({ store, repo, plan: planId, actor: 'test' }));
+  if (!second.ok) assert.fail(`reconcile refused: ${second.reason}`);
+  assert.deepEqual(second.results.map((r) => r.outcome), ['completed']);
+  assert.equal(store.getDelivery(row.id).state, 'done');
+  assert.equal(store.getItem(itemId).state, 'integrated');
+  assert.equal(store.getPlan(planId).head_sha, C);
+  assert.equal(g(repo, 'rev-parse', ref).trim(), C);
 });
 
 // ---- reconcileIntegrations -------------------------------------------------------------

@@ -118,8 +118,10 @@ export function assembleItem(input) {
  *   3. assembleItem builds the next tip commit (its failure is returned unchanged);
  *   4. the seam check runs on the assembled commit and must return `{ok: true}`;
  *   5. a `preparing` integrate delivery row is written BEFORE the ref is touched;
- *   6. the ref is advanced compare-and-swap (a refusal, e.g. a race, fails the row);
- *   7. the ref and the new commit are read back and must match the assembly;
+ *   6. the ref is advanced compare-and-swap (the row fails only when the ref is proven
+ *      still at the tip; otherwise it stays `preparing` for reconcile);
+ *   7. the ref and the new commit are read back and must match the assembly (a failed
+ *      read-back leaves the row `preparing`; a mismatch fails it);
  *   8. one store transaction records the plan head, the item state and the delivery.
  * Never throws for an expected failure.
  * @param {{store: any, repo: string, plan: string, item: string, snapshot: {sha: string, tree: string, baseline: string}, receiptId: string, seam: (input: {plan: string, item: string, commit: string, tree: string, parent: string, mode: string}) => any, actor: string, git?: any}} input
@@ -202,9 +204,17 @@ export async function integrateItem(input) {
   }
   if (!advanced || advanced.ok !== true) {
     const error = (advanced && advanced.error) || 'the ref was not advanced';
-    let finishError = null;
-    try { store.finishDelivery(row.id, 'failed', { error }, actor); } catch (error2) { finishError = oneLine(error2); }
-    return { ok: false, reason: 'ref-advance-failed', error, delivery: row.id, ...(finishError ? { finish_error: finishError } : {}) };
+    // The ref may still have moved (a crash mid-update, a partial write): only a read-back
+    // proving it is still at the tip fails the row; anything else stays `preparing` so
+    // reconcileIntegrations decides against the actual ref.
+    let now = null;
+    try { now = git.resolveCommit(repo, ref); } catch { now = null; }
+    if (now === tip) {
+      let finishError = null;
+      try { store.finishDelivery(row.id, 'failed', { error }, actor); } catch (error2) { finishError = oneLine(error2); }
+      return { ok: false, reason: 'ref-advance-failed', error, delivery: row.id, ...(finishError ? { finish_error: finishError } : {}) };
+    }
+    return { ok: false, reason: 'ref-advance-failed', error, delivery: row.id, ref_moved: now === commit ? true : 'unknown' };
   }
   // 7. Read back: the ref must name the new commit, and the commit must carry the assembled
   // tree with the single parent tip. The ref is NOT moved back on a mismatch: it moved, a person decides.
@@ -213,8 +223,9 @@ export async function integrateItem(input) {
     back = git.resolveCommit(repo, ref);
     facts = git.readCommitFacts(repo, commit);
   } catch (error) {
+    // The read-back itself failed after the ref moved: the row stays `preparing` so
+    // reconcileIntegrations decides against the actual ref.
     const message = oneLine(error);
-    try { store.finishDelivery(row.id, 'failed', { error: message, expected: commit, actual: null }, actor); } catch { /* the row stays preparing for reconciliation */ }
     return { ok: false, reason: 'read-back-mismatch', error: message, expected: commit, actual: null, delivery: row.id, ref_moved: true };
   }
   const factsOk = !!facts && facts.ok === true && facts.tree === tree && Array.isArray(facts.parents) && facts.parents.length === 1 && facts.parents[0] === tip;
@@ -266,9 +277,10 @@ function reconcileOne({ store, repo, plan, ref, row, actor, git }) {
         store.completeIntegration({ plan, item: row.item, delivery: row.id, fromSha: before, toSha: target, actor });
         return { delivery: row.id, item: row.item, outcome: 'completed', ref, from: before, to: target };
       } catch (error) {
-        const message = oneLine(error);
-        const finishError = finish('failed', { error: message, ref, expected: target, actual });
-        return { delivery: row.id, item: row.item, outcome: 'failed-inconsistent', error: finishError ?? message };
+        // The ref is at the target and the plan/item still satisfy the completion
+        // preconditions, so the transaction may have failed for a transient reason: the
+        // row stays `preparing` for a later reconcile instead of being failed.
+        return { delivery: row.id, item: row.item, outcome: 'retry-pending', error: oneLine(error) };
       }
     }
     if (planNow && planNow.head_sha === target && itemNow && itemNow.state === 'integrated') {
