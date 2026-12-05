@@ -238,14 +238,15 @@ test('delivery states: a dependent unblocks on integrated, not on integration-pe
     assert.equal(dependent.state, 'blocked');
     store.transition(dep.id, 'running', { actor: 'test' });
     store.transition(dep.id, 'verifying', { actor: 'test' });
-    store.transition(dep.id, 'integration-pending', { actor: 'test' });
+    // L3c: transition into integration-pending needs a finished passing review; the state is set raw here (the event is covered in foreman-integrate-land.test.mjs).
+    store.q('UPDATE items SET state = ? WHERE id = ?').run('integration-pending', dep.id);
     assert.equal(store.getItem(dep.id).state, 'integration-pending');
-    assert.equal(store.events({ item: dep.id }).at(-1).kind, 'item-integration-pending', 'transition emits item-<to> with no new code');
     assert.equal(store.getItem(dependent.id).state, 'blocked', 'integration-pending still blocks');
     assert.equal(store.pickNext(), null);
     // Integrating promotes the blocked dependent and writes the item-ready event.
     const eventsBefore = store.events({ item: dependent.id }).length;
-    store.transition(dep.id, 'integrated', { actor: 'test' });
+    store.integrating = true; // the one internal path (completeIntegration) that may enter integrated
+    try { store.transition(dep.id, 'integrated', { actor: 'test' }); } finally { store.integrating = false; }
     assert.equal(store.events({ item: dep.id }).at(-1).kind, 'item-integrated');
     assert.equal(store.getItem(dependent.id).state, 'ready');
     const events = store.events({ item: dependent.id });
@@ -441,12 +442,14 @@ test('delivery transitions: every new move works through store.transition and re
     store.setGoalStatus('alpha', store.ensureGoal('alpha', 'g1', 'test').id, 'approved', 'test');
     const item = enqueueLegacyFixture(store, good(), 'test');
     const setRaw = (state) => store.q('UPDATE items SET state = ? WHERE id = ?').run(state, item.id);
-    // reviewing -> integration-pending.
+    // reviewing -> integration-pending is refused without a finished passing review (L3c guard).
     setRaw('reviewing');
-    assert.equal(store.transition(item.id, 'integration-pending', { actor: 'test' }).state, 'integration-pending');
-    // integration-pending -> integrated, ready, parked, awaiting-validation.
+    assert.throws(() => store.transition(item.id, 'integration-pending', { actor: 'test' }), (e) => /** @type {any} */ (e).code === 'foreman-bad-transition');
+    assert.equal(store.getItem(item.id).state, 'reviewing');
+    // integration-pending -> integrated is refused outside completeIntegration (L3c guard); ready, parked, awaiting-validation below.
     setRaw('integration-pending');
-    assert.equal(store.transition(item.id, 'integrated', { actor: 'test' }).state, 'integrated');
+    assert.throws(() => store.transition(item.id, 'integrated', { actor: 'test' }), (e) => /** @type {any} */ (e).code === 'foreman-bad-transition');
+    assert.equal(store.getItem(item.id).state, 'integration-pending');
     setRaw('integration-pending');
     assert.equal(store.transition(item.id, 'ready', { actor: 'test' }).state, 'ready');
     setRaw('integration-pending');

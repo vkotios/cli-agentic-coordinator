@@ -100,6 +100,7 @@ test('routing: a passed review of a plan item goes to integration-pending when t
   const review = reviewPass(store, itemId);
   const res = store.applyReviewDecision(itemId, review, { state: 'reviewing' }, { outcome: 'pass', containment: 'clear', unresolved: false }, { autoReview: true, integratePlanItems: true }, 'test');
   assert.equal(res.state, 'integration-pending');
+  assert.equal(store.events({ item: itemId }).at(-1).kind, 'item-integration-pending');
 });
 
 test('routing: a passed review goes to needs-review when the setting is absent or false', (t) => {
@@ -287,7 +288,8 @@ test('attention: an integrated item raises no entry for a pending check, a defer
   ready(store, itemId2);
   const b = rig(itemId2, 'run-b');
   pending(store, itemId);
-  store.transition(itemId, 'integrated', { actor: 'test' });
+  store.integrating = true; // the one internal path (completeIntegration) that may enter integrated
+  try { store.transition(itemId, 'integrated', { actor: 'test' }); } finally { store.integrating = false; }
   pending(store, itemId2);
   store.transition(itemId2, 'ready', { actor: 'test' });
   assert.equal(store.listChecks({ status: 'pending' }).length, 2, 'both checks are pending in the source');
@@ -299,4 +301,43 @@ test('attention: an integrated item raises no entry for a pending check, a defer
     'the ready item raises all three',
   );
   void a;
+});
+
+// ---- 8. L3c guards: the two store transitions are authorised ------------------------------
+
+test('guard: a reviewing plan item reaches integration-pending only after a finished passing review', (t) => {
+  const { store, itemId } = setup(t, 'guard-pending');
+  const run = store.startRun(itemId, {}, 'test');
+  store.updateRun(run.id, { run_id: 'run-1' });
+  store.transition(itemId, 'verifying', { actor: 'test', data: { run: 'run-1' } });
+  const review = store.queueReview(itemId, {
+    attempt: run.attempt, runId: run.id, run: 'run-1',
+    snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40),
+    claimToken: 'claim-secret', autoReview: true,
+  }, 'test');
+  assert.equal(store.getItem(itemId).state, 'reviewing');
+  // The queued review is not finished, so a plain transition to integration-pending is refused.
+  assert.throws(() => store.transition(itemId, 'integration-pending', { actor: 'test' }), (e) => /** @type {any} */ (e).code === 'foreman-bad-transition');
+  assert.equal(store.getItem(itemId).state, 'reviewing');
+  // Once the latest review is finished with outcome pass, the same call is accepted.
+  store.q("UPDATE reviews SET state = 'finished', outcome = 'pass' WHERE id = ?").run(review.id);
+  assert.equal(store.transition(itemId, 'integration-pending', { actor: 'test' }).state, 'integration-pending');
+});
+
+test('guard: an integration-pending item cannot be integrated by store.transition, and integratePlanItems still integrates it', async (t) => {
+  const { repo, store, planId, itemId, ref, A } = setup(t, 'guard-integrated');
+  const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+  reviewPass(store, itemId, { snapshot: S, tree: treeOf(repo, S), baseline: A });
+  pending(store, itemId);
+  const headBefore = store.getPlan(planId).head_sha;
+  assert.throws(() => store.transition(itemId, 'integrated', { actor: 'test' }), (e) => /** @type {any} */ (e).code === 'foreman-bad-transition');
+  assert.equal(store.getItem(itemId).state, 'integration-pending');
+  assert.equal(store.getPlan(planId).head_sha, headBefore, 'the plan head_sha is unchanged');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the plan ref is unchanged');
+  const res = await integratePlanItems({ store, repo, plan: planId, seam: okSeam, actor: 'test' });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.integrated.map((i) => i.item), [itemId]);
+  assert.equal(store.getItem(itemId).state, 'integrated');
+  assert.equal(store.getPlan(planId).head_sha, res.integrated[0].commit);
+  assert.equal(g(repo, 'rev-parse', ref).trim(), res.integrated[0].commit);
 });

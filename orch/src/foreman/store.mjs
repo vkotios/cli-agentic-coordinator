@@ -323,6 +323,8 @@ export class Store {
   constructor(file) {
     this.file = file;
     this.depth = 0;
+    /** True only while completeIntegration runs its own transition to integrated. */
+    this.integrating = false;
     this.db = new DatabaseSync(file);
     try {
       this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
@@ -784,7 +786,12 @@ export class Store {
       }
       const info = this.q('UPDATE plans SET head_sha = ?, updated_at = ? WHERE id = ? AND head_sha = ?').run(toSha, nowIso(), plan, fromSha);
       if (Number(info.changes) !== 1) throw new OrchError(`plan ${plan} no longer has head_sha ${fromSha}`, 'foreman-plan-state');
-      this.transition(item, 'integrated', { actor, reason: 'integrated into the plan branch', data: { plan, delivery, from_sha: fromSha, plan_head: toSha } });
+      this.integrating = true;
+      try {
+        this.transition(item, 'integrated', { actor, reason: 'integrated into the plan branch', data: { plan, delivery, from_sha: fromSha, plan_head: toSha } });
+      } finally {
+        this.integrating = false;
+      }
       this.finishDelivery(delivery, 'done', null, actor);
       this.event('plan-head-advanced', { item, actor, data: { plan, from: fromSha, to: toSha, item, delivery } });
       return { plan: this.getPlan(plan), item: this.getItem(item) };
@@ -945,6 +952,17 @@ export class Store {
       }
       if (!TRANSITIONS[item.state].includes(to)) {
         throw new OrchError(`item ${id} cannot go from ${item.state} to ${to}`, 'foreman-bad-transition');
+      }
+      // L3c guards, before any write: integration-pending requires a finished passing review,
+      // and integrated is reachable only through completeIntegration (the integrating flag).
+      if (to === 'integration-pending') {
+        const review = this.q('SELECT state, outcome FROM reviews WHERE item = ? ORDER BY round DESC, id DESC LIMIT 1').get(id);
+        if (!review || review.state !== 'finished' || review.outcome !== 'pass') {
+          throw new OrchError('an item becomes integration-pending only after a finished passing review', 'foreman-bad-transition');
+        }
+      }
+      if (to === 'integrated' && this.integrating !== true) {
+        throw new OrchError('an item becomes integrated only through completeIntegration', 'foreman-bad-transition');
       }
       if ((to === 'reviewing' && queueReviewToken !== QUEUE_REVIEW) || 'state' in patch) {
         throw new OrchError('reviewing must be entered through queueReview', 'foreman-bad-transition');
