@@ -219,7 +219,31 @@ const MIGRATIONS = [
     const plansSql = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'plans'").get()?.sql ?? '';
     const oldCols = new Set(db.prepare('PRAGMA table_info(plans)').all().map((c) => c.name));
     const deliveryCols = ['branch', 'base', 'base_sha', 'pr_number', 'head_sha', 'updated_at'];
-    if (!['integrating', 'plan-review', 'pr-open', 'merged', 'failed'].every((state) => plansSql.includes(`'${state}'`))) {
+    const rebuild = !['integrating', 'plan-review', 'pr-open', 'merged', 'failed'].every((state) => plansSql.includes(`'${state}'`));
+    // A downgraded database may still carry delivery rows that reference plans; with
+    // foreign keys on, dropping plans would fail, so the deliveries table is set aside
+    // (rows preserved) around the plans rebuild and restored afterwards.
+    const hasDeliveries = !!db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'deliveries'").get();
+    if (rebuild && hasDeliveries) {
+      db.exec(`
+      CREATE TABLE deliveries_migrate(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        plan_id TEXT NOT NULL,
+        item TEXT,
+        kind TEXT NOT NULL CHECK(kind IN ('plan-branch','integrate','push','pr')),
+        state TEXT NOT NULL CHECK(state IN ('preparing','done','failed','abandoned')),
+        before_sha TEXT,
+        target_sha TEXT,
+        data_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO deliveries_migrate(id, plan_id, item, kind, state, before_sha, target_sha, data_json, created_at, updated_at)
+        SELECT id, plan_id, item, kind, state, before_sha, target_sha, data_json, created_at, updated_at FROM deliveries;
+      DROP TABLE deliveries;
+      `);
+    }
+    if (rebuild) {
       db.exec(`
       CREATE TABLE plans_v8(
         id TEXT PRIMARY KEY,
@@ -262,6 +286,13 @@ const MIGRATIONS = [
     );
     CREATE INDEX IF NOT EXISTS deliveries_plan_state ON deliveries(plan_id, state);
     `);
+    if (rebuild && hasDeliveries) {
+      db.exec(`
+      INSERT INTO deliveries(id, plan_id, item, kind, state, before_sha, target_sha, data_json, created_at, updated_at)
+        SELECT id, plan_id, item, kind, state, before_sha, target_sha, data_json, created_at, updated_at FROM deliveries_migrate;
+      DROP TABLE deliveries_migrate;
+      `);
+    }
   },
 ];
 
@@ -535,7 +566,7 @@ export class Store {
       const goal = this.ensureGoal(item.project, item.goal_ref, actor);
       if (goal?.status === 'met') throw new OrchError(`goal ${item.project}/${item.goal_ref} is already met; reopen it before adding items`, 'foreman-goal-met');
     }
-    const unmet = item.depends_on.filter((dep) => !['done', 'integrated'].includes(this.q('SELECT state FROM items WHERE id = ?').get(dep)?.state));
+    const unmet = item.depends_on.filter((dep) => !this.dependencySatisfied(this.q('SELECT * FROM items WHERE id = ?').get(dep), planId));
     const state = unmet.length ? 'blocked' : 'ready';
     const at = nowIso();
     const { handoff, notes, out_of_scope: outOfScope, ...rest } = item;
@@ -861,7 +892,12 @@ export class Store {
    * branch name. The plan must exist and be in a live plan state. When the plan already
    * has a branch, identical values are a no-op; different values are refused. Otherwise
    * the columns are set, `updated_at` is refreshed and a `plan-branch-created` event is
-   * written in the same transaction.
+   * written in the same transaction. Recording the FIRST branch of an `approved` plan
+   * as part of a delivery (a `plan-branch` delivery row exists for the plan, which is
+   * always the case in the ensurePlanBranch flow) also moves the plan to `integrating`
+   * in that same transaction (the schema allows approved -> integrating), so the plan
+   * is delivery-protected from the moment its branch exists; an approved plan without
+   * a branch can still be replaced.
    * @param {string} planId
    * @param {{branch: string, base: string, baseSha: string, headSha: string}} param1
    * @param {string} actor
@@ -883,7 +919,9 @@ export class Store {
         if (plan.branch === branch && plan.base === base && plan.base_sha === baseSha && plan.head_sha === headSha) return this.getPlan(planId);
         throw new OrchError(`plan ${planId} already has branch ${plan.branch} (base ${plan.base}, base_sha ${plan.base_sha}, head_sha ${plan.head_sha})`, 'foreman-plan-state');
       }
-      this.q('UPDATE plans SET branch = ?, base = ?, base_sha = ?, head_sha = ?, updated_at = ? WHERE id = ?').run(branch, base, baseSha, headSha, nowIso(), planId);
+      const branchDelivery = this.q("SELECT 1 AS one FROM deliveries WHERE plan_id = ? AND kind = 'plan-branch' LIMIT 1").get(planId);
+      const state = plan.state === 'approved' && branchDelivery ? 'integrating' : plan.state;
+      this.q('UPDATE plans SET branch = ?, base = ?, base_sha = ?, head_sha = ?, state = ?, updated_at = ? WHERE id = ?').run(branch, base, baseSha, headSha, state, nowIso(), planId);
       this.event('plan-branch-created', { actor, data: { plan: planId, branch, base, base_sha: baseSha } });
       return this.getPlan(planId);
     });
@@ -1020,7 +1058,7 @@ export class Store {
       const sets = Object.keys(columns).map((k) => `${k} = ?`).join(', ');
       this.q(`UPDATE items SET ${sets} WHERE id = ?`).run(...Object.values(columns).map((v) => (typeof v === 'boolean' ? (v ? 1 : 0) : v)), id);
       this.event('item-' + to, { item: id, run: columns.run_id ?? item.run_id, actor, data: { from: item.state, reason, park_tag: parkTag, ...(data || {}) } });
-      if (to === 'done' || to === 'integrated') this.refreshBlocked(actor);
+      if (['done', 'integrated', 'archived'].includes(to)) this.refreshBlocked(actor);
       return this.getItem(id);
     });
   }
@@ -1056,19 +1094,39 @@ export class Store {
     });
   }
 
-  /** Items whose dependencies are all done or integrated become ready. Returns the ids promoted. */
-  refreshBlocked(actor) {
-    const rows = this
-      .q(
-        `SELECT i.id FROM items i WHERE i.state = 'blocked' AND NOT EXISTS (
-           SELECT 1 FROM deps d JOIN items x ON x.id = d.depends_on WHERE d.item = i.id AND x.state NOT IN ('done', 'integrated'))`,
-      )
-      .all();
-    for (const { id } of rows) {
-      this.q("UPDATE items SET state = 'ready', updated_at = ? WHERE id = ?").run(nowIso(), id);
-      this.event('item-ready', { item: id, actor, data: { from: 'blocked', reason: 'dependencies done' } });
+  /**
+   * True when `dep` (an items row) satisfies a dependency of an item bound to
+   * `dependentPlanId`: `done` always counts; `integrated` counts only when the dependency
+   * shares the dependent's plan (or either side has no plan), because an integrated change
+   * lives only on its own plan branch; `archived` counts only when an earlier item event
+   * shows it reached done (or integrated, same plan) before being archived. A missing row
+   * never satisfies.
+   * @param {any} dep
+   * @param {string|null} dependentPlanId
+   */
+  dependencySatisfied(dep, dependentPlanId) {
+    if (!dep) return false;
+    if (dep.state === 'done') return true;
+    const crossPlan = dependentPlanId != null && dep.plan_id != null && dep.plan_id !== dependentPlanId;
+    if (dep.state === 'integrated') return !crossPlan;
+    if (dep.state === 'archived') {
+      const kinds = crossPlan ? ['item-done'] : ['item-done', 'item-integrated'];
+      return !!this.q(`SELECT 1 FROM events WHERE item = ? AND kind IN (${kinds.map((k) => `'${k}'`).join(', ')}) LIMIT 1`).get(dep.id);
     }
-    return rows.map((r) => r.id);
+    return false;
+  }
+
+  /** Items whose dependencies are all satisfied become ready. Returns the ids promoted. */
+  refreshBlocked(actor) {
+    const promoted = [];
+    for (const item of this.q("SELECT * FROM items WHERE state = 'blocked'").all()) {
+      const deps = this.q('SELECT x.* FROM deps d JOIN items x ON x.id = d.depends_on WHERE d.item = ?').all(item.id);
+      if (!deps.every((dep) => this.dependencySatisfied(dep, item.plan_id))) continue;
+      this.q("UPDATE items SET state = 'ready', updated_at = ? WHERE id = ?").run(nowIso(), item.id);
+      this.event('item-ready', { item: item.id, actor, data: { from: 'blocked', reason: 'dependencies done' } });
+      promoted.push(item.id);
+    }
+    return promoted;
   }
 
   /** Edit the few fields an operator may change on a live item. */

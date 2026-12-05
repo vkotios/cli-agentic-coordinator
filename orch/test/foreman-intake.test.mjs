@@ -532,10 +532,19 @@ test('intake: a replacement plan ignores an approved plan\'s items of its own go
     assert.equal(store.getPlan(first.plan.id).state, 'superseded');
     // A same-goal plan that is being delivered (integrating) is not superseded by a
     // replacement: the replacement is refused until the delivering plan is abandoned.
+    // The replacement is valid (its allowlists do not overlap the delivering plan's open
+    // items), so validation passes and the delivery guard refuses it.
     approvePlan(store, replacement.plan.id, replacement.sha256, 'test');
     store.q('UPDATE plans SET state = ? WHERE id = ?').run('integrating', replacement.plan.id);
     assert.throws(
-      () => submitPlan(store, { ...plan(), goal: { id: 'g1', text: 'First' } }, 'test'),
+      () => submitPlan(store, {
+        ...plan(),
+        goal: { id: 'g1', text: 'First' },
+        items: [
+          { id: 'a', ...baseItem({ allowlist: ['rep-a.mjs'] }) },
+          { id: 'b', ...baseItem({ title: 'Do another thing', allowlist: ['rep-b.mjs'], depends_on: ['a'] }) },
+        ],
+      }, 'test'),
       (/** @type {any} */ e) => e.code === 'foreman-plan-delivering' && e.message.includes(replacement.plan.id) && /abandon/.test(e.message),
     );
     // An integrating plan's item under another goal is dispatchable: overlap must be ordered.
@@ -547,6 +556,29 @@ test('intake: a replacement plan ignores an approved plan\'s items of its own go
       () => submitPlan(store, { project: 'alpha', goal: { id: 'g3', text: 'Third' }, items: [{ id: 'x', ...baseItem({ allowlist: ['z.mjs'] }) }] }, 'test'),
       (/** @type {any} */ e) => e.code === 'foreman-bad-plan' && /overlaps open item/.test(e.details.join('\n')),
     );
+  } finally {
+    done();
+  }
+});
+
+test('intake: a malformed replacement of a delivering goal reports the schema errors, not the delivery refusal', () => {
+  const { store, done } = fresh('malformed-vs-delivering');
+  try {
+    const first = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, first.plan.id, first.sha256, 'test');
+    store.q('UPDATE plans SET state = ? WHERE id = ?').run('integrating', first.plan.id);
+    // The submission is malformed (unknown dependency), so validation fails before the
+    // delivery guard runs: the error is foreman-bad-plan, not foreman-plan-delivering.
+    assert.throws(
+      () => submitPlan(store, {
+        ...plan(),
+        goal: { id: 'g1', text: 'Ship the intake' },
+        items: [{ id: 'a', ...baseItem({ depends_on: ['nope'] }) }],
+      }, 'test'),
+      (/** @type {any} */ e) => e.code === 'foreman-bad-plan' && /unknown dependency/.test(e.details.join('\n')),
+    );
+    assert.equal(store.listPlans({}).length, 1, 'the malformed submission inserted nothing');
   } finally {
     done();
   }

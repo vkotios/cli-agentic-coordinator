@@ -307,7 +307,9 @@ export function saveSettings(store, patch, actor, trusted = {}) {
         ...currentDelivery,
         ...patch.delivery,
         projects: { ...(patch.delivery.projects ?? currentDelivery.projects ?? {}) },
-        reviewAgents: [...(patch.delivery.reviewAgents ?? currentDelivery.reviewAgents ?? DEFAULT_SETTINGS.delivery.reviewAgents)],
+        // reviewAgents replace, so an agent can be removed; a malformed persisted value is
+        // normalised to the default instead of being spread.
+        reviewAgents: [...(Array.isArray(patch.delivery.reviewAgents) ? patch.delivery.reviewAgents : Array.isArray(currentDelivery.reviewAgents) ? currentDelivery.reviewAgents : DEFAULT_SETTINGS.delivery.reviewAgents)],
       };
     }
     if (Object.hasOwn(patch, 'review')) {

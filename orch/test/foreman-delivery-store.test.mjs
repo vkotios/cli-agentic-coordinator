@@ -229,6 +229,54 @@ test('delivery storage: a plans CHECK missing any one new state is rebuilt', () 
   }
 });
 
+test('delivery storage: a downgraded plans rebuild with foreign keys on preserves the deliveries rows', () => {
+  const { root, store } = fresh('delivery-upgrade-fk');
+  const sub = submitPlan(store, plan(), 'test');
+  store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+  approvePlan(store, sub.plan.id, sub.sha256, 'test');
+  const row = store.beginDelivery({ plan: sub.plan.id, kind: 'plan-branch', beforeSha: null, targetSha: 'a'.repeat(40), data: { ref: `refs/heads/orch/plan/${sub.plan.id}`, base: 'main', remote: 'origin' }, actor: 'test' });
+  assert.equal(store.listDeliveries({ plan: sub.plan.id }).length, 1);
+  store.close();
+  // Downgrade by hand: plans back to the v7 shape (the rebuild trigger) and user_version 7,
+  // but the deliveries table and its rows stay, referencing the plan.
+  const raw = new DatabaseSync(path.join(root, 'foreman', 'foreman.db'));
+  raw.exec('PRAGMA foreign_keys = OFF;');
+  raw.exec(`
+    DROP TABLE plans;
+    CREATE TABLE plans(
+      id TEXT PRIMARY KEY,
+      project TEXT NOT NULL REFERENCES projects(id),
+      goal TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('proposed','approved','superseded')),
+      actor TEXT NOT NULL,
+      at TEXT NOT NULL
+    );
+    PRAGMA user_version = 7;
+  `);
+  raw.prepare('INSERT INTO plans(id, project, goal, sha256, state, actor, at) VALUES (?,?,?,?,?,?,?)')
+    .run(sub.plan.id, 'alpha', 'g1', sub.sha256, 'approved', 'test', '2026-11-01T00:00:00.000Z');
+  raw.close();
+  // Reopening runs migration 8 with foreign keys on: the deliveries rows are set aside
+  // around the plans rebuild and restored, so the open succeeds and nothing is lost.
+  const upgraded = Store.open(root);
+  try {
+    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
+    const rows = upgraded.listDeliveries({ plan: sub.plan.id });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, row.id);
+    assert.equal(rows[0].kind, 'plan-branch');
+    assert.equal(rows[0].state, 'preparing');
+    assert.equal(rows[0].target_sha, 'a'.repeat(40));
+    assert.deepEqual(rows[0].data, { ref: `refs/heads/orch/plan/${sub.plan.id}`, base: 'main', remote: 'origin' });
+    assert.equal(upgraded.getPlan(sub.plan.id).state, 'approved');
+    assert.equal(upgraded.q("SELECT name FROM sqlite_master WHERE name = 'deliveries_migrate'").get(), undefined, 'no leftover set-aside table');
+  } finally {
+    upgraded.close();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
 test('delivery states: a dependent unblocks on integrated, not on integration-pending', () => {
   const { store, done } = fresh('delivery-deps');
   try {
@@ -584,6 +632,22 @@ test('delivery settings: every invalid patch is refused with a delivery. message
   } finally { done(); }
 });
 
+test('delivery settings: a malformed persisted reviewAgents is normalised to the default on the next save', () => {
+  const { store, done } = fresh('delivery-settings-malformed-agents');
+  try {
+    store.setSetting('foreman', { delivery: { reviewAgents: 7 } }, 'test');
+    assert.equal(readSettings(store).delivery.reviewAgents, 7, 'the malformed value is persisted as-is');
+    // The next save must not spread it; it falls back to the default.
+    saveSettings(store, { delivery: { remote: 'upstream' } }, 'test');
+    const settings = readSettings(store);
+    assert.equal(settings.delivery.remote, 'upstream');
+    assert.deepEqual(settings.delivery.reviewAgents, ['coderabbitai[bot]', 'cubic-dev-ai[bot]']);
+    // A malformed patch value is still refused by validation before the merge.
+    assert.throws(() => saveSettings(store, { delivery: { reviewAgents: 7 } }, 'test'), /delivery\.reviewAgents/);
+    assert.deepEqual(readSettings(store).delivery.reviewAgents, ['coderabbitai[bot]', 'cubic-dev-ai[bot]']);
+  } finally { done(); }
+});
+
 test('deliveries: beginDelivery lower-cases the shas before inserting them', () => {
   const { store, done } = fresh('delivery-sha-case');
   try {
@@ -749,9 +813,19 @@ test('submitPlan: a replacement plan is refused while a plan of the goal is deli
       const itemsBefore = store.q('SELECT COUNT(*) AS n FROM items').get().n;
       const goalBefore = store.q('SELECT * FROM goals WHERE project = ? AND id = ?').get('alpha', goal);
       const eventsBefore = store.events().length;
-      // The refusal fires whether or not the replacement changes the goal text.
+      // The refusal fires whether or not the replacement changes the goal text. The
+      // replacement is valid (its allowlists do not overlap the delivering plan's open
+      // items), so validation passes and the delivery guard refuses it.
+      const repPlan = {
+        ...plan(),
+        goal: { id: goal, text: `Goal ${state}, revised` },
+        items: [
+          { id: 'a', ...baseItem({ allowlist: [`rep-${state}-a.mjs`] }) },
+          { id: 'b', ...baseItem({ title: 'Do another thing', allowlist: [`rep-${state}-b.mjs`], depends_on: ['a'] }) },
+        ],
+      };
       assert.throws(
-        () => submitPlan(store, { ...plan(), goal: { id: goal, text: `Goal ${state}, revised` } }, 'test'),
+        () => submitPlan(store, repPlan, 'test'),
         (/** @type {any} */ e) => e.code === 'foreman-plan-delivering' && e.message.includes(first.plan.id) && /abandon/.test(e.message),
       );
       assert.equal(store.listPlans({}).length, plansBefore, 'no new plan row');
@@ -763,7 +837,7 @@ test('submitPlan: a replacement plan is refused while a plan of the goal is deli
       assert.equal(store.events().length, eventsBefore, 'the refusal wrote nothing');
       // After abandonPlan the replacement is allowed again.
       store.abandonPlan(first.plan.id, 'test');
-      const replacement = submitPlan(store, { ...plan(), goal: { id: goal, text: `Goal ${state}, revised` } }, 'test');
+      const replacement = submitPlan(store, repPlan, 'test');
       assert.equal(replacement.plan.state, 'proposed');
       assert.equal(store.getPlan(first.plan.id).state, 'failed');
     }
@@ -788,6 +862,53 @@ test('submitPlan: a replacement plan is refused while a plan of the goal is deli
       ],
     }, 'test');
     assert.equal(free.plan.state, 'proposed');
+  } finally { done(); }
+});
+
+test('setPlanBranch: the first branch recorded under a delivery moves an approved plan to integrating and protects it', () => {
+  const { store, done } = fresh('branch-protects');
+  try {
+    // Under a plan-branch delivery row (the ensurePlanBranch flow always has one), recording
+    // the first branch of an approved plan moves it to integrating in the same transaction.
+    const first = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, first.plan.id, first.sha256, 'test');
+    assert.equal(store.getPlan(first.plan.id).state, 'approved');
+    const row = store.beginDelivery({ plan: first.plan.id, kind: 'plan-branch', beforeSha: null, targetSha: 'a'.repeat(40), data: { ref: `refs/heads/orch/plan/${first.plan.id}`, base: 'main', remote: 'origin' }, actor: 'test' });
+    const branch = `orch/plan/${first.plan.id}`;
+    const recorded = store.setPlanBranch(first.plan.id, { branch, base: 'main', baseSha: 'a'.repeat(40), headSha: 'a'.repeat(40) }, 'test');
+    assert.equal(recorded.state, 'integrating');
+    assert.equal(store.getPlan(first.plan.id).state, 'integrating');
+    assert.deepEqual(store.deliveringPlans('alpha', 'g1'), [{ id: first.plan.id, state: 'integrating' }]);
+    // The branched plan now protects its goal: a valid replacement is refused.
+    const repPlan = {
+      ...plan(),
+      goal: { id: 'g1', text: 'Ship the intake, revised' },
+      items: [
+        { id: 'a', ...baseItem({ allowlist: ['rep-a.mjs'] }) },
+        { id: 'b', ...baseItem({ title: 'Do another thing', allowlist: ['rep-b.mjs'], depends_on: ['a'] }) },
+      ],
+    };
+    assert.throws(() => submitPlan(store, repPlan, 'test'), code('foreman-plan-delivering'));
+    // After the delivery row is finished and the plan abandoned, the replacement is allowed.
+    store.finishDelivery(row.id, 'done', null, 'test');
+    store.abandonPlan(first.plan.id, 'test');
+    assert.equal(submitPlan(store, repPlan, 'test').plan.state, 'proposed');
+    // A bare setPlanBranch without a plan-branch delivery row leaves an approved plan approved.
+    const bare = submitPlan(store, { ...plan(), goal: { id: 'g2', text: 'Bare branch goal' } }, 'test');
+    store.setGoalStatus('alpha', 'g2', 'approved', 'test');
+    approvePlan(store, bare.plan.id, bare.sha256, 'test');
+    const bareBranch = `orch/plan/${bare.plan.id}`;
+    assert.equal(store.setPlanBranch(bare.plan.id, { branch: bareBranch, base: 'main', baseSha: 'a'.repeat(40), headSha: 'a'.repeat(40) }, 'test').state, 'approved');
+    assert.deepEqual(store.deliveringPlans('alpha', 'g2'), []);
+    store.abandonPlan(bare.plan.id, 'test');
+    // An approved plan without a branch can still be replaced.
+    const plain = submitPlan(store, { ...plan(), goal: { id: 'g3', text: 'Plain goal' } }, 'test');
+    store.setGoalStatus('alpha', 'g3', 'approved', 'test');
+    approvePlan(store, plain.plan.id, plain.sha256, 'test');
+    const repl = submitPlan(store, { ...plan(), goal: { id: 'g3', text: 'Plain goal' } }, 'test');
+    assert.equal(repl.plan.state, 'proposed');
+    assert.equal(store.getPlan(plain.plan.id).state, 'superseded');
   } finally { done(); }
 });
 

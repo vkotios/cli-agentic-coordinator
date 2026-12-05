@@ -85,9 +85,6 @@ export function submitPlan(store, raw, actor) {
   // replacement supersedes that plan, while items of any other live plan are counted.
   const goalId = raw && typeof raw === 'object' && !Array.isArray(raw) && raw.goal && typeof raw.goal === 'object' && typeof raw.goal.id === 'string' ? raw.goal.id.trim() : null;
   const projectId = raw && typeof raw === 'object' && !Array.isArray(raw) && typeof raw.project === 'string' ? raw.project.trim() : null;
-  // A plan that is being delivered protects its goal: refuse the replacement up front so
-  // the clear refusal is not hidden behind an allowlist-overlap error.
-  if (projectId && goalId) store.assertNoDeliveringPlan(projectId, goalId, 'a replacement plan');
   const dispatchable = (i) => {
     if (['done', 'archived', 'integrated'].includes(i.state)) return false;
     if (goalId && i.goal_ref === goalId && i.plan_id && store.getPlan(i.plan_id)?.state === 'approved') return false;
@@ -132,6 +129,10 @@ export function submitPlan(store, raw, actor) {
   if (!checked.ok || errors.length) {
     throw Object.assign(new OrchError(`plan refused:\n  - ${errors.join('\n  - ')}`, 'foreman-bad-plan'), { details: errors });
   }
+  // A plan that is being delivered protects its goal. The guard runs after the submission
+  // is validated, so a malformed replacement reports its schema errors instead of the
+  // delivery refusal.
+  if (projectId && goalId) store.assertNoDeliveringPlan(projectId, goalId, 'a replacement plan');
   const sha256 = planSha256(checked.plan);
   return store.insertPlanBatch(checked.plan, sha256, actor);
 }
