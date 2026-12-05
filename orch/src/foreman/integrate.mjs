@@ -218,10 +218,11 @@ export async function integrateItem(input) {
   }
   // 7. Read back: the ref must name the new commit, and the commit must carry the assembled
   // tree with the single parent tip. The ref is NOT moved back on a mismatch: it moved, a person decides.
-  // Only DEFINITIVE evidence fails the row: a ref resolving to another commit, commit facts that
-  // contradict the assembly, or a refusal proving the object is not the expected commit. An
-  // unknown or transient read-back (no commit, or the inspection could not be set up) leaves
-  // the row `preparing` so reconcileIntegrations decides against the actual ref.
+  // Only DEFINITIVE evidence fails the row: a ref resolving to a different 40-hex commit, or
+  // commit facts that contradict the assembly. An `ok:false` facts result (a timed-out or
+  // failed cat-file, with or without setup) is NOT definitive: with the ref on the right
+  // commit it falls into the unknown read-back below and leaves the row `preparing` so
+  // reconcileIntegrations decides against the actual ref.
   let back, facts;
   try {
     back = git.resolveCommit(repo, ref);
@@ -234,8 +235,7 @@ export async function integrateItem(input) {
   }
   const factsOk = !!facts && facts.ok === true && facts.tree === tree && Array.isArray(facts.parents) && facts.parents.length === 1 && facts.parents[0] === tip;
   const definitive = (typeof back === 'string' && HEX40.test(back) && back !== commit)
-    || (!!facts && facts.ok === true && !factsOk)
-    || (!!facts && facts.ok === false && facts.setup !== true);
+    || (!!facts && facts.ok === true && !factsOk);
   if (definitive) {
     const error = back !== commit
       ? `read-back mismatch: ${ref} resolves to ${back === null ? 'no commit' : back}, not ${commit}`
@@ -315,7 +315,13 @@ function reconcileOne({ store, repo, plan, ref, row, actor, git }) {
     const finishError = finish('abandoned', { reason: 'ref was not moved' });
     return finished('abandoned', finishError);
   }
-  // The ref is anywhere else, or does not resolve: fail and leave the ref untouched.
+  if (actual === null) {
+    // The ref did not resolve to a commit: a transient git/inspection failure looks the
+    // same as a missing ref, and only definitive evidence may fail a `preparing` row, so
+    // it stays `preparing` for a later reconcile to decide against the real ref.
+    return { delivery: row.id, item: row.item ?? null, outcome: 'retry-pending', error: 'the plan ref did not resolve to a commit' };
+  }
+  // The ref resolved to another commit: fail and leave the ref untouched.
   const finishError = finish('failed', { ref, expected: target, actual });
   return finished('failed-unexpected-ref', finishError);
 }
@@ -378,18 +384,32 @@ export function reconcileIntegrations(input) {
  * @param {{store: any, repo: string, plan: string, seam: (input: {plan: string, item: string, commit: string, tree: string, parent: string, mode: string}) => any, actor: string, git?: any}} input
  * @returns {Promise<{ok: true, integrated: {item: string, commit: string, delivery: number}[], parked: {item: string, reason: string}[]} | {ok: false, reason: string, error?: string, item?: string, integrated?: {item: string, commit: string, delivery: number}[], parked?: {item: string, reason: string}[]}>}
  */
-export async function integratePlanItems({ store, repo, plan, seam, actor, git = defaultGit }) {
+export async function integratePlanItems(input) {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return { ok: false, reason: 'invalid-input', error: 'refused: integratePlanItems needs an input object' };
+  }
+  const { store, repo, plan, seam, actor, git = defaultGit } = input;
   if (!store || typeof store !== 'object' || typeof repo !== 'string' || !repo ||
       typeof plan !== 'string' || !plan || typeof seam !== 'function' || typeof actor !== 'string' || !actor.trim()) {
     return { ok: false, reason: 'invalid-input', error: 'refused: integratePlanItems needs a store, a repo, a plan id, a seam function and a non-empty actor' };
   }
   const reconciled = reconcileIntegrations({ store, repo, plan, actor, git });
   if (reconciled.ok !== true) return /** @type {{ok: false, reason: string, error?: string}} */ (reconciled);
-  const pending = store.q('SELECT id FROM items WHERE plan_id = ? AND state = ? ORDER BY seq').all(plan, 'integration-pending');
   const integrated = [];
   const parked = [];
+  let pending;
+  try {
+    pending = store.q('SELECT id FROM items WHERE plan_id = ? AND state = ? ORDER BY seq').all(plan, 'integration-pending');
+  } catch (error) {
+    return { ok: false, reason: 'record-failed', error: oneLine(error), integrated, parked };
+  }
   for (const { id } of pending) {
-    const inputs = store.integrationInputs(id);
+    let inputs;
+    try {
+      inputs = store.integrationInputs(id);
+    } catch (error) {
+      return { ok: false, reason: 'record-failed', error: oneLine(error), item: id, integrated, parked };
+    }
     if (!inputs) return { ok: false, reason: 'no-review-receipt', item: id, integrated, parked };
     const outcome = await integrateItem({ store, repo, plan, item: id, snapshot: inputs.snapshot, receiptId: inputs.receiptId, seam, actor, git });
     if (outcome.ok !== true) {

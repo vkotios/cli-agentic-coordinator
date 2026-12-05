@@ -11,7 +11,7 @@ import { makeRepo, commitAll, g } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
 import { addProject, submitPlan, approvePlan } from '../src/foreman/api.mjs';
 import { planBranchName, planBranchRef } from '../src/foreman/plan-branch.mjs';
-import { integratePlanItems } from '../src/foreman/integrate.mjs';
+import { integrateItem, integratePlanItems, reconcileIntegrations } from '../src/foreman/integrate.mjs';
 import { assembleSnapshot, resolveCommit, isAncestor, readCommitFacts, advanceRef } from '../src/foreman/git.mjs';
 import { deriveAttention } from '../src/foreman/attention.mjs';
 
@@ -352,4 +352,91 @@ test('guard: a passing review from an older attempt neither routes to integratio
   assert.equal(store.getItem(itemId).state, 'verifying', 'the state is unchanged');
   pending(store, itemId);
   assert.equal(store.integrationInputs(itemId), null, 'an older attempt pass is not an integration input');
+});
+
+// ---- 10. review fixes F1-F4 (L3c correction) ---------------------------------------------
+
+test('F1: reconcileIntegrations leaves a preparing row retry-pending when the plan ref does not resolve', (t) => {
+  const { repo, store, planId, itemId, ref, A } = setup(t, 'f1-null-ref');
+  pending(store, itemId);
+  const C = commitTree(repo, treeOf(repo, A), A, 'target');
+  const row = store.beginDelivery({ plan: planId, item: itemId, kind: 'integrate', beforeSha: A, targetSha: C, data: { ref, receipt: 'r-f1', mode: 'fast-forward' }, actor: 'test' });
+  const blind = { ...realGit, resolveCommit: () => null };
+  const res = /** @type {any} */ (reconcileIntegrations({ store, repo, plan: planId, actor: 'test', git: blind }));
+  assert.equal(res.ok, true);
+  assert.equal(res.results.length, 1);
+  assert.equal(res.results[0].delivery, row.id);
+  assert.equal(res.results[0].outcome, 'retry-pending', 'a null resolve is unknown, not a definitive failure');
+  assert.match(res.results[0].error, /did not resolve to a commit/);
+  assert.equal(store.getDelivery(row.id).state, 'preparing', 'the row is not finished');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref is untouched');
+  assert.equal(store.getItem(itemId).state, 'integration-pending');
+});
+
+test('F2: an ok:false read-back facts result on the right commit is not definitive; the row stays preparing', async (t) => {
+  const { repo, store, planId, itemId, ref, A } = setup(t, 'f2-facts-timeout');
+  pending(store, itemId);
+  const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+  let commit = null;
+  let moved = false;
+  const flaky = {
+    ...realGit,
+    advanceRef: (r, refName, newSha, oldSha) => { const r2 = advanceRef(r, refName, newSha, oldSha); if (r2.ok) moved = true; return r2; },
+    readCommitFacts: (r, sha) => (moved && sha === commit ? { ok: false, error: 'timeout' } : readCommitFacts(r, sha)),
+  };
+  const seam = async (input) => { commit = input.commit; return { ok: true }; };
+  const res = await integrateItem({ store, repo, plan: planId, item: itemId, snapshot: snapshotOf(repo, S, A), receiptId: 'r-f2', seam, actor: 'test', git: flaky });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'read-back-mismatch');
+  assert.equal(res.ref_moved, true);
+  assert.equal(g(repo, 'rev-parse', ref).trim(), commit, 'the ref is at the new commit');
+  assert.equal(store.getDelivery(res.delivery).state, 'preparing', 'not failed: an ok:false facts result is not definitive');
+  assert.equal(store.getItem(itemId).state, 'integration-pending');
+  assert.equal(store.getPlan(planId).head_sha, A);
+});
+
+test('F3: an integration-pending item with a preparing integrate row cannot leave integration-pending until the row is finished', (t) => {
+  const { repo, store, planId, itemId, ref, A } = setup(t, 'f3-in-flight');
+  pending(store, itemId);
+  const C = commitTree(repo, treeOf(repo, A), A, 'target');
+  const row = store.beginDelivery({ plan: planId, item: itemId, kind: 'integrate', beforeSha: A, targetSha: C, data: { ref, receipt: 'r-f3', mode: 'fast-forward' }, actor: 'test' });
+  for (const to of ['parked', 'ready', 'awaiting-validation']) {
+    assert.throws(
+      () => store.transition(itemId, to, { actor: 'test', ...(to === 'parked' ? { parkTag: 'needs-input' } : {}) }),
+      (e) => /** @type {any} */ (e).code === 'foreman-integration-in-flight',
+      `integration-pending -> ${to} is refused while the row is preparing`,
+    );
+    assert.equal(store.getItem(itemId).state, 'integration-pending', `the state is unchanged after refusing ${to}`);
+  }
+  assert.equal(store.events({ item: itemId }).some((e) => ['item-parked', 'item-ready', 'item-awaiting-validation'].includes(e.kind)), false, 'no transition event was written');
+  store.finishDelivery(row.id, 'failed', { error: 'resolved by reconcile' }, 'test');
+  assert.equal(store.transition(itemId, 'parked', { actor: 'test', parkTag: 'needs-input', reason: 'the row is finished' }).state, 'parked');
+});
+
+test('F4: integratePlanItems(undefined) is invalid-input without throwing; a throwing integrationInputs is record-failed with the earlier results', async (t) => {
+  const { repo, store, planId, itemId, itemId2, A } = setup(t, 'f4-input');
+  const bad = await integratePlanItems(/** @type {any} */ (undefined));
+  assert.equal(bad.ok, false);
+  assert.equal(bad.reason, 'invalid-input');
+  const Sa = side(repo, 'snap-a', A, { 'a-item.txt': 'from a\n' });
+  reviewPass(store, itemId, { runLabel: 'run-a', snapshot: Sa, tree: treeOf(repo, Sa), baseline: A });
+  pending(store, itemId);
+  const Sb = side(repo, 'snap-b', A, { 'b-item.txt': 'from b\n' });
+  ready(store, itemId2);
+  reviewPass(store, itemId2, { runLabel: 'run-b', snapshot: Sb, tree: treeOf(repo, Sb), baseline: A });
+  pending(store, itemId2);
+  const wrapped = Object.create(store);
+  wrapped.integrationInputs = (id) => {
+    if (id === itemId2) throw new Error('integrationInputs exploded');
+    return store.integrationInputs(id);
+  };
+  const res = await integratePlanItems({ store: wrapped, repo, plan: planId, seam: okSeam, actor: 'test' });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'record-failed');
+  assert.equal(res.item, itemId2);
+  assert.match(res.error, /integrationInputs exploded/);
+  assert.deepEqual(res.integrated.map((i) => i.item), [itemId], 'the first item integrated before the failure');
+  assert.deepEqual(res.parked, []);
+  assert.equal(store.getItem(itemId).state, 'integrated');
+  assert.equal(store.getItem(itemId2).state, 'integration-pending');
 });

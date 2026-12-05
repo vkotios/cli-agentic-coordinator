@@ -964,6 +964,14 @@ export class Store {
       if (to === 'integrated' && this.integrating !== true) {
         throw new OrchError('an item becomes integrated only through completeIntegration', 'foreman-bad-transition');
       }
+      // L3c in-flight guard, before any write: an integration-pending item with a `preparing`
+      // integrate delivery cannot leave integration-pending (except to integrated through
+      // completeIntegration) until reconcileIntegrations resolves the row; parking it now
+      // would strand the plan after a crash.
+      if (item.state === 'integration-pending' && to !== 'integrated' &&
+          this.q("SELECT 1 FROM deliveries WHERE item = ? AND kind = 'integrate' AND state = 'preparing' LIMIT 1").get(id)) {
+        throw new OrchError('an integration-pending item with an integrate delivery in flight cannot leave integration-pending until reconcileIntegrations resolves it', 'foreman-integration-in-flight');
+      }
       if ((to === 'reviewing' && queueReviewToken !== QUEUE_REVIEW) || 'state' in patch) {
         throw new OrchError('reviewing must be entered through queueReview', 'foreman-bad-transition');
       }
