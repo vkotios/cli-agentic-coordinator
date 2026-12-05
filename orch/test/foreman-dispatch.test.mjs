@@ -1518,6 +1518,9 @@ test('dispatcher L2: a carry correction of a plan item launches from its recorde
   await d.launchNext(d.settings);
   assert.deepEqual(bases, [head, head], 'the correction worktree starts from the recorded baseline (the plan tip)');
   assert.equal(JSON.parse(store.kvGet(`correction:${it.id}`)).status, 'consumed');
+  const runRow = store.currentRun(it.id);
+  assert.equal(runRow.state, 'running', 'the correction run is running');
+  assert.ok(runRow.run_id, 'the correction started a worker (worker run id recorded)');
 });
 
 test('dispatcher L2: a fresh correction of a plan item also launches from its recorded baseline', { timeout: 150000 }, async (t) => {
@@ -1525,6 +1528,9 @@ test('dispatcher L2: a fresh correction of a plan item also launches from its re
   await d.launchNext(d.settings);
   assert.deepEqual(bases, [head, head], 'fresh mode of a plan item of a delivery-enabled project uses the recorded baseline, not the default branch');
   assert.equal(JSON.parse(store.kvGet(`correction:${it.id}`)).status, 'consumed');
+  const runRow = store.currentRun(it.id);
+  assert.equal(runRow.state, 'running', 'the correction run is running');
+  assert.ok(runRow.run_id, 'the correction started a worker (worker run id recorded)');
 });
 
 test('dispatcher L2: a plan that left its live states before start abandons the run and returns the item to ready', { timeout: 150000 }, async (t) => {
@@ -1610,6 +1616,37 @@ test('dispatcher L2: an operator park during the fetch leaves the item parked an
   assert.equal(readClaim(d.cfg, it.id).state, 'absent', 'no claim is held');
 });
 
+test('dispatcher L2: an operator park during a successful fetch abandons the run without claiming or launching', { timeout: 150000 }, async (t) => {
+  const { repo, store, call, make } = setup(t, 'fm-l2b-park-in-fetch-ok', { settings: DELIVERY_ON });
+  const res = addPlan(store, [{ id: 'a', ...planItem() }]);
+  const head = gitOut(repo, 'rev-parse', 'HEAD');
+  const { bases, wrapped } = baseRecorder(call);
+  const it = store.getItem(res.mapping.a);
+  const route = it.spec.route;
+  const run = store.startRun(it.id, route, 'foreman');
+  const calls = [];
+  const recording = async (argv, options) => { calls.push(argv[0]); return wrapped(argv, options); };
+  const d = make({ call: recording, fetchBase: async () => {
+    store.transition(it.id, 'parked', { actor: 'test', parkTag: 'operator', reason: 'by hand' });
+    return { ok: true, sha: head };
+  } });
+  await d.start(store.getItem(it.id), store.getProject('alpha'), run, route, d.settings, null);
+  const after = store.getItem(res.mapping.a);
+  assert.equal(after.state, 'parked', 'the operator park is left unchanged');
+  assert.equal(after.park_tag, 'operator');
+  assert.equal(after.park_reason, 'by hand');
+  const runRow = store.currentRun(it.id);
+  assert.equal(runRow.state, 'abandoned');
+  assert.equal(runRow.result.plan_base, 'item-no-longer-running');
+  assert.equal(typeof runRow.ended_at, 'string');
+  assert.deepEqual(bases, [], 'no worktree was created');
+  assert.equal(readClaim(d.cfg, it.id).state, 'absent', 'no claim is held');
+  assert.equal(calls.includes('claim'), false, 'the claim command was never issued');
+  assert.equal(calls.includes('run'), false, 'no worker was launched');
+  assert.equal(store.getPlan(res.plan.id).branch, `orch/plan/${res.plan.id}`, 'the plan branch was still ensured');
+  assert.equal(gitOut(repo, 'rev-parse', `refs/heads/orch/plan/${res.plan.id}`), head, 'the plan ref exists');
+});
+
 test('dispatcher L2: an operator park during project setup leaves the item parked and only abandons the run', { timeout: 150000 }, async (t) => {
   const { c, store, make } = setup(t, 'fm-l2b-park-in-setup');
   const it = enqueueLegacyFixture(store, item(), 'test');
@@ -1678,6 +1715,9 @@ test('dispatcher L2: a correction of a plan item never ensures the plan branch',
   assert.equal(store.getPlan(res.plan.id).branch, null, 'still no recorded branch');
   assert.equal(store.listDeliveries({ plan: res.plan.id }).length, 0, 'no deliveries row exists');
   assert.equal(JSON.parse(store.kvGet(`correction:${it.id}`)).status, 'consumed');
+  const runRow = store.currentRun(it.id);
+  assert.equal(runRow.state, 'running', 'the correction run is running');
+  assert.ok(runRow.run_id, 'the correction started a worker (worker run id recorded)');
 });
 
 test('dispatcher L2: a throwing fetch, a refused fetch and a diverged base each park base-stale with their reason', { timeout: 150000 }, async (t) => {

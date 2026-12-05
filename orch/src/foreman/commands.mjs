@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { OrchError } from '../errors.mjs';
-import { openStore, addProject, setProjectSetup, enqueue, submitPlan, approvePlan, closeGoal, parkItem, requeueItem, archiveItem, acceptItem, summary, answerCheck, requestCheckNow, showOperatorReview, startOperatorReview, validateOperatorReview, skipOperatorAdvice, readOperatorReviewDiff, publicForemanEvent, overrideOperatorReviewPass, overrideOperatorReviewChanges, addProjectLearning, listProjectLearnings, promoteProjectLearning, listSupersededAttempts, cleanupSupersededAttempt } from './api.mjs';
+import { openStore, addProject, setProjectSetup, enqueue, submitPlan, approvePlan, abandonPlan, closeGoal, parkItem, requeueItem, archiveItem, acceptItem, summary, answerCheck, requestCheckNow, showOperatorReview, startOperatorReview, validateOperatorReview, skipOperatorAdvice, readOperatorReviewDiff, publicForemanEvent, overrideOperatorReviewPass, overrideOperatorReviewChanges, addProjectLearning, listProjectLearnings, promoteProjectLearning, listSupersededAttempts, cleanupSupersededAttempt } from './api.mjs';
 import { runForeman } from './daemon.mjs';
 import { foremanHolder } from './lock.mjs';
 import { readSettings, saveSettings } from './settings.mjs';
@@ -376,7 +376,21 @@ export async function cmdForeman(args, io = console, options = {}) {
           out(args, io, plan, `plan ${plan.id} approved (sha256 ${plan.sha256})`);
           return { ...plan, exitCode: 0 };
         }
-        throw new OrchError('usage: orch foreman plan list [--project <id>] [--goal <id>] | approve <plan> --sha <sha256>', 'missing-arg');
+        if (a1 === 'abandon' && a2) {
+          try {
+            const plan = abandonPlan(store, a2, actor, args.reason === undefined ? null : String(args.reason));
+            out(args, io, plan, `plan ${plan.id} abandoned (${plan.state})`);
+            return { ...plan, exitCode: 0 };
+          } catch (error) {
+            if (error instanceof OrchError) {
+              const view = { refused: true, code: error.code, message: error.message };
+              io.log(args.json ? JSON.stringify(view, null, 2) : error.message);
+              return { ...view, exitCode: 2 };
+            }
+            throw error;
+          }
+        }
+        throw new OrchError('usage: orch foreman plan list [--project <id>] [--goal <id>] | approve <plan> --sha <sha256> | abandon <plan> [--reason <r>]', 'missing-arg');
       }
       case 'items': {
         const items = store.listItems({ project: args.project, state: args.state }).map(({ spec, ...rest }) => rest);
@@ -436,7 +450,7 @@ export async function cmdForeman(args, io = console, options = {}) {
         return { ...item, exitCode: 0 };
       }
       default:
-        throw new OrchError('usage: orch foreman start [--once] [--tick <s>] | stop | pause | resume | settings | status | attention [--json] | digest [--since 24h] [--json] | drill [--json] | canary <project> [--target <file>] [--json] | checks | verdict <check-id> --verdict <v> --reason <r> | check-now <item> | project ... | goal ... | plan list | plan approve <plan> --sha <sha256> | items | item <id> | park <id> --reason <r> | accept <id> | requeue <id> | archive <id> | edit <id> --priority P1', 'missing-arg');
+        throw new OrchError('usage: orch foreman start [--once] [--tick <s>] | stop | pause | resume | settings | status | attention [--json] | digest [--since 24h] [--json] | drill [--json] | canary <project> [--target <file>] [--json] | checks | verdict <check-id> --verdict <v> --reason <r> | check-now <item> | project ... | goal ... | plan list | plan approve <plan> --sha <sha256> | plan abandon <plan> [--reason <r>] | items | item <id> | park <id> --reason <r> | accept <id> | requeue <id> | archive <id> | edit <id> --priority P1', 'missing-arg');
     }
   } finally {
     store.close();

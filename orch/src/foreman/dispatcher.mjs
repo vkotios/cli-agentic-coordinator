@@ -858,6 +858,15 @@ export class Dispatcher {
         });
         return;
       }
+      // ensurePlanBranch awaits fetchBase, so the item may have left `running` in between
+      // (parked or requeued by an operator). Abandon only this launch: no claim is taken, no
+      // worktree is created, and the operator's state is left unchanged.
+      if (this.store.getItem(item.id)?.state !== 'running' || this.store.currentRun(item.id)?.id !== run.id) {
+        this.store.tx(() => {
+          this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { plan_base: 'item-no-longer-running' } });
+        });
+        return;
+      }
       planBase = ensured.sha;
     }
     const claim = correction ? { ok: true } : await this.call(['claim', wp, '--by', actor]);

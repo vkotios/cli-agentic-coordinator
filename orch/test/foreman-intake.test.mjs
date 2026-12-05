@@ -359,6 +359,53 @@ test('cli: enqueue --plan, plan list/approve with sha, and goal close refusal', 
   }
 });
 
+test('cli: foreman plan abandon returns the abandoned plan; refused with foreman-delivery-in-flight while a delivery is preparing', async () => {
+  const root = tempDir('cli-plan-abandon');
+  const stateRoot = path.join(root, 'state');
+  const env = { ...process.env, ORCH_STATE_ROOT: stateRoot };
+  try {
+    const repo = gitRepo(path.join(root, 'repo'));
+    const added = await orch(['foreman', 'project', 'add', '--id', 'alpha', '--repo', repo, '--json'], env);
+    assert.equal(added.code, 0, added.stdout + added.stderr);
+    const file = path.join(root, 'plan.json');
+    fs.writeFileSync(file, JSON.stringify(plan()));
+    const submitted = await orch(['enqueue', '--plan', file, '--json', '--by', 'cli'], env);
+    assert.equal(submitted.code, 0, submitted.stdout + submitted.stderr);
+    const sub = JSON.parse(submitted.stdout);
+    const goal = await orch(['foreman', 'goal', 'approve', 'g1', '--project', 'alpha', '--json'], env);
+    assert.equal(goal.code, 0, goal.stdout + goal.stderr);
+    const approved = await orch(['foreman', 'plan', 'approve', sub.plan.id, '--sha', sub.sha256, '--json'], env);
+    assert.equal(approved.code, 0, approved.stdout + approved.stderr);
+
+    // A preparing delivery refuses the abandonment and reports its error code.
+    const seed = Store.open(stateRoot);
+    const row = seed.beginDelivery({ plan: sub.plan.id, kind: 'plan-branch', actor: 'test' });
+    seed.close();
+    const refused = await orch(['foreman', 'plan', 'abandon', sub.plan.id, '--reason', 'not wanted', '--json'], env);
+    assert.equal(refused.code, 2, refused.stdout + refused.stderr);
+    const refusal = JSON.parse(refused.stdout);
+    assert.equal(refusal.refused, true);
+    assert.equal(refusal.code, 'foreman-delivery-in-flight');
+
+    // Once the delivery is resolved, the abandonment succeeds and returns the failed plan.
+    const seed2 = Store.open(stateRoot);
+    seed2.finishDelivery(row.id, 'abandoned', null, 'test');
+    seed2.close();
+    const ok = await orch(['foreman', 'plan', 'abandon', sub.plan.id, '--reason', 'not wanted', '--json'], env);
+    assert.equal(ok.code, 0, ok.stdout + ok.stderr);
+    const abandoned = JSON.parse(ok.stdout);
+    assert.equal(abandoned.id, sub.plan.id);
+    assert.equal(abandoned.state, 'failed');
+
+    // A failed plan is not live: a second abandonment is refused with its code.
+    const again = await orch(['foreman', 'plan', 'abandon', sub.plan.id, '--json'], env);
+    assert.equal(again.code, 2, again.stdout + again.stderr);
+    assert.equal(JSON.parse(again.stdout).code, 'foreman-plan-state');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('mcp: foreman_plan_submit submits a plan and refuses an invalid one atomically', async () => {
   const root = tempDir('mcp-plan');
   const stateRoot = path.join(root, 'state');
