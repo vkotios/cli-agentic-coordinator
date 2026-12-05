@@ -458,9 +458,9 @@ test('delivery transitions: every new move works through store.transition and re
     assert.equal(store.transition(item.id, 'done', { actor: 'test' }).state, 'done');
     // L3c: reopening an integrated item (to ready or parked) is refused until dependents and goal state are handled (L3-1, L3-2).
     setRaw('integrated');
-    assert.throws(() => store.transition(item.id, 'ready', { actor: 'test' }), (e) => e.code === 'foreman-integrated-reopen');
+    assert.throws(() => store.transition(item.id, 'ready', { actor: 'test' }), (e) => /** @type {any} */ (e).code === 'foreman-integrated-reopen');
     assert.equal(store.getItem(item.id).state, 'integrated');
-    assert.throws(() => store.transition(item.id, 'parked', { actor: 'test', parkTag: 'operator' }), (e) => e.code === 'foreman-integrated-reopen');
+    assert.throws(() => store.transition(item.id, 'parked', { actor: 'test', parkTag: 'operator' }), (e) => /** @type {any} */ (e).code === 'foreman-integrated-reopen');
     assert.equal(store.getItem(item.id).state, 'integrated');
     setRaw('integrated');
     assert.equal(store.transition(item.id, 'archived', { actor: 'test' }).state, 'archived');

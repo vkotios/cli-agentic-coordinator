@@ -1,0 +1,302 @@
+// Foreman L3c: a passed review of a plan item routes to integration-pending (behind the
+// integratePlanItems setting), integratePlanItems drives the pending items through
+// integrateItem, and an integrated item can no longer be reopened.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { TEST_ROOT } from './helpers.mjs';
+import { makeRepo, commitAll, g } from './wf-helpers.mjs';
+import { Store } from '../src/foreman/store.mjs';
+import { addProject, submitPlan, approvePlan } from '../src/foreman/api.mjs';
+import { planBranchName, planBranchRef } from '../src/foreman/plan-branch.mjs';
+import { integratePlanItems } from '../src/foreman/integrate.mjs';
+import { assembleSnapshot, resolveCommit, isAncestor, readCommitFacts, advanceRef } from '../src/foreman/git.mjs';
+import { deriveAttention } from '../src/foreman/attention.mjs';
+
+const realGit = { assembleSnapshot, resolveCommit, isAncestor, readCommitFacts, advanceRef };
+const okSeam = async () => ({ ok: true });
+const nopeSeam = async () => ({ ok: false, error: 'nope' });
+
+function setup(t, name) {
+  const base = path.join(TEST_ROOT, `fm-land-${name}-${crypto.randomBytes(3).toString('hex')}`);
+  fs.mkdirSync(base, { recursive: true });
+  const store = Store.open(base);
+  t.after(() => { store.close(); fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const repo = path.join(base, 'repo');
+  const A = makeRepo(repo, { 'a.txt': 'one\n' });
+  addProject(store, { id: 'alpha', repo }, 'test');
+  const res = submitPlan(store, plan(), 'test');
+  store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+  approvePlan(store, res.plan.id, res.sha256, 'test');
+  const ref = planBranchRef(res.plan.id);
+  store.setPlanBranch(res.plan.id, { branch: planBranchName(res.plan.id), base: 'main', baseSha: A, headSha: A }, 'test');
+  g(repo, 'update-ref', ref, A);
+  return { base, repo, store, planId: res.plan.id, itemId: res.mapping.a, itemId2: res.mapping.b, ref, A };
+}
+
+const baseItem = (over = {}) => ({
+  title: 'Do a thing',
+  handoff: 'TASK: do the thing\nFILES YOU MAY EDIT: a.mjs',
+  allowlist: ['a.mjs'],
+  acceptance: [{ kind: 'command', argv: ['node', '--test', 'a.test.mjs'] }],
+  task: { version: 1, type: 'helper', class: 'C2', size: 'XS', risk: 'standard', tools: [], modalities: ['text'], contextTokens: 1024, capability: 'coding' },
+  ...over,
+});
+
+const plan = (over = {}) => ({
+  project: 'alpha',
+  goal: { id: 'g1', text: 'Ship the intake' },
+  items: [
+    { id: 'a', ...baseItem() },
+    { id: 'b', ...baseItem({ title: 'Do another thing', allowlist: ['b.mjs'], depends_on: ['a'] }) },
+  ],
+  ...over,
+});
+
+/** Drive one review pass on an item: run, verifying, queued review, finished with `outcome`. */
+function reviewPass(store, itemId, { runLabel = 'run-1', snapshot = 'a'.repeat(40), tree = 'b'.repeat(40), baseline = 'c'.repeat(40), outcome = 'pass' } = {}) {
+  const run = store.startRun(itemId, {}, 'test');
+  store.updateRun(run.id, { run_id: runLabel });
+  store.transition(itemId, 'verifying', { actor: 'test', data: { run: runLabel } });
+  const review = store.queueReview(itemId, {
+    attempt: run.attempt, runId: run.id, run: runLabel,
+    snapshot, tree, baseline,
+    claimToken: 'claim-secret', autoReview: true,
+  }, 'test');
+  store.q("UPDATE reviews SET state = 'finished', outcome = ? WHERE id = ?").run(outcome, review.id);
+  return review;
+}
+
+/** Put an item into integration-pending directly (the review pipeline owns the transition). */
+function pending(store, itemId) {
+  store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(itemId);
+}
+
+/** Make a blocked plan item dispatchable directly (the dispatcher owns the real promotion). */
+function ready(store, itemId) {
+  store.q("UPDATE items SET state = 'ready' WHERE id = ?").run(itemId);
+}
+
+const treeOf = (repo, sha) => g(repo, 'rev-parse', `${sha}^{tree}`).trim();
+const snapshotOf = (repo, sha, baseline) => ({ sha, tree: treeOf(repo, sha), baseline });
+
+/** A side commit on a branch off `base`, ending back on main with a clean worktree. */
+function side(repo, branch, base, files, msg = 'side') {
+  g(repo, 'checkout', '-q', '-b', branch, base);
+  for (const [rel, content] of Object.entries(files)) fs.writeFileSync(path.join(repo, rel), content);
+  const sha = commitAll(repo, msg);
+  g(repo, 'checkout', '-q', 'main');
+  return sha;
+}
+
+const commitTree = (repo, tree, parent, msg) => g(repo, 'commit-tree', tree, '-p', parent, '-m', msg).trim();
+
+// ---- 1. routing -----------------------------------------------------------------------
+
+test('routing: a passed review of a plan item goes to integration-pending when the setting is on', (t) => {
+  const { store, itemId } = setup(t, 'route-on');
+  const review = reviewPass(store, itemId);
+  const res = store.applyReviewDecision(itemId, review, { state: 'reviewing' }, { outcome: 'pass', containment: 'clear', unresolved: false }, { autoReview: true, integratePlanItems: true }, 'test');
+  assert.equal(res.state, 'integration-pending');
+});
+
+test('routing: a passed review goes to needs-review when the setting is absent or false', (t) => {
+  const first = setup(t, 'route-absent');
+  const review = reviewPass(first.store, first.itemId);
+  const absent = first.store.applyReviewDecision(first.itemId, review, { state: 'reviewing' }, { outcome: 'pass', containment: 'clear', unresolved: false }, { autoReview: true }, 'test');
+  assert.equal(absent.state, 'needs-review');
+  const second = setup(t, 'route-false');
+  const review2 = reviewPass(second.store, second.itemId);
+  const off = second.store.applyReviewDecision(second.itemId, review2, { state: 'reviewing' }, { outcome: 'pass', containment: 'clear', unresolved: false }, { autoReview: true, integratePlanItems: false }, 'test');
+  assert.equal(off.state, 'needs-review');
+});
+
+test('routing: an item with no plan goes to needs-review even when the setting is on', (t) => {
+  const { store, repo, A } = setup(t, 'route-noplan');
+  const res2 = submitPlan(store, plan({ items: [{ id: 'solo', ...baseItem() }] }), 'test');
+  store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+  approvePlan(store, res2.plan.id, res2.sha256, 'test');
+  const soloId = res2.mapping.solo;
+  const review = reviewPass(store, soloId);
+  const res = store.applyReviewDecision(soloId, review, { state: 'reviewing' }, { outcome: 'pass', containment: 'clear', unresolved: false }, { autoReview: true, integratePlanItems: true }, 'test');
+  assert.equal(res.state, 'needs-review');
+  assert.equal(store.getPlan(res2.plan.id).branch, null, 'the plan has no branch, so nothing routes');
+  void repo; void A;
+});
+
+// ---- 2. integrationInputs -------------------------------------------------------------
+
+test('integrationInputs: the receipt and snapshot of the passing review, null otherwise', (t) => {
+  const { repo, store, itemId, itemId2, A } = setup(t, 'inputs');
+  assert.equal(store.integrationInputs(itemId), null, 'not integration-pending');
+  const S = side(repo, 'snap', A, { 'item.txt': 'one\n' });
+  const review = reviewPass(store, itemId, { snapshot: S, tree: treeOf(repo, S), baseline: A });
+  assert.equal(store.integrationInputs(itemId), null, 'a passing review but not pending');
+  pending(store, itemId);
+  const inputs = store.integrationInputs(itemId);
+  assert.ok(inputs, 'the receipt exists');
+  assert.equal(inputs.receiptId, String(review.id));
+  assert.deepEqual(inputs.snapshot, { sha: S, tree: treeOf(repo, S), baseline: A });
+  ready(store, itemId2);
+  reviewPass(store, itemId2, { runLabel: 'run-b', outcome: 'send-back' });
+  pending(store, itemId2);
+  assert.equal(store.integrationInputs(itemId2), null, 'pending without a passing review');
+});
+
+// ---- 3. integratePlanItems: happy path -------------------------------------------------
+
+test('integratePlanItems: two pending items with disjoint snapshots integrate in seq order', async (t) => {
+  const { repo, store, planId, itemId, itemId2, ref, A } = setup(t, 'two');
+  const Sa = side(repo, 'snap-a', A, { 'a-item.txt': 'from a\n' });
+  const Sb = side(repo, 'snap-b', A, { 'b-item.txt': 'from b\n' });
+  reviewPass(store, itemId, { runLabel: 'run-a', snapshot: Sa, tree: treeOf(repo, Sa), baseline: A });
+  ready(store, itemId2);
+  reviewPass(store, itemId2, { runLabel: 'run-b', snapshot: Sb, tree: treeOf(repo, Sb), baseline: A });
+  pending(store, itemId);
+  pending(store, itemId2);
+  const seen = [];
+  const seam = async (input) => {
+    seen.push({ item: input.item, head: store.getPlan(planId).head_sha, ref: g(repo, 'rev-parse', ref).trim() });
+    return { ok: true };
+  };
+  const res = await integratePlanItems({ store, repo, plan: planId, seam, actor: 'test' });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.parked, []);
+  assert.deepEqual(res.integrated.map((i) => i.item), [itemId, itemId2], 'seq order');
+  assert.equal(seen.length, 2);
+  assert.deepEqual(seen[0], { item: itemId, head: A, ref: A }, 'before a: head_sha equals the ref at A');
+  assert.deepEqual(seen[1], { item: itemId2, head: res.integrated[0].commit, ref: res.integrated[0].commit }, 'after a: head_sha equals the ref at a\'s commit');
+  const head = store.getPlan(planId).head_sha;
+  assert.equal(head, res.integrated[1].commit);
+  assert.equal(head, g(repo, 'rev-parse', ref).trim(), 'head_sha equals the ref after each step');
+  assert.equal(g(repo, 'rev-parse', `${res.integrated[1].commit}^`).trim(), res.integrated[0].commit, 'b sits on a');
+  assert.equal(store.getItem(itemId).state, 'integrated');
+  assert.equal(store.getItem(itemId2).state, 'integrated');
+  const done = store.listDeliveries({ plan: planId, state: 'done' }).filter((d) => d.kind === 'integrate');
+  assert.equal(done.length, 2, 'two done integrate deliveries');
+  assert.deepEqual(done.map((d) => d.item), [itemId, itemId2]);
+  assert.equal(g(repo, 'show', `${head}:a-item.txt`), 'from a\n');
+  assert.equal(g(repo, 'show', `${head}:b-item.txt`), 'from b\n');
+});
+
+// ---- 4. integratePlanItems: conflict ----------------------------------------------------
+
+test('integratePlanItems: a conflicting second item is parked base-stale and the ref stays at the first', async (t) => {
+  const { repo, store, planId, itemId, itemId2, ref, A } = setup(t, 'conflict');
+  const Sa = side(repo, 'snap-a', A, { 'same.txt': 'from a\n' });
+  const Sb = side(repo, 'snap-b', A, { 'same.txt': 'from b\n' });
+  reviewPass(store, itemId, { runLabel: 'run-a', snapshot: Sa, tree: treeOf(repo, Sa), baseline: A });
+  ready(store, itemId2);
+  reviewPass(store, itemId2, { runLabel: 'run-b', snapshot: Sb, tree: treeOf(repo, Sb), baseline: A });
+  pending(store, itemId);
+  pending(store, itemId2);
+  const res = await integratePlanItems({ store, repo, plan: planId, seam: okSeam, actor: 'test' });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.integrated.map((i) => i.item), [itemId], 'a integrated first');
+  assert.deepEqual(res.parked, [{ item: itemId2, reason: 'conflict' }]);
+  const parked = store.getItem(itemId2);
+  assert.equal(parked.state, 'parked');
+  assert.equal(parked.park_tag, 'base-stale');
+  assert.equal(store.getItem(itemId).state, 'integrated');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), res.integrated[0].commit, 'the ref equals a\'s commit only');
+  assert.equal(store.getPlan(planId).head_sha, res.integrated[0].commit);
+});
+
+// ---- 5. integratePlanItems: seam refusal and infrastructure stop -------------------------
+
+test('integratePlanItems: a seam refusal parks check-failed with no ref move; a head mismatch stops the run', async (t) => {
+  {
+    const { repo, store, planId, itemId, ref, A } = setup(t, 'seam');
+    const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+    reviewPass(store, itemId, { snapshot: S, tree: treeOf(repo, S), baseline: A });
+    pending(store, itemId);
+    const res = await integratePlanItems({ store, repo, plan: planId, seam: nopeSeam, actor: 'test' });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.integrated, []);
+    assert.deepEqual(res.parked, [{ item: itemId, reason: 'seam-failed' }]);
+    const parked = store.getItem(itemId);
+    assert.equal(parked.state, 'parked');
+    assert.equal(parked.park_tag, 'check-failed');
+    assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref is unchanged');
+    assert.equal(store.getPlan(planId).head_sha, A);
+    assert.deepEqual(store.listDeliveries({ plan: planId }), [], 'no delivery row exists');
+  }
+  {
+    const { repo, store, planId, itemId, ref, A } = setup(t, 'mismatch');
+    const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+    reviewPass(store, itemId, { snapshot: S, tree: treeOf(repo, S), baseline: A });
+    pending(store, itemId);
+    const lying = { ...realGit, resolveCommit: () => 'f'.repeat(40) };
+    const res = await integratePlanItems({ store, repo, plan: planId, seam: okSeam, actor: 'test', git: lying });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'plan-head-mismatch');
+    assert.equal(res.item, itemId);
+    assert.equal(store.getItem(itemId).state, 'integration-pending', 'the item stays integration-pending');
+    assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the real ref is unchanged');
+    assert.equal(store.getPlan(planId).head_sha, A);
+  }
+});
+
+// ---- 6. integratePlanItems: leftover preparing row reconciled first ----------------------
+
+test('integratePlanItems: a leftover preparing row whose ref already moved is completed before other items', async (t) => {
+  const { repo, store, planId, itemId, itemId2, ref, A } = setup(t, 'reconcile-first');
+  // Crash state: the ref moved to C, but the store still records A / integration-pending / preparing.
+  const C = commitTree(repo, treeOf(repo, A), A, 'crashed integrate');
+  const row = store.beginDelivery({ plan: planId, item: itemId, kind: 'integrate', beforeSha: A, targetSha: C, data: { ref, receipt: 'r-crash', mode: 'fast-forward' }, actor: 'test' });
+  g(repo, 'update-ref', ref, C);
+  pending(store, itemId);
+  // A second item is pending normally and must integrate after the reconcile.
+  const Sb = side(repo, 'snap-b', A, { 'b-item.txt': 'from b\n' });
+  ready(store, itemId2);
+  reviewPass(store, itemId2, { runLabel: 'run-b', snapshot: Sb, tree: treeOf(repo, Sb), baseline: A });
+  pending(store, itemId2);
+  const res = await integratePlanItems({ store, repo, plan: planId, seam: okSeam, actor: 'test' });
+  assert.equal(res.ok, true, 'the leftover row was completed first (a has no review, so only reconcile could finish it)');
+  assert.equal(store.getItem(itemId).state, 'integrated');
+  assert.equal(store.getDelivery(row.id).state, 'done');
+  assert.deepEqual(res.integrated.map((i) => i.item), [itemId2], 'only the still-pending item integrates');
+  assert.equal(store.getItem(itemId2).state, 'integrated');
+  assert.equal(store.getPlan(planId).head_sha, res.integrated[0].commit);
+  assert.equal(g(repo, 'rev-parse', ref).trim(), res.integrated[0].commit, 'head_sha equals the ref');
+});
+
+// ---- 7. attention: an integrated item raises no entry ------------------------------------
+
+test('attention: an integrated item raises no entry for a pending check, a deferred review or pr-feedback-limit; ready does', async (t) => {
+  const { base, store, itemId, itemId2 } = setup(t, 'attention');
+  const rig = (id, runLabel) => {
+    const run = store.startRun(id, {}, 'test');
+    store.updateRun(run.id, { run_id: runLabel });
+    store.transition(id, 'verifying', { actor: 'test', data: { run: runLabel } });
+    const rev = store.queueReview(id, {
+      attempt: run.attempt, runId: run.id, run: runLabel,
+      snapshot: 'a'.repeat(40), tree: 'b'.repeat(40), baseline: 'c'.repeat(40),
+      claimToken: `tok-${runLabel}`, autoReview: true,
+    }, 'test');
+    store.prepareReview(id, rev);
+    store.deferReview(id, rev, 'quota-refused', Date.now() + 60000);
+    store.kvSet(`review-defer-reason:${rev.id}`, 'daily-cap');
+    const checkId = store.addCheck({ item: id, run: runLabel, tier: 2, status: 'pending', reason: 'slow' });
+    store.kvSet(`pr-feedback-limit:${id}`, '1');
+    return { rev, checkId };
+  };
+  const a = rig(itemId, 'run-a');
+  ready(store, itemId2);
+  const b = rig(itemId2, 'run-b');
+  pending(store, itemId);
+  store.transition(itemId, 'integrated', { actor: 'test' });
+  pending(store, itemId2);
+  store.transition(itemId2, 'ready', { actor: 'test' });
+  assert.equal(store.listChecks({ status: 'pending' }).length, 2, 'both checks are pending in the source');
+  const entries = await deriveAttention(store, { stateRoot: base });
+  assert.equal(entries.some((e) => e.item === itemId), false, 'no entry for the integrated item');
+  assert.deepEqual(
+    entries.filter((e) => e.item === itemId2).map((e) => `${e.id}:${e.reason}`).sort(),
+    [`check:${b.checkId}:pending-check`, `review:${b.rev.id}:review-deferred:daily-cap`, `${itemId2}:pr-feedback-limit`].sort(),
+    'the ready item raises all three',
+  );
+  void a;
+});
