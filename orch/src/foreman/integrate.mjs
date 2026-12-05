@@ -1,15 +1,32 @@
-// Foreman plan integration: assemble one reviewed item onto the plan tip (LANDING L3a).
+// Foreman plan integration: assemble one reviewed item onto the plan tip (LANDING L3a) and
+// integrate it into the plan branch crash-safely (L3b).
 //
 // assembleItem validates the item's reviewed snapshot and builds (never moves to) the
-// commit that would become the next plan tip. It never throws for an expected failure:
-// every refusal is a `{ok: false, reason, ...}` result. Nothing here moves a ref, writes
-// a database row or runs an item check; a later slice wires this in.
+// commit that would become the next plan tip. integrateItem runs the whole integration:
+// state checks, assembly, the injected seam check, a `preparing` delivery row, the
+// compare-and-swap ref advance, a read-back, and one atomic store transaction. It never
+// throws for an expected failure: every refusal is a `{ok: false, reason, ...}` result.
+// reconcileIntegrations finishes `preparing` integrate rows against the actual refs after a
+// crash, without ever moving a ref. Nothing here calls integrateItem yet; a later slice
+// wires this in.
 
-import { assembleSnapshot as defaultAssembleSnapshot, resolveCommit as defaultResolveCommit, isAncestor as defaultIsAncestor, readCommitFacts as defaultReadCommitFacts } from './git.mjs';
-import { isItemId } from './schema.mjs';
+import { assembleSnapshot as defaultAssembleSnapshot, resolveCommit as defaultResolveCommit, isAncestor as defaultIsAncestor, readCommitFacts as defaultReadCommitFacts, advanceRef as defaultAdvanceRef } from './git.mjs';
+import { isItemId, isLivePlanState } from './schema.mjs';
 
 const HEX40 = /^[0-9a-f]{40}$/;
 const RECEIPT = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
+
+/** The git functions integrateItem uses, injectable for tests; the hardened git.mjs helpers by default. */
+const defaultGit = {
+  assembleSnapshot: defaultAssembleSnapshot,
+  resolveCommit: defaultResolveCommit,
+  isAncestor: defaultIsAncestor,
+  readCommitFacts: defaultReadCommitFacts,
+  advanceRef: defaultAdvanceRef,
+};
+
+/** One line of an unknown failure, for results that carry an `error`. */
+const oneLine = (error) => String(error instanceof Error ? error.message : error ?? 'unknown failure').split(/\r?\n/)[0] || 'unknown failure';
 
 /**
  * A one-line error for a thrown git failure.
@@ -82,4 +99,236 @@ export function assembleItem(input) {
     return { ok: false, reason: 'git-failure', error: (built && built.error) || 'the snapshot could not be assembled onto the tip' };
   }
   return { ok: true, commit: built.commit, tree: built.tree, mode: built.mode, parent: tip };
+}
+
+// ---- integration into the plan branch (L3b) -------------------------------------------
+//
+// Integration is: check the recorded state against the actual ref, assemble, run the seam
+// check, write a `preparing` delivery row, move the ref compare-and-swap, read it back, then
+// record everything in one database transaction. A crash anywhere leaves the `preparing`
+// row behind, and reconcileIntegrations finishes it against the actual refs.
+
+/**
+ * Integrate one reviewed item into its plan branch, crash-safely. Steps, in order, stopping
+ * at the first failure (no database write and no ref change happens before the seam check
+ * passes; the delivery row is written before the ref is touched):
+ *   1. input: `plan` and `item` strings, `seam` a function, `actor` a non-empty string;
+ *   2. the plan exists, is live, has a branch and a 40-hex head_sha, the item belongs to
+ *      the plan and is integration-pending, and the plan ref resolves to the recorded head;
+ *   3. assembleItem builds the next tip commit (its failure is returned unchanged);
+ *   4. the seam check runs on the assembled commit and must return `{ok: true}`;
+ *   5. a `preparing` integrate delivery row is written BEFORE the ref is touched;
+ *   6. the ref is advanced compare-and-swap (a refusal, e.g. a race, fails the row);
+ *   7. the ref and the new commit are read back and must match the assembly;
+ *   8. one store transaction records the plan head, the item state and the delivery.
+ * Never throws for an expected failure.
+ * @param {{store: any, repo: string, plan: string, item: string, snapshot: {sha: string, tree: string, baseline: string}, receiptId: string, seam: (input: {plan: string, item: string, commit: string, tree: string, parent: string, mode: string}) => any, actor: string, git?: any}} input
+ * @returns {Promise<{ok: true, commit: string, tree: string, mode: string, plan_head: string, delivery: number} | {ok: false, reason: string, error?: string, [key: string]: any}>}
+ */
+export async function integrateItem(input) {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return { ok: false, reason: 'invalid-input', error: 'refused: integrateItem needs an input object' };
+  }
+  const { store, repo, plan, item, snapshot, receiptId, seam, actor, git = defaultGit } = input;
+  // 1. Input. An absent seam is refused here: integration never moves a ref without a seam check.
+  if (!store || typeof store !== 'object' || typeof repo !== 'string' || !repo ||
+      typeof plan !== 'string' || !plan || typeof item !== 'string' || !item ||
+      typeof seam !== 'function' || typeof actor !== 'string' || !actor.trim()) {
+    return { ok: false, reason: 'invalid-input', error: 'refused: integrateItem needs a store, a repo, plan and item ids, a seam function and a non-empty actor' };
+  }
+  // 2. State from the store (read, no write) and the actual ref.
+  let planRow, itemRow;
+  try {
+    planRow = store.getPlan(plan);
+    itemRow = store.getItem(item);
+  } catch (error) {
+    return { ok: false, reason: 'record-failed', error: oneLine(error) };
+  }
+  if (!planRow || !isLivePlanState(planRow.state) || typeof planRow.branch !== 'string' || !planRow.branch ||
+      typeof planRow.head_sha !== 'string' || !HEX40.test(planRow.head_sha)) {
+    return { ok: false, reason: 'plan-not-ready', error: `plan ${plan} is not a live plan with a branch and a recorded head_sha` };
+  }
+  if (!itemRow || itemRow.plan_id !== plan || itemRow.state !== 'integration-pending') {
+    return { ok: false, reason: 'item-not-pending', error: `item ${item} is not an integration-pending item of plan ${plan}` };
+  }
+  const ref = `refs/heads/${planRow.branch}`;
+  const tip = planRow.head_sha;
+  let resolved;
+  try {
+    resolved = git.resolveCommit(repo, ref);
+  } catch (error) {
+    return { ok: false, reason: 'git-failure', error: oneLine(error) };
+  }
+  if (resolved !== tip) {
+    return { ok: false, reason: 'plan-head-mismatch', error: `plan ${plan} records head_sha ${tip} but ${ref} resolves to ${resolved === null ? 'no commit' : resolved}` };
+  }
+  // 3. Assemble the next tip commit; its failure is returned unchanged.
+  let assembled;
+  try {
+    assembled = assembleItem({ repo, tip, snapshot, itemId: item, receiptId, git });
+  } catch (error) {
+    return { ok: false, reason: 'git-failure', error: oneLine(error) };
+  }
+  if (!assembled || assembled.ok !== true) return /** @type {{ok: false, reason: string, error?: string}} */ (assembled);
+  const { commit, tree, mode } = assembled;
+  // 4. Seam check on the assembled commit. Still no write.
+  let seamResult;
+  try {
+    seamResult = await seam({ plan, item, commit, tree, parent: tip, mode });
+  } catch (error) {
+    return { ok: false, reason: 'seam-failed', error: oneLine(error) };
+  }
+  if (!seamResult || seamResult.ok !== true) {
+    return {
+      ok: false,
+      reason: 'seam-failed',
+      error: seamResult && typeof seamResult.error === 'string' ? seamResult.error : 'the seam check refused the assembled commit',
+      seam: seamResult ?? null,
+    };
+  }
+  // 5. Record the intended ref move BEFORE the ref is touched.
+  let row;
+  try {
+    row = store.beginDelivery({ plan, item, kind: 'integrate', beforeSha: tip, targetSha: commit, data: { ref, receipt: receiptId, mode }, actor });
+  } catch (error) {
+    return { ok: false, reason: 'record-failed', error: oneLine(error) };
+  }
+  // 6. Move the ref compare-and-swap.
+  let advanced;
+  try {
+    advanced = git.advanceRef(repo, ref, commit, tip);
+  } catch (error) {
+    advanced = { ok: false, error: oneLine(error) };
+  }
+  if (!advanced || advanced.ok !== true) {
+    const error = (advanced && advanced.error) || 'the ref was not advanced';
+    let finishError = null;
+    try { store.finishDelivery(row.id, 'failed', { error }, actor); } catch (error2) { finishError = oneLine(error2); }
+    return { ok: false, reason: 'ref-advance-failed', error, delivery: row.id, ...(finishError ? { finish_error: finishError } : {}) };
+  }
+  // 7. Read back: the ref must name the new commit, and the commit must carry the assembled
+  // tree with the single parent tip. The ref is NOT moved back on a mismatch: it moved, a person decides.
+  let back, facts;
+  try {
+    back = git.resolveCommit(repo, ref);
+    facts = git.readCommitFacts(repo, commit);
+  } catch (error) {
+    const message = oneLine(error);
+    try { store.finishDelivery(row.id, 'failed', { error: message, expected: commit, actual: null }, actor); } catch { /* the row stays preparing for reconciliation */ }
+    return { ok: false, reason: 'read-back-mismatch', error: message, expected: commit, actual: null, delivery: row.id, ref_moved: true };
+  }
+  const factsOk = !!facts && facts.ok === true && facts.tree === tree && Array.isArray(facts.parents) && facts.parents.length === 1 && facts.parents[0] === tip;
+  if (back !== commit || !factsOk) {
+    const error = back !== commit
+      ? `read-back mismatch: ${ref} resolves to ${back === null ? 'no commit' : back}, not ${commit}`
+      : `read-back mismatch: commit ${commit} does not carry tree ${tree} with the single parent ${tip}`;
+    const expected = { ref: commit, tree, parent: tip };
+    const actual = { ref: back, tree: facts && facts.ok === true ? facts.tree : null, parents: facts && facts.ok === true ? facts.parents : null };
+    try { store.finishDelivery(row.id, 'failed', { error, expected, actual }, actor); } catch { /* the row stays preparing for reconciliation */ }
+    return { ok: false, reason: 'read-back-mismatch', error, expected, actual, delivery: row.id, ref_moved: true };
+  }
+  // 8. Record everything in one transaction. The `preparing` row is left as it is on a throw.
+  let completed;
+  try {
+    completed = store.completeIntegration({ plan, item, delivery: row.id, fromSha: tip, toSha: commit, actor });
+  } catch (error) {
+    return { ok: false, reason: 'record-failed', error: oneLine(error), ref_moved: true, delivery: row.id };
+  }
+  return { ok: true, commit, tree, mode, plan_head: completed && completed.plan ? completed.plan.head_sha : commit, delivery: row.id };
+}
+
+/**
+ * Reconcile one `preparing` integrate delivery row against the actual ref. Never moves a
+ * ref and never redoes an integration blindly; every store or git failure is contained in
+ * the row's result entry.
+ * @param {{store: any, repo: string, plan: string, ref: string, row: any, actor: string, git: any}} input
+ * @returns {{delivery: number, item: string|null, outcome: string, error?: string, [key: string]: any}}
+ */
+function reconcileOne({ store, repo, plan, ref, row, actor, git }) {
+  const finish = (state, data) => {
+    try { store.finishDelivery(row.id, state, data, actor); return null; }
+    catch (error) { return oneLine(error); }
+  };
+  const target = typeof row.target_sha === 'string' ? row.target_sha.toLowerCase() : null;
+  const before = typeof row.before_sha === 'string' ? row.before_sha.toLowerCase() : null;
+  if (row.data?.ref !== ref) {
+    const error = finish('failed', { ref: row.data?.ref ?? null, expected: ref, reason: 'the delivery row names another ref' });
+    return { delivery: row.id, item: row.item ?? null, outcome: 'failed-unexpected-ref', ...(error ? { error } : {}) };
+  }
+  let actual = null;
+  try { actual = git.resolveCommit(repo, ref); } catch { actual = null; }
+  if (target !== null && actual === target) {
+    // The ref moved before the crash.
+    const planNow = store.getPlan(plan);
+    const itemNow = row.item ? store.getItem(row.item) : null;
+    if (planNow && before !== null && planNow.head_sha === before && itemNow && itemNow.state === 'integration-pending') {
+      try {
+        store.completeIntegration({ plan, item: row.item, delivery: row.id, fromSha: before, toSha: target, actor });
+        return { delivery: row.id, item: row.item, outcome: 'completed', ref, from: before, to: target };
+      } catch (error) {
+        const message = oneLine(error);
+        const finishError = finish('failed', { error: message, ref, expected: target, actual });
+        return { delivery: row.id, item: row.item, outcome: 'failed-inconsistent', error: finishError ?? message };
+      }
+    }
+    if (planNow && planNow.head_sha === target && itemNow && itemNow.state === 'integrated') {
+      const finishError = finish('done', null);
+      return { delivery: row.id, item: row.item, outcome: 'finished', ...(finishError ? { error: finishError } : {}) };
+    }
+    const finishError = finish('failed', { ref, expected: target, actual, plan_head: planNow?.head_sha ?? null, item_state: itemNow?.state ?? null });
+    return { delivery: row.id, item: row.item, outcome: 'failed-inconsistent', ...(finishError ? { error: finishError } : {}) };
+  }
+  if (before !== null && actual === before) {
+    // The ref never moved.
+    const finishError = finish('abandoned', { reason: 'ref was not moved' });
+    return { delivery: row.id, item: row.item, outcome: 'abandoned', ...(finishError ? { error: finishError } : {}) };
+  }
+  // The ref is anywhere else, or does not resolve: fail and leave the ref untouched.
+  const finishError = finish('failed', { ref, expected: target, actual });
+  return { delivery: row.id, item: row.item, outcome: 'failed-unexpected-ref', ...(finishError ? { error: finishError } : {}) };
+}
+
+/**
+ * Reconcile every `preparing` integrate delivery of the plan against the actual plan ref
+ * (L3b): a row whose ref landed is completed or finished, a row whose ref never moved is
+ * abandoned, anything else is failed. A reconcile never moves a ref and never throws for
+ * an expected failure.
+ * @param {{store: any, repo: string, plan: string, actor: string, git?: any}} input
+ * @returns {{ok: true, results: {delivery: number, item: string|null, outcome: string, error?: string}[]} | {ok: false, reason: string, error?: string}}
+ */
+export function reconcileIntegrations(input) {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return { ok: false, reason: 'invalid-input', error: 'refused: reconcileIntegrations needs an input object' };
+  }
+  const { store, repo, plan, actor, git = { resolveCommit: defaultResolveCommit } } = input;
+  if (!store || typeof store !== 'object' || typeof repo !== 'string' || !repo ||
+      typeof plan !== 'string' || !plan || typeof actor !== 'string' || !actor.trim()) {
+    return { ok: false, reason: 'invalid-input', error: 'refused: reconcileIntegrations needs a store, a repo, a plan id and a non-empty actor' };
+  }
+  let planRow;
+  try {
+    planRow = store.getPlan(plan);
+  } catch (error) {
+    return { ok: false, reason: 'record-failed', error: oneLine(error) };
+  }
+  if (!planRow || !isLivePlanState(planRow.state) || typeof planRow.branch !== 'string' || !planRow.branch) {
+    return { ok: false, reason: 'plan-not-ready', error: `plan ${plan} is not a live plan with a branch` };
+  }
+  const ref = `refs/heads/${planRow.branch}`;
+  let rows;
+  try {
+    rows = store.listDeliveries({ plan, state: 'preparing' });
+  } catch (error) {
+    return { ok: false, reason: 'record-failed', error: oneLine(error) };
+  }
+  const results = [];
+  for (const row of rows) {
+    if (row.kind !== 'integrate') continue;
+    try {
+      results.push(reconcileOne({ store, repo, plan, ref, row, actor, git }));
+    } catch (error) {
+      results.push({ delivery: row.id, item: row.item ?? null, outcome: 'failed-inconsistent', error: oneLine(error) });
+    }
+  }
+  return { ok: true, results };
 }

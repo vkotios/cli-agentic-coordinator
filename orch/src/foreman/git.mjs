@@ -569,6 +569,62 @@ export function createRef(repo, ref, sha) {
 }
 
 /**
+ * Advance `ref` from `oldSha` to `newSha` as one compare-and-swap, and touch nothing else.
+ * `ref` must be the one plan-branch shape (exactly as `createRef` validates it) and both ids
+ * must be 40-hex in either case, lower-cased internally, and not all zeros: this function
+ * never creates or deletes a ref. `newSha` must be an existing commit whose only parent is
+ * `oldSha` (a linear step), so a merge commit or a commit built on another tip is refused
+ * before git is asked. git itself refuses the update when the ref is not at `oldSha`
+ * (including a missing ref); every refusal is a normal return, never a throw. The worktree
+ * and the index are never touched.
+ * @param {string} repo the project's main checkout
+ * @param {string} ref
+ * @param {string} newSha
+ * @param {string} oldSha
+ * @returns {{ok: boolean, error?: string}}
+ */
+export function advanceRef(repo, ref, newSha, oldSha) {
+  if (typeof ref !== 'string' || !PLAN_REF.test(ref) || ref.includes('..') || ref.endsWith('.lock') || ref.endsWith('.')) {
+    return { ok: false, error: `refused: "${String(ref)}" is not a plan branch ref (refs/heads/orch/plan/<plan id>)` };
+  }
+  for (const [name, sha] of [['newSha', newSha], ['oldSha', oldSha]]) {
+    if (typeof sha !== 'string' || !/^[0-9a-fA-F]{40}$/.test(sha)) {
+      return { ok: false, error: `refused: ${name} must be a 40-hex commit id` };
+    }
+  }
+  const target = newSha.toLowerCase();
+  const expected = oldSha.toLowerCase();
+  if (target === ZERO_SHA || expected === ZERO_SHA) {
+    return { ok: false, error: 'refused: the all-zero id never creates, moves or deletes a ref' };
+  }
+  return withRealRefs(repo, (run) => {
+    const type = run(['cat-file', '-t', target]);
+    if (type.status === -1) return { ok: false, error: (type.stderr || 'the worktree could not be set up for inspection').split(/\r?\n/)[0] };
+    if (type.status !== 0 || type.stdout.trim() !== 'commit') {
+      return { ok: false, error: `refused: ${target} is not a commit in ${repo}` };
+    }
+    const body = run(['cat-file', '-p', target]);
+    if (body.status !== 0) return { ok: false, error: (body.stderr || 'git cat-file failed').split(/\r?\n/)[0] };
+    const lines = body.stdout.split('\n');
+    if (!/^tree [0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(lines[0] || '')) {
+      return { ok: false, error: `refused: ${target} has no tree line` };
+    }
+    const parents = [];
+    for (const line of lines.slice(1)) {
+      const parent = /^parent ([0-9a-f]{40}(?:[0-9a-f]{24})?)$/.exec(line);
+      if (!parent) break;
+      parents.push(parent[1]);
+    }
+    if (parents.length !== 1 || parents[0] !== expected) {
+      return { ok: false, error: `refused: ${target} is not a single-parent commit of ${expected}` };
+    }
+    const r = run(['update-ref', ref, target, expected]);
+    if (r.status !== 0) return { ok: false, error: (r.stderr?.trim() || `git update-ref refused ${ref} (exit ${r.status})`).split(/\r?\n/)[0] };
+    return { ok: true };
+  });
+}
+
+/**
  * Whether the repository at `repo` can be opened for inspection at all. A missing or
  * unreadable `.git` is reported here instead of masquerading as an unknown ref later;
  * no git command is run.

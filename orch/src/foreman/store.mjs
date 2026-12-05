@@ -747,6 +747,50 @@ export class Store {
     });
   }
 
+  /**
+   * Record one finished integration atomically (L3b): the plan head moves from `fromSha` to
+   * `toSha` (compare-and-swap on the recorded head), the item becomes `integrated`, the
+   * `preparing` integrate delivery becomes `done`, and one `plan-head-advanced` event is
+   * written, all in one transaction. Every precondition is checked before anything is
+   * written; any refusal throws an OrchError and the transaction rolls back, so nothing
+   * changes. The ref itself is moved by the caller (git.mjs advanceRef) before this runs.
+   * @param {{plan: string, item: string, delivery: number|string, fromSha: string, toSha: string, actor: string}} param0
+   */
+  completeIntegration({ plan, item, delivery, fromSha, toSha, actor }) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('completing an integration needs an actor', 'foreman-actor');
+    return this.tx(() => {
+      for (const [name, sha] of [['fromSha', fromSha], ['toSha', toSha]]) {
+        if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) {
+          throw new OrchError(`${name} must be a lower-case 40-hex commit id`, 'foreman-bad-delivery');
+        }
+      }
+      if (fromSha === toSha) throw new OrchError('fromSha and toSha must differ: an integration moves the plan head', 'foreman-bad-delivery');
+      const planRow = this.q('SELECT * FROM plans WHERE id = ?').get(plan);
+      if (!planRow) throw new OrchError(`no such plan: ${plan}`, 'foreman-no-plan');
+      if (!isLivePlanState(planRow.state)) throw new OrchError(`plan ${plan} is ${planRow.state}; only a live plan can be integrated into`, 'foreman-plan-state');
+      if (planRow.head_sha !== fromSha) throw new OrchError(`plan ${plan} has head_sha ${planRow.head_sha}, not ${fromSha}`, 'foreman-plan-state');
+      const itemRow = this.q('SELECT * FROM items WHERE id = ?').get(item);
+      if (!itemRow) throw new OrchError(`no such item: ${item}`, 'foreman-no-item');
+      if (itemRow.plan_id !== plan) throw new OrchError(`item ${item} does not belong to plan ${plan}`, 'foreman-bad-delivery');
+      if (itemRow.state !== 'integration-pending') throw new OrchError(`item ${item} is ${itemRow.state}; only an integration-pending item can be integrated`, 'foreman-bad-transition');
+      const row = this.q('SELECT * FROM deliveries WHERE id = ?').get(delivery);
+      if (!row) throw new OrchError(`no such delivery: ${delivery}`, 'foreman-no-delivery');
+      if (row.state !== 'preparing') throw new OrchError(`delivery ${delivery} is ${row.state}; only a preparing delivery can be completed`, 'foreman-delivery-state');
+      if (row.kind !== 'integrate' || row.item !== item || row.plan_id !== plan) {
+        throw new OrchError(`delivery ${delivery} is not an integrate delivery of item ${item} in plan ${plan}`, 'foreman-bad-delivery');
+      }
+      if (row.before_sha !== fromSha || row.target_sha !== toSha) {
+        throw new OrchError(`delivery ${delivery} records ${row.before_sha} -> ${row.target_sha}, not ${fromSha} -> ${toSha}`, 'foreman-bad-delivery');
+      }
+      const info = this.q('UPDATE plans SET head_sha = ?, updated_at = ? WHERE id = ? AND head_sha = ?').run(toSha, nowIso(), plan, fromSha);
+      if (Number(info.changes) !== 1) throw new OrchError(`plan ${plan} no longer has head_sha ${fromSha}`, 'foreman-plan-state');
+      this.transition(item, 'integrated', { actor, reason: 'integrated into the plan branch', data: { plan, delivery, from_sha: fromSha, plan_head: toSha } });
+      this.finishDelivery(delivery, 'done', null, actor);
+      this.event('plan-head-advanced', { item, actor, data: { plan, from: fromSha, to: toSha, item, delivery } });
+      return { plan: this.getPlan(plan), item: this.getItem(item) };
+    });
+  }
+
   /** Deliveries ordered by id, filtered by plan and/or state, each with `data` parsed. */
   /** @param {{plan?: string, state?: string}} [param0] */
   listDeliveries({ plan, state } = {}) {
