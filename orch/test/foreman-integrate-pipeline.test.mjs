@@ -166,7 +166,7 @@ test('advanceRef: every refusal is returned, not thrown, and leaves the ref unch
   assert.equal(parentsOf(repo, M).length, 3, 'the fixture really has two parents');
   /** @type {[string, [string, string, string]][]} */
   const refusals = [
-    ['old value not the current value', [ref, E, B]],
+    ['old value not the current value', [ref, C, B]],
     ['new commit whose parent is not the old value', [ref, C, D]],
     ['a merge commit (two parents)', [ref, M, D]],
     ['a tree as the new id', [ref, treeB, D]],

@@ -116,7 +116,8 @@ export function assembleItem(input) {
  *   2. the plan exists, is live, has a branch and a 40-hex head_sha, the item belongs to
  *      the plan and is integration-pending, and the plan ref resolves to the recorded head;
  *   3. assembleItem builds the next tip commit (its failure is returned unchanged);
- *   4. the seam check runs on the assembled commit and must return `{ok: true}`;
+ *   4. the seam check runs on the assembled commit and must return `{ok: true}`; the item is
+ *      re-read after the seam (the async gap) and must still be integration-pending;
  *   5. a `preparing` integrate delivery row is written BEFORE the ref is touched;
  *   6. the ref is advanced compare-and-swap (the row fails only when the ref is proven
  *      still at the tip; otherwise it stays `preparing` for reconcile);
@@ -187,6 +188,18 @@ export async function integrateItem(input) {
       error: seamResult && typeof seamResult.error === 'string' ? seamResult.error : 'the seam check refused the assembled commit',
       seam: seamResult ?? null,
     };
+  }
+  // 4b. The seam is the async gap: re-read the item so an operator action during the seam
+  // (a park, a requeue) cannot slip a `preparing` row in for an item that is no longer
+  // integration-pending. Still no write.
+  let itemAfterSeam;
+  try {
+    itemAfterSeam = store.getItem(item);
+  } catch (error) {
+    return { ok: false, reason: 'record-failed', error: oneLine(error) };
+  }
+  if (!itemAfterSeam || itemAfterSeam.plan_id !== plan || itemAfterSeam.state !== 'integration-pending') {
+    return { ok: false, reason: 'item-not-pending', error: `item ${item} is ${itemAfterSeam ? itemAfterSeam.state : 'gone'}; it is no longer an integration-pending item of plan ${plan}` };
   }
   // 5. Record the intended ref move BEFORE the ref is touched.
   let row;
@@ -377,12 +390,14 @@ export function reconcileIntegrations(input) {
 /**
  * Integrate every integration-pending item of one plan in `seq` order (L3c): reconcile
  * leftover `preparing` rows first, then integrate each item from its latest finished
- * passing review. A `conflict` or `baseline-not-in-tip` failure parks the item
+ * passing review. A reconcile that leaves a row `retry-pending` stops the run with that
+ * retryable failure (and its delivery id) instead of starting new deliveries on top of an
+ * unresolved row. A `conflict` or `baseline-not-in-tip` failure parks the item
  * (`base-stale`) and moves on; a `seam-failed` failure parks it (`check-failed`) and moves
  * on; any other failure stops the run and is returned unchanged.
  * Never throws for an expected failure.
  * @param {{store: any, repo: string, plan: string, seam: (input: {plan: string, item: string, commit: string, tree: string, parent: string, mode: string}) => any, actor: string, git?: any}} input
- * @returns {Promise<{ok: true, integrated: {item: string, commit: string, delivery: number}[], parked: {item: string, reason: string}[]} | {ok: false, reason: string, error?: string, item?: string, integrated?: {item: string, commit: string, delivery: number}[], parked?: {item: string, reason: string}[]}>}
+ * @returns {Promise<{ok: true, integrated: {item: string, commit: string, delivery: number}[], parked: {item: string, reason: string}[]} | {ok: false, reason: string, error?: string, item?: string, delivery?: number, integrated?: {item: string, commit: string, delivery: number}[], parked?: {item: string, reason: string}[]}>}
  */
 export async function integratePlanItems(input) {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) {
@@ -397,6 +412,13 @@ export async function integratePlanItems(input) {
   if (reconciled.ok !== true) return /** @type {{ok: false, reason: string, error?: string}} */ (reconciled);
   const integrated = [];
   const parked = [];
+  // A row the reconcile left `retry-pending` is unresolved: stop the batch and return the
+  // retryable failure with its delivery id. Completed, finished, abandoned and failed rows
+  // are resolved, so the run continues normally past them.
+  const retry = reconciled.results.find((r) => r.outcome === 'retry-pending');
+  if (retry) {
+    return { ok: false, reason: 'delivery-retry-pending', error: retry.error ?? 'a preparing delivery is still unresolved', delivery: retry.delivery, integrated, parked };
+  }
   let pending;
   try {
     pending = store.q('SELECT id FROM items WHERE plan_id = ? AND state = ? ORDER BY seq').all(plan, 'integration-pending');

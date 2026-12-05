@@ -707,6 +707,18 @@ export class Store {
         if (!row) throw new OrchError(`no such item: ${item}`, 'foreman-no-item');
         if (row.plan_id !== plan) throw new OrchError(`item ${item} does not belong to plan ${plan}`, 'foreman-bad-delivery');
       }
+      // L3c seam guard, inside the transaction: an integrate delivery may only begin while
+      // the item is still integration-pending. An item that already left integration-pending
+      // (its item-integration-pending event is recorded) must not get a new preparing row,
+      // or the ref could move for an item the store no longer records as pending.
+      if (kind === 'integrate') {
+        const state = item === null || item === undefined ? null : (this.q('SELECT state FROM items WHERE id = ?').get(item)?.state ?? null);
+        const leftPending = item !== null && item !== undefined &&
+          !!this.q("SELECT 1 FROM events WHERE item = ? AND kind = 'item-integration-pending' LIMIT 1").get(item);
+        if (state !== 'integration-pending' && (item === null || item === undefined || leftPending)) {
+          throw new OrchError(`an integrate delivery needs an integration-pending item, but item ${item ?? '(none)'} is ${state ?? 'missing'}`, 'foreman-bad-transition');
+        }
+      }
       for (const sha of [beforeSha, targetSha]) {
         if (sha !== null && (typeof sha !== 'string' || !/^[a-f0-9]{40}$/i.test(sha))) {
           throw new OrchError('a delivery sha must be null or 40 hex characters', 'foreman-bad-delivery');
@@ -801,7 +813,10 @@ export class Store {
   /**
    * The review receipt that authorizes integrating `item`: the latest finished passing
    * review, shaped for integrateItem. Null unless the item is integration-pending with
-   * such a review.
+   * such a review. When an advice restore is bound to that passing review (the
+   * `accepted-restore:<item>` record names its review id), the accepted restored snapshot
+   * tuple replaces the reviewed one, because the reviews row keeps the pre-revert
+   * evidence; a restore that cannot be matched to the passing review refuses the input.
    * @param {string} item
    * @returns {{receiptId: string, snapshot: {sha: string, tree: string, baseline: string}}|null}
    */
@@ -810,6 +825,20 @@ export class Store {
     if (!row || row.state !== 'integration-pending') return null;
     const review = this.q("SELECT * FROM reviews WHERE item = ? AND state = 'finished' AND outcome = 'pass' AND attempt = ? ORDER BY round DESC, id DESC LIMIT 1").get(item, row.attempt);
     if (!review) return null;
+    // An advice restore bound to this passing review replaces the reviewed tuple: the
+    // accepted-restore record is the binding authority (the reviews row keeps the
+    // pre-revert evidence). A restore record that cannot be matched to the passing review
+    // (wrong review id, unreadable, malformed tuple) refuses the input.
+    const raw = this.kvGet(`accepted-restore:${item}`);
+    if (raw !== null) {
+      let restored = null;
+      try { restored = JSON.parse(raw); } catch { restored = null; }
+      if (!restored || restored.reviewId !== review.id ||
+          typeof restored.snapshot !== 'string' || !restored.snapshot ||
+          typeof restored.tree !== 'string' || !restored.tree ||
+          typeof restored.baseline !== 'string' || !restored.baseline) return null;
+      return { receiptId: String(review.id), snapshot: { sha: restored.snapshot, tree: restored.tree, baseline: restored.baseline } };
+    }
     return { receiptId: String(review.id), snapshot: { sha: review.snapshot, tree: review.snapshot_tree, baseline: review.baseline } };
   }
 
@@ -884,6 +913,9 @@ export class Store {
    * Abandon a live plan: it becomes `failed`, so its items stop dispatching and its goal
    * accepts a replacement. The plan branch ref, if any, is left where it is (removing it is
    * not part of abandoning). Items, deliveries, goals and git refs are not touched.
+   * Refused with `foreman-delivery-in-flight` while the plan still has a `preparing`
+   * delivery: reconcileIntegrations must resolve that row first (it needs a live plan),
+   * otherwise the recorded head could stay behind a ref that already moved.
    * @param {string} id
    * @param {string} actor
    * @param {string|null} [reason] one line, at most 200 characters
@@ -900,6 +932,10 @@ export class Store {
           throw new OrchError('the abandon reason must be one line of at most 200 characters', 'foreman-reason');
         }
         why = reason.trim();
+      }
+      // Before any write: a plan with an unresolved `preparing` delivery cannot be abandoned.
+      if (this.q("SELECT 1 FROM deliveries WHERE plan_id = ? AND state = 'preparing' LIMIT 1").get(id)) {
+        throw new OrchError(`plan ${id} has a preparing delivery; reconcile it first`, 'foreman-delivery-in-flight');
       }
       this.q("UPDATE plans SET state = 'failed', updated_at = ? WHERE id = ?").run(nowIso(), id);
       this.event('plan-abandoned', { actor, data: { plan: id, project: plan.project, goal: plan.goal, from: plan.state, branch: plan.branch ?? null, reason: why } });

@@ -120,6 +120,9 @@ test('routing: an item with no plan goes to needs-review even when the setting i
   store.setGoalStatus('alpha', 'g1', 'approved', 'test');
   approvePlan(store, res2.plan.id, res2.sha256, 'test');
   const soloId = res2.mapping.solo;
+  // The no-plan routing guard keys on plan_id being NULL, so detach the item from its plan.
+  store.q('UPDATE items SET plan_id = NULL WHERE id = ?').run(soloId);
+  assert.equal(store.getItem(soloId).plan_id, null, 'the item is standalone: plan_id is NULL');
   const review = reviewPass(store, soloId);
   const res = store.applyReviewDecision(soloId, review, { state: 'reviewing' }, { outcome: 'pass', containment: 'clear', unresolved: false }, { autoReview: true, integratePlanItems: true }, 'test');
   assert.equal(res.state, 'needs-review');
@@ -439,4 +442,105 @@ test('F4: integratePlanItems(undefined) is invalid-input without throwing; a thr
   assert.deepEqual(res.parked, []);
   assert.equal(store.getItem(itemId).state, 'integrated');
   assert.equal(store.getItem(itemId2).state, 'integration-pending');
+});
+
+// ---- 11. PR68 bot-review fixes, part 1 (L3 integrate path) ------------------------------
+
+test('seam race: an item parked during the seam is refused after the seam with no row and no ref move', async (t) => {
+  const { repo, store, planId, itemId, ref, A } = setup(t, 'seam-race');
+  const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+  reviewPass(store, itemId, { snapshot: S, tree: treeOf(repo, S), baseline: A });
+  store.transition(itemId, 'integration-pending', { actor: 'test' });
+  const seam = async () => {
+    store.transition(itemId, 'parked', { actor: 'op', parkTag: 'needs-input', reason: 'parked during the seam' });
+    return { ok: true };
+  };
+  const res = await integrateItem({ store, repo, plan: planId, item: itemId, snapshot: snapshotOf(repo, S, A), receiptId: 'r-race', seam, actor: 'test' });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'item-not-pending', 'the item state is rechecked after the async seam');
+  assert.deepEqual(store.listDeliveries({ plan: planId }), [], 'no preparing row was written');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref is unchanged');
+  assert.equal(store.getPlan(planId).head_sha, A, 'head_sha is unchanged');
+  assert.equal(store.getItem(itemId).state, 'parked', 'the operator park is left as it is');
+});
+
+test('beginDelivery: an integrate row is refused for an item that left integration-pending', (t) => {
+  const { repo, store, planId, itemId, ref, A } = setup(t, 'begin-guard');
+  reviewPass(store, itemId);
+  store.transition(itemId, 'integration-pending', { actor: 'test' });
+  const C = commitTree(repo, treeOf(repo, A), A, 'target');
+  const row = store.beginDelivery({ plan: planId, item: itemId, kind: 'integrate', beforeSha: A, targetSha: C, data: { ref }, actor: 'test' });
+  assert.equal(store.getDelivery(row.id).state, 'preparing', 'allowed while the item is still integration-pending');
+  store.finishDelivery(row.id, 'failed', { error: 'resolved' }, 'test');
+  store.transition(itemId, 'parked', { actor: 'op', parkTag: 'needs-input', reason: 'left pending' });
+  assert.throws(
+    () => store.beginDelivery({ plan: planId, item: itemId, kind: 'integrate', beforeSha: A, targetSha: C, data: { ref }, actor: 'test' }),
+    (e) => /** @type {any} */ (e).code === 'foreman-bad-transition',
+    'an item that is no longer integration-pending gets no new integrate row',
+  );
+  assert.equal(store.q('SELECT COUNT(*) AS n FROM deliveries').get().n, 1, 'no second row was written');
+  assert.equal(store.events().filter((e) => e.kind === 'delivery-started').length, 1, 'no second delivery-started event');
+});
+
+test('integratePlanItems: a reconcile that leaves a row retry-pending stops the batch with the delivery id', async (t) => {
+  const { repo, store, planId, itemId, itemId2, ref, A } = setup(t, 'retry-stop');
+  pending(store, itemId);
+  const C = commitTree(repo, treeOf(repo, A), A, 'target');
+  const row = store.beginDelivery({ plan: planId, item: itemId, kind: 'integrate', beforeSha: A, targetSha: C, data: { ref, receipt: 'r-retry', mode: 'fast-forward' }, actor: 'test' });
+  const Sb = side(repo, 'snap-b', A, { 'b-item.txt': 'from b\n' });
+  ready(store, itemId2);
+  reviewPass(store, itemId2, { runLabel: 'run-b', snapshot: Sb, tree: treeOf(repo, Sb), baseline: A });
+  pending(store, itemId2);
+  const blind = { ...realGit, resolveCommit: () => null };
+  const res = await integratePlanItems({ store, repo, plan: planId, seam: okSeam, actor: 'test', git: blind });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'delivery-retry-pending');
+  assert.equal(res.delivery, row.id, 'the retryable failure carries the delivery id');
+  assert.match(res.error, /did not resolve to a commit/);
+  assert.deepEqual(res.integrated, [], 'no item was integrated on top of the unresolved row');
+  assert.equal(store.getItem(itemId2).state, 'integration-pending', 'the other pending item was not touched');
+  assert.equal(store.getDelivery(row.id).state, 'preparing', 'the row is still preparing');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref is unchanged');
+});
+
+test('integrationInputs: an accepted restore bound to the passing review replaces the tuple; an unmatched restore refuses', (t) => {
+  const { repo, store, itemId, A } = setup(t, 'inputs-restore');
+  const S = side(repo, 'snap', A, { 'item.txt': 'one\n' });
+  const R = side(repo, 'restore', A, { 'item.txt': 'restored\n' });
+  const review = reviewPass(store, itemId, { snapshot: S, tree: treeOf(repo, S), baseline: A });
+  pending(store, itemId);
+  const restored = { reviewId: review.id, runId: 1, run: 'run-1', claimToken: 'claim-secret', snapshot: R, tree: treeOf(repo, R), baseline: A, path: '/x', resourceId: 'r1' };
+  store.kvSet(`accepted-restore:${itemId}`, JSON.stringify(restored));
+  const inputs = store.integrationInputs(itemId);
+  assert.ok(inputs, 'the receipt exists');
+  assert.equal(inputs.receiptId, String(review.id), 'the receipt is still the passing review');
+  assert.deepEqual(inputs.snapshot, { sha: R, tree: treeOf(repo, R), baseline: A }, 'the accepted restored tuple is used, not the pre-restore review row');
+  store.kvSet(`accepted-restore:${itemId}`, JSON.stringify({ ...restored, reviewId: 999999 }));
+  assert.equal(store.integrationInputs(itemId), null, 'a restore bound to another review refuses the input');
+  store.kvSet(`accepted-restore:${itemId}`, JSON.stringify({ ...restored, tree: 7 }));
+  assert.equal(store.integrationInputs(itemId), null, 'a malformed restore refuses the input');
+  store.kvSet(`accepted-restore:${itemId}`, 'not json');
+  assert.equal(store.integrationInputs(itemId), null, 'an unreadable restore record refuses the input');
+  store.kvDelete(`accepted-restore:${itemId}`);
+  assert.deepEqual(store.integrationInputs(itemId).snapshot, { sha: S, tree: treeOf(repo, S), baseline: A }, 'no restore record: the reviewed tuple is used');
+});
+
+test('abandonPlan: refused with foreman-delivery-in-flight while a preparing delivery exists; reconcile still works, then abandon succeeds', (t) => {
+  const { repo, store, planId, itemId, ref, A } = setup(t, 'abandon-inflight');
+  pending(store, itemId);
+  const C = commitTree(repo, treeOf(repo, A), A, 'target');
+  const row = store.beginDelivery({ plan: planId, item: itemId, kind: 'integrate', beforeSha: A, targetSha: C, data: { ref, receipt: 'r-ab', mode: 'fast-forward' }, actor: 'test' });
+  const eventsBefore = store.events().length;
+  assert.throws(() => store.abandonPlan(planId, 'test', 'not wanted'), (e) => /** @type {any} */ (e).code === 'foreman-delivery-in-flight');
+  assert.equal(store.getPlan(planId).state, 'approved', 'the plan is still live');
+  assert.equal(store.events().length, eventsBefore, 'no plan-abandoned event was written');
+  assert.equal(store.getDelivery(row.id).state, 'preparing', 'the row is untouched');
+  // Reconciliation keeps working on the live plan and resolves the row (the ref never moved).
+  const rec = /** @type {any} */ (reconcileIntegrations({ store, repo, plan: planId, actor: 'test' }));
+  assert.equal(rec.ok, true);
+  assert.deepEqual(rec.results.map((r) => r.outcome), ['abandoned']);
+  assert.equal(store.getDelivery(row.id).state, 'abandoned');
+  const abandoned = store.abandonPlan(planId, 'test', 'not wanted');
+  assert.equal(abandoned.state, 'failed');
+  assert.equal(store.events().filter((e) => e.kind === 'plan-abandoned').length, 1);
 });

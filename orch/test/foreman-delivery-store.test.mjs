@@ -320,7 +320,7 @@ test('delivery plans: pickNext dispatches items of live plans only', () => {
 
 test('delivery events: the vocabulary is exact and ASCII kebab-case', () => {
   assert.deepEqual([...DELIVERY_EVENT_KINDS], ['item-integration-pending', 'item-integrated', 'integration-ci-failed', 'ci-failed', 'ci-passed',
-    'pr-feedback-limit', 'plan-review', 'plan-merged', 'delivery-started', 'delivery-finished', 'plan-branch-created', 'plan-abandoned']);
+    'pr-feedback-limit', 'plan-review', 'plan-merged', 'delivery-started', 'delivery-finished', 'plan-branch-created', 'plan-abandoned', 'plan-head-advanced']);
   for (const kind of DELIVERY_EVENT_KINDS) assert.match(kind, /^[a-z0-9]+(-[a-z0-9]+)*$/);
 });
 

@@ -96,6 +96,7 @@ export const DELIVERY_EVENT_KINDS = Object.freeze([
   'delivery-finished',
   'plan-branch-created',
   'plan-abandoned',
+  'plan-head-advanced',
 ]);
 
 export function isProjectId(value) {
