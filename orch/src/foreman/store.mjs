@@ -791,6 +791,21 @@ export class Store {
     });
   }
 
+  /**
+   * The review receipt that authorizes integrating `item`: the latest finished passing
+   * review, shaped for integrateItem. Null unless the item is integration-pending with
+   * such a review.
+   * @param {string} item
+   * @returns {{receiptId: string, snapshot: {sha: string, tree: string, baseline: string}}|null}
+   */
+  integrationInputs(item) {
+    const row = this.getItem(item);
+    if (!row || row.state !== 'integration-pending') return null;
+    const review = this.q("SELECT * FROM reviews WHERE item = ? AND state = 'finished' AND outcome = 'pass' ORDER BY round DESC, id DESC LIMIT 1").get(item);
+    if (!review) return null;
+    return { receiptId: String(review.id), snapshot: { sha: review.snapshot, tree: review.snapshot_tree, baseline: review.baseline } };
+  }
+
   /** Deliveries ordered by id, filtered by plan and/or state, each with `data` parsed. */
   /** @param {{plan?: string, state?: string}} [param0] */
   listDeliveries({ plan, state } = {}) {
@@ -915,6 +930,9 @@ export class Store {
     return this.tx(() => {
       const item = this.q('SELECT * FROM items WHERE id = ?').get(id);
       if (!item) throw new OrchError(`no such item: ${id}`, 'foreman-no-item');
+      if (item.state === 'integrated' && (to === 'ready' || to === 'parked')) {
+        throw new OrchError('reopening an integrated item is not supported yet (dependents and goal state are not handled)', 'foreman-integrated-reopen');
+      }
       if (verifiedReview) {
         const run = this.currentRun(id);
         const review = this.q("SELECT seq FROM events WHERE item = ? AND kind = 'item-needs-review' ORDER BY seq DESC LIMIT 1").get(id);
@@ -1378,6 +1396,15 @@ export class Store {
           route: c.route, tier: c.tier, findings: c.findings, ...(combinedAdvice.length ? { kind: 'advice', episodeId: review.id, findingIds: c.findings.map(f => f.id), improvementIds: combinedAdvice.map(i => i.id) } : {}), contract };
         this.kvSet(`correction:${id}`, JSON.stringify(intent));
         if (combinedAdvice.length) this.q('UPDATE items SET improvement_rounds = improvement_rounds + 1 WHERE id = ?').run(id);
+      }
+      // L3c routing: a passed review of a plan item bound to a live plan with a branch and a
+      // recorded head goes to integration-pending instead of needs-review.
+      if (settings.integratePlanItems === true && item.state === 'reviewing' && decision.state === 'needs-review' &&
+          lastRound?.outcome === 'pass' && item.plan_id) {
+        const plan = this.getPlan(item.plan_id);
+        if (plan && isLivePlanState(plan.state) && plan.branch && /^[0-9a-f]{40}$/.test(plan.head_sha ?? '')) {
+          decision = { state: 'integration-pending' };
+        }
       }
       if (decision.state === item.state) return item;
       if (review.state !== 'finished' || (item.state === 'reviewing' && review.outcome !== lastRound?.outcome)) {

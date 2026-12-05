@@ -367,3 +367,45 @@ export function reconcileIntegrations(input) {
   }
   return { ok: true, results };
 }
+
+/**
+ * Integrate every integration-pending item of one plan in `seq` order (L3c): reconcile
+ * leftover `preparing` rows first, then integrate each item from its latest finished
+ * passing review. A `conflict` or `baseline-not-in-tip` failure parks the item
+ * (`base-stale`) and moves on; a `seam-failed` failure parks it (`check-failed`) and moves
+ * on; any other failure stops the run and is returned unchanged.
+ * Never throws for an expected failure.
+ * @param {{store: any, repo: string, plan: string, seam: (input: {plan: string, item: string, commit: string, tree: string, parent: string, mode: string}) => any, actor: string, git?: any}} input
+ * @returns {Promise<{ok: true, integrated: {item: string, commit: string, delivery: number}[], parked: {item: string, reason: string}[]} | {ok: false, reason: string, error?: string, item?: string, integrated?: {item: string, commit: string, delivery: number}[], parked?: {item: string, reason: string}[]}>}
+ */
+export async function integratePlanItems({ store, repo, plan, seam, actor, git = defaultGit }) {
+  if (!store || typeof store !== 'object' || typeof repo !== 'string' || !repo ||
+      typeof plan !== 'string' || !plan || typeof seam !== 'function' || typeof actor !== 'string' || !actor.trim()) {
+    return { ok: false, reason: 'invalid-input', error: 'refused: integratePlanItems needs a store, a repo, a plan id, a seam function and a non-empty actor' };
+  }
+  const reconciled = reconcileIntegrations({ store, repo, plan, actor, git });
+  if (reconciled.ok !== true) return /** @type {{ok: false, reason: string, error?: string}} */ (reconciled);
+  const pending = store.q('SELECT id FROM items WHERE plan_id = ? AND state = ? ORDER BY seq').all(plan, 'integration-pending');
+  const integrated = [];
+  const parked = [];
+  for (const { id } of pending) {
+    const inputs = store.integrationInputs(id);
+    if (!inputs) return { ok: false, reason: 'no-review-receipt', item: id, integrated, parked };
+    const outcome = await integrateItem({ store, repo, plan, item: id, snapshot: inputs.snapshot, receiptId: inputs.receiptId, seam, actor, git });
+    if (outcome.ok !== true) {
+      const res = /** @type {{reason: string, error?: string}} */ (outcome);
+      const parkTag = res.reason === 'seam-failed' ? 'check-failed'
+        : res.reason === 'conflict' || res.reason === 'baseline-not-in-tip' ? 'base-stale' : null;
+      if (!parkTag) return { ok: false, reason: res.reason, error: res.error, item: id, integrated, parked };
+      try {
+        store.transition(id, 'parked', { actor, parkTag, reason: res.error ?? res.reason, data: { plan, error: res.error ?? res.reason } });
+      } catch (error) {
+        return { ok: false, reason: 'record-failed', error: oneLine(error), item: id, integrated, parked };
+      }
+      parked.push({ item: id, reason: res.reason });
+      continue;
+    }
+    integrated.push({ item: id, commit: outcome.commit, delivery: outcome.delivery });
+  }
+  return { ok: true, integrated, parked };
+}
