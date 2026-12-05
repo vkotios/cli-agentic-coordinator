@@ -341,3 +341,15 @@ test('guard: an integration-pending item cannot be integrated by store.transitio
   assert.equal(store.getPlan(planId).head_sha, res.integrated[0].commit);
   assert.equal(g(repo, 'rev-parse', ref).trim(), res.integrated[0].commit);
 });
+
+// ---- 9. L3c attempt binding: the guard and integrationInputs use the item's current attempt ----
+
+test('guard: a passing review from an older attempt neither routes to integration-pending nor feeds integrationInputs', (t) => {
+  const { store, itemId } = setup(t, 'guard-attempt');
+  reviewPass(store, itemId); // finished passing review at attempt 1
+  store.q("UPDATE items SET attempt = 2, state = 'verifying' WHERE id = ?").run(itemId);
+  assert.throws(() => store.transition(itemId, 'integration-pending', { actor: 'test' }), (e) => /** @type {any} */ (e).code === 'foreman-bad-transition');
+  assert.equal(store.getItem(itemId).state, 'verifying', 'the state is unchanged');
+  pending(store, itemId);
+  assert.equal(store.integrationInputs(itemId), null, 'an older attempt pass is not an integration input');
+});

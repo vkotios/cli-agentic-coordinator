@@ -808,7 +808,7 @@ export class Store {
   integrationInputs(item) {
     const row = this.getItem(item);
     if (!row || row.state !== 'integration-pending') return null;
-    const review = this.q("SELECT * FROM reviews WHERE item = ? AND state = 'finished' AND outcome = 'pass' ORDER BY round DESC, id DESC LIMIT 1").get(item);
+    const review = this.q("SELECT * FROM reviews WHERE item = ? AND state = 'finished' AND outcome = 'pass' AND attempt = ? ORDER BY round DESC, id DESC LIMIT 1").get(item, row.attempt);
     if (!review) return null;
     return { receiptId: String(review.id), snapshot: { sha: review.snapshot, tree: review.snapshot_tree, baseline: review.baseline } };
   }
@@ -956,8 +956,8 @@ export class Store {
       // L3c guards, before any write: integration-pending requires a finished passing review,
       // and integrated is reachable only through completeIntegration (the integrating flag).
       if (to === 'integration-pending') {
-        const review = this.q('SELECT state, outcome FROM reviews WHERE item = ? ORDER BY round DESC, id DESC LIMIT 1').get(id);
-        if (!review || review.state !== 'finished' || review.outcome !== 'pass') {
+        const review = this.q('SELECT state, outcome, attempt FROM reviews WHERE item = ? ORDER BY round DESC, id DESC LIMIT 1').get(id);
+        if (!review || review.state !== 'finished' || review.outcome !== 'pass' || review.attempt !== item.attempt) {
           throw new OrchError('an item becomes integration-pending only after a finished passing review', 'foreman-bad-transition');
         }
       }
