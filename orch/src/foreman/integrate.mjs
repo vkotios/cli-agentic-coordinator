@@ -120,8 +120,8 @@ export function assembleItem(input) {
  *   5. a `preparing` integrate delivery row is written BEFORE the ref is touched;
  *   6. the ref is advanced compare-and-swap (the row fails only when the ref is proven
  *      still at the tip; otherwise it stays `preparing` for reconcile);
- *   7. the ref and the new commit are read back and must match the assembly (a failed
- *      read-back leaves the row `preparing`; a mismatch fails it);
+ *   7. the ref and the new commit are read back and must match the assembly (a definitive
+ *      mismatch fails the row; an unknown or transient read-back leaves it `preparing`);
  *   8. one store transaction records the plan head, the item state and the delivery.
  * Never throws for an expected failure.
  * @param {{store: any, repo: string, plan: string, item: string, snapshot: {sha: string, tree: string, baseline: string}, receiptId: string, seam: (input: {plan: string, item: string, commit: string, tree: string, parent: string, mode: string}) => any, actor: string, git?: any}} input
@@ -218,6 +218,10 @@ export async function integrateItem(input) {
   }
   // 7. Read back: the ref must name the new commit, and the commit must carry the assembled
   // tree with the single parent tip. The ref is NOT moved back on a mismatch: it moved, a person decides.
+  // Only DEFINITIVE evidence fails the row: a ref resolving to another commit, commit facts that
+  // contradict the assembly, or a refusal proving the object is not the expected commit. An
+  // unknown or transient read-back (no commit, or the inspection could not be set up) leaves
+  // the row `preparing` so reconcileIntegrations decides against the actual ref.
   let back, facts;
   try {
     back = git.resolveCommit(repo, ref);
@@ -229,7 +233,10 @@ export async function integrateItem(input) {
     return { ok: false, reason: 'read-back-mismatch', error: message, expected: commit, actual: null, delivery: row.id, ref_moved: true };
   }
   const factsOk = !!facts && facts.ok === true && facts.tree === tree && Array.isArray(facts.parents) && facts.parents.length === 1 && facts.parents[0] === tip;
-  if (back !== commit || !factsOk) {
+  const definitive = (typeof back === 'string' && HEX40.test(back) && back !== commit)
+    || (!!facts && facts.ok === true && !factsOk)
+    || (!!facts && facts.ok === false && facts.setup !== true);
+  if (definitive) {
     const error = back !== commit
       ? `read-back mismatch: ${ref} resolves to ${back === null ? 'no commit' : back}, not ${commit}`
       : `read-back mismatch: commit ${commit} does not carry tree ${tree} with the single parent ${tip}`;
@@ -237,6 +244,14 @@ export async function integrateItem(input) {
     const actual = { ref: back, tree: facts && facts.ok === true ? facts.tree : null, parents: facts && facts.ok === true ? facts.parents : null };
     try { store.finishDelivery(row.id, 'failed', { error, expected, actual }, actor); } catch { /* the row stays preparing for reconciliation */ }
     return { ok: false, reason: 'read-back-mismatch', error, expected, actual, delivery: row.id, ref_moved: true };
+  }
+  if (back !== commit || !factsOk) {
+    // Unknown or transient read-back after the ref moved: the row stays `preparing`.
+    const detail = back === null
+      ? `${ref} did not resolve to a commit`
+      : (facts && facts.error) || 'the new commit could not be inspected';
+    const error = `read-back unknown: ${oneLine(detail)}`;
+    return { ok: false, reason: 'read-back-mismatch', error, expected: commit, actual: null, delivery: row.id, ref_moved: true };
   }
   // 8. Record everything in one transaction. The `preparing` row is left as it is on a throw.
   let completed;
@@ -260,11 +275,16 @@ function reconcileOne({ store, repo, plan, ref, row, actor, git }) {
     try { store.finishDelivery(row.id, state, data, actor); return null; }
     catch (error) { return oneLine(error); }
   };
+  // A finish that returned an error (the finishDelivery threw) is not a terminal outcome: the
+  // row is still `preparing`, so the result is retry-pending and a later reconcile decides again.
+  const finished = (outcome, error, extra) => error
+    ? { delivery: row.id, item: row.item ?? null, outcome: 'retry-pending', error }
+    : { delivery: row.id, item: row.item ?? null, outcome, ...extra };
   const target = typeof row.target_sha === 'string' ? row.target_sha.toLowerCase() : null;
   const before = typeof row.before_sha === 'string' ? row.before_sha.toLowerCase() : null;
   if (row.data?.ref !== ref) {
     const error = finish('failed', { ref: row.data?.ref ?? null, expected: ref, reason: 'the delivery row names another ref' });
-    return { delivery: row.id, item: row.item ?? null, outcome: 'failed-unexpected-ref', ...(error ? { error } : {}) };
+    return finished('failed-unexpected-ref', error);
   }
   let actual = null;
   try { actual = git.resolveCommit(repo, ref); } catch { actual = null; }
@@ -285,26 +305,27 @@ function reconcileOne({ store, repo, plan, ref, row, actor, git }) {
     }
     if (planNow && planNow.head_sha === target && itemNow && itemNow.state === 'integrated') {
       const finishError = finish('done', null);
-      return { delivery: row.id, item: row.item, outcome: 'finished', ...(finishError ? { error: finishError } : {}) };
+      return finished('finished', finishError);
     }
     const finishError = finish('failed', { ref, expected: target, actual, plan_head: planNow?.head_sha ?? null, item_state: itemNow?.state ?? null });
-    return { delivery: row.id, item: row.item, outcome: 'failed-inconsistent', ...(finishError ? { error: finishError } : {}) };
+    return finished('failed-inconsistent', finishError);
   }
   if (before !== null && actual === before) {
     // The ref never moved.
     const finishError = finish('abandoned', { reason: 'ref was not moved' });
-    return { delivery: row.id, item: row.item, outcome: 'abandoned', ...(finishError ? { error: finishError } : {}) };
+    return finished('abandoned', finishError);
   }
   // The ref is anywhere else, or does not resolve: fail and leave the ref untouched.
   const finishError = finish('failed', { ref, expected: target, actual });
-  return { delivery: row.id, item: row.item, outcome: 'failed-unexpected-ref', ...(finishError ? { error: finishError } : {}) };
+  return finished('failed-unexpected-ref', finishError);
 }
 
 /**
  * Reconcile every `preparing` integrate delivery of the plan against the actual plan ref
  * (L3b): a row whose ref landed is completed or finished, a row whose ref never moved is
- * abandoned, anything else is failed. A reconcile never moves a ref and never throws for
- * an expected failure.
+ * abandoned, anything else is failed. A store read or finish that fails never touched the
+ * row: it stays `preparing` and is reported as `retry-pending`. A reconcile never moves a
+ * ref and never throws for an expected failure.
  * @param {{store: any, repo: string, plan: string, actor: string, git?: any}} input
  * @returns {{ok: true, results: {delivery: number, item: string|null, outcome: string, error?: string}[]} | {ok: false, reason: string, error?: string}}
  */
@@ -339,7 +360,9 @@ export function reconcileIntegrations(input) {
     try {
       results.push(reconcileOne({ store, repo, plan, ref, row, actor, git }));
     } catch (error) {
-      results.push({ delivery: row.id, item: row.item ?? null, outcome: 'failed-inconsistent', error: oneLine(error) });
+      // A throw escaping reconcileOne (a store read failed) never touched the row: it stays
+      // `preparing`, so the result is retry-pending, not a terminal failure.
+      results.push({ delivery: row.id, item: row.item ?? null, outcome: 'retry-pending', error: oneLine(error) });
     }
   }
   return { ok: true, results };
