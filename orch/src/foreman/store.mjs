@@ -10,7 +10,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { OrchError } from '../errors.mjs';
-import { TRANSITIONS, PRIORITIES, isProjectId, isItemId, STATES, PARK_TAGS, sha256Hex } from './schema.mjs';
+import { TRANSITIONS, PRIORITIES, isProjectId, isItemId, STATES, PARK_TAGS, sha256Hex, LIVE_PLAN_STATES, isLivePlanState, DELIVERING_PLAN_STATES } from './schema.mjs';
 import { decideNext } from './review-decision.mjs';
 import { decideAttempt } from './review-attempt.mjs';
 import { renderCorrectionContract } from './review-contract.mjs';
@@ -18,7 +18,7 @@ import { gitSafe } from './git.mjs';
 import { verifyRestoredSnapshot } from './review-restore.mjs';
 import { loadConfig } from '../config.mjs';
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 const QUEUE_REVIEW = Symbol('queueReview');
 const OVERRIDE_REVIEW = Symbol('overrideReview');
 
@@ -208,9 +208,97 @@ const MIGRATIONS = [
       if (!row.text_sha256) db.prepare('UPDATE goals SET text_sha256 = ? WHERE project = ? AND id = ?').run(sha256Hex(row.text), row.project, row.id);
     }
   },
+  // 8: plan delivery foundations (L1). The plans table is rebuilt because SQLite cannot
+  // alter a CHECK constraint; the rebuild triggers when the stored CREATE statement is
+  // missing any of the five new plan states, and it copies every column the old table has
+  // (so delivery columns already populated are never lost). The deliveries table is the
+  // crash-safety record for ref moves.
+  // Idempotent: a database downgraded for testing may already carry the v8 tables/columns.
+  (store) => {
+    const db = store.db;
+    const plansSql = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'plans'").get()?.sql ?? '';
+    const oldCols = new Set(db.prepare('PRAGMA table_info(plans)').all().map((c) => c.name));
+    const deliveryCols = ['branch', 'base', 'base_sha', 'pr_number', 'head_sha', 'updated_at'];
+    const rebuild = !['integrating', 'plan-review', 'pr-open', 'merged', 'failed'].every((state) => plansSql.includes(`'${state}'`));
+    // A downgraded database may still carry delivery rows that reference plans; with
+    // foreign keys on, dropping plans would fail, so the deliveries table is set aside
+    // (rows preserved) around the plans rebuild and restored afterwards.
+    const hasDeliveries = !!db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'deliveries'").get();
+    if (rebuild && hasDeliveries) {
+      db.exec(`
+      CREATE TABLE deliveries_migrate(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        plan_id TEXT NOT NULL,
+        item TEXT,
+        kind TEXT NOT NULL CHECK(kind IN ('plan-branch','integrate','push','pr')),
+        state TEXT NOT NULL CHECK(state IN ('preparing','done','failed','abandoned')),
+        before_sha TEXT,
+        target_sha TEXT,
+        data_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO deliveries_migrate(id, plan_id, item, kind, state, before_sha, target_sha, data_json, created_at, updated_at)
+        SELECT id, plan_id, item, kind, state, before_sha, target_sha, data_json, created_at, updated_at FROM deliveries;
+      DROP TABLE deliveries;
+      `);
+    }
+    if (rebuild) {
+      db.exec(`
+      CREATE TABLE plans_v8(
+        id TEXT PRIMARY KEY,
+        project TEXT NOT NULL REFERENCES projects(id),
+        goal TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('proposed','approved','superseded','integrating','plan-review','pr-open','merged','failed')),
+        actor TEXT NOT NULL,
+        at TEXT NOT NULL,
+        branch TEXT,
+        base TEXT,
+        base_sha TEXT,
+        pr_number INTEGER,
+        head_sha TEXT,
+        updated_at TEXT
+      );
+      INSERT INTO plans_v8(id, project, goal, sha256, state, actor, at, branch, base, base_sha, pr_number, head_sha, updated_at)
+        SELECT id, project, goal, sha256, state, actor, at, ${deliveryCols.map((c) => (oldCols.has(c) ? c : 'NULL')).join(', ')} FROM plans;
+      DROP TABLE plans;
+      ALTER TABLE plans_v8 RENAME TO plans;
+      `);
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS plans_project_goal ON plans(project, goal, state);');
+    const planCols = new Set(db.prepare('PRAGMA table_info(plans)').all().map((c) => c.name));
+    for (const column of ['branch TEXT', 'base TEXT', 'base_sha TEXT', 'pr_number INTEGER', 'head_sha TEXT', 'updated_at TEXT']) {
+      if (!planCols.has(column.split(' ')[0])) db.exec(`ALTER TABLE plans ADD COLUMN ${column};`);
+    }
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS deliveries(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      plan_id TEXT NOT NULL REFERENCES plans(id),
+      item TEXT REFERENCES items(id),
+      kind TEXT NOT NULL CHECK(kind IN ('plan-branch','integrate','push','pr')),
+      state TEXT NOT NULL CHECK(state IN ('preparing','done','failed','abandoned')),
+      before_sha TEXT,
+      target_sha TEXT,
+      data_json TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS deliveries_plan_state ON deliveries(plan_id, state);
+    `);
+    if (rebuild && hasDeliveries) {
+      db.exec(`
+      INSERT INTO deliveries(id, plan_id, item, kind, state, before_sha, target_sha, data_json, created_at, updated_at)
+        SELECT id, plan_id, item, kind, state, before_sha, target_sha, data_json, created_at, updated_at FROM deliveries_migrate;
+      DROP TABLE deliveries_migrate;
+      `);
+    }
+  },
 ];
 
 const PRIORITY_RANK = Object.fromEntries(PRIORITIES.map((p, i) => [p, i]));
+/** The kinds of ref move a delivery row records. */
+const DELIVERY_KINDS = ['plan-branch', 'integrate', 'push', 'pr'];
 
 export function foremanDir(stateRoot) {
   return path.join(stateRoot, 'foreman');
@@ -266,6 +354,8 @@ export class Store {
   constructor(file) {
     this.file = file;
     this.depth = 0;
+    /** True only while completeIntegration runs its own transition to integrated. */
+    this.integrating = false;
     this.db = new DatabaseSync(file);
     try {
       this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
@@ -410,6 +500,7 @@ export class Store {
       let effective = status;
       if (newHash !== oldHash && goal.status === 'approved' && status === 'approved') effective = 'proposed';
       if (newHash !== oldHash) {
+        this.assertNoDeliveringPlan(project, id, 'changing the goal text');
         // Invalidate previously proposed or approved plans whenever goal text changes so
         // approving or re-approving the goal never dispatches a plan tied to prior goal text.
         const superseded = this.q("SELECT id FROM plans WHERE project = ? AND goal = ? AND state IN ('proposed', 'approved')").all(project, id);
@@ -475,7 +566,7 @@ export class Store {
       const goal = this.ensureGoal(item.project, item.goal_ref, actor);
       if (goal?.status === 'met') throw new OrchError(`goal ${item.project}/${item.goal_ref} is already met; reopen it before adding items`, 'foreman-goal-met');
     }
-    const unmet = item.depends_on.filter((dep) => this.q('SELECT state FROM items WHERE id = ?').get(dep)?.state !== 'done');
+    const unmet = item.depends_on.filter((dep) => !this.dependencySatisfied(this.q('SELECT * FROM items WHERE id = ?').get(dep), planId));
     const state = unmet.length ? 'blocked' : 'ready';
     const at = nowIso();
     const { handoff, notes, out_of_scope: outOfScope, ...rest } = item;
@@ -518,6 +609,7 @@ export class Store {
     return this.tx(() => {
       const project = this.getProject(plan.project);
       if (!project) throw new OrchError(`project ${plan.project} is not registered (orch foreman project add ...)`, 'foreman-no-project');
+      this.assertNoDeliveringPlan(plan.project, plan.goal.id, 'a replacement plan');
       // The goal exists or is created proposed; changed text re-hashes and un-approves it.
       let goal = this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal.id);
       let goalTextChanged = false;
@@ -568,6 +660,7 @@ export class Store {
       if (!plan) throw new OrchError(`no such plan: ${id}`, 'foreman-no-plan');
       if (typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(sha256)) throw new OrchError('plan approval needs the plan sha256 (64 hex characters)', 'foreman-bad-sha');
       if (plan.state !== 'proposed') throw new OrchError(`plan ${id} is ${plan.state}; only a proposed plan can be approved`, 'foreman-plan-state');
+      this.assertNoDeliveringPlan(plan.project, plan.goal, 'approving a second plan', id);
       if (plan.sha256 !== sha256.toLowerCase()) throw new OrchError(`sha256 mismatch for plan ${id}: the plan is ${plan.sha256}, not ${sha256.toLowerCase()}`, 'foreman-plan-sha-mismatch');
       this.q("UPDATE plans SET state = 'approved' WHERE id = ?").run(id);
       this.event('plan-approved', { actor, data: { plan: id, project: plan.project, goal: plan.goal, sha256: plan.sha256 } });
@@ -576,8 +669,9 @@ export class Store {
   }
 
   /**
-   * Close a goal as 'met' only when every item referencing it is done or archived (or a
-   * future 'integrated'). Otherwise refuse and list every open item with its state. On
+   * Close a goal as 'met' only when every item referencing it is done or archived, or
+   * integrated (a live item state: the work is merged but the item is not yet done).
+   * Otherwise refuse and list every open item with its state. On
    * success a completion receipt lists each item with its acceptance checks and any
    * recorded snapshot/integration sha.
    */
@@ -620,6 +714,289 @@ export class Store {
     });
   }
 
+  // ---- deliveries ---------------------------------------------------------------------
+
+  /** One delivery row with `data` parsed, or null. */
+  getDelivery(id) {
+    const row = this.q('SELECT * FROM deliveries WHERE id = ?').get(id);
+    return row ? { ...row, data: row.data_json ? JSON.parse(row.data_json) : null, data_json: undefined } : null;
+  }
+
+  /**
+   * Record the start of a ref move as a `preparing` row before any side effect, so a crash
+   * leaves evidence to reconcile against the actual refs. The actor is required (the event
+   * needs one). Returns the inserted row with `data` parsed.
+   * @param {{plan: string, item?: string|null, kind: string, beforeSha?: string|null, targetSha?: string|null, data?: any, actor: string}} param0
+   */
+  beginDelivery({ plan, item = null, kind, beforeSha = null, targetSha = null, data = null, actor }) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('a delivery needs an actor', 'foreman-actor');
+    return this.tx(() => {
+      if (!DELIVERY_KINDS.includes(kind)) throw new OrchError(`invalid delivery kind ${kind}`, 'foreman-bad-delivery');
+      if (!this.getPlan(plan)) throw new OrchError(`no such plan: ${plan}`, 'foreman-no-plan');
+      if (item !== null && item !== undefined) {
+        const row = this.q('SELECT plan_id FROM items WHERE id = ?').get(item);
+        if (!row) throw new OrchError(`no such item: ${item}`, 'foreman-no-item');
+        if (row.plan_id !== plan) throw new OrchError(`item ${item} does not belong to plan ${plan}`, 'foreman-bad-delivery');
+      }
+      // L3c seam guard, inside the transaction: an integrate delivery may only begin while
+      // the item is still integration-pending. An item that already left integration-pending
+      // (its item-integration-pending event is recorded) must not get a new preparing row,
+      // or the ref could move for an item the store no longer records as pending.
+      if (kind === 'integrate') {
+        const state = item === null || item === undefined ? null : (this.q('SELECT state FROM items WHERE id = ?').get(item)?.state ?? null);
+        const leftPending = item !== null && item !== undefined &&
+          !!this.q("SELECT 1 FROM events WHERE item = ? AND kind = 'item-integration-pending' LIMIT 1").get(item);
+        if (state !== 'integration-pending' && (item === null || item === undefined || leftPending)) {
+          throw new OrchError(`an integrate delivery needs an integration-pending item, but item ${item ?? '(none)'} is ${state ?? 'missing'}`, 'foreman-bad-transition');
+        }
+      }
+      for (const sha of [beforeSha, targetSha]) {
+        if (sha !== null && (typeof sha !== 'string' || !/^[a-f0-9]{40}$/i.test(sha))) {
+          throw new OrchError('a delivery sha must be null or 40 hex characters', 'foreman-bad-delivery');
+        }
+      }
+      // Shas are stored lower-case, so a read-back comparison never depends on the caller's case.
+      const before = beforeSha === null ? null : String(beforeSha).toLowerCase();
+      const target = targetSha === null ? null : String(targetSha).toLowerCase();
+      const at = nowIso();
+      const info = this
+        .q("INSERT INTO deliveries(plan_id, item, kind, state, before_sha, target_sha, data_json, created_at, updated_at) VALUES (?,?,?,'preparing',?,?,?,?,?)")
+        .run(plan, item, kind, before, target, data === null ? null : JSON.stringify(data), at, at);
+      const row = this.getDelivery(Number(info.lastInsertRowid));
+      this.event('delivery-started', { item: item ?? null, actor, data: { delivery: row.id, plan, kind } });
+      return row;
+    });
+  }
+
+  /**
+   * Finish a `preparing` delivery as `done`, `failed` or `abandoned`. Only a preparing row
+   * can be finished (a second finish changes nothing and throws). `data`, when not null,
+   * replaces the recorded `data_json`.
+   * @param {number|string} id
+   * @param {string} state
+   * @param {any} data null leaves the recorded data_json unchanged
+   * @param {string} actor
+   */
+  finishDelivery(id, state, data, actor) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('a delivery needs an actor', 'foreman-actor');
+    if (data === undefined || data === null) data = null;
+    return this.tx(() => {
+      if (!['done', 'failed', 'abandoned'].includes(state)) throw new OrchError(`invalid delivery state ${state}`, 'foreman-bad-delivery');
+      const row = this.q('SELECT * FROM deliveries WHERE id = ?').get(id);
+      if (!row) throw new OrchError(`no such delivery: ${id}`, 'foreman-no-delivery');
+      if (row.state !== 'preparing') throw new OrchError(`delivery ${id} is ${row.state}; only a preparing delivery can be finished`, 'foreman-delivery-state');
+      this.q('UPDATE deliveries SET state = ?, data_json = ?, updated_at = ? WHERE id = ?')
+        .run(state, data === null ? row.data_json : JSON.stringify(data), nowIso(), id);
+      this.event('delivery-finished', { item: row.item, actor, data: { delivery: Number(id), plan: row.plan_id, kind: row.kind, from: row.state, to: state } });
+      return this.getDelivery(Number(id));
+    });
+  }
+
+  /**
+   * Record one finished integration atomically (L3b): the plan head moves from `fromSha` to
+   * `toSha` (compare-and-swap on the recorded head), the item becomes `integrated`, the
+   * `preparing` integrate delivery becomes `done`, and one `plan-head-advanced` event is
+   * written, all in one transaction. Every precondition is checked before anything is
+   * written; any refusal throws an OrchError and the transaction rolls back, so nothing
+   * changes. The ref itself is moved by the caller (git.mjs advanceRef) before this runs.
+   * @param {{plan: string, item: string, delivery: number|string, fromSha: string, toSha: string, actor: string}} param0
+   */
+  completeIntegration({ plan, item, delivery, fromSha, toSha, actor }) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('completing an integration needs an actor', 'foreman-actor');
+    return this.tx(() => {
+      for (const [name, sha] of [['fromSha', fromSha], ['toSha', toSha]]) {
+        if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) {
+          throw new OrchError(`${name} must be a lower-case 40-hex commit id`, 'foreman-bad-delivery');
+        }
+      }
+      if (fromSha === toSha) throw new OrchError('fromSha and toSha must differ: an integration moves the plan head', 'foreman-bad-delivery');
+      const planRow = this.q('SELECT * FROM plans WHERE id = ?').get(plan);
+      if (!planRow) throw new OrchError(`no such plan: ${plan}`, 'foreman-no-plan');
+      if (!isLivePlanState(planRow.state)) throw new OrchError(`plan ${plan} is ${planRow.state}; only a live plan can be integrated into`, 'foreman-plan-state');
+      if (planRow.head_sha !== fromSha) throw new OrchError(`plan ${plan} has head_sha ${planRow.head_sha}, not ${fromSha}`, 'foreman-plan-state');
+      const itemRow = this.q('SELECT * FROM items WHERE id = ?').get(item);
+      if (!itemRow) throw new OrchError(`no such item: ${item}`, 'foreman-no-item');
+      if (itemRow.plan_id !== plan) throw new OrchError(`item ${item} does not belong to plan ${plan}`, 'foreman-bad-delivery');
+      if (itemRow.state !== 'integration-pending') throw new OrchError(`item ${item} is ${itemRow.state}; only an integration-pending item can be integrated`, 'foreman-bad-transition');
+      const row = this.q('SELECT * FROM deliveries WHERE id = ?').get(delivery);
+      if (!row) throw new OrchError(`no such delivery: ${delivery}`, 'foreman-no-delivery');
+      if (row.state !== 'preparing') throw new OrchError(`delivery ${delivery} is ${row.state}; only a preparing delivery can be completed`, 'foreman-delivery-state');
+      if (row.kind !== 'integrate' || row.item !== item || row.plan_id !== plan) {
+        throw new OrchError(`delivery ${delivery} is not an integrate delivery of item ${item} in plan ${plan}`, 'foreman-bad-delivery');
+      }
+      if (row.before_sha !== fromSha || row.target_sha !== toSha) {
+        throw new OrchError(`delivery ${delivery} records ${row.before_sha} -> ${row.target_sha}, not ${fromSha} -> ${toSha}`, 'foreman-bad-delivery');
+      }
+      const info = this.q('UPDATE plans SET head_sha = ?, updated_at = ? WHERE id = ? AND head_sha = ?').run(toSha, nowIso(), plan, fromSha);
+      if (Number(info.changes) !== 1) throw new OrchError(`plan ${plan} no longer has head_sha ${fromSha}`, 'foreman-plan-state');
+      this.integrating = true;
+      try {
+        this.transition(item, 'integrated', { actor, reason: 'integrated into the plan branch', data: { plan, delivery, from_sha: fromSha, plan_head: toSha } });
+      } finally {
+        this.integrating = false;
+      }
+      this.finishDelivery(delivery, 'done', null, actor);
+      this.event('plan-head-advanced', { item, actor, data: { plan, from: fromSha, to: toSha, item, delivery } });
+      return { plan: this.getPlan(plan), item: this.getItem(item) };
+    });
+  }
+
+  /**
+   * The review receipt that authorizes integrating `item`: the latest finished passing
+   * review, shaped for integrateItem. Null unless the item is integration-pending with
+   * such a review. When an advice restore is bound to that passing review (the
+   * `accepted-restore:<item>` record names its review id), the accepted restored snapshot
+   * tuple replaces the reviewed one, because the reviews row keeps the pre-revert
+   * evidence; a restore that cannot be matched to the passing review refuses the input.
+   * @param {string} item
+   * @returns {{receiptId: string, snapshot: {sha: string, tree: string, baseline: string}}|null}
+   */
+  integrationInputs(item) {
+    const row = this.getItem(item);
+    if (!row || row.state !== 'integration-pending') return null;
+    const review = this.q("SELECT * FROM reviews WHERE item = ? AND state = 'finished' AND outcome = 'pass' AND attempt = ? ORDER BY round DESC, id DESC LIMIT 1").get(item, row.attempt);
+    if (!review) return null;
+    // An advice restore bound to this passing review replaces the reviewed tuple: the
+    // accepted-restore record is the binding authority (the reviews row keeps the
+    // pre-revert evidence). A restore record that cannot be matched to the passing review
+    // (wrong review id, unreadable, malformed tuple) refuses the input.
+    const raw = this.kvGet(`accepted-restore:${item}`);
+    if (raw !== null) {
+      let restored = null;
+      try { restored = JSON.parse(raw); } catch { restored = null; }
+      if (!restored || restored.reviewId !== review.id ||
+          typeof restored.snapshot !== 'string' || !restored.snapshot ||
+          typeof restored.tree !== 'string' || !restored.tree ||
+          typeof restored.baseline !== 'string' || !restored.baseline) return null;
+      return { receiptId: String(review.id), snapshot: { sha: restored.snapshot, tree: restored.tree, baseline: restored.baseline } };
+    }
+    return { receiptId: String(review.id), snapshot: { sha: review.snapshot, tree: review.snapshot_tree, baseline: review.baseline } };
+  }
+
+  /** Deliveries ordered by id, filtered by plan and/or state, each with `data` parsed. */
+  /** @param {{plan?: string, state?: string}} [param0] */
+  listDeliveries({ plan, state } = {}) {
+    const where = [];
+    const args = [];
+    if (plan) { where.push('plan_id = ?'); args.push(plan); }
+    if (state) { where.push('state = ?'); args.push(state); }
+    return this
+      .q(`SELECT * FROM deliveries ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id`)
+      .all(...args)
+      .map((row) => ({ ...row, data: row.data_json ? JSON.parse(row.data_json) : null, data_json: undefined }));
+  }
+
+  /**
+   * Record a plan's branch on the plan row (L2): `branch` must be exactly
+   * `orch/plan/<planId>`, the shas must be lower-case 40-hex ids and `base` a non-empty
+   * branch name. The plan must exist and be in a live plan state. When the plan already
+   * has a branch, identical values are a no-op; different values are refused. Otherwise
+   * the columns are set, `updated_at` is refreshed and a `plan-branch-created` event is
+   * written in the same transaction. Recording the FIRST branch of an `approved` plan
+   * as part of a delivery (a `plan-branch` delivery row exists for the plan, which is
+   * always the case in the ensurePlanBranch flow) also moves the plan to `integrating`
+   * in that same transaction (the schema allows approved -> integrating), so the plan
+   * is delivery-protected from the moment its branch exists; an approved plan without
+   * a branch can still be replaced.
+   * @param {string} planId
+   * @param {{branch: string, base: string, baseSha: string, headSha: string}} param1
+   * @param {string} actor
+   */
+  setPlanBranch(planId, { branch, base, baseSha, headSha }, actor) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('a plan branch needs an actor', 'foreman-actor');
+    return this.tx(() => {
+      const plan = this.q('SELECT * FROM plans WHERE id = ?').get(planId);
+      if (!plan) throw new OrchError(`no such plan: ${planId}`, 'foreman-no-plan');
+      if (!isLivePlanState(plan.state)) throw new OrchError(`plan ${planId} is ${plan.state}; only a live plan can take a branch`, 'foreman-plan-state');
+      if (branch !== `orch/plan/${planId}`) throw new OrchError(`the plan branch of ${planId} must be orch/plan/${planId}, not ${String(branch)}`, 'foreman-bad-delivery');
+      for (const [name, sha] of [['baseSha', baseSha], ['headSha', headSha]]) {
+        if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) {
+          throw new OrchError(`${name} must be a lower-case 40-hex commit id`, 'foreman-bad-delivery');
+        }
+      }
+      if (typeof base !== 'string' || !base.trim()) throw new OrchError('base must be a non-empty branch name', 'foreman-bad-delivery');
+      if (plan.branch) {
+        if (plan.branch === branch && plan.base === base && plan.base_sha === baseSha && plan.head_sha === headSha) return this.getPlan(planId);
+        throw new OrchError(`plan ${planId} already has branch ${plan.branch} (base ${plan.base}, base_sha ${plan.base_sha}, head_sha ${plan.head_sha})`, 'foreman-plan-state');
+      }
+      const branchDelivery = this.q("SELECT 1 AS one FROM deliveries WHERE plan_id = ? AND kind = 'plan-branch' LIMIT 1").get(planId);
+      const state = plan.state === 'approved' && branchDelivery ? 'integrating' : plan.state;
+      this.q('UPDATE plans SET branch = ?, base = ?, base_sha = ?, head_sha = ?, state = ?, updated_at = ? WHERE id = ?').run(branch, base, baseSha, headSha, state, nowIso(), planId);
+      this.event('plan-branch-created', { actor, data: { plan: planId, branch, base, base_sha: baseSha } });
+      return this.getPlan(planId);
+    });
+  }
+
+  /** Plans of one (project, goal) that are being delivered, ordered by id. */
+  deliveringPlans(project, goal) {
+    // The quoted list is built from the frozen constant in code, never from an argument.
+    const states = DELIVERING_PLAN_STATES.map((s) => `'${s}'`).join(', ');
+    const rows = this.q(`SELECT id, state FROM plans WHERE project = ? AND goal = ? AND state IN (${states}) ORDER BY id`).all(project, goal);
+    return rows.map((r) => ({ id: r.id, state: r.state }));
+  }
+
+  /**
+   * Refuse `what` while a plan of this (project, goal) is being delivered: the plan branch
+   * is protected until the plan is explicitly abandoned. `exceptPlanId` never blocks itself.
+   */
+  assertNoDeliveringPlan(project, goal, what, exceptPlanId = null) {
+    const delivering = this.deliveringPlans(project, goal).filter((p) => p.id !== exceptPlanId);
+    if (delivering.length) {
+      const listed = delivering.map((p) => `plan ${p.id} (${p.state})`).join(', ');
+      throw new OrchError(`${what} refused: ${listed} of goal ${project}/${goal} is being delivered; abandon it first`, 'foreman-plan-delivering');
+    }
+  }
+
+  /**
+   * Abandon a live plan: it becomes `failed`, so its items stop dispatching and its goal
+   * accepts a replacement. The plan branch ref, if any, is left where it is (removing it is
+   * not part of abandoning). Items, deliveries, goals and git refs are not touched.
+   * Refused with `foreman-delivery-in-flight` while the plan still has a `preparing`
+   * delivery: reconcileIntegrations must resolve that row first (it needs a live plan),
+   * otherwise the recorded head could stay behind a ref that already moved. With
+   * `options.force` the operator can abandon anyway: each `preparing` delivery of the plan
+   * is finished as `abandoned` in the same transaction, before the plan update, and the
+   * `plan-abandoned` event data carries `forced: true` and the abandoned delivery ids.
+   * @param {string} id
+   * @param {string} actor
+   * @param {string|null} [reason] one line, at most 200 characters
+   * @param {{force?: boolean}} [options] `force: true` abandons a plan with a preparing delivery in flight
+   */
+  abandonPlan(id, actor, reason = null, options = {}) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('abandoning a plan needs an actor', 'foreman-actor');
+    const force = !!options && options.force === true;
+    return this.tx(() => {
+      const plan = this.q('SELECT * FROM plans WHERE id = ?').get(id);
+      if (!plan) throw new OrchError(`no such plan: ${id}`, 'foreman-no-plan');
+      if (!isLivePlanState(plan.state)) throw new OrchError(`plan ${id} is ${plan.state}; only a live plan can be abandoned`, 'foreman-plan-state');
+      let why = null;
+      if (reason !== null && reason !== undefined) {
+        if (typeof reason !== 'string' || reason.length > 200 || /[\r\n]/.test(reason)) {
+          throw new OrchError('the abandon reason must be one line of at most 200 characters', 'foreman-reason');
+        }
+        why = reason.trim();
+      }
+      // Before any write: a plan with an unresolved `preparing` delivery cannot be abandoned
+      // unless the operator forces it.
+      const preparing = this.q("SELECT * FROM deliveries WHERE plan_id = ? AND state = 'preparing' ORDER BY id").all(id);
+      if (preparing.length && !force) {
+        throw new OrchError(`plan ${id} has a preparing delivery; reconcile it first`, 'foreman-delivery-in-flight');
+      }
+      const abandonedDeliveries = [];
+      for (const row of preparing) {
+        this.finishDelivery(row.id, 'abandoned', { reason: 'plan abandoned by the operator with the delivery in flight', forced: true }, actor);
+        abandonedDeliveries.push(Number(row.id));
+      }
+      this.q("UPDATE plans SET state = 'failed', updated_at = ? WHERE id = ?").run(nowIso(), id);
+      const data = {
+        plan: id, project: plan.project, goal: plan.goal, from: plan.state, branch: plan.branch ?? null, reason: why,
+        ...(force && abandonedDeliveries.length ? { forced: true, deliveries: abandonedDeliveries } : {}),
+      };
+      this.event('plan-abandoned', { actor, data });
+      return this.getPlan(id);
+    });
+  }
+
   getItem(id) {
     const item = rowItem(this.q('SELECT * FROM items WHERE id = ?').get(id));
     if (!item) return null;
@@ -650,6 +1027,9 @@ export class Store {
     return this.tx(() => {
       const item = this.q('SELECT * FROM items WHERE id = ?').get(id);
       if (!item) throw new OrchError(`no such item: ${id}`, 'foreman-no-item');
+      if (item.state === 'integrated' && (to === 'ready' || to === 'parked')) {
+        throw new OrchError('reopening an integrated item is not supported yet (dependents and goal state are not handled)', 'foreman-integrated-reopen');
+      }
       if (verifiedReview) {
         const run = this.currentRun(id);
         const review = this.q("SELECT seq FROM events WHERE item = ? AND kind = 'item-needs-review' ORDER BY seq DESC LIMIT 1").get(id);
@@ -663,6 +1043,25 @@ export class Store {
       if (!TRANSITIONS[item.state].includes(to)) {
         throw new OrchError(`item ${id} cannot go from ${item.state} to ${to}`, 'foreman-bad-transition');
       }
+      // L3c guards, before any write: integration-pending requires a finished passing review,
+      // and integrated is reachable only through completeIntegration (the integrating flag).
+      if (to === 'integration-pending') {
+        const review = this.q('SELECT state, outcome, attempt FROM reviews WHERE item = ? ORDER BY round DESC, id DESC LIMIT 1').get(id);
+        if (!review || review.state !== 'finished' || review.outcome !== 'pass' || review.attempt !== item.attempt) {
+          throw new OrchError('an item becomes integration-pending only after a finished passing review', 'foreman-bad-transition');
+        }
+      }
+      if (to === 'integrated' && this.integrating !== true) {
+        throw new OrchError('an item becomes integrated only through completeIntegration', 'foreman-bad-transition');
+      }
+      // L3c in-flight guard, before any write: an integration-pending item with a `preparing`
+      // integrate delivery cannot leave integration-pending (except to integrated through
+      // completeIntegration) until reconcileIntegrations resolves the row; parking it now
+      // would strand the plan after a crash.
+      if (item.state === 'integration-pending' && to !== 'integrated' &&
+          this.q("SELECT 1 FROM deliveries WHERE item = ? AND kind = 'integrate' AND state = 'preparing' LIMIT 1").get(id)) {
+        throw new OrchError('an integration-pending item with an integrate delivery in flight cannot leave integration-pending until reconcileIntegrations resolves it', 'foreman-integration-in-flight');
+      }
       if ((to === 'reviewing' && queueReviewToken !== QUEUE_REVIEW) || 'state' in patch) {
         throw new OrchError('reviewing must be entered through queueReview', 'foreman-bad-transition');
       }
@@ -675,7 +1074,7 @@ export class Store {
       const sets = Object.keys(columns).map((k) => `${k} = ?`).join(', ');
       this.q(`UPDATE items SET ${sets} WHERE id = ?`).run(...Object.values(columns).map((v) => (typeof v === 'boolean' ? (v ? 1 : 0) : v)), id);
       this.event('item-' + to, { item: id, run: columns.run_id ?? item.run_id, actor, data: { from: item.state, reason, park_tag: parkTag, ...(data || {}) } });
-      if (to === 'done') this.refreshBlocked(actor);
+      if (['done', 'integrated', 'archived'].includes(to)) this.refreshBlocked(actor);
       return this.getItem(id);
     });
   }
@@ -711,19 +1110,39 @@ export class Store {
     });
   }
 
-  /** Items whose dependencies are all done become ready. Returns the ids promoted. */
-  refreshBlocked(actor) {
-    const rows = this
-      .q(
-        `SELECT i.id FROM items i WHERE i.state = 'blocked' AND NOT EXISTS (
-           SELECT 1 FROM deps d JOIN items x ON x.id = d.depends_on WHERE d.item = i.id AND x.state <> 'done')`,
-      )
-      .all();
-    for (const { id } of rows) {
-      this.q("UPDATE items SET state = 'ready', updated_at = ? WHERE id = ?").run(nowIso(), id);
-      this.event('item-ready', { item: id, actor, data: { from: 'blocked', reason: 'dependencies done' } });
+  /**
+   * True when `dep` (an items row) satisfies a dependency of an item bound to
+   * `dependentPlanId`: `done` always counts; `integrated` counts only when the dependency
+   * shares the dependent's plan (or either side has no plan), because an integrated change
+   * lives only on its own plan branch; `archived` counts only when an earlier item event
+   * shows it reached done (or integrated, same plan) before being archived. A missing row
+   * never satisfies.
+   * @param {any} dep
+   * @param {string|null} dependentPlanId
+   */
+  dependencySatisfied(dep, dependentPlanId) {
+    if (!dep) return false;
+    if (dep.state === 'done') return true;
+    const crossPlan = dependentPlanId != null && dep.plan_id != null && dep.plan_id !== dependentPlanId;
+    if (dep.state === 'integrated') return !crossPlan;
+    if (dep.state === 'archived') {
+      const kinds = crossPlan ? ['item-done'] : ['item-done', 'item-integrated'];
+      return !!this.q(`SELECT 1 FROM events WHERE item = ? AND kind IN (${kinds.map((k) => `'${k}'`).join(', ')}) LIMIT 1`).get(dep.id);
     }
-    return rows.map((r) => r.id);
+    return false;
+  }
+
+  /** Items whose dependencies are all satisfied become ready. Returns the ids promoted. */
+  refreshBlocked(actor) {
+    const promoted = [];
+    for (const item of this.q("SELECT * FROM items WHERE state = 'blocked'").all()) {
+      const deps = this.q('SELECT x.* FROM deps d JOIN items x ON x.id = d.depends_on WHERE d.item = ?').all(item.id);
+      if (!deps.every((dep) => this.dependencySatisfied(dep, item.plan_id))) continue;
+      this.q("UPDATE items SET state = 'ready', updated_at = ? WHERE id = ?").run(nowIso(), item.id);
+      this.event('item-ready', { item: item.id, actor, data: { from: 'blocked', reason: 'dependencies done' } });
+      promoted.push(item.id);
+    }
+    return promoted;
   }
 
   /** Edit the few fields an operator may change on a live item. */
@@ -738,6 +1157,7 @@ export class Store {
         else if (allowed[key]?.includes(value)) this.q(`UPDATE items SET ${key} = ?, updated_at = ? WHERE id = ?`).run(value, nowIso(), id);
         else throw new OrchError(`cannot set ${key} to ${value}`, 'foreman-bad-edit');
       }
+      // Only proposed and approved plans are superseded by an item edit; a delivering plan deliberately is not.
       // Editing an item of a proposed or approved plan supersedes the plan so stale digests
       // cannot approve or dispatch unreviewed edits.
       if (item.plan_id) {
@@ -754,11 +1174,14 @@ export class Store {
 
   /**
    * The next item to run: ready, dependencies done, goal approved, item and project not paused.
+   * A plan item is eligible only when its plan is in a live plan state (see LIVE_PLAN_STATES).
    * Skip items whose abandoned reviews still have a pending cancel request.
    * Highest priority class first; inside the class, the project after the one dispatched last
    * (so no project monopolises the box), oldest item first.
    */
   pickNext() {
+    // The quoted list is built from the frozen constant in code, never from user input.
+    const liveStates = LIVE_PLAN_STATES.map((s) => `'${s}'`).join(', ');
     const rows = this
       .q(
         `SELECT i.* FROM items i
@@ -766,7 +1189,7 @@ export class Store {
            JOIN goals g ON g.project = i.project AND g.id = i.goal_ref
            LEFT JOIN plans pl ON pl.id = i.plan_id
           WHERE i.state = 'ready' AND i.paused = 0 AND p.paused = 0 AND g.status = 'approved'
-            AND (i.plan_id IS NULL OR pl.state = 'approved')
+            AND (i.plan_id IS NULL OR pl.state IN (${liveStates}))
             AND NOT EXISTS (
               SELECT 1 FROM reviews r JOIN kv k ON k.key = 'review-cancel:' || r.id
               WHERE r.item = i.id
@@ -1109,6 +1532,15 @@ export class Store {
           route: c.route, tier: c.tier, findings: c.findings, ...(combinedAdvice.length ? { kind: 'advice', episodeId: review.id, findingIds: c.findings.map(f => f.id), improvementIds: combinedAdvice.map(i => i.id) } : {}), contract };
         this.kvSet(`correction:${id}`, JSON.stringify(intent));
         if (combinedAdvice.length) this.q('UPDATE items SET improvement_rounds = improvement_rounds + 1 WHERE id = ?').run(id);
+      }
+      // L3c routing: a passed review of a plan item bound to a live plan with a branch and a
+      // recorded head goes to integration-pending instead of needs-review.
+      if (settings.integratePlanItems === true && item.state === 'reviewing' && decision.state === 'needs-review' &&
+          lastRound?.outcome === 'pass' && item.plan_id) {
+        const plan = this.getPlan(item.plan_id);
+        if (plan && isLivePlanState(plan.state) && plan.branch && /^[0-9a-f]{40}$/.test(plan.head_sha ?? '')) {
+          decision = { state: 'integration-pending' };
+        }
       }
       if (decision.state === item.state) return item;
       if (review.state !== 'finished' || (item.state === 'reviewing' && review.outcome !== lastRound?.outcome)) {

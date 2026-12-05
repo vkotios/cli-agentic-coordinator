@@ -10,7 +10,7 @@ import { TEST_ROOT, orch } from './helpers.mjs';
 import { validateItem } from '../src/foreman/schema.mjs';
 import { Store, SCHEMA_VERSION, matchPriorFinding } from '../src/foreman/store.mjs';
 import { acquireForemanLock, foremanHolder } from '../src/foreman/lock.mjs';
-import { addProject, parkItem, requeueItem, showOperatorReview, validateOperatorReview, skipOperatorAdvice, readOperatorReviewDiff, overrideOperatorReviewPass, acceptItem, addProjectLearning, listProjectLearnings, promoteProjectLearning } from '../src/foreman/api.mjs';
+import { addProject, parkItem, requeueItem, showOperatorReview, validateOperatorReview, skipOperatorAdvice, readOperatorReviewDiff, overrideOperatorReviewPass, acceptItem, addProjectLearning, listProjectLearnings, promoteProjectLearning, submitPlan } from '../src/foreman/api.mjs';
 import { enqueueLegacyFixture, fixtureTask } from './foreman-fixtures.mjs';
 import { callTool } from '../src/mcp.mjs';
 import { prepareFormatRepair, markFormatRepairStarted, attachFormatRepairRun, finishFormatRepair } from '../src/foreman/format-repair.mjs';
@@ -435,6 +435,82 @@ test('store: dependencies block until done; unknown and cross-project dependenci
     store.transition(first.id, 'done', { actor: 'test' });
     assert.equal(store.getItem(second.id).state, 'ready');
     assert.equal(store.pickNext().id, second.id);
+  } finally {
+    done();
+  }
+});
+
+test('store: dependencies count done, same-plan integrated, and archived only after done or integrated', () => {
+  const { store, done } = fresh('deps-satisfied');
+  try {
+    const planItem = (over = {}) => ({
+      title: 'Do a thing',
+      handoff: 'TASK: do the thing\nFILES YOU MAY EDIT: a.mjs',
+      allowlist: ['a.mjs'],
+      acceptance: [{ kind: 'command', argv: ['node', '--version'] }],
+      task: fixtureTask(),
+      ...over,
+    });
+    const submit = (goal, items) => submitPlan(store, { project: 'alpha', goal: { id: goal, text: `Goal ${goal}` }, items }, 'test');
+    // Plan P1 holds the dependencies; plan P2 holds the cross-plan dependents plus two same-plan pairs.
+    const p1 = submit('g1', ['d1', 'd2', 'd3', 'd4', 'd5'].map((id) => ({ id, ...planItem({ allowlist: [`${id}.mjs`] }) })));
+    const p2 = submit('g2', [
+      ...['d1', 'd2', 'd3', 'd4', 'd5'].map((d, i) => ({ id: `c${i + 1}`, ...planItem({ allowlist: [`c${i + 1}.mjs`], depends_on: [p1.mapping[d]] }) })),
+      { id: 's', ...planItem({ allowlist: ['s.mjs'] }) },
+      { id: 't', ...planItem({ allowlist: ['t.mjs'], depends_on: ['s'] }) },
+      { id: 'u', ...planItem({ allowlist: ['u.mjs'] }) },
+      { id: 'v', ...planItem({ allowlist: ['v.mjs'], depends_on: ['u'] }) },
+    ]);
+    const dep = (d) => p1.mapping[d];
+    const cross = (i) => p2.mapping[`c${i}`];
+    const toDone = (id) => {
+      store.transition(id, 'running', { actor: 'test' });
+      store.transition(id, 'verifying', { actor: 'test' });
+      store.transition(id, 'done', { actor: 'test' });
+    };
+    const toIntegrated = (id) => {
+      store.transition(id, 'running', { actor: 'test' });
+      store.transition(id, 'verifying', { actor: 'test' });
+      // integration-pending needs a finished passing review; the state is set raw here (the event is covered in foreman-integrate-land.test.mjs).
+      store.q('UPDATE items SET state = ? WHERE id = ?').run('integration-pending', id);
+      store.integrating = true; // the one internal path (completeIntegration) that may enter integrated
+      try { store.transition(id, 'integrated', { actor: 'test' }); } finally { store.integrating = false; }
+    };
+    for (const i of [1, 2, 3, 4, 5]) assert.equal(store.getItem(cross(i)).state, 'blocked');
+    assert.equal(store.getItem(p2.mapping.t).state, 'blocked');
+    assert.equal(store.getItem(p2.mapping.v).state, 'blocked');
+    // done satisfies a cross-plan dependency.
+    toDone(dep('d1'));
+    assert.equal(store.getItem(cross(1)).state, 'ready');
+    // integrated alone does not satisfy a cross-plan dependency, but done after integrated does.
+    toIntegrated(dep('d2'));
+    assert.equal(store.getItem(dep('d2')).state, 'integrated');
+    assert.equal(store.getItem(cross(2)).state, 'blocked', 'cross-plan integrated does not count');
+    store.transition(dep('d2'), 'done', { actor: 'test' });
+    assert.equal(store.getItem(cross(2)).state, 'ready');
+    // archived after done satisfies a cross-plan dependency.
+    toDone(dep('d3'));
+    store.transition(dep('d3'), 'archived', { actor: 'test' });
+    assert.equal(store.getItem(cross(3)).state, 'ready');
+    // archived after only integrated does not satisfy a cross-plan dependency.
+    toIntegrated(dep('d4'));
+    store.transition(dep('d4'), 'archived', { actor: 'test' });
+    assert.equal(store.getItem(cross(4)).state, 'blocked');
+    // archived without any done or integrated event never satisfies.
+    store.transition(dep('d5'), 'archived', { actor: 'test' });
+    assert.equal(store.getItem(cross(5)).state, 'blocked');
+    // same-plan integrated satisfies, and archived after same-plan integrated satisfies.
+    toIntegrated(p2.mapping.s);
+    assert.equal(store.getItem(p2.mapping.t).state, 'ready', 'same-plan integrated counts');
+    toIntegrated(p2.mapping.u);
+    store.transition(p2.mapping.u, 'archived', { actor: 'test' });
+    assert.equal(store.getItem(p2.mapping.v).state, 'ready', 'same-plan archived after integrated counts');
+    // A new item whose dependency is archived after done starts ready at insert time.
+    const late = enqueueLegacyFixture(store, good({ title: 'late', depends_on: [dep('d3')] }), 'test');
+    assert.equal(late.state, 'ready');
+    // ... while one on an archived-without-done dependency starts blocked.
+    const lateBlocked = enqueueLegacyFixture(store, good({ title: 'late2', depends_on: [dep('d5')] }), 'test');
+    assert.equal(lateBlocked.state, 'blocked');
   } finally {
     done();
   }
