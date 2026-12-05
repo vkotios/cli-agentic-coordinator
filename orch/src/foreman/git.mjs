@@ -54,8 +54,11 @@ function privateDir(prefix) {
   return dir;
 }
 
-/** The per-command overrides; built on first use so importing this module creates nothing. */
-export const hardening = () => ['-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NO_HOOKS}`, '-c', 'core.pager=cat', '-c', 'diff.external=', '-c', 'core.untrackedCache=false', '-c', 'submodule.recurse=false', '-c', `core.attributesFile=${empty()}`];
+// The per-command overrides; built on first use so importing this module creates nothing.
+// `core.useReplaceRefs=false` makes every object read literal: a `refs/replace/` entry can
+// never make a commit look like a different one (the parent check must see the commit that
+// `update-ref` actually writes).
+export const hardening = () => ['-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NO_HOOKS}`, '-c', 'core.pager=cat', '-c', 'diff.external=', '-c', 'core.untrackedCache=false', '-c', 'submodule.recurse=false', '-c', `core.attributesFile=${empty()}`, '-c', 'core.useReplaceRefs=false'];
 
 function readSmall(file, max = SMALL) {
   const st = fs.statSync(file);
@@ -399,16 +402,31 @@ export function readCommitFacts(repo, sha) {
   });
 }
 
+/** The minimum git version the merge path of `assembleSnapshot` needs: `merge-tree --merge-base` arrived in git 2.40. */
+const MERGE_TREE_MIN = [2, 40];
+
+/** `git version X.Y[.Z]...` output into `{major, minor, raw}`, or null when it does not parse. */
+function parseGitVersion(text) {
+  const m = /git version (\d+\.\d+(?:\.\d+)?)/.exec(String(text ?? ''));
+  if (!m) return null;
+  const [major, minor] = m[1].split('.').map(Number);
+  return { major, minor, raw: m[1] };
+}
+
 /**
  * Assemble the commit that would become the next plan tip: parent is `tip`, content is
  * the item's change from the snapshot. Fast-forward when `tip === baseline`, otherwise
  * a real merge of the snapshot onto the tip. Creates objects only: no ref is created,
- * updated or deleted, and the worktree and index are untouched.
+ * updated or deleted, and the worktree and index are untouched. The merge path needs
+ * git 2.40 (`merge-tree --merge-base`); on an older git it is refused with an actionable
+ * message instead of surfacing merge-tree's own usage error. `options.version` injects a
+ * `git version ...` string for tests; by default the real git is asked.
  * @param {string} repo the project's main checkout
  * @param {{tip: string, baseline: string, snapshot: string, message: string}} ids
+ * @param {{version?: string}} [options]
  * @returns {{ok: true, commit: string, tree: string, mode: 'fast-forward'|'merge'} | {ok: false, conflict: true, files: string[]} | {ok: false, error: string}}
  */
-export function assembleSnapshot(repo, { tip, baseline, snapshot, message }) {
+export function assembleSnapshot(repo, { tip, baseline, snapshot, message }, options = {}) {
   for (const [name, sha] of [['tip', tip], ['baseline', baseline], ['snapshot', snapshot]]) {
     if (typeof sha !== 'string' || !HEX40.test(sha)) return { ok: false, error: `refused: ${name} must be a lower-case 40-hex commit id` };
   }
@@ -435,6 +453,12 @@ export function assembleSnapshot(repo, { tip, baseline, snapshot, message }) {
       if (parsed.status !== 0 || !SHA.test(tree)) return { ok: false, error: 'the snapshot tree could not be resolved' };
       mode = 'fast-forward';
     } else {
+      // The merge path calls `merge-tree --merge-base`, which needs git 2.40: refuse clearly
+      // on an older git rather than surfacing merge-tree's own usage error.
+      const found = typeof options.version === 'string' ? parseGitVersion(options.version) : parseGitVersion(at(['--version']).stdout);
+      if (found && (found.major < MERGE_TREE_MIN[0] || (found.major === MERGE_TREE_MIN[0] && found.minor < MERGE_TREE_MIN[1]))) {
+        return { ok: false, error: `refused: merging onto a moved tip needs git ${MERGE_TREE_MIN[0]}.${MERGE_TREE_MIN[1]} or later (merge-tree --merge-base), this git reports ${found.raw}; upgrade git to integrate onto a moved tip` };
+      }
       const merged = at(['merge-tree', '--write-tree', '--name-only', '--no-messages', '-z', `--merge-base=${baseline}`, tip, snapshot], store, { maxBuffer: 64 * 1024 * 1024 });
       const parts = merged.stdout.split('\0');
       const first = parts[0];
@@ -478,10 +502,18 @@ const ZERO_SHA = '0000000000000000000000000000000000000000';
  * directory's `refs` is a link to `<common>/refs` and `packed-refs` is copied in when it
  * is a regular file of at most PACKED_REFS_MAX bytes. Closing never touches the real
  * repository: the link is unlinked, not followed.
+ *
+ * With `write: true` (the ref-writing helpers), a `packed-refs` file that exists but could
+ * not be copied makes the whole call refuse instead of running: without the packed record
+ * the inspection cannot see packed refs, and a loose write through the linked `refs`
+ * directory would silently override an existing packed ref. A missing `packed-refs` file
+ * stays fine: loose refs still resolve, and repositories without packed refs can still
+ * create branches.
  * @param {string} repo the project's main checkout
  * @param {(run: (args: string[], options?: {timeout?: number, maxBuffer?: number, env?: Record<string, string>}) => import('node:child_process').SpawnSyncReturns<string>) => any} fn
+ * @param {{write?: boolean}} [options]
  */
-function withRealRefs(repo, fn) {
+function withRealRefs(repo, fn, { write = false } = {}) {
   const inspection = openInspection(repo);
   if ('error' in inspection) {
     // A git setup failure behaves like a failed git run, never like an empty success.
@@ -491,10 +523,16 @@ function withRealRefs(repo, fn) {
     const refs = path.join(inspection.root, 'git', 'refs');
     fs.rmSync(refs, { recursive: true });
     fs.symlinkSync(path.join(inspection.common, 'refs'), refs, process.platform === 'win32' ? 'junction' : 'dir');
+    const packedPath = path.join(inspection.common, 'packed-refs');
+    let packedCopied = false;
     try {
-      const packed = readSmall(path.join(inspection.common, 'packed-refs'), PACKED_REFS_MAX);
+      const packed = readSmall(packedPath, PACKED_REFS_MAX);
       fs.writeFileSync(path.join(inspection.root, 'git', 'packed-refs'), packed);
-    } catch { /* no packed-refs, or not a regular file of a sensible size: loose refs still resolve */ }
+      packedCopied = true;
+    } catch { /* handled below: missing, or present but not a regular file of a sensible size */ }
+    if (write && !packedCopied && fs.existsSync(packedPath)) {
+      return { ok: false, error: 'refused: packed-refs exists but could not be copied into the inspection, so packed refs are invisible; refusing a ref write that could override one' };
+    }
     return fn(inspection.run);
   } finally {
     inspection.close();
@@ -543,7 +581,10 @@ export function isAncestor(repo, ancestor, descendant) {
  * Create `ref` at `sha` and nothing else. `ref` must be the one plan-branch shape
  * (refs/heads/orch/plan/<plan id>, no `..`, not ending in `.lock` or `.`) and `sha`
  * must be a 40-hex id naming an existing commit. The all-zero old value makes git
- * refuse an existing ref, leaving it untouched; a refusal is a normal return.
+ * refuse an existing ref, leaving it untouched; a refusal is a normal return. A
+ * symbolic ref is refused before git is asked (`symbolic-ref -q`), and the update
+ * itself runs with `--no-deref`, so the branch a symbolic ref points to can never be
+ * created or moved through it (exactly as `advanceRef` does).
  * @param {string} repo the project's main checkout
  * @param {string} ref
  * @param {string} sha
@@ -562,10 +603,17 @@ export function createRef(repo, ref, sha) {
     if (type.status !== 0 || type.stdout.trim() !== 'commit') {
       return { ok: false, error: `refused: ${target} is not a commit in ${repo}` };
     }
-    const r = run(['update-ref', ref, target, ZERO_SHA]);
+    // `update-ref` follows a symbolic ref and would create the branch it points to, so a
+    // symbolic ref is refused outright; `--no-deref` below is the second layer.
+    const sym = run(['symbolic-ref', '-q', ref]);
+    if (sym.status === 0) return { ok: false, error: `refused: ${ref} is a symbolic ref` };
+    if (sym.status !== 1) {
+      return { ok: false, error: (sym.stderr?.trim() || `git symbolic-ref failed for ${ref} (exit ${sym.status})`).split(/\r?\n/)[0] };
+    }
+    const r = run(['update-ref', '--no-deref', ref, target, ZERO_SHA]);
     if (r.status !== 0) return { ok: false, error: r.stderr?.trim() || `git update-ref refused ${ref} (exit ${r.status})` };
     return { ok: true };
-  });
+  }, { write: true });
 }
 
 /**
@@ -630,7 +678,7 @@ export function advanceRef(repo, ref, newSha, oldSha) {
     const r = run(['update-ref', '--no-deref', ref, target, expected]);
     if (r.status !== 0) return { ok: false, error: (r.stderr?.trim() || `git update-ref refused ${ref} (exit ${r.status})`).split(/\r?\n/)[0] };
     return { ok: true };
-  });
+  }, { write: true });
 }
 
 /**

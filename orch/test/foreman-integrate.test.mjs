@@ -238,3 +238,23 @@ test('unresolvable tip: an unknown 40-hex id is git-failure', (t) => {
   assert.equal(res.ok, false);
   assert.equal(res.reason, 'git-failure');
 });
+
+test('git version: the merge path refuses with an actionable message on git older than 2.40 (injected version); 2.40 merges and fast-forward needs no floor', (t) => {
+  const { repo, B } = setup(t, 'old-git');
+  const S = side(repo, 'snap', B, { 'item.txt': 'item change\n' });
+  const P = side(repo, 'tipb', B, { 'tip.txt': 'tip change\n' });
+  const before = refsState(repo);
+  const old = assembleSnapshot(repo, { tip: P, baseline: B, snapshot: S, message: 'm' }, { version: 'git version 2.39.5' });
+  assert.equal(old.ok, false);
+  assert.ok(!old.ok && 'error' in old && /git 2\.40 or later/.test(old.error), JSON.stringify(old));
+  assert.ok(!old.ok && 'error' in old && /2\.39\.5/.test(old.error), JSON.stringify(old));
+  assert.ok(!old.ok && 'error' in old && /upgrade git/.test(old.error), JSON.stringify(old));
+  assert.deepEqual(refsState(repo), before, 'nothing was created');
+  const exact = assembleSnapshot(repo, { tip: P, baseline: B, snapshot: S, message: 'm' }, { version: 'git version 2.40.0' });
+  assert.equal(exact.ok, true, JSON.stringify(exact));
+  assert.equal(exact.mode, 'merge');
+  // The fast-forward path does not call merge-tree, so it needs no 2.40.
+  const ff = assembleSnapshot(repo, { tip: B, baseline: B, snapshot: S, message: 'm' }, { version: 'git version 2.20.1' });
+  assert.equal(ff.ok, true, JSON.stringify(ff));
+  assert.equal(ff.mode, 'fast-forward');
+});

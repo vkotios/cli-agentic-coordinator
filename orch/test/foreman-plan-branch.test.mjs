@@ -15,7 +15,7 @@ import { Store } from '../src/foreman/store.mjs';
 import { addProject, submitPlan, approvePlan } from '../src/foreman/api.mjs';
 import { fixtureTask } from './foreman-fixtures.mjs';
 import { readSettings, saveSettings, deliveryFor } from '../src/foreman/settings.mjs';
-import { resolveCommit, isAncestor, createRef, checkRepo } from '../src/foreman/git.mjs';
+import { resolveCommit, isAncestor, createRef, advanceRef, readCommitFacts, checkRepo } from '../src/foreman/git.mjs';
 import { ensurePlanBranch, planBranchName, planBranchRef } from '../src/foreman/plan-branch.mjs';
 
 const code = (name) => (/** @type {any} */ e) => e.code === name;
@@ -149,6 +149,68 @@ test('git helpers: a packed-refs that is a directory is skipped, loose refs stil
   assert.equal(resolveCommit(repo, 'refs/heads/loose'), A, 'the loose ref still resolves');
   assert.equal(resolveCommit(repo, 'refs/heads/packed-only'), null, 'a ref that existed only in the packed file does not');
   assert.equal(resolveCommit(repo, 'refs/heads/main'), null, 'main was packed too');
+});
+
+test('git helpers: createRef refuses a symbolic plan ref and never creates the branch it points to', (t) => {
+  const { repo, A, B } = gitSetup(t, 'symref');
+  const ref = 'refs/heads/orch/plan/alpha-plan-0001';
+  g(repo, 'symbolic-ref', ref, 'refs/heads/evil'); // an unborn target outside the plan namespace
+  const refused = createRef(repo, ref, B);
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /symbolic ref/);
+  let evil = false;
+  try { g(repo, 'show-ref', '--verify', 'refs/heads/evil'); evil = true; } catch { /* absent */ }
+  assert.equal(evil, false, 'the branch the symbolic ref points to was not created');
+  assert.equal(g(repo, 'symbolic-ref', ref).trim(), 'refs/heads/evil', 'the symbolic ref itself is untouched');
+  // Control: a plain `git update-ref` without --no-deref does create the target through the symref.
+  g(repo, 'update-ref', ref, B, '0000000000000000000000000000000000000000');
+  assert.equal(g(repo, 'rev-parse', 'refs/heads/evil').trim(), B, 'the control: plain git created the target through the symbolic ref');
+  // A symbolic ref whose target exists is refused too, and the target is not moved.
+  const refused2 = createRef(repo, ref, A);
+  assert.equal(refused2.ok, false);
+  assert.match(refused2.error, /symbolic ref/);
+  assert.equal(g(repo, 'rev-parse', 'refs/heads/evil').trim(), B, 'the existing target branch is unchanged');
+});
+
+test('git helpers: a ref write is refused when packed-refs exists but could not be copied; a missing packed-refs stays fine', (t) => {
+  const { repo, A, B } = gitSetup(t, 'packed-write');
+  const ref = 'refs/heads/orch/plan/alpha-plan-0001';
+  g(repo, 'update-ref', ref, A);
+  g(repo, 'pack-refs', '--all'); // the plan ref now lives only in packed-refs
+  // A loose ref HEAD points at, so the repository still opens without packed-refs.
+  g(repo, 'update-ref', 'refs/heads/loose', A);
+  g(repo, 'symbolic-ref', 'HEAD', 'refs/heads/loose');
+  // The repository is this test's own: replace packed-refs by a directory, so the copy fails.
+  const packedPath = path.join(repo, '.git', 'packed-refs');
+  fs.rmSync(packedPath, { force: true });
+  fs.mkdirSync(packedPath);
+  const created = createRef(repo, 'refs/heads/orch/plan/alpha-plan-0002', B);
+  assert.equal(created.ok, false);
+  assert.match(created.error, /packed-refs/);
+  assert.equal(fs.existsSync(path.join(repo, '.git', 'refs', 'heads', 'orch', 'plan', 'alpha-plan-0002')), false, 'no loose ref was written over the packed record');
+  const advanced = advanceRef(repo, ref, B, A);
+  assert.equal(advanced.ok, false);
+  assert.match(advanced.error, /packed-refs/);
+  // A missing packed-refs file stays fine: the write goes through.
+  fs.rmSync(packedPath, { recursive: true, force: true });
+  assert.deepEqual(createRef(repo, 'refs/heads/orch/plan/alpha-plan-0002', B), { ok: true });
+  assert.equal(g(repo, 'rev-parse', 'refs/heads/orch/plan/alpha-plan-0002').trim(), B);
+});
+
+test('git helpers: object reads ignore refs/replace, so the parent check sees the literal commit', (t) => {
+  const { repo, A, B } = gitSetup(t, 'replace');
+  const tree = g(repo, 'rev-parse', `${A}^{tree}`).trim();
+  const X = g(repo, 'commit-tree', tree, '-m', 'unrelated root').trim(); // a parentless commit
+  const R = g(repo, 'commit-tree', tree, '-p', X, '-m', 'replacement').trim();
+  g(repo, 'replace', B, R); // refs/replace/<B> -> R: with replace refs honoured, B looks like R
+  assert.match(g(repo, 'cat-file', '-p', B), new RegExp(`parent ${X}`), 'the control: plain git shows the replacement');
+  const facts = readCommitFacts(repo, B);
+  assert.equal(facts.ok, true);
+  assert.deepEqual(facts.parents, [A], 'the literal parent of B, not the replacement\'s');
+  const ref = 'refs/heads/orch/plan/alpha-plan-0001';
+  assert.deepEqual(createRef(repo, ref, A), { ok: true });
+  assert.deepEqual(advanceRef(repo, ref, B, A), { ok: true }, 'the parent check compared the literal B and accepted the linear step');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), B);
 });
 
 // ---- ensurePlanBranch fixtures ---------------------------------------------------------
@@ -429,6 +491,134 @@ test('ensurePlanBranch: a preparing delivery is reconciled against the actual re
     assert.equal(store.getPlan(res.plan.id).branch, null);
     assertRefsUnchanged(repo, before);
   }
+});
+
+test('ensurePlanBranch: a transient failure to record a reconciled branch leaves the row preparing, and a retry adopts the ref', async (t) => {
+  const { repo, store, A, project, delivery } = pbSetup(t, 'reconcile-record-fail');
+  const res = livePlan(store);
+  const ref = planBranchRef(res.plan.id);
+  const row = store.beginDelivery({ plan: res.plan.id, kind: 'plan-branch', beforeSha: null, targetSha: A, data: { ref, base: 'main', remote: 'origin' }, actor: 'test' });
+  g(repo, 'update-ref', ref, A); // the ref landed exactly where the row said
+  const original = store.setPlanBranch.bind(store);
+  store.setPlanBranch = () => { throw new Error('database is locked'); };
+  let result;
+  try {
+    result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test' });
+  } finally {
+    store.setPlanBranch = original;
+  }
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /could not record the reconciled plan branch: database is locked/);
+  assert.equal(store.getDelivery(row.id).state, 'preparing', 'the row stays preparing on a transient recording failure');
+  assert.equal(store.getPlan(res.plan.id).branch, null);
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref is still there');
+  // The retry adopts the existing ref and finishes the row.
+  const retry = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test' });
+  assert.deepEqual(retry, { ok: true, sha: A, created: false });
+  assert.equal(store.getDelivery(row.id).state, 'done');
+  assert.equal(store.getPlan(res.plan.id).branch, planBranchName(res.plan.id));
+});
+
+test('ensurePlanBranch: a transient failure to record a freshly created branch leaves the row preparing, and a retry adopts the ref', async (t) => {
+  const { repo, store, A, project, delivery } = pbSetup(t, 'create-record-fail');
+  const res = livePlan(store);
+  const ref = planBranchRef(res.plan.id);
+  const original = store.setPlanBranch.bind(store);
+  store.setPlanBranch = () => { throw new Error('database is locked'); };
+  let result;
+  try {
+    result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test' });
+  } finally {
+    store.setPlanBranch = original;
+  }
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /could not record the plan branch: database is locked/);
+  const rows = store.listDeliveries({ plan: res.plan.id });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].state, 'preparing', 'the row stays preparing instead of failed');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref was created');
+  assert.equal(store.getPlan(res.plan.id).branch, null);
+  const retry = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test' });
+  assert.deepEqual(retry, { ok: true, sha: A, created: false }, 'the retry adopts the existing ref');
+  assert.equal(store.getDelivery(rows[0].id).state, 'done');
+  assert.equal(store.getPlan(res.plan.id).branch, planBranchName(res.plan.id));
+});
+
+test('ensurePlanBranch: an inconclusive read of the plan ref during reconciliation leaves the row preparing', async (t) => {
+  const { store, A, project, delivery } = pbSetup(t, 'reconcile-inconclusive');
+  const res = livePlan(store);
+  const ref = planBranchRef(res.plan.id);
+  const row = store.beginDelivery({ plan: res.plan.id, kind: 'plan-branch', beforeSha: null, targetSha: A, data: { ref, base: 'main', remote: 'origin' }, actor: 'test' });
+  const inconclusive = {
+    resolveCommit: () => null, // the read cannot say whether the ref exists
+    isAncestor,
+    createRef,
+    checkRepo: () => ({ ok: false, error: 'disk on fire' }),
+  };
+  const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test', git: inconclusive });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /could not open the repository: disk on fire/);
+  assert.equal(store.getDelivery(row.id).state, 'preparing', 'the row is not abandoned on unknown evidence');
+  // With a readable repository the same null is definitive absence: the row is abandoned and a fresh start point is used.
+  const definitive = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test' });
+  assert.deepEqual(definitive, { ok: true, sha: A, created: true });
+  assert.equal(store.getDelivery(row.id).state, 'abandoned');
+});
+
+test('ensurePlanBranch: an inconclusive read-back after createRef leaves the row preparing', async (t) => {
+  const { repo, store, A, project, delivery } = pbSetup(t, 'readback-null');
+  const res = livePlan(store);
+  const ref = planBranchRef(res.plan.id);
+  let created = false;
+  const blind = {
+    resolveCommit: (r, target) => (created && target === ref ? null : resolveCommit(r, target)),
+    isAncestor,
+    createRef: (r, target, sha) => { const c = createRef(r, target, sha); if (c.ok) created = true; return c; },
+    checkRepo,
+  };
+  const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test', git: blind });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /could not be read back/);
+  const rows = store.listDeliveries({ plan: res.plan.id });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].state, 'preparing', 'the row is not failed on an inconclusive read-back');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref exists at the start point');
+  // The retry with a working read adopts the ref.
+  const retry = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test' });
+  assert.deepEqual(retry, { ok: true, sha: A, created: false });
+  assert.equal(store.getDelivery(rows[0].id).state, 'done');
+});
+
+test('ensurePlanBranch: a full refs/heads/... default branch works like the short spelling', async (t) => {
+  const base = path.join(TEST_ROOT, `fm-pb-fullref-${crypto.randomBytes(3).toString('hex')}`);
+  fs.mkdirSync(base, { recursive: true });
+  const store = Store.open(base);
+  t.after(() => { store.close(); fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const repo = path.join(base, 'repo');
+  const A = makeRepo(repo, { 'a.txt': 'one\n' });
+  addProject(store, { id: 'alpha', repo, defaultBranch: 'refs/heads/main' }, 'test');
+  saveSettings(store, { delivery: { enabled: true, remote: 'origin', projects: { alpha: {} } } }, 'test');
+  const project = store.getProject('alpha');
+  const delivery = deliveryFor(readSettings(store), 'alpha');
+  const res = livePlan(store);
+  const ref = planBranchRef(res.plan.id);
+  const before = snapshotRefs(repo);
+  let fetchInput = /** @type {any} */ (null);
+  const fetchBase = async (input) => { fetchInput = input; return { ok: true, sha: A }; };
+  const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase, actor: 'test' });
+  assert.deepEqual(result, { ok: true, sha: A, created: true });
+  assert.equal(fetchInput.branch, 'refs/heads/main', 'the fetch receives the configured spelling');
+  assert.equal(store.getPlan(res.plan.id).base, 'refs/heads/main');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A);
+  assertRefsUnchanged(repo, before, `${ref} ${A}`);
+  // A full ref that does not exist fails naming it, with no ref.
+  const res2 = submitPlan(store, plan({ goal: { id: 'g2', text: 'Ship another intake' }, items: [{ id: 'c', ...baseItem({ allowlist: ['c.mjs'] }) }] }), 'test');
+  store.setGoalStatus('alpha', 'g2', 'approved', 'test');
+  approvePlan(store, res2.plan.id, res2.sha256, 'test');
+  const bad = await ensurePlanBranch({ store, planId: res2.plan.id, project: { ...project, default_branch: 'refs/heads/nope' }, delivery, fetchBase: fetchReturning(A), actor: 'test' });
+  assert.equal(bad.ok, false);
+  assert.match(bad.reason, /the local base branch refs\/heads\/nope does not resolve to a commit/);
+  assert.equal(resolveCommit(repo, planBranchRef(res2.plan.id)), null, 'no ref was created');
 });
 
 test('ensurePlanBranch: a crash between recording the branch and finishing its delivery row is healed on the next call', async (t) => {

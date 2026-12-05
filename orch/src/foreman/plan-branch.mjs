@@ -25,6 +25,17 @@ export function planBranchRef(planId) {
 }
 
 /**
+ * The full ref of a branch given as a short name (`main`) or as any full ref
+ * (`refs/heads/release`, `refs/remotes/origin/main`): both spellings name one ref, so the
+ * lookup below resolves either. The project validator accepts both spellings.
+ * @param {string} branch
+ * @returns {string}
+ */
+function fullRef(branch) {
+  return typeof branch === 'string' && branch.startsWith('refs/') ? branch : `refs/heads/${branch}`;
+}
+
+/**
  * The contract of the injected fetch: after a fetch, the remote's `branch` points to `sha`
  * and its objects are already present in `repo`.
  * @typedef {(input: {repo: string, remote: string, branch: string}) => Promise<{ok: boolean, sha?: string, reason?: string}>} FetchBase
@@ -79,10 +90,12 @@ function nullReason(git, repo, fallback) {
  *   0. the plan id must fit the one plan branch pattern;
  *   1. the plan must exist and be in a live plan state;
  *   2. an existing branch is used as it is (its tip must still contain the recorded base);
- *   3. a `preparing` plan-branch delivery row is reconciled against the actual refs first;
+ *   3. a `preparing` plan-branch delivery row is reconciled against the actual refs first
+ *      (an inconclusive git read leaves the row `preparing`, so a retry can adopt the ref);
  *   4. the start point is the fetched remote tip, but only when the local default branch is
  *      contained in it (the local default branch ref itself is never moved);
- *   5. the ref is created through hardened git, read back, and only then recorded.
+ *   5. the ref is created through hardened git, read back, and only then recorded (a failed
+ *      read-back or a transient recording failure leaves the row `preparing`).
  * @param {{store: any, planId: string, project: {repo: string, default_branch: string}, delivery: any, fetchBase: FetchBase|null, actor: string, git?: PlanBranchGit}} param0
  * @returns {Promise<{ok: boolean, sha?: string, created?: boolean, reason?: string, notLive?: boolean}>}
  */
@@ -139,12 +152,27 @@ export async function ensurePlanBranch({ store, planId, project, delivery, fetch
         store.finishDelivery(row.id, 'done', null, actor);
         return { ok: true, sha: current, created: false };
       } catch (error) {
-        store.finishDelivery(row.id, 'failed', { error: String(error && error.message ? error.message : error) }, actor);
-        return { ok: false, reason: `could not record the reconciled plan branch: ${String(error && error.message ? error.message : error)}` };
+        const message = String(error && error.message ? error.message : error);
+        const planNow = store.getPlan(planId);
+        if (!planNow || !isLivePlanState(planNow.state)) {
+          // The plan is confirmed no longer live: the ref stays in place, the row is abandoned.
+          store.finishDelivery(row.id, 'abandoned', { reason: 'plan left its live states', ref, error: message }, actor);
+          return { ok: false, notLive: true, reason: `plan ${planId} left its live states before its branch could be recorded; the ref ${ref} was created and is left in place` };
+        }
+        // A transient recording failure with the plan still live: leave the row `preparing`
+        // so a retry can adopt the ref that already exists (a fresh createRef would refuse it).
+        return { ok: false, reason: `could not record the reconciled plan branch: ${message}` };
       }
     }
     if (!current) {
-      // (b) the ref was never created: abandon the row and continue with a fresh start point.
+      // (b) A null read is proof that the ref was never created only when git could really
+      // run: an unopenable repository (or a failed inspection) is inconclusive, and the ref
+      // may exist, so the row stays `preparing` for a retry to adopt instead of being abandoned.
+      /** @type {{ok: boolean, error?: string}} */
+      const check = (git.checkRepo ?? checkRepo)(repo);
+      if (!check.ok) {
+        return { ok: false, reason: `git could not open the repository: ${check.error}` };
+      }
       store.finishDelivery(row.id, 'abandoned', { reason: 'ref was not created' }, actor);
       continue;
     }
@@ -166,7 +194,7 @@ export async function ensurePlanBranch({ store, planId, project, delivery, fetch
   const sha = typeof fetched.sha === 'string' ? fetched.sha.toLowerCase() : '';
   if (!SHA40.test(sha)) return { ok: false, reason: `fetch returned an invalid sha: ${JSON.stringify(fetched.sha ?? null)}` };
   if (git.resolveCommit(repo, sha) !== sha) return { ok: false, reason: nullReason(git, repo, `the fetched commit ${sha} is not present in the repository`) };
-  const local = git.resolveCommit(repo, `refs/heads/${project.default_branch}`);
+  const local = git.resolveCommit(repo, fullRef(project.default_branch));
   if (!local) return { ok: false, reason: nullReason(git, repo, `the local base branch ${project.default_branch} does not resolve to a commit`) };
   let start = null;
   if (local === sha) start = sha;
@@ -188,8 +216,14 @@ export async function ensurePlanBranch({ store, planId, project, delivery, fetch
     return { ok: false, reason: created.error };
   }
   const tip = git.resolveCommit(repo, ref);
+  if (tip === null) {
+    // The read-back is inconclusive (a git failure, not a mismatch): the ref may exist at
+    // `start`, so the row stays `preparing` and a retry can adopt it instead of a fresh
+    // createRef refusing the existing ref.
+    return { ok: false, reason: nullReason(git, repo, 'the plan branch could not be read back after creation') };
+  }
   if (tip !== start) {
-    store.finishDelivery(row.id, 'failed', { error: `read-back mismatch: expected ${start}, got ${String(tip)}` }, actor);
+    store.finishDelivery(row.id, 'failed', { error: `read-back mismatch: expected ${start}, got ${tip}` }, actor);
     return { ok: false, reason: 'plan branch read-back mismatch' };
   }
   // The plan can leave its live states while the fetch of step 4 was awaited (a replacement
@@ -203,7 +237,8 @@ export async function ensurePlanBranch({ store, planId, project, delivery, fetch
       store.finishDelivery(row.id, 'abandoned', { reason: 'plan left its live states', ref, error: message }, actor);
       return { ok: false, notLive: true, reason: `plan ${planId} left its live states before its branch could be recorded; the ref ${ref} was created and is left in place` };
     }
-    store.finishDelivery(row.id, 'failed', { error: message }, actor);
+    // A transient recording failure with the plan still live: leave the row `preparing` so a
+    // retry can adopt the ref that createRef already made.
     return { ok: false, reason: `could not record the plan branch: ${message}` };
   }
   store.finishDelivery(row.id, 'done', null, actor);
