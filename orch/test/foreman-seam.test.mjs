@@ -206,7 +206,7 @@ test('pass with its own check: claim taken and released, worktree removed, scrat
   assert.deepEqual(claimEntry.argv, ['claim', ids.a, '--by', 'foreman']);
   const createEntry = fx.call.log.find((e) => e.argv[0] === 'worktree' && e.argv[1] === 'create');
   assert.equal(createEntry.options.expectedClaimToken, fx.call.tokens.get(ids.a), 'the worktree create is bound to the claim token');
-  assert.match(createEntry.argv[createEntry.argv.indexOf('--slice') + 1], /^seam-a0-[0-9a-f]{10}$/, 'the slice is the short deterministic name, never the raw item id');
+  assert.match(createEntry.argv[createEntry.argv.indexOf('--slice') + 1], /^seam-a0-[0-9a-f]{10}-[0-9a-f]{6}$/, 'the slice is the short per-run name, never the raw item id');
   assert.equal(createEntry.argv[createEntry.argv.indexOf('--base') + 1], fx.A, 'the worktree is created at the assembled commit');
   const removeEntry = fx.call.log.find((e) => e.argv[0] === 'worktree' && e.argv[1] === 'remove');
   assert.equal(removeEntry.options.expectedClaimToken, fx.call.tokens.get(ids.a), 'the removal is bound to the claim token');
@@ -327,7 +327,7 @@ test('the claim is held by someone else: transient and nothing is created', asyn
   assert.match(res.error, /someone-else/);
   assert.equal(fx.call.log.some((e) => e.argv[0] === 'worktree'), false, 'no worktree command ran');
   assert.equal(releaseCalls(fx, ids.a).length, 0, 'a claim the seam does not hold is never released');
-  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'no scratch record was written');
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'the intent record written before the claim is deleted after the refusal');
 });
 
 test('the worktree create fails: transient and the claim is released', async (t) => {
@@ -508,7 +508,12 @@ test('the seam never throws when call throws', async (t) => {
   const res = await seam({ plan: planId, item: ids.a, commit: fx.A, tree: treeOf(fx.repo, fx.A), parent: fx.A, mode: 'fast-forward' });
   assert.equal(res.ok, false);
   assert.equal(res.transient, true);
-  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'nothing was recorded');
+  const raw = fx.store.kvGet(`seam-scratch:${ids.a}`);
+  assert.ok(raw, 'the intent record is kept: the throwing claim may still have been published');
+  assert.equal(JSON.parse(raw).state, 'claiming');
+
+  // The operator follows the recovery report: no claim was published, so the record is deleted by hand.
+  fx.store.kvDelete(`seam-scratch:${ids.a}`);
 
   // A call that throws only on worktree commands: the claim is taken, so cleanup must still run.
   const inner = fakeCall({ repo: fx.repo, base: fx.base });
@@ -586,7 +591,7 @@ test('recoverSeamScratch reports the missing releaseBound and locateWorktree as 
   assert.match(res.failed[0].error, /releaseBound and a locateWorktree/);
 });
 
-test('a claim that succeeds without a token is a transient failure and nothing is released', async (t) => {
+test('a claim that succeeds without a token leaves a claiming record that recovery reports and keeps', async (t) => {
   const fx = setup(t, 'claim-no-token');
   const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
   const inner = fx.call;
@@ -601,9 +606,26 @@ test('a claim that succeeds without a token is a transient failure and nothing i
   assert.equal(res.transient, true);
   assert.match(res.error, /succeeded without a token/);
   assert.equal(fx.call.claims.size, 1, 'the claim is left held: no token can bind or release it');
-  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'no scratch record was written');
+  const raw = fx.store.kvGet(`seam-scratch:${ids.a}`);
+  assert.ok(raw, 'the intent record written before the claim is kept in state claiming');
+  const rec = JSON.parse(raw);
+  assert.equal(rec.state, 'claiming');
+  assert.equal(rec.wp, ids.a);
+  assert.equal(rec.plan, planId);
+  assert.equal(rec.commit, fx.A);
+  assert.match(rec.slice, /^seam-a0-[0-9a-f]{10}-[0-9a-f]{6}$/, 'the record carries the per-run slice');
+  assert.equal('claimToken' in rec, false, 'no token was ever recorded');
   assert.equal(fx.call.log.some((e) => e.argv[0] === 'worktree'), false, 'no worktree command ran');
   assert.equal(releaseCalls(fx, ids.a).length, 0, 'no release was attempted');
+  const rec2 = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings, releaseBound: fx.call.releaseBound, locateWorktree: fx.call.locateWorktree });
+  assert.deepEqual(rec2, {
+    recovered: [],
+    skipped: [],
+    failed: [{ key: `seam-scratch:${ids.a}`, error: `a claim may be held without a recorded token for ${ids.a}; inspect it with orch claims and release it by hand, then delete the record` }],
+  }, 'recovery reports a claiming record and never touches it');
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), raw, 'recovery keeps the claiming record');
+  assert.equal(fx.call.claims.size, 1, 'recovery never releases the unrecorded claim');
+  assert.equal(fx.call.log.some((e) => e.argv[0] === 'worktree' && e.argv[1] === 'remove'), false, 'recovery removes nothing for a claiming record');
 });
 
 test('a create that made the real worktree but returned failure: cleanup locates and removes it', async (t) => {
@@ -628,7 +650,7 @@ test('recovery removes a worktree whose record never learned the id (simulated c
   const wp = ids.a;
   const claim = await fx.call(['claim', wp, '--by', 'foreman']);
   assert.equal(claim.ok, true);
-  const slice = `seam-a0-${crypto.createHash('sha1').update(ids.a).digest('hex').slice(0, 10)}`;
+  const slice = `seam-a0-${crypto.createHash('sha1').update(ids.a).digest('hex').slice(0, 10)}-${crypto.randomBytes(3).toString('hex')}`;
   const wt = await fx.call(['worktree', 'create', '--repo', fx.repo, '--wp', wp, '--slice', slice, '--by', 'foreman', '--base', fx.A]);
   assert.equal(wt.ok, true);
   // The process 'crashed' right after create made the worktree, before the record learned the id.
@@ -706,7 +728,7 @@ test('a 120-character item id still yields a short valid slice, and the record k
   const createEntry = fx.call.log.find((e) => e.argv[0] === 'worktree' && e.argv[1] === 'create' && e.argv[e.argv.indexOf('--wp') + 1] === longId && e.options.expectedClaimToken !== undefined);
   assert.ok(createEntry, 'the seam created its worktree');
   const slice = createEntry.argv[createEntry.argv.indexOf('--slice') + 1];
-  assert.match(slice, /^seam-a0-[0-9a-f]{10}$/, 'the slice is the sha1-derived name');
+  assert.match(slice, /^seam-a0-[0-9a-f]{10}-[0-9a-f]{6}$/, 'the slice is the sha1-derived per-run name');
   assert.ok(slice.length <= 60, 'the slice respects the 60-character limit');
   const rec = JSON.parse(fx.store.kvGet(`seam-scratch:${longId}`));
   assert.equal(rec.item, longId, 'the record keeps the real item id');
@@ -743,4 +765,149 @@ test('a URL with credentials in a check log tail is redacted', async (t) => {
   assert.match(res.error, /exited 1/);
   assert.match(res.error, /https:\/\/\[redacted\]@example\.com\/x/);
   assert.equal(res.error.includes('hunter2'), false, 'neither the echoed argv nor the log tail leaks the userinfo');
+});
+
+// ---- the second-round review corrections ------------------------------------------------
+
+test('two consecutive seams for the same item and attempt use different slice names', async (t) => {
+  const fx = setup(t, 'nonce');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  assert.deepEqual(await callSeam(fx, { planId, itemId: ids.a }), { ok: true });
+  assert.deepEqual(await callSeam(fx, { planId, itemId: ids.a }), { ok: true });
+  const slices = fx.call.log
+    .filter((e) => e.argv[0] === 'worktree' && e.argv[1] === 'create')
+    .map((e) => e.argv[e.argv.indexOf('--slice') + 1]);
+  assert.equal(slices.length, 2, 'each seam created its worktree');
+  for (const slice of slices) assert.match(slice, /^seam-a0-[0-9a-f]{10}-[0-9a-f]{6}$/, 'the slice keeps the short per-run shape');
+  assert.notEqual(slices[0], slices[1], 'the per-run nonce keeps a retry at the same attempt from colliding with a surviving branch');
+});
+
+test('recovery completes when the worktree is already gone and the claim already released', async (t) => {
+  const fx = setup(t, 'recover-gone');
+  const wp = 'alpha-9997';
+  const claim = await fx.call(['claim', wp, '--by', 'foreman']);
+  assert.equal(claim.ok, true);
+  const wt = await fx.call(['worktree', 'create', '--repo', fx.repo, '--wp', wp, '--slice', 'seam-gone', '--by', 'foreman', '--base', fx.A]);
+  assert.equal(wt.ok, true);
+  const key = `seam-scratch:${wp}`;
+  fx.store.kvSet(key, JSON.stringify({
+    state: 'present', claimToken: claim.out.token, wp, slice: 'seam-gone', item: wp, plan: 'alpha-plan-0001', commit: fx.A,
+    worktreeId: wt.out.id, path: wt.out.path, started: new Date().toISOString(),
+  }));
+  // The worktree is already removed and the claim already released: a bound removal now fails.
+  await fx.call(['worktree', 'remove', wt.out.id, '--force', '--delete-branch', '--by', 'foreman'], { expectedClaimToken: claim.out.token });
+  await fx.call.releaseBound({ wp, actor: 'foreman', token: claim.out.token });
+  assert.equal(fx.call.claims.size, 0);
+  fx.call.fail.remove = true; // the removal reports failure
+  const res = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings, releaseBound: fx.call.releaseBound, locateWorktree: fx.call.locateWorktree });
+  assert.deepEqual(res, { recovered: [key], failed: [], skipped: [] }, 'locateWorktree says the worktree is gone, so recovery proceeds to the idempotent release');
+  assert.equal(fx.store.kvGet(key), null, 'the record is deleted instead of stalling forever');
+});
+
+test('seam cleanup completes when its worktree is already gone and the claim already released', async (t) => {
+  const fx = setup(t, 'cleanup-gone');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  const seamPromise = callSeam(fx, {
+    planId,
+    itemId: ids.a,
+    runCheck: async () => {
+      // While the check runs, the worktree is removed and the claim released behind the seam's back.
+      const id = [...fx.call.worktrees.keys()][0];
+      await fx.call(['worktree', 'remove', id, '--force', '--delete-branch', '--by', 'foreman']);
+      await fx.call.releaseBound({ wp: ids.a, actor: 'foreman', token: fx.call.tokens.get(ids.a) });
+      fx.call.fail.remove = true; // the seam's own bound removal now reports failure
+      return { status: 'pass' };
+    },
+  });
+  const res = await seamPromise;
+  assert.equal(res.ok, false, 'the checkout verification fails: the worktree vanished mid-check');
+  assert.equal(res.transient, true);
+  assert.match(res.error, /could not verify the checkout/);
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'cleanup still completed: the record is deleted');
+  assert.equal(fx.call.claims.size, 0, 'the idempotent release completed the cleanup');
+  assert.equal(fx.call.worktrees.size, 0);
+});
+
+test('a tokenless record is reported failed before any removal and kept', async (t) => {
+  const fx = setup(t, 'tokenless');
+  const wp = 'alpha-9996';
+  const wt = await fx.call(['worktree', 'create', '--repo', fx.repo, '--wp', wp, '--slice', 'seam-tokenless', '--by', 'foreman', '--base', fx.A]);
+  assert.equal(wt.ok, true);
+  const key = `seam-scratch:${wp}`;
+  const raw = JSON.stringify({
+    state: 'present', wp, slice: 'seam-tokenless', item: wp, plan: 'alpha-plan-0001', commit: fx.A,
+    worktreeId: wt.out.id, path: wt.out.path, started: new Date().toISOString(),
+  });
+  fx.store.kvSet(key, raw);
+  const res = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings, releaseBound: fx.call.releaseBound, locateWorktree: fx.call.locateWorktree });
+  assert.deepEqual(res.recovered, []);
+  assert.deepEqual(res.skipped, []);
+  assert.deepEqual(res.failed, [{ key, error: 'the seam scratch record has no claim token; inspect it by hand' }]);
+  assert.equal(fx.call.log.some((e) => e.argv[0] === 'worktree' && e.argv[1] === 'remove'), false, 'no removal call was made');
+  assert.equal(fx.call.worktrees.size, 1, 'the worktree is untouched');
+  assert.equal(fx.store.kvGet(key), raw, 'the record is kept');
+});
+
+test('a credential URL straddling the tail boundary leaves no password fragment (redact before truncating)', async (t) => {
+  const fx = setup(t, 'redact-straddle');
+  const argv = ['node', '-e', "console.error('x'.repeat(100) + 'https://alice:hunter2@example.com/x' + 'y'.repeat(770)); process.exit(1)"];
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem({ acceptance: [{ kind: 'command', argv }] }) }]);
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, false);
+  assert.match(res.error, /exited 1/);
+  assert.match(res.error, /\[redacted\]@example\.com\/x/, 'the URL is redacted inside the kept tail');
+  assert.equal(res.error.includes('hunter2'), false, 'no password fragment survives the truncation');
+});
+
+test('check.argv is returned redacted', async (t) => {
+  const fx = setup(t, 'redact-argv');
+  const argv = ['node', '-e', 'process.exit(1)', 'https://user:secret@host/x'];
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem({ acceptance: [{ kind: 'command', argv }] }) }]);
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, false);
+  assert.deepEqual(res.check, { item: ids.a, index: 1, argv: ['node', '-e', 'process.exit(1)', 'https://[redacted]@host/x'] }, 'every string in check.argv is redacted');
+  assert.equal(JSON.stringify(res).includes('secret'), false, 'the credential never reaches the result');
+});
+
+test('a recovery never deletes a record another actor wrote: its delete lands only on the exact string it read', async (t) => {
+  const fx = setup(t, 'recover-race');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  const wp = ids.a;
+  const claim = await fx.call(['claim', wp, '--by', 'foreman']);
+  assert.equal(claim.ok, true);
+  const wt = await fx.call(['worktree', 'create', '--repo', fx.repo, '--wp', wp, '--slice', 'seam-race', '--by', 'foreman', '--base', fx.A]);
+  assert.equal(wt.ok, true);
+  const key = `seam-scratch:${wp}`;
+  const raw = JSON.stringify({
+    state: 'present', claimToken: claim.out.token, wp, slice: 'seam-race', item: wp, plan: planId, commit: fx.A,
+    worktreeId: wt.out.id, path: wt.out.path, started: new Date().toISOString(),
+  });
+  fx.store.kvSet(key, raw);
+  // Recovery A pauses at its release, after reading the record above and removing the worktree.
+  let openGate = /** @type {() => void} */ (() => {});
+  const gate = new Promise((resolve) => { openGate = () => resolve(); });
+  const releaseBoundA = async (input) => { await gate; return fx.call.releaseBound(input); };
+  const recoveryA = recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings, releaseBound: releaseBoundA, locateWorktree: fx.call.locateWorktree });
+  assert.equal(await waitUntil(() => fx.call.worktrees.size === 0), true, 'recovery A removed the worktree and reached its release');
+  // Recovery B runs to completion while A waits: it removes (a no-op now), releases and deletes.
+  const recoveryB = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings, releaseBound: fx.call.releaseBound, locateWorktree: fx.call.locateWorktree });
+  assert.deepEqual(recoveryB, { recovered: [key], failed: [], skipped: [] });
+  // A new seam writes a new record; its cleanup removal fails, so the record stays.
+  fx.call.fail.remove = true;
+  const seamRes = await callSeam(fx, { planId, itemId: ids.a });
+  assert.equal(seamRes.ok, false);
+  const newRaw = fx.store.kvGet(key);
+  assert.ok(newRaw, 'the new seam wrote its own record');
+  assert.notEqual(newRaw, raw);
+  assert.equal(JSON.parse(newRaw).claimToken, fx.call.tokens.get(wp), 'the new record carries the new claim');
+  // A resumes: its release is not ours to touch and its delete must leave the new record alone.
+  openGate();
+  const resA = await recoveryA;
+  assert.deepEqual(resA.recovered, []);
+  assert.deepEqual(resA.skipped, []);
+  assert.deepEqual(resA.failed.map((f) => f.key), [key]);
+  assert.match(resA.failed[0].error, /changed while it was being recovered/);
+  assert.equal(fx.store.kvGet(key), newRaw, "the new seam's record survives recovery A's delete");
 });

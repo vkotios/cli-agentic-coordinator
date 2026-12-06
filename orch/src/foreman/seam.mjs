@@ -22,11 +22,15 @@ const USERINFO = /([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]+@/g;
 /** What integrateItem passes the seam: the assembled commit and where it came from. @typedef {{plan?: string, item?: string, commit?: string, tree?: string, parent?: string, mode?: string}} SeamInput */
 
 /**
- * The bound claim release, the shape of the dispatcher's `releaseBoundClaim` (L3e-4 wires the
- * real one in): it releases only the claim that still carries the recorded token, and returns
- * true when the claim is now not held by that token (released, or already absent or replaced
- * by a different token); it never touches a claim whose current token differs. The real orch
- * caller does not accept a claim binding on `release`, so this is the only release path.
+ * The bound claim release the seam needs (L3e-4 wires the real one in): it releases only the
+ * claim that still carries the recorded token, and returns true when the claim is now not held
+ * by that token (released, or already absent or replaced by a different token); it never
+ * touches a claim whose current token differs. The dispatcher's own `releaseBoundClaim(item,
+ * settings, token, stillCurrent)` cannot be passed as-is: it takes positional arguments and
+ * returns undefined, and the real orch `release` command accepts an unbound release but rejects
+ * an `expectedClaimToken` binding, so a release through `call` can never check the token
+ * either. L3e-4 must write an adapter around `releaseBoundClaim` that verifies the claim
+ * state under the package lock and returns the boolean this signature requires.
  * @typedef {(input: {wp: string, actor: string, token: string|null}) => Promise<boolean>|boolean} ReleaseBound
  */
 
@@ -40,8 +44,9 @@ const USERINFO = /([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]+@/g;
 /**
  * The one place the seam shapes an error string: `scheme://user:pass@` userinfo is redacted to
  * `scheme://[redacted]@`, an external error is reduced to its first line capped at 300
- * characters, and a check log tail (already capped at 800 by tailOf) is only redacted
- * (`cap` null) so its lines survive.
+ * characters, and a check log tail is only redacted (`cap` null) so its lines survive -- the
+ * caller reads a larger tail, redacts it and only then keeps the last characters, so a
+ * credential URL straddling the final boundary cannot survive as a password fragment.
  * @param {any} error
  * @param {number|null} [cap]
  */
@@ -98,13 +103,39 @@ const statusChanges = (dir, includeUntracked) => {
 };
 
 /**
+ * Delete a kv record only while its stored value is still the exact string the caller read or
+ * wrote last, so two recoveries (or a recovery and a new seam) can never delete each other's
+ * record: 'deleted' when this actor's record was removed, 'absent' when no record is left, and
+ * 'kept' when the stored value is someone else's (a racing actor replaced it), in which case
+ * nothing is deleted. The read, the compare and the delete happen inside one `store.tx(...)`
+ * when the store has one, otherwise synchronously with no await in between, which is atomic in
+ * this single-threaded process. Throws when the store fails; never deletes a value the caller
+ * does not name.
+ * @param {any} store
+ * @param {string} key
+ * @param {string|null} expected
+ * @returns {'deleted'|'absent'|'kept'}
+ */
+const deleteKvIfCurrent = (store, key, expected) => {
+  const attempt = () => {
+    const raw = store.kvGet(key);
+    if (raw == null) return 'absent';
+    if (raw !== expected) return 'kept';
+    store.kvDelete(key);
+    return 'deleted';
+  };
+  return typeof store.tx === 'function' ? store.tx(attempt) : attempt();
+};
+
+/**
  * Build the seam function integrateItem calls. The injected pieces are the dispatcher's own:
  * `call` is `this.call` (the orch CLI caller), `runSetup` the dispatcher's setup runner,
  * `runCheck` acceptance.mjs's command runner, `settings` a function returning the Foreman
  * settings (actor, acceptanceTimeoutSeconds, maxLogBytes), `dir` the Foreman state dir whose
  * `seam/` subdirectory holds the check logs, `releaseBound` the bound claim release and
- * `locateWorktree` the worktree locator (both required: the real orch caller accepts neither
- * an unbound release nor a release bound through `call`).
+ * `locateWorktree` the worktree locator (both required: the real orch `release` command
+ * rejects an `expectedClaimToken` binding, so a release through `call` can never check the
+ * token, and the dispatcher's `releaseBoundClaim` needs an adapter to match this signature).
  * @param {{store: any, call: (argv: string[], options?: any) => Promise<any>, runSetup: (item: any, project: any, run: any, worktree: string, settings: any) => Promise<any>, runCheck: (check: any, options: any) => Promise<any>, settings: () => any, dir: string, now?: () => number, releaseBound: ReleaseBound, locateWorktree: LocateWorktree}} o
  */
 export function makeSeam({ store, call, runSetup, runCheck, settings, dir, now = () => Date.now(), releaseBound, locateWorktree }) {
@@ -140,7 +171,8 @@ async function runSeam(ctx) {
   const kvKey = `seam-scratch:${item}`;
   // A leftover record from a crashed or failed-cleanup seam blocks a new one: recovery must
   // run first. A seam already running in this process owns its record and claim, so a
-  // concurrent attempt for the same item is refused by the claim itself below.
+  // concurrent attempt for the same item is refused by the intent record write below, which
+  // never overwrites the running seam's record.
   const alreadyActive = activeSeams.get(item) ?? 0;
   if (!alreadyActive) {
     let leftover;
@@ -165,11 +197,16 @@ async function runSeam(ctx) {
 
 /**
  * The seam body. Never throws for an expected failure; the wrapping `seam` also catches the
- * unexpected ones. Cleanup runs on every path, removal first: the claim is released only
- * after the worktree is gone (a later bound removal needs the original token), so a failed or
- * uncertain removal intentionally keeps the claim held and the scratch record in place (state
- * `cleanup-failed`) for recoverSeamScratch. The record is deleted only when the worktree was
- * removed AND the claim released, and only while the stored record is still this seam's own.
+ * unexpected ones. The intent record (state `claiming`) is written before the claim so a
+ * crash can never strand a claim without a record: a refused or failed claim deletes it
+ * again, a success without a token leaves it for recovery to report, and only a token turns
+ * it into the `creating` record. Cleanup runs on every path, removal first: the claim is
+ * released only after the worktree is gone (a later bound removal needs the original token),
+ * so a removal that failed while the worktree is still there intentionally keeps the claim
+ * held and the scratch record in place (state `cleanup-failed`) for recoverSeamScratch,
+ * while a removal that failed because the worktree is already gone proceeds to the
+ * idempotent release. The record is deleted only when the worktree was gone AND the claim
+ * released, and only while the stored record is still this seam's own exact last write.
  * @param {{store: any, call: any, runSetup: any, runCheck: any, settings: () => any, dir: string, now: () => number, releaseBound: ReleaseBound, locateWorktree: LocateWorktree, plan?: string, item?: string, commit?: string, tree?: string, parent?: string, mode?: string, kvKey: string}} ctx
  * @returns {Promise<{ok: true} | {ok: false, error: string, transient: boolean, check?: any}>}
  */
@@ -211,32 +248,71 @@ async function seamBody(ctx) {
     ...commandChecks(itemRow.spec).map((check) => ({ ...check, from: itemRow.id })),
     ...overlapping.flatMap((p) => commandChecks(p.spec).map((check) => ({ ...check, from: p.id }))),
   ];
-  // 3. Claim. Exit code 3 means someone else holds the package: nothing was created.
+  // 3. The per-run slice name: `seam-a<attempt>-<first 10 hex of sha1(item id)>-<6 random
+  // hex>` stays within the 60-character slice limit whatever the item id, and the nonce keeps
+  // a retry at the same attempt from colliding with a branch that survived a removed
+  // worktree; the record keeps the real id.
   const wp = itemRow.wp || itemRow.id;
   const attempt = itemRow.attempt;
+  const slice = `seam-a${attempt}-${crypto.createHash('sha1').update(itemRow.id).digest('hex').slice(0, 10)}-${crypto.randomBytes(3).toString('hex')}`;
+  // The exact record string this seam wrote last; every delete below compares against it.
+  let lastRaw = null;
+  /** Write the scratch record only while it is absent or still this seam's own last write. */
+  const putScratch = (next) => {
+    try {
+      const raw = store.kvGet(kvKey);
+      if (raw != null && raw !== lastRaw) return false;
+      const value = JSON.stringify(next);
+      store.kvSet(kvKey, value);
+      lastRaw = value;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  /** Delete the scratch record only while the stored value is still this seam's own last write. */
+  const deleteScratch = () => deleteKvIfCurrent(store, kvKey, lastRaw);
+  /** Drop the intent record after a claim that published nothing, and describe what became of it. */
+  const dropIntent = () => {
+    try {
+      return deleteScratch() === 'kept'
+        ? `; the seam scratch record for ${item} could not be deleted and was left in place`
+        : '';
+    } catch (error) {
+      return `; the seam scratch record could not be deleted: ${scrub(error)}`;
+    }
+  };
+  // 3b. The intent record, written BEFORE the claim so a crash between the claim and the
+  // first record cannot strand the claim. A refusal or a failure that published no claim
+  // deletes it again; a success without a token (or a crash before the update) leaves it in
+  // state `claiming`, which recovery never removes anything for and only reports.
+  const intent = { state: 'claiming', wp, plan, commit, started: new Date(now()).toISOString(), slice };
+  if (!putScratch(intent)) {
+    return { ok: false, error: `the seam could not record its scratch state: the store failed or another seam's record for ${item} is in the way`, transient: true };
+  }
+  // 4. Claim. Exit code 3 means someone else holds the package: nothing was created.
   let claim;
   try {
     claim = await call(['claim', wp, '--by', actor]);
   } catch (error) {
+    // Whether the claim was published is unknown, so the `claiming` record stays for recovery.
     return { ok: false, error: `the seam claim failed: ${scrub(error)}`, transient: true };
   }
   if (!claim || !claim.ok) {
-    if (claim && claim.exitCode === 3) {
-      return { ok: false, error: `the seam claim was refused: held by ${scrub(claim.out?.holder?.by ?? 'unknown')}`, transient: true };
-    }
-    return { ok: false, error: `the seam claim failed: ${scrub((claim && (claim.error || claim.text)) || 'unknown failure')}`, transient: true };
+    const why = claim && claim.exitCode === 3
+      ? `the seam claim was refused: held by ${scrub(claim.out?.holder?.by ?? 'unknown')}`
+      : `the seam claim failed: ${scrub((claim && (claim.error || claim.text)) || 'unknown failure')}`;
+    return { ok: false, error: `${why}${dropIntent()}`, transient: true };
   }
   const token = typeof claim.out?.token === 'string' && claim.out.token ? claim.out.token : null;
   if (!token) {
     // Nothing can be bound to the claim and no bound release exists, so the seam must not
-    // proceed; the claim is left held for an operator because no token can name it safely.
+    // proceed; the claim is left held for an operator because no token can name it safely,
+    // and the `claiming` record stays for recovery to report.
     return { ok: false, error: `the seam claim on ${wp} succeeded without a token: nothing can be bound or released, so the claim is left held`, transient: true };
   }
   const bound = { expectedClaimToken: token };
-  // 4. The deterministic slice name: `seam-a<attempt>-<first 10 hex of sha1(item id)>` stays
-  // within the 60-character slice limit whatever the item id; the record keeps the real id.
-  const slice = `seam-a${attempt}-${crypto.createHash('sha1').update(itemRow.id).digest('hex').slice(0, 10)}`;
-  const scratch = { state: 'creating', claimToken: token, wp, slice, item: itemRow.id, plan, commit, started: new Date(now()).toISOString() };
+  const scratch = { ...intent, state: 'creating', claimToken: token, item: itemRow.id };
   let worktreeId = null;
   let worktreePath = null;
   let outcome = null;
@@ -257,16 +333,10 @@ async function seamBody(ctx) {
       return false;
     }
   };
-  /** Write the scratch record only while it is absent or still this seam's own. */
-  const putScratch = (next) => {
+  /** After a failed removal, decide whether the worktree is really gone: true only when locateWorktree says null. */
+  const worktreeGone = async () => {
     try {
-      const raw = store.kvGet(kvKey);
-      if (raw != null) {
-        const current = JSON.parse(raw);
-        if (!current || typeof current !== 'object' || current.claimToken !== token) return false;
-      }
-      store.kvSet(kvKey, JSON.stringify(next));
-      return true;
+      return (await locateWorktree({ wp, slice })) === null;
     } catch {
       return false;
     }
@@ -276,11 +346,12 @@ async function seamBody(ctx) {
   let cleanupError = null;
   const body = async () => {
     try {
-      // 4b. Persist ownership immediately after the claim, before anything is created, so
-      // recoverSeamScratch can find the claim and the worktree after a crash at any point.
-      // `wp` and `slice` are recorded because recovery can re-derive neither reliably.
+      // 4b. Record the claim's token now that it exists: the intent record from before the
+      // claim becomes the `creating` record recoverSeamScratch can act on after a crash at any
+      // later point. `wp` and `slice` are recorded because recovery can re-derive neither
+      // reliably.
       if (!putScratch(scratch)) {
-        return { ok: false, error: `the seam could not record its scratch state: the store failed or another seam's record for ${item} is in the way`, transient: true };
+        return { ok: false, error: `the seam could not update its scratch state: the store failed or another seam's record for ${item} is in the way`, transient: true };
       }
       // 5. A bound worktree at the assembled commit. Failure is infrastructure; cleanup still runs.
       let wt;
@@ -334,14 +405,16 @@ async function seamBody(ctx) {
         } catch (error) {
           result = { status: 'error', argv, error: scrub(error) };
         }
-        const checkId = { item: check.from, index: i + 1, argv };
+        const checkId = { item: check.from, index: i + 1, argv: argv.map((a) => (typeof a === 'string' ? scrub(a) : a)) };
         if (result.status !== 'pass') {
           const shown = scrub((Array.isArray(result.argv) ? result.argv : argv).join(' '));
           if (result.status === 'error') {
             return { ok: false, transient: true, check: checkId, error: `seam check ${i + 1} (${shown}) could not run (${scrub(result.error || 'unknown failure')})` };
           }
           const why = result.status === 'timeout' ? 'timed out' : `exited ${result.exit_code}`;
-          const tail = result.log ? scrub(tailOf(result.log), null) : '';
+          // Redact the larger tail first, then keep the last 800 characters: a credential URL
+          // straddling the boundary must not survive truncation as a password fragment.
+          const tail = result.log ? scrub(tailOf(result.log, 4000), null).slice(-800) : '';
           return { ok: false, transient: false, check: checkId, error: `seam check ${i + 1} (${shown}) ${why}${tail ? '\n' + tail : ''}` };
         }
         const head = gitQuery(worktreePath, 'HEAD');
@@ -356,10 +429,12 @@ async function seamBody(ctx) {
       return { ok: true };
     } finally {
       // 9. Cleanup on every path, removal first: the claim is released only after the
-      // worktree is gone (a later bound removal needs the original token), so a failed or
-      // uncertain removal intentionally keeps the claim held and the scratch record in
-      // place (state `cleanup-failed`) for recoverSeamScratch, and the whole seam becomes a
-      // transient failure: a seam whose cleanup failed is not a pass.
+      // worktree is gone (a later bound removal needs the original token), so a removal that
+      // failed while the worktree is still there intentionally keeps the claim held and the
+      // scratch record in place (state `cleanup-failed`) for recoverSeamScratch, and the whole
+      // seam becomes a transient failure: a seam whose cleanup failed is not a pass. A removal
+      // that failed because the worktree is already gone (and the claim with it) proceeds to
+      // the idempotent release instead of stalling forever.
       let removed;
       let resolvedId = worktreeId;
       if (worktreeId) {
@@ -385,6 +460,13 @@ async function seamBody(ctx) {
         }
       }
       if (!removed) {
+        // The removal reported failure: the worktree may already be gone (a crash or an
+        // operator removed it and released the claim), in which case the release is
+        // idempotent and the record can be deleted; a worktree locate still finds means the
+        // removal really failed, a throw means uncertain.
+        removed = await worktreeGone();
+      }
+      if (!removed) {
         cleanupError = 'the seam cleanup failed (the worktree removal failed or its state is uncertain; the claim is intentionally kept so a bound removal can retry)';
         if (!putScratch({ ...scratch, state: 'cleanup-failed', worktreeId: resolvedId, path: worktreePath, failedAt: new Date(now()).toISOString() })) {
           cleanupError += '; the scratch record could not be updated';
@@ -397,21 +479,12 @@ async function seamBody(ctx) {
             cleanupError += '; the scratch record could not be updated';
           }
         } else {
-          // Delete the record only while the stored one is still this seam's own.
-          let own = false;
+          // Delete the record only while the stored value is still this seam's own exact last
+          // write; a racing actor's replacement record is not this seam's to delete.
           try {
-            const raw = store.kvGet(kvKey);
-            const current = raw != null ? JSON.parse(raw) : null;
-            own = !!current && typeof current === 'object' && current.claimToken === token;
-          } catch {
-            own = false;
-          }
-          if (own) {
-            try {
-              store.kvDelete(kvKey);
-            } catch (error) {
-              cleanupError = `the seam scratch record could not be deleted: ${scrub(error)}`;
-            }
+            deleteScratch();
+          } catch (error) {
+            cleanupError = `the seam scratch record could not be deleted: ${scrub(error)}`;
           }
         }
       }
@@ -430,10 +503,16 @@ async function seamBody(ctx) {
  * `seam-scratch:` kv record whose item has no seam running in this process, remove the
  * recorded worktree (by id, or through locateWorktree by wp and slice when the record
  * predates the id -- the real `worktree remove` takes an id, never a path) and release its
- * bound claim exactly like the seam's own cleanup: removal first, so a failed removal
- * intentionally keeps the claim held and the record in place. A record whose recovery fails
- * is left in place and reported; a record of an active seam is skipped, not touched. Safe to
- * call every tick and when nothing exists. Never throws for an expected failure.
+ * bound claim exactly like the seam's own cleanup: removal first, so a removal that failed
+ * while the worktree is still there intentionally keeps the claim held and the record in
+ * place, while a removal that failed because the worktree is already gone proceeds to the
+ * idempotent release. A `claiming` record (the claim may be held without a recorded token)
+ * and a tokenless record are never removed anything for: both are reported and kept for
+ * manual inspection. A record whose recovery fails is left in place and reported; a record of
+ * an active seam is skipped, not touched. The record is deleted only while its stored value
+ * is still the exact string this recovery read, so a racing actor's replacement record is
+ * never deleted. Safe to call every tick and when nothing exists. Never throws for an
+ * expected failure.
  * @param {{store: any, call: (argv: string[], options?: any) => Promise<any>, settings: () => any, releaseBound: ReleaseBound, locateWorktree: LocateWorktree}} o
  * @returns {Promise<{recovered: string[], failed: {key: string | null, error: string}[], skipped: string[]}>}
  */
@@ -477,10 +556,31 @@ export async function recoverSeamScratch({ store, call, settings, releaseBound, 
       failed.push({ key, error: 'the seam scratch record is unreadable' });
       continue;
     }
-    const token = typeof rec.claimToken === 'string' && rec.claimToken ? rec.claimToken : null;
-    const bound = token ? { expectedClaimToken: token } : {};
     const wp = typeof rec.wp === 'string' && rec.wp ? rec.wp : item;
+    // A `claiming` record predates the claim token: a claim may be held that no recorded
+    // token can name, so recovery never removes anything for it and never deletes it.
+    if (rec.state === 'claiming') {
+      failed.push({ key, error: `a claim may be held without a recorded token for ${wp}; inspect it with orch claims and release it by hand, then delete the record` });
+      continue;
+    }
+    const token = typeof rec.claimToken === 'string' && rec.claimToken ? rec.claimToken : null;
+    // A record without a token must never trigger removal: nothing can bind the removal or
+    // the release to a claim, so the record is reported and kept for manual inspection.
+    if (!token) {
+      failed.push({ key, error: 'the seam scratch record has no claim token; inspect it by hand' });
+      continue;
+    }
+    const bound = { expectedClaimToken: token };
     const problems = [];
+    /** After a failed removal, decide whether the worktree is really gone: true only when locateWorktree says null. */
+    const goneAfterFailedRemoval = async () => {
+      if (typeof rec.slice !== 'string' || !rec.slice) return false;
+      try {
+        return (await locateWorktree({ wp, slice: rec.slice })) === null;
+      } catch {
+        return false;
+      }
+    };
     // Removal first: a later bound removal needs the original token, so a failed or
     // uncertain removal keeps the claim held and the record in place.
     if (typeof rec.worktreeId === 'string' && rec.worktreeId) {
@@ -491,7 +591,10 @@ export async function recoverSeamScratch({ store, call, settings, releaseBound, 
         removed = { ok: false, error: scrub(error) };
       }
       if (!removed || removed.ok !== true) {
-        problems.push(`worktree remove failed: ${scrub((removed && (removed.error || removed.text)) || 'unknown failure')}; the claim is intentionally kept so a bound retry can release it`);
+        // The worktree may already be gone (and the claim with it): locate decides whether
+        // the removal really failed or the record can proceed to the idempotent release.
+        const gone = await goneAfterFailedRemoval();
+        if (!gone) problems.push(`worktree remove failed: ${scrub((removed && (removed.error || removed.text)) || 'unknown failure')}; the claim is intentionally kept so a bound retry can release it`);
       }
     } else if (typeof rec.slice === 'string' && rec.slice) {
       let located = null;
@@ -513,7 +616,8 @@ export async function recoverSeamScratch({ store, call, settings, releaseBound, 
             removed = { ok: false, error: scrub(error) };
           }
           if (!removed || removed.ok !== true) {
-            problems.push(`worktree remove failed: ${scrub((removed && (removed.error || removed.text)) || 'unknown failure')}; the claim is intentionally kept so a bound retry can release it`);
+            const gone = await goneAfterFailedRemoval();
+            if (!gone) problems.push(`worktree remove failed: ${scrub((removed && (removed.error || removed.text)) || 'unknown failure')}; the claim is intentionally kept so a bound retry can release it`);
           }
         } else {
           problems.push('locateWorktree could not decide; the claim is intentionally kept so a bound retry can release it');
@@ -539,10 +643,17 @@ export async function recoverSeamScratch({ store, call, settings, releaseBound, 
       failed.push({ key, error: problems.join('; ') });
       continue;
     }
+    // Delete the record only while the stored value is still the exact string this recovery
+    // read; a racing actor's replacement record is not this recovery's to delete.
+    let deleted;
     try {
-      store.kvDelete(key);
+      deleted = deleteKvIfCurrent(store, key, row.value);
     } catch (error) {
       failed.push({ key, error: `the seam scratch record could not be deleted: ${scrub(error)}` });
+      continue;
+    }
+    if (deleted === 'kept') {
+      failed.push({ key, error: 'the seam scratch record changed while it was being recovered; it was left in place' });
       continue;
     }
     recovered.push(key);
