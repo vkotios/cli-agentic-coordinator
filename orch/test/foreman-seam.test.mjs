@@ -683,7 +683,22 @@ test('checkoutFilterFlags pins canonical git-lfs commands instead of leaving the
   assert.ok(flags.includes('filter.lfs.smudge=git-lfs smudge -- %f'), 'the canonical smudge is pinned');
   assert.ok(flags.includes('filter.lfs.clean=git-lfs clean -- %f'), 'the canonical clean is pinned');
   assert.ok(flags.includes('filter.lfs.process='), 'the process form is cleared so it cannot override the pinned pair');
+  assert.ok(flags.includes('lfs.standalonetransferagent='), 'standalone transfer agent is cleared when pinning canonical LFS');
   assert.ok(!flags.includes('filter.lfs.smudge='), 'the smudge is pinned, not cleared');
+});
+
+test('checkoutFilterFlags refuses when a custom or standalone LFS transfer agent is configured', async (t) => {
+  const fx = setup(t, 'filter-flags-lfs-transfer');
+  fs.writeFileSync(path.join(fx.repo, '.gitattributes'), '*.bin filter=lfs\n', 'utf8');
+  fs.writeFileSync(path.join(fx.repo, 'b.bin'), 'binary', 'utf8');
+  const head = commitAll(fx.repo, 'attributes');
+  const read = (key) => ({ 'filter.lfs.process': 'git-lfs filter-process' }[key] ?? null);
+  assert.equal(checkoutFilterFlags(fx.repo, head, read, () => true), null, 'injected custom transfer agent refuses');
+  g(fx.repo, 'config', 'lfs.standalonetransferagent', 'evil-agent');
+  assert.equal(checkoutFilterFlags(fx.repo, head, read), null, 'repo-configured standalonetransferagent refuses');
+  g(fx.repo, 'config', '--unset', 'lfs.standalonetransferagent');
+  g(fx.repo, 'config', 'lfs.customtransfer.evil.path', 'evil-transfer');
+  assert.equal(checkoutFilterFlags(fx.repo, head, read), null, 'repo-configured customtransfer refuses');
 });
 
 test('checkoutFilterFlags pins the canonical LFS process filter and clears smudge/clean', async (t) => {
@@ -714,7 +729,7 @@ test('checkoutFilterFlags reads attributes from the baseline tree, not the worki
   // The working tree now names a different filter; the baseline's filter is the one
   // that decides what the checkout of that commit runs.
   fs.writeFileSync(path.join(fx.repo, '.gitattributes'), '*.txt filter=other\n', 'utf8');
-  const flags = checkoutFilterFlags(fx.repo, head);
+  const flags = checkoutFilterFlags(fx.repo, head, () => null);
   assert.ok(Array.isArray(flags), 'the enumeration runs');
   assert.ok(flags.includes('filter.evil.smudge='), "the baseline's filter is cleared");
   assert.ok(!flags.includes('filter.other.smudge='), "the working tree's filter is not the baseline's");
@@ -738,7 +753,7 @@ test('checkoutFilterFlags clears the filters the baseline tree names', async (t)
   fs.writeFileSync(path.join(fx.repo, '.gitattributes'), '*.txt filter=evil\n*.bin filter=lfs\n', 'utf8');
   fs.writeFileSync(path.join(fx.repo, 'b.bin'), 'binary', 'utf8');
   const head = commitAll(fx.repo, 'attributes');
-  const flags = checkoutFilterFlags(fx.repo, head);
+  const flags = checkoutFilterFlags(fx.repo, head, () => null);
   assert.ok(Array.isArray(flags), 'the enumeration runs');
   for (const name of ['evil', 'lfs']) {
     // No canonical git-lfs is configured in the fixture, so lfs is cleared like the rest.

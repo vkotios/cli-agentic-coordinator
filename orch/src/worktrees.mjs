@@ -105,7 +105,7 @@ async function worktreeCreate(cfg, args, io, opts = {}) {
   // flags override whatever program the repository config names at add time, so there
   // is no check-then-run window.
   const prefix = hardenedGitPrefix(top, baseline);
-  if (prefix === null) throw new OrchError(`refused: the filters named in ${baseline} cannot be neutralised for the worktree checkout`, 'worktree-refused');
+  if (prefix === null) throw new OrchError(`refused: the filters named in ${baseline} cannot be neutralised for the worktree checkout (requires Git 2.40+ for --source attribute inspection)`, 'worktree-refused');
   const resource = await beginResource(cfg, { id, kind: 'implementation', wp, by, slice, repo: top, root: path.join(top, '.worktrees'), path: wtPath, branch, baseline });
   await withResourceLock(cfg, resource, async () => {
     // Hardened checkout: the repository config is worker-writable, so the worktree add

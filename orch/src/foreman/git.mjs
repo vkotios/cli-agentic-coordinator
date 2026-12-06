@@ -57,12 +57,11 @@ function privateDir(prefix) {
 // The per-command overrides; built on first use so importing this module creates nothing.
 // `core.useReplaceRefs=false` makes every object read literal: a `refs/replace/` entry can
 // never make a commit look like a different one (the parent check must see the commit that
-// `update-ref` actually writes). `core.autocrlf=false` makes a checkout byte-identical to
-// the commit on every platform: on Windows the install default converts LF to CRLF on
-// checkout, so a scratch worktree would hold different bytes from the baseline it is
-// supposed to verify, and a content check would fail for a line-ending difference
-// rather than a real change. A verification checkout must match the commit, not the host.
-export const hardening = () => ['-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NO_HOOKS}`, '-c', 'core.pager=cat', '-c', 'diff.external=', '-c', 'core.untrackedCache=false', '-c', 'submodule.recurse=false', '-c', `core.attributesFile=${empty()}`, '-c', 'core.useReplaceRefs=false', '-c', 'core.autocrlf=false'];
+// `update-ref` actually writes). `core.autocrlf` is intentionally NOT overridden here:
+// `gitSafe()` copies the user's global line-ending settings so worker CRLF checkouts are
+// not falsely flagged as modified. Managed checkouts pin `core.autocrlf=false` via
+// `hardenedGitPrefix()` instead.
+export const hardening = () => ['-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NO_HOOKS}`, '-c', 'core.pager=cat', '-c', 'diff.external=', '-c', 'core.untrackedCache=false', '-c', 'submodule.recurse=false', '-c', `core.attributesFile=${empty()}`, '-c', 'core.useReplaceRefs=false'];
 
 /**
  * The filters a checkout of `baseline` would run, as command-line config that clears
@@ -87,13 +86,19 @@ export const hardening = () => ['-c', 'core.fsmonitor=false', '-c', `core.hooksP
  * command-line config overrides whatever program the (mutable) repository config names
  * at add time, so there is no check-then-run window here. `ls-tree`, `check-attr` and
  * `config --get` only read; none of them executes an attribute-selected program.
- * `--source` needs Git 2.36+; the project already requires 2.40+ (merge-tree).
+ * `--source` first shipped in Git 2.40; the project already requires 2.40+ (merge-tree).
  * @param {string} repo the project's main checkout
  * @param {string} baseline a commit id
  * @param {(key: string) => string|null} [readConfig] a `git config --get` reader, injectable for tests
+ * @param {() => boolean} [hasCustomLfs] checks whether custom/standalone LFS transfer agents are set, injectable for tests
  * @returns {string[]|null}
  */
-export function checkoutFilterFlags(repo, baseline, readConfig = (key) => readGitConfig(repo, key)) {
+export function checkoutFilterFlags(
+  repo,
+  baseline,
+  readConfig = (key) => readGitConfig(repo, key),
+  hasCustomLfs = () => hasCustomLfsTransfer(repo)
+) {
   const flags = [];
   try {
     const ls = spawnSync('git', ['ls-tree', '-r', '-z', '--name-only', baseline], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 * 1024, env: safeEnv() });
@@ -114,12 +119,13 @@ export function checkoutFilterFlags(repo, baseline, readConfig = (key) => readGi
     if (names.has('lfs')) {
       const lfs = canonicalLfsConfig(readConfig);
       if (lfs) {
+        if (hasCustomLfs()) return null; // refuse rather than run a worker-chosen LFS transfer agent
         // Pin the approved commands and clear the other form, so the checkout runs
         // exactly the standard git-lfs program even if the config changes first. A
         // process filter takes precedence over smudge/clean, so the smudge/clean form
         // must clear it, and the process form must clear smudge/clean.
-        if (lfs.kind === 'process') flags.push('-c', 'filter.lfs.process=git-lfs filter-process', '-c', 'filter.lfs.smudge=', '-c', 'filter.lfs.clean=');
-        else flags.push('-c', 'filter.lfs.smudge=git-lfs smudge -- %f', '-c', 'filter.lfs.clean=git-lfs clean -- %f', '-c', 'filter.lfs.process=');
+        if (lfs.kind === 'process') flags.push('-c', 'filter.lfs.process=git-lfs filter-process', '-c', 'filter.lfs.smudge=', '-c', 'filter.lfs.clean=', '-c', 'lfs.standalonetransferagent=');
+        else flags.push('-c', 'filter.lfs.smudge=git-lfs smudge -- %f', '-c', 'filter.lfs.clean=git-lfs clean -- %f', '-c', 'filter.lfs.process=', '-c', 'lfs.standalonetransferagent=');
         names.delete('lfs');
       }
     }
@@ -132,7 +138,9 @@ export function checkoutFilterFlags(repo, baseline, readConfig = (key) => readGi
 
 /**
  * The command-line prefix for a git call that must not run any program the
- * worker-writable repository config selects: the hardening flags plus the filter
+ * worker-writable repository config selects: the hardening flags, `core.autocrlf=false`
+ * (so verification/managed checkouts and their status inspections stay byte-identical
+ * to the commit on Windows without overriding `gitSafe()`), plus the filter
  * clearing/pinning for a checkout of `baseline`. One helper for the worktree create
  * checkout and for every `git status` in the removal path, so the two cannot diverge.
  * Returns null when the filter enumeration fails: the caller must refuse rather than
@@ -145,7 +153,7 @@ export function checkoutFilterFlags(repo, baseline, readConfig = (key) => readGi
 export function hardenedGitPrefix(repo, baseline, readConfig) {
   const filterFlags = checkoutFilterFlags(repo, baseline, readConfig);
   if (filterFlags === null) return null;
-  return [...hardening(), ...filterFlags];
+  return [...hardening(), '-c', 'core.autocrlf=false', ...filterFlags];
 }
 
 /** The reduced environment for a hardened git call: no daemon credentials, no prompts. */
@@ -159,6 +167,17 @@ function readGitConfig(repo, key) {
     const r = spawnSync('git', ['config', '--get', key], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 10000, env: safeEnv() });
     return r.status === 0 ? r.stdout.trim() : null;
   } catch { return null; }
+}
+
+/**
+ * True when any `lfs.standalonetransferagent` or `lfs.customtransfer.*` setting is present,
+ * or when checking config fails (fail closed: status 1 is the only "none set" answer).
+ */
+function hasCustomLfsTransfer(repo) {
+  try {
+    const r = spawnSync('git', ['config', '--get-regexp', '^lfs\\.(standalonetransferagent|customtransfer\\.)'], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 10000, env: safeEnv() });
+    return r.status !== 1;
+  } catch { return true; }
 }
 
 /**

@@ -245,8 +245,11 @@ export class Dispatcher {
       // plan that is not ready, an item that is no longer pending) must not consume the
       // budget, and result counts must not be used to guess whether a seam ran.
       let seamRan = false;
-      const seamForPlan = (/** @type {{plan: string, item: string, commit: string, tree: string, parent: string, mode: string}} */ input) => { seamRan = true; return seam(input); };
-      this._seamLastAttempt.set(plan.id, this.now());
+      const seamForPlan = (/** @type {{plan: string, item: string, commit: string, tree: string, parent: string, mode: string}} */ input) => {
+        seamRan = true;
+        this._seamLastAttempt.set(plan.id, this.now());
+        return seam(input);
+      };
       const result = await integratePlanItems({ store: this.store, repo: project.repo, plan: plan.id, seam: seamForPlan, actor, limit: 1 });
       // One event per call: plan, outcome counts and reason only -- never argv or output.
       this.store.event('integration-tick', {
