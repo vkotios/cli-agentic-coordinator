@@ -85,7 +85,10 @@
         "orch/test/darwin-process-evidence.test.mjs",
         "orch/test/foreman-review-routing.test.mjs",
         "orch/test/foreman-attention.test.mjs",
-        "orch/test/foreman-drill.test.mjs"
+        "orch/test/foreman-drill.test.mjs",
+        "orch/test/foreman-plan-review.test.mjs",
+        "orch/test/foreman-pr-feedback.test.mjs",
+        "orch/test/foreman-pr-provider.test.mjs"
       ],
       "inputs": []
     },
