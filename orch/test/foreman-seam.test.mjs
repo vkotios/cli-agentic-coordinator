@@ -1,0 +1,519 @@
+// Foreman L3e-2: the integration seam. makeSeam builds the seam function integrateItem calls;
+// the tests run it on its own (nothing is wired into the dispatcher in this slice) against a
+// real store, a real temporary git repository and a fake orch `call` whose worktree create and
+// remove run real `git worktree add`/`remove`, so the HEAD and checkout checks are real.
+// Checks are `node -e` commands; no network.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { TEST_ROOT } from './helpers.mjs';
+import { makeRepo, commitAll, g } from './wf-helpers.mjs';
+import { Store } from '../src/foreman/store.mjs';
+import { addProject, submitPlan, approvePlan } from '../src/foreman/api.mjs';
+import { fixtureTask } from './foreman-fixtures.mjs';
+import { validateItem } from '../src/foreman/schema.mjs';
+import { planBranchName, planBranchRef } from '../src/foreman/plan-branch.mjs';
+import { runCheck } from '../src/foreman/acceptance.mjs';
+import { makeSeam, recoverSeamScratch } from '../src/foreman/seam.mjs';
+
+// ---- fixtures ------------------------------------------------------------------------
+
+function setup(t, name, { setupArgv = null } = {}) {
+  const base = path.join(TEST_ROOT, `fm-seam-${name}-${crypto.randomBytes(3).toString('hex')}`);
+  fs.mkdirSync(base, { recursive: true });
+  const store = Store.open(base);
+  t.after(() => {
+    store.close();
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const repo = path.join(base, 'repo');
+  const A = makeRepo(repo, { 'a.txt': 'one\n' });
+  addProject(store, { id: 'alpha', repo, setup: setupArgv }, 'test');
+  const settings = () => ({ actor: 'foreman', acceptanceTimeoutSeconds: 60, maxLogBytes: 65536 });
+  const call = fakeCall({ repo, base });
+  return { base, store, repo, A, settings, call, dir: base };
+}
+
+const baseItem = (over = {}) => ({
+  title: 'Do a thing',
+  handoff: 'TASK: do the thing\nFILES YOU MAY EDIT: a.mjs',
+  allowlist: ['a.mjs'],
+  acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
+  task: fixtureTask(),
+  ...over,
+});
+
+const PASS = [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }];
+const FAILING = [{ kind: 'command', argv: ['node', '-e', 'console.error("boom-line"); process.exit(1)'] }];
+
+/** A submitted, goal-approved, plan-approved plan with its branch created at A. */
+function livePlan(store, repo, A, items, goalId = 'g1', goalText = 'Ship the seam') {
+  const res = submitPlan(store, { project: 'alpha', goal: { id: goalId, text: goalText }, items }, 'test');
+  store.setGoalStatus('alpha', goalId, 'approved', 'test');
+  approvePlan(store, res.plan.id, res.sha256, 'test');
+  const ref = planBranchRef(res.plan.id);
+  store.setPlanBranch(res.plan.id, { branch: planBranchName(res.plan.id), base: 'main', baseSha: A, headSha: A }, 'test');
+  g(repo, 'update-ref', ref, A);
+  return { planId: res.plan.id, ids: res.mapping };
+}
+
+/** A standalone item attached to `planId` directly (plan batches always need a command check). */
+function standaloneItem(store, planId, over = {}) {
+  const checked = validateItem({ ...baseItem({ ...over }), project: 'alpha' });
+  assert.equal(checked.ok, true, checked.errors?.join('\n'));
+  return store.insertItem(checked.item, 'test', planId);
+}
+
+/** Put an item into integration-pending and give it a `done` integrate delivery. */
+function integratePredecessor(store, planId, itemId) {
+  store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(itemId);
+  const row = store.beginDelivery({ plan: planId, item: itemId, kind: 'integrate', actor: 'test' });
+  store.finishDelivery(row.id, 'done', null, 'test');
+}
+
+const treeOf = (repo, sha) => g(repo, 'rev-parse', `${sha}^{tree}`).trim();
+
+/**
+ * Run the seam for one item at the plan tip A (the assembled commit under test).
+ * @param {{base: string, store: any, repo: string, A: string, settings: () => any, call: any, dir: string}} fx
+ * @param {{planId?: string, itemId?: string, commit?: string, runSetup?: (item: any, project: any, run: any, worktree: string, settings: any) => Promise<any>, releaseBound?: (input: any) => Promise<boolean>|boolean}} [input]
+ * @returns {Promise<{ok: boolean, error?: string, transient?: boolean, check?: any}>}
+ */
+async function callSeam(fx, { planId, itemId, commit = fx.A, runSetup, releaseBound } = {}) {
+  const seam = makeSeam({
+    store: fx.store,
+    call: fx.call,
+    runSetup: runSetup ?? (async () => ({ ok: true })),
+    runCheck,
+    settings: fx.settings,
+    dir: fx.base,
+    releaseBound,
+  });
+  return seam({ plan: planId, item: itemId, commit, tree: treeOf(fx.repo, commit), parent: fx.A, mode: 'fast-forward' });
+}
+
+/**
+ * A fake orch CLI caller: claims and releases in memory (with token binding, like the real
+ * one), and worktree create/remove run real git so the seam's HEAD checks are real. Every
+ * invocation is logged; `fail` injects failures per command.
+ */
+function fakeCall({ repo, base }) {
+  const claims = new Map(); // wp -> { by, token }
+  const tokens = new Map(); // wp -> token, kept after release for assertions
+  const worktrees = new Map(); // id -> { path, wp }
+  const log = [];
+  const fail = { create: false, remove: false, release: false };
+  let counter = 0;
+  const result = (ok, extra = {}) => ({ ok, exitCode: ok ? 0 : 2, out: null, text: '', error: null, ...extra });
+  const call = async (argv, options = {}) => {
+    log.push({ argv, options });
+    const [cmd, sub, third] = argv;
+    if (cmd === 'claim') {
+      const wp = argv[1];
+      const by = argv[argv.indexOf('--by') + 1];
+      if (claims.has(wp)) return result(false, { exitCode: 3, out: { claim: 'refused', holder: { by: claims.get(wp).by } } });
+      const token = crypto.randomBytes(8).toString('hex');
+      claims.set(wp, { by, token });
+      tokens.set(wp, token);
+      return result(true, { out: { wp, claim: 'acquired', by, token } });
+    }
+    if (cmd === 'release') {
+      const wp = argv[1];
+      const rec = claims.get(wp);
+      if (!rec) return result(true, { exitCode: 3, out: { wp, release: 'not-claimed' } });
+      if (options.expectedClaimToken !== undefined && rec.token !== options.expectedClaimToken) return result(false, { error: 'the claim changed' });
+      if (fail.release) return result(false, { error: 'release refused (injected)' });
+      claims.delete(wp);
+      return result(true, { out: { wp, release: 'released' } });
+    }
+    if (cmd === 'worktree' && sub === 'create') {
+      const wp = argv[argv.indexOf('--wp') + 1];
+      const baseSha = argv[argv.indexOf('--base') + 1];
+      const slice = argv[argv.indexOf('--slice') + 1];
+      const rec = claims.get(wp);
+      if (options.expectedClaimToken !== undefined && (!rec || rec.token !== options.expectedClaimToken)) return result(false, { error: 'the claim changed' });
+      if (fail.create) return result(false, { error: 'worktree create failed (injected)' });
+      const wpath = path.join(base, 'seam-wt', `${slice}-${++counter}`);
+      fs.mkdirSync(path.dirname(wpath), { recursive: true });
+      g(repo, 'worktree', 'add', '--detach', wpath, baseSha);
+      const id = `seam-wt-${counter}`;
+      worktrees.set(id, { path: wpath, wp });
+      return result(true, { out: { id, path: wpath } });
+    }
+    if (cmd === 'worktree' && sub === 'remove') {
+      const rec = worktrees.get(third);
+      if (fail.remove) return result(false, { error: 'worktree remove failed (injected)' });
+      if (rec) {
+        g(repo, 'worktree', 'remove', '--force', rec.path);
+        worktrees.delete(third);
+      }
+      return result(true, { out: { removed: third } });
+    }
+    return result(false, { error: `unexpected call: ${argv.join(' ')}` });
+  };
+  call.claims = claims;
+  call.tokens = tokens;
+  call.worktrees = worktrees;
+  call.log = log;
+  call.fail = fail;
+  return call;
+}
+
+const releaseCalls = (fx, wp) => fx.call.log.filter((e) => e.argv[0] === 'release' && e.argv[1] === wp);
+const seamLogs = (fx) => fs.readdirSync(path.join(fx.base, 'seam')).sort();
+
+// ---- the seam's happy paths ----------------------------------------------------------
+
+test('pass with its own check: claim taken and released, worktree removed, scratch record deleted', async (t) => {
+  const fx = setup(t, 'pass');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.deepEqual(res, { ok: true });
+  const claimEntry = fx.call.log.find((e) => e.argv[0] === 'claim');
+  assert.deepEqual(claimEntry.argv, ['claim', ids.a, '--by', 'foreman']);
+  const createEntry = fx.call.log.find((e) => e.argv[0] === 'worktree' && e.argv[1] === 'create');
+  assert.equal(createEntry.options.expectedClaimToken, fx.call.tokens.get(ids.a), 'the worktree create is bound to the claim token');
+  assert.match(createEntry.argv[createEntry.argv.indexOf('--slice') + 1], new RegExp(`^seam-${ids.a}-a0$`));
+  assert.equal(createEntry.argv[createEntry.argv.indexOf('--base') + 1], fx.A, 'the worktree is created at the assembled commit');
+  const removeEntry = fx.call.log.find((e) => e.argv[0] === 'worktree' && e.argv[1] === 'remove');
+  assert.equal(removeEntry.options.expectedClaimToken, fx.call.tokens.get(ids.a), 'the removal is bound to the claim token');
+  const release = releaseCalls(fx, ids.a);
+  assert.equal(release.length, 1, 'the claim is released exactly once');
+  assert.equal(release[0].options.expectedClaimToken, fx.call.tokens.get(ids.a));
+  assert.equal(fx.call.claims.size, 0, 'no claim is left held');
+  assert.equal(fx.call.worktrees.size, 0, 'no worktree is left behind');
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'the scratch record is deleted');
+  assert.deepEqual(seamLogs(fx), [`${ids.a}-a0-1.log`], 'the check log exists under <dir>/seam');
+});
+
+test('a rubric-only item passes: the checkout is still created and verified, no check runs', async (t) => {
+  const fx = setup(t, 'rubric-only');
+  const { planId } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  const item = standaloneItem(fx.store, planId, {
+    allowlist: ['a.mjs'],
+    acceptance: [{ kind: 'rubric', text: 'A person judges this result.' }],
+  });
+  const res = await callSeam(fx, { planId, itemId: item.id });
+  assert.deepEqual(res, { ok: true }, res.error);
+  assert.ok(fx.call.log.some((e) => e.argv[0] === 'worktree' && e.argv[1] === 'create'), 'the checkout was created');
+  assert.ok(fx.call.log.some((e) => e.argv[0] === 'worktree' && e.argv[1] === 'remove'), 'the checkout was removed');
+  assert.equal(fx.call.claims.size, 0);
+  assert.equal(fx.store.kvGet(`seam-scratch:${item.id}`), null);
+});
+
+test("rubric checks are skipped: neither the item's nor an overlapping predecessor's rubric runs", async (t) => {
+  const fx = setup(t, 'rubric-skipped');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{
+    id: 'a',
+    ...baseItem({ acceptance: [...PASS, { kind: 'rubric', text: 'Judge the item.' }] }),
+  }]);
+  const pred = standaloneItem(fx.store, planId, {
+    allowlist: ['a.mjs'],
+    acceptance: [{ kind: 'rubric', text: 'Judge the predecessor.' }],
+  });
+  integratePredecessor(fx.store, planId, pred.id);
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.deepEqual(res, { ok: true }, res.error);
+  assert.deepEqual(seamLogs(fx), [`${ids.a}-a0-1.log`], "only the item's own command check ran");
+});
+
+// ---- real acceptance failures (transient: false) --------------------------------------
+
+test("the item's own check fails: failing result naming the argv and carrying the log tail", async (t) => {
+  const fx = setup(t, 'own-fail');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem({ acceptance: FAILING }) }]);
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, false);
+  assert.deepEqual(res.check, { item: ids.a, index: 1, argv: FAILING[0].argv });
+  assert.match(res.error, /exited 1/);
+  assert.match(res.error, /boom-line/, 'the capped log tail is in the error');
+  assert.match(res.error, new RegExp(FAILING[0].argv.join(' ').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'the error names the argv');
+  assert.equal(fx.call.claims.size, 0, 'the claim is still released after a failing check');
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null);
+});
+
+test("an overlapping integrated predecessor's check fails while the item's own passes: failing", async (t) => {
+  const fx = setup(t, 'pred-fail');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [
+    { id: 'a', ...baseItem({ title: 'Predecessor', acceptance: FAILING }) },
+    { id: 'b', ...baseItem({ title: 'Item', depends_on: ['a'] }) },
+  ]);
+  integratePredecessor(fx.store, planId, ids.a);
+  const res = await callSeam(fx, { planId, itemId: ids.b });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, false, 'a predecessor acceptance failure is a real failure, not infrastructure');
+  assert.deepEqual(res.check, { item: ids.a, index: 2, argv: FAILING[0].argv }, "the failing check is the predecessor's, run after the item's own");
+  assert.match(res.error, /boom-line/);
+  assert.deepEqual(seamLogs(fx), [`${ids.b}-a0-1.log`, `${ids.b}-a0-2.log`], "the item's own check and the predecessor's check each produced a log");
+});
+
+test("a disjoint integrated predecessor's check is not run", async (t) => {
+  const fx = setup(t, 'disjoint');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [
+    { id: 'a', ...baseItem({ title: 'Disjoint predecessor', allowlist: ['c.mjs'], acceptance: FAILING }) },
+    { id: 'b', ...baseItem({ title: 'Item' }) },
+  ]);
+  integratePredecessor(fx.store, planId, ids.a);
+  const res = await callSeam(fx, { planId, itemId: ids.b });
+  assert.deepEqual(res, { ok: true }, res.error);
+  assert.deepEqual(seamLogs(fx), [`${ids.b}-a0-1.log`], "only the item's own check ran");
+});
+
+test('a cross-plan predecessor is not run', async (t) => {
+  const fx = setup(t, 'cross-plan');
+  const p1 = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem({ acceptance: FAILING }) }]);
+  integratePredecessor(fx.store, p1.planId, p1.ids.a);
+  const p2 = livePlan(fx.store, fx.repo, fx.A,
+    [{ id: 'b', ...baseItem({ goal_ref: 'g2', depends_on: [p1.ids.a] }) }], 'g2', 'Second goal');
+  const res = await callSeam(fx, { planId: p2.planId, itemId: p2.ids.b });
+  assert.deepEqual(res, { ok: true }, res.error);
+  assert.deepEqual(seamLogs(fx), [`${p2.ids.b}-a0-1.log`], "the other plan's failing check never ran");
+});
+
+test('a check that modifies a tracked file fails the seam', async (t) => {
+  const fx = setup(t, 'modifies');
+  const argv = ['node', '-e', "require('fs').writeFileSync('a.txt', 'changed\\n')"];
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem({ acceptance: [{ kind: 'command', argv }] }) }]);
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, false);
+  assert.match(res.error, /modified the checkout/);
+  assert.equal(fx.call.claims.size, 0);
+});
+
+// ---- transient failures (infrastructure) ----------------------------------------------
+
+test('the claim is held by someone else: transient and nothing is created', async (t) => {
+  const fx = setup(t, 'claim-held');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  fx.call.claims.set(ids.a, { by: 'someone-else', token: 'held-token' });
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, true);
+  assert.match(res.error, /someone-else/);
+  assert.equal(fx.call.log.some((e) => e.argv[0] === 'worktree'), false, 'no worktree command ran');
+  assert.equal(releaseCalls(fx, ids.a).length, 0, 'a claim the seam does not hold is never released');
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'no scratch record was written');
+});
+
+test('the worktree create fails: transient and the claim is released', async (t) => {
+  const fx = setup(t, 'create-fails');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  fx.call.fail.create = true;
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, true);
+  assert.match(res.error, /worktree create failed/);
+  assert.equal(fx.call.claims.size, 0, 'the claim is released even though create failed');
+  assert.equal(releaseCalls(fx, ids.a).length, 1);
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null);
+});
+
+test('the project setup fails: transient', async (t) => {
+  const fx = setup(t, 'setup-fails', { setupArgv: ['node', '--version'] });
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  const res = await callSeam(fx, {
+    planId,
+    itemId: ids.a,
+    runSetup: async () => ({ ok: false, reason: 'setup exploded' }),
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, true, "a setup failure is infrastructure, not the item's fault");
+  assert.match(res.error, /setup exploded/);
+  assert.equal(fx.call.claims.size, 0);
+  assert.equal(fx.call.worktrees.size, 0);
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null);
+});
+
+test('setup leaving HEAD at another commit: transient', async (t) => {
+  const fx = setup(t, 'setup-moves-head', { setupArgv: ['node', '--version'] });
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  const res = await callSeam(fx, {
+    planId,
+    itemId: ids.a,
+    runSetup: async (item, project, run, wt) => {
+      fs.writeFileSync(path.join(wt, 'extra.txt'), 'x\n');
+      commitAll(wt, 'setup moved HEAD');
+      return { ok: true };
+    },
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, true);
+  assert.match(res.error, /dirty|another commit|HEAD/);
+  assert.equal(fx.call.claims.size, 0);
+});
+
+test('a check that spawns a missing executable: transient', async (t) => {
+  const fx = setup(t, 'missing-exe');
+  const argv = ['definitely-not-an-executable-xyz', '--version'];
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem({ acceptance: [{ kind: 'command', argv }] }) }]);
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, true, 'could not spawn is infrastructure, not an acceptance failure');
+  assert.match(res.error, /could not run/);
+  assert.equal(fx.call.claims.size, 0);
+});
+
+// ---- cleanup and recovery --------------------------------------------------------------
+
+test('cleanup fails: transient even though the checks passed, and the scratch record is kept', async (t) => {
+  const fx = setup(t, 'cleanup-remove-fails');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  fx.call.fail.remove = true;
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.equal(res.ok, false, 'a seam whose cleanup failed is not a pass');
+  assert.equal(res.transient, true);
+  const raw = fx.store.kvGet(`seam-scratch:${ids.a}`);
+  assert.ok(raw, 'the scratch record is kept');
+  const rec = JSON.parse(raw);
+  assert.equal(rec.state, 'cleanup-failed');
+  assert.equal(rec.claimToken, fx.call.tokens.get(ids.a));
+  assert.ok(rec.worktreeId, 'the record carries the worktree id for recovery');
+  assert.equal(fx.call.claims.size, 0, 'the release was still attempted and succeeded');
+});
+
+test('a failed claim release keeps the record and the claim', async (t) => {
+  const fx = setup(t, 'cleanup-release-fails');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  fx.call.fail.release = true;
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, true);
+  const rec = JSON.parse(fx.store.kvGet(`seam-scratch:${ids.a}`));
+  assert.equal(rec.state, 'cleanup-failed');
+  assert.equal(fx.call.claims.size, 1, 'the claim is still held and recorded for recovery');
+  assert.equal(fx.call.worktrees.size, 0, 'the worktree was still removed');
+});
+
+test('recoverSeamScratch cleans up a record left by a simulated crash, and is a no-op with nothing', async (t) => {
+  const fx = setup(t, 'recover');
+  const wp = 'alpha-9999';
+  const claim = await fx.call(['claim', wp, '--by', 'foreman']);
+  assert.equal(claim.ok, true);
+  const wt = await fx.call(['worktree', 'create', '--repo', fx.repo, '--wp', wp, '--slice', 'seam-crash', '--by', 'foreman', '--base', fx.A]);
+  assert.equal(wt.ok, true);
+  const key = `seam-scratch:${wp}`;
+  fx.store.kvSet(key, JSON.stringify({
+    state: 'present', claimToken: claim.out.token, wp, plan: 'alpha-plan-0001', commit: fx.A,
+    worktreeId: wt.out.id, path: wt.out.path, started: new Date().toISOString(),
+  }));
+  const res = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings });
+  assert.deepEqual(res, { recovered: [key], failed: [] });
+  assert.equal(fx.store.kvGet(key), null, 'the key is deleted on success');
+  assert.equal(fx.call.claims.size, 0, 'the claim is released');
+  assert.equal(fx.call.worktrees.size, 0, 'the worktree is removed');
+  const again = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings });
+  assert.deepEqual(again, { recovered: [], failed: [] }, 'safe to call every tick');
+});
+
+test('recoverSeamScratch leaves a record whose release fails and reports it', async (t) => {
+  const fx = setup(t, 'recover-fails');
+  const wp = 'alpha-9998';
+  const claim = await fx.call(['claim', wp, '--by', 'foreman']);
+  const key = `seam-scratch:${wp}`;
+  fx.store.kvSet(key, JSON.stringify({ state: 'creating', claimToken: claim.out.token, wp, plan: 'p', commit: fx.A }));
+  fx.call.fail.release = true;
+  const res = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings });
+  assert.deepEqual(res.recovered, []);
+  assert.equal(res.failed.length, 1);
+  assert.equal(res.failed[0].key, key);
+  assert.match(res.failed[0].error, /release failed/);
+  assert.ok(fx.store.kvGet(key), 'the record is left in place');
+});
+
+test('the claim is always released on every path (asserted via the fake call log)', async (t) => {
+  const modifies = ['node', '-e', "require('fs').writeFileSync('a.txt', 'x\\n')"];
+  const scenarios = {
+    'worktree create fails': { fail: { create: true } },
+    'setup fails': { setupArgv: ['node', '--version'], runSetup: async () => ({ ok: false, reason: 'no' }) },
+    'check errors': { acceptance: [{ kind: 'command', argv: ['no-such-exe-xyz', '--version'] }] },
+    'check fails': { acceptance: FAILING },
+    'check modifies the checkout': { acceptance: [{ kind: 'command', argv: modifies }] },
+    'cleanup remove fails': { fail: { remove: true } },
+    'cleanup release fails': { fail: { release: true } },
+    'everything passes': {},
+  };
+  for (const [name, options] of Object.entries(scenarios)) {
+    await test(name, async (t) => {
+      const fx = setup(t, `release-${name.replace(/\W+/g, '-')}`, { setupArgv: options.setupArgv ?? null });
+      Object.assign(fx.call.fail, options.fail || {});
+      const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem({ acceptance: options.acceptance ?? PASS }) }]);
+      const res = await callSeam(fx, { planId, itemId: ids.a, runSetup: options.runSetup });
+      assert.equal(res.ok, name === 'everything passes', `${name}: ${res.error ?? 'passed'}`);
+      assert.ok(fx.call.log.some((e) => e.argv[0] === 'claim' && e.argv[1] === ids.a), 'a claim was taken');
+      const release = releaseCalls(fx, ids.a);
+      assert.equal(release.length, 1, `the claim on ${ids.a} is released exactly once`);
+      assert.equal(release[0].options.expectedClaimToken, fx.call.tokens.get(ids.a), 'the release is bound to the taken token');
+    });
+  }
+});
+
+test('the seam never throws when call throws', async (t) => {
+  const fx = setup(t, 'call-throws');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  const exploding = async () => {
+    throw new Error('cli exploded');
+  };
+  const seam = makeSeam({ store: fx.store, call: exploding, runSetup: async () => ({ ok: true }), runCheck, settings: fx.settings, dir: fx.base });
+  const res = await seam({ plan: planId, item: ids.a, commit: fx.A, tree: treeOf(fx.repo, fx.A), parent: fx.A, mode: 'fast-forward' });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, true);
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'nothing was recorded');
+
+  // A call that throws only on worktree commands: the claim is taken, so cleanup must still run.
+  const inner = fakeCall({ repo: fx.repo, base: fx.base });
+  const call = async (argv, options) => {
+    if (argv[0] === 'worktree') throw new Error('cli exploded on worktree');
+    return inner(argv, options);
+  };
+  const seam2 = makeSeam({ store: fx.store, call, runSetup: async () => ({ ok: true }), runCheck, settings: fx.settings, dir: fx.base });
+  const res2 = await seam2({ plan: planId, item: ids.a, commit: fx.A, tree: treeOf(fx.repo, fx.A), parent: fx.A, mode: 'fast-forward' });
+  assert.equal(res2.ok, false);
+  assert.equal(res2.transient, true);
+  assert.equal(inner.claims.size, 0, 'the claim is released even when the caller throws');
+});
+
+// ---- store.integratedItemsOfPlan -------------------------------------------------------
+
+test('integratedItemsOfPlan includes an item later marked done and excludes other plans', (t) => {
+  const fx = setup(t, 'integrated-of-plan');
+  const p1 = livePlan(fx.store, fx.repo, fx.A, [
+    { id: 'a', ...baseItem() },
+    { id: 'b', ...baseItem({ title: 'Not integrated', allowlist: ['b.mjs'] }) },
+  ]);
+  const p2 = livePlan(fx.store, fx.repo, fx.A,
+    [{ id: 'c', ...baseItem({ title: 'Other plan', allowlist: ['c.mjs'] }) }], 'g2', 'Second goal');
+  integratePredecessor(fx.store, p1.planId, p1.ids.a);
+  integratePredecessor(fx.store, p2.planId, p2.ids.c);
+  fx.store.q("UPDATE items SET state = 'done' WHERE id = ?").run(p1.ids.a);
+  const integrated = fx.store.integratedItemsOfPlan(p1.planId);
+  assert.deepEqual(integrated.map((i) => i.id), [p1.ids.a], "only the plan's done-delivery item, no row limit");
+  assert.deepEqual(integrated[0].spec.allowlist, ['a.mjs'], 'the spec is parsed');
+  assert.equal(integrated[0].state, 'done', 'an item since moved to done still counts');
+  assert.deepEqual(fx.store.integratedItemsOfPlan(p2.planId).map((i) => i.id), [p2.ids.c], 'other plans are excluded');
+  assert.deepEqual(fx.store.integratedItemsOfPlan('no-such-plan'), []);
+});
+
+test('an injected releaseBound is used instead of the unbound release call', async (t) => {
+  const fx = setup(t, 'inject-release');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  const seen = [];
+  const releaseBound = async ({ wp, actor, token }) => { seen.push({ wp, actor, token }); return true; };
+  const res = await callSeam(fx, { planId, itemId: ids.a, releaseBound });
+  assert.deepEqual(res, { ok: true });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].token, fx.call.tokens.get(ids.a));
+  assert.equal(releaseCalls(fx, ids.a).length, 0, 'no unbound release call is made');
+});
+
+test('a releaseBound that refuses keeps the scratch record and is transient', async (t) => {
+  const fx = setup(t, 'inject-release-refuse');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  const res = await callSeam(fx, { planId, itemId: ids.a, releaseBound: async () => false });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, true);
+  assert.ok(fx.store.kvGet(`seam-scratch:${ids.a}`), 'the record is kept for recovery');
+});

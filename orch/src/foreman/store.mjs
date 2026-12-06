@@ -909,6 +909,25 @@ export class Store {
   }
 
   /**
+   * Every item row of `plan` that has a `done` integrate delivery (the L3e-2 seam's input):
+   * the items already integrated into the plan branch, including items since moved to `done`
+   * or `archived` (their delivery row remains). A plain read: no writes, parameterised SQL,
+   * deterministic order by item seq, then id. Each row is shaped like `getItem` (its `spec`
+   * parsed); `depends_on` is not loaded.
+   * @param {string} plan
+   */
+  integratedItemsOfPlan(plan) {
+    return this
+      .q(`SELECT i.* FROM items i
+          WHERE i.plan_id = ?
+            AND EXISTS (SELECT 1 FROM deliveries d
+                        WHERE d.plan_id = i.plan_id AND d.item = i.id AND d.kind = 'integrate' AND d.state = 'done')
+          ORDER BY i.seq, i.id`)
+      .all(plan)
+      .map((row) => rowItem(row));
+  }
+
+  /**
    * Record a plan's branch on the plan row (L2): `branch` must be exactly
    * `orch/plan/<planId>`, the shas must be lower-case 40-hex ids and `base` a non-empty
    * branch name. The plan must exist and be in a live plan state. When the plan already

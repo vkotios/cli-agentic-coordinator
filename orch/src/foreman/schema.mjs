@@ -298,7 +298,7 @@ const normalizeAllowlistPath = (p) => {
 };
 
 /** Do two allowlist paths touch the same file or directory? */
-function pathsOverlap(a, b) {
+export function pathsOverlap(a, b) {
   const pa = normalizeAllowlistPath(a);
   const pb = normalizeAllowlistPath(b);
   if (!pa || !pb) return true;
