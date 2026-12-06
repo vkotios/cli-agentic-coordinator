@@ -18,6 +18,8 @@ import { requireClaim, wpKey } from './claims.mjs';
 import { paths, readRun, keeperFacts } from './store.mjs';
 import { evaluateScope } from './scope.mjs';
 import { beginResource, confirmResource, readResource, withWpOperation, withResourceLock, removeResource, assertPackageOpen } from './resources.mjs';
+import { hardening, checkoutFilterFlags } from './foreman/git.mjs';
+import { safeEnv } from './foreman/env.mjs';
 
 const wtDir = (cfg) => path.join(cfg.stateRoot, 'worktrees');
 const wtFile = (cfg, id) => path.join(wtDir(cfg), `${id}.json`);
@@ -53,7 +55,11 @@ export async function cmdWorktree(cfg, args, io, opts = {}) {
   if (sub === 'create') return withWpOperation(cfg, args.wp, () => worktreeCreate(cfg, args, io, opts));
   if (sub === 'list') return worktreeListCmd(cfg, args, io);
   if (sub === 'remove') {
-    const rec = readJson(wtFile(cfg, (args._ || [])[1] || ''), null);
+    const id = (args._ || [])[1] || '';
+    // The worktree record may not exist (creation interrupted after the resource was
+    // confirmed but before the record was written); the resource carries the same wp, so
+    // the claim check and the package lock can still be resolved from it.
+    const rec = readJson(wtFile(cfg, id), null) ?? readResource(cfg, id);
     return withWpOperation(cfg, rec && rec.wp, () => {
       if (opts.expectedClaimToken !== undefined) {
         if (!rec?.wp) throw new OrchError('expected claim requires a work package', 'claim-changed');
@@ -94,8 +100,21 @@ async function worktreeCreate(cfg, args, io, opts = {}) {
   const exclude = await ensureWorktreesExcluded(top);
   const id = `wt-${wk}-${sk}-${crypto.randomBytes(3).toString('hex')}`;
   const resource = await beginResource(cfg, { id, kind: 'implementation', wp, by, slice, repo: top, root: path.join(top, '.worktrees'), path: wtPath, branch, baseline });
+  // The filter names come from the immutable baseline tree; the clearing flags override
+  // whatever program the repository config names at add time, so there is no
+  // check-then-run window. A name that cannot be expressed as a -c key refuses the
+  // creation rather than running a filter that cannot be cleared.
+  const filterFlags = checkoutFilterFlags(top, baseline);
+  if (filterFlags === null) throw new OrchError(`refused: a filter named in ${baseline} cannot be neutralised for the worktree checkout`, 'worktree-refused');
   await withResourceLock(cfg, resource, async () => {
-    await gitOk(['worktree', 'add', '-b', branch, wtPath, baseline], { cwd: top, timeoutMs: 120000 });
+    // Hardened checkout: the repository config is worker-writable, so the worktree add
+    // must not run programs it selects (filters, fsmonitor, hooks, diff drivers) or
+    // inherit daemon credentials. The -c flags match the canary's worktree add, and the
+    // filters the baseline tree names are cleared one by one (checkoutFilterFlags) --
+    // clearing a filter leaves the raw bytes in place, so the checkout succeeds with
+    // intact content, except canonical git-lfs which is left alone so LFS files check
+    // out as real content. The environment is the reduced safe env, not the daemon's.
+    await gitOk([...hardening(), ...filterFlags, 'worktree', 'add', '-b', branch, wtPath, baseline], { cwd: top, timeoutMs: 120000, env: { ...safeEnv(), GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true' } });
     await confirmResource(cfg, resource);
   });
   let real = wtPath;
@@ -152,8 +171,27 @@ async function worktreeRemove(cfg, args, io) {
   if (!id) throw new OrchError('usage: orch worktree remove <id> [--force] [--delete-branch]', 'missing-arg');
   if (!/^[A-Za-z0-9._-]+$/.test(id)) throw new OrchError(`invalid worktree id "${id}"`, 'bad-id');
   const file = wtFile(cfg, id);
-  const rec = readJson(file, null);
-  if (!rec) throw new OrchError(`no orch-recorded worktree ${id}: orch removes only worktrees it created and recorded`, 'not-recorded');
+  let rec = readJson(file, null);
+  if (!rec) {
+    // No worktree record: creation may have been interrupted after the resource was
+    // confirmed but before the record was written. A confirmed implementation resource
+    // carries the same identity (wp, slice, repo, path, branch, baseline), so removal
+    // proceeds from it and the record is written afterwards as a tombstone, so a repeat
+    // remove is idempotent. Anything else is still refused: orch removes only worktrees
+    // it created and recorded (or confirmed as a resource).
+    const resource = readResource(cfg, id);
+    if (!resource || resource.kind !== 'implementation') {
+      throw new OrchError(`no orch-recorded worktree ${id}: orch removes only worktrees it created and recorded`, 'not-recorded');
+    }
+    if (resource.state === 'removed') {
+      const tombstone = { id: resource.id, wp: resource.wp, slice: resource.slice, by: resource.by, repo: resource.repo, path: resource.path, branch: resource.branch, base_ref: resource.base_ref ?? 'HEAD', baseline: resource.baseline, created_at: resource.created_at ?? resource.confirmed_at, created_by: 'orch worktree create', removed_at: resource.removed_at ?? nowIso(), removed_by: args.by || null, removed_forced: !!args.force, branch_result: 'kept', path_still_exists: fs.existsSync(resource.path) };
+      writeJsonAtomic(file, tombstone);
+      const out = { id, remove: 'already-removed', removed_at: tombstone.removed_at };
+      emit(args, io, out, `${id} was already removed at ${tombstone.removed_at}`);
+      return { ...out, exitCode: 0 };
+    }
+    rec = { id: resource.id, wp: resource.wp, slice: resource.slice, by: resource.by, repo: resource.repo, path: resource.path, branch: resource.branch, base_ref: resource.base_ref ?? 'HEAD', baseline: resource.baseline, created_at: resource.created_at ?? resource.confirmed_at, created_by: 'orch worktree create' };
+  }
   if (rec.removed_at) {
     const out = { id, remove: 'already-removed', removed_at: rec.removed_at };
     emit(args, io, out, `${id} was already removed at ${rec.removed_at}`);

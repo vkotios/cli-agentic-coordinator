@@ -142,9 +142,10 @@ const DELIVERY_URL_SCP = /^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*
  * TRUSTED source of the remote location (the fetch never reads the repository config), so
  * only the three owner-facing forms are accepted: `https://host/path`, `ssh://[user@]host[:port]/path`
  * and the scp-like `user@host:path`. A password component (`user:pass@`) is refused in every
- * form, and so are a leading `-`, whitespace, control characters, lengths over 300 and every
- * other transport (`file:`, `ext::`, `fd::`, `git:`, `http:`, a bare local path, ...): the fetch
- * itself allows only https and ssh.
+ * form, and so are a leading `-`, a hostname starting with `-`, a non-lowercase scheme spelling
+ * (`HTTPS://` parses but git receives the original string), whitespace, control characters,
+ * lengths over 300 and every other transport (`file:`, `ext::`, `fd::`, `git:`, `http:`, a bare
+ * local path, ...): the fetch itself allows only https and ssh.
  * @param {unknown} url
  * @returns {string|null}
  */
@@ -160,7 +161,16 @@ function deliveryUrlProblem(url) {
     if (!parsed || (parsed.protocol !== 'https:' && parsed.protocol !== 'ssh:')) {
       return 'delivery.url must be an https:// or ssh:// URL, an scp-like user@host:path, or null';
     }
+    // new URL() lowercases the scheme, so HTTPS:// would pass while git receives the
+    // original string: require the scheme exactly as written to be lowercase https/ssh.
+    const scheme = url.slice(0, url.indexOf(':'));
+    if (scheme !== 'https' && scheme !== 'ssh') {
+      return 'delivery.url scheme must be lowercase https or ssh';
+    }
     if (!parsed.hostname) return 'delivery.url must name a host';
+    // The whole-URL '-' guard above cannot see a hostname starting with '-', which the
+    // scp-like form already rejects by construction; reject it here for every scheme form.
+    if (parsed.hostname.startsWith('-')) return 'delivery.url host must not start with "-"';
     if (parsed.password) return 'delivery.url must not carry a password (user:pass@ is refused)';
     return null;
   }
@@ -291,6 +301,12 @@ export function deliveryFor(settings, projectId) {
  * `integratePlanItems` switch is on AND delivery is enabled for the project
  * (`deliveryFor` is non-null, so `delivery.enabled` is true and `delivery.projects`
  * lists the project). Pure: reads only the settings object it is given.
+ * No `delivery.url` is required here, by design: integration itself only moves local
+ * refs, and the step that does need the URL -- creating the plan branch -- refuses
+ * without one (plan-branch.mjs), so a project without a URL can integrate onto a
+ * branch that already exists but cannot create one. Requiring the URL here would
+ * disable that legitimate configuration (see the canary tests, which deliver without
+ * one).
  * @param {any} settings
  * @param {string} projectId
  * @returns {boolean}

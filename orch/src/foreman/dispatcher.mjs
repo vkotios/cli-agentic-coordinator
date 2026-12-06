@@ -127,6 +127,9 @@ export class Dispatcher {
     // so tests never create worktrees or take claims.
     this.integrationSeam = integrationSeam;
     this._integrationSeam = null;
+    // Consecutive `seam-unavailable` outcomes per plan, for deferring a stuck plan behind
+    // fresh ones inside integrateTick. In-memory only: a restart forgets it harmlessly.
+    this._seamUnavailableStreak = new Map();
     this.cfg = loadConfig(stateRoot);
     this.dir = foremanDir(this.cfg.stateRoot);
   }
@@ -161,9 +164,12 @@ export class Dispatcher {
    * `preparing` integrate delivery rows against the actual refs (neither starts a seam).
    * Only when unpaused and `integratePlanItems` is on: at most ONE seam per tick across ALL
    * plans -- plans with integration-pending items, oldest first, each project passing
-   * `integrationEnabledFor`; the tick stops after the first call in which a seam actually
-   * ran (integrated or parked non-empty, or a failure other than invalid-input /
-   * no-review-receipt). Never throws for an expected failure; tick() contains the rest.
+   * `integrationEnabledFor`. The switch is re-read from the store before the gate (the
+   * tick snapshot may predate an operator switching integration off), and the tick stops
+   * only after a seam actually ran for a plan. A plan whose seam repeatedly comes back
+   * `seam-unavailable` is deferred behind plans that have not just failed that way, so one
+   * stuck plan cannot consume every tick's single seam attempt. Never throws for an
+   * expected failure; tick() contains the rest.
    */
   async integrateTick(settings) {
     const actor = settings.actor;
@@ -171,7 +177,6 @@ export class Dispatcher {
     const recovery = await recoverSeamScratch({
       store: this.store,
       call: this.call,
-      settings: () => this.settings,
       releaseBound: (input) => this.releaseBound(input),
       locateWorktree: (input) => this.locateWorktree(input),
     });
@@ -199,16 +204,31 @@ export class Dispatcher {
       }
     }
     // c. One seam budget per tick across all plans, only when unpaused and the switch is on.
-    if (settings.paused || settings.integratePlanItems !== true) return;
+    // The settings are re-read here, not taken from the tick snapshot: recovery and
+    // reconciliation above await, and an operator may have switched integration off in the
+    // meantime. A stale snapshot must never admit a seam after a disable.
+    const live = this.settings;
+    if (live.paused || live.integratePlanItems !== true) return;
     const pendingPlans = new Set(this.store.q("SELECT DISTINCT plan_id FROM items WHERE state = 'integration-pending' AND plan_id IS NOT NULL").all().map((r) => r.plan_id));
     if (!pendingPlans.size) return;
     const seam = this.integrationSeam ?? this.buildIntegrationSeam();
-    for (const plan of this.store.listPlans()) {
-      if (!pendingPlans.has(plan.id) || !isLivePlanState(plan.state)) continue;
-      if (!integrationEnabledFor(settings, plan.project)) continue;
+    // Candidates oldest first. A plan whose seam repeatedly comes back `seam-unavailable`
+    // is deferred behind plans that have not just failed that way, so one stuck plan cannot
+    // consume every tick's single seam attempt; it is retried once no fresh plan can run a
+    // seam. The streak only reorders attempts within a tick - it never drops a plan.
+    const candidates = this.store.listPlans().filter((plan) =>
+      pendingPlans.has(plan.id) && isLivePlanState(plan.state) && integrationEnabledFor(live, plan.project));
+    const fresh = candidates.filter((plan) => (this._seamUnavailableStreak.get(plan.id) ?? 0) === 0);
+    const stale = candidates.filter((plan) => (this._seamUnavailableStreak.get(plan.id) ?? 0) > 0);
+    for (const plan of [...fresh, ...stale]) {
       const project = this.store.getProject(plan.project);
       if (!project) continue;
-      const result = await integratePlanItems({ store: this.store, repo: project.repo, plan: plan.id, seam, actor, limit: 1 });
+      // The tick stops only when a seam actually ran for this plan: pre-seam failures (a
+      // plan that is not ready, an item that is no longer pending) must not consume the
+      // budget, and result counts must not be used to guess whether a seam ran.
+      let seamRan = false;
+      const seamForPlan = (/** @type {{plan: string, item: string, commit: string, tree: string, parent: string, mode: string}} */ input) => { seamRan = true; return seam(input); };
+      const result = await integratePlanItems({ store: this.store, repo: project.repo, plan: plan.id, seam: seamForPlan, actor, limit: 1 });
       // One event per call: plan, outcome counts and reason only -- never argv or output.
       this.store.event('integration-tick', {
         actor,
@@ -221,9 +241,12 @@ export class Dispatcher {
           reason: result.ok === true ? null : (result.reason ?? null),
         },
       });
-      const ran = (result.integrated?.length ?? 0) > 0 || (result.parked?.length ?? 0) > 0 ||
-        (result.ok !== true && !['invalid-input', 'no-review-receipt'].includes(result.reason));
-      if (ran) break;
+      if (result.ok !== true && result.reason === 'seam-unavailable') {
+        this._seamUnavailableStreak.set(plan.id, (this._seamUnavailableStreak.get(plan.id) ?? 0) + 1);
+      } else if (seamRan) {
+        this._seamUnavailableStreak.delete(plan.id);
+      }
+      if (seamRan) break;
     }
   }
 

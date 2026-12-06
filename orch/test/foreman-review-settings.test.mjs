@@ -152,4 +152,11 @@ test('integrationEnabledFor requires both the switch and delivery for the projec
   assert.equal(integrationEnabledFor({ integratePlanItems: true, delivery: delivery(true, { beta: {} }) }, 'alpha'), false, 'another project listed');
   assert.equal(integrationEnabledFor({ integratePlanItems: true, delivery: on }, 'alpha'), true, 'both switches hold');
   assert.equal(integrationEnabledFor({ integratePlanItems: true, delivery: on }, 'beta'), false);
+  // No delivery.url is required here, by design: integration only moves local refs, and
+  // the step that needs the URL (creating the plan branch) refuses without one. A project
+  // with delivery enabled but no URL can integrate onto a branch that already exists.
+  const noUrl = { enabled: true, remote: 'origin', url: null, projects: { alpha: {} } };
+  assert.equal(integrationEnabledFor({ integratePlanItems: true, delivery: noUrl }, 'alpha'), true, 'delivery enabled but no url: integration is allowed');
+  const emptyUrl = { enabled: true, remote: 'origin', url: '', projects: { alpha: {} } };
+  assert.equal(integrationEnabledFor({ integratePlanItems: true, delivery: emptyUrl }, 'alpha'), true, 'delivery url is empty: integration is allowed');
 });

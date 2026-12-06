@@ -292,8 +292,10 @@ export function needsReview(item) {
 const LOCAL_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/;
 
 const normalizeAllowlistPath = (p) => {
+  // Unicode-normalize first: canonically equivalent spellings (NFC vs NFD) must compare
+  // equal, or a scope check and a seam overlap check can disagree about the same file.
   const trailingSlash = /[/\\]$/.test(String(p));
-  const parts = String(p).replace(/\\/g, '/').split('/').filter((seg) => seg && seg !== '.');
+  const parts = String(p).normalize('NFC').replace(/\\/g, '/').split('/').filter((seg) => seg && seg !== '.');
   return parts.join('/') + (trailingSlash && parts.length ? '/' : '');
 };
 

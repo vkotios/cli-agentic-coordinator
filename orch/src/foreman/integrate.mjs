@@ -194,6 +194,12 @@ export async function integrateItem(input) {
   if (!seamResult || typeof seamResult !== 'object') {
     return { ok: false, reason: 'seam-unavailable', error: 'the seam check returned no verdict', attempt: itemRow.attempt };
   }
+  // A missing or non-Boolean verdict is not a verdict about the commit: the seam may have
+  // returned a malformed result, so treat it as infrastructure trouble (retry later) rather
+  // than parking the item as if its checks had failed.
+  if (typeof seamResult.ok !== 'boolean') {
+    return { ok: false, reason: 'seam-unavailable', error: 'the seam check returned no Boolean verdict', seam: seamResult, attempt: itemRow.attempt };
+  }
   if (seamResult.ok !== true) {
     if (seamResult.transient === true) {
       return {

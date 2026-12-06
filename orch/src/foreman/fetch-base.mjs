@@ -66,7 +66,8 @@ function killTree(child) {
 /**
  * Run a command asynchronously and capture its output: the daemon never blocks on a
  * child process. stdout and stderr are captured as strings capped at `maxBuffer`
- * (the stream is destroyed past the cap), and a kill timer on `timeoutMs` kills the
+ * (output past the cap is discarded while the stream keeps draining, so a verbose child
+ * never gets a broken pipe), and a kill timer on `timeoutMs` kills the
  * process tree where possible; a timeout resolves with `timedOut: true` and a null
  * status instead of hanging the caller. A spawn failure resolves with `error` set,
  * it never rejects.
@@ -89,11 +90,26 @@ export function spawnCapture(command, args, { cwd, env, timeoutMs = 120_000, max
     const err = { text: '', capped: false };
     let timedOut = false;
     let settled = false;
-    const timer = setTimeout(() => { timedOut = true; killTree(child); }, timeoutMs);
+    let forceTimer = null;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child);
+      // The `close` event may never fire when a surviving descendant holds the pipes
+      // open (a process tree that survives the kill): never leave the caller hanging.
+      // After a short grace period for a clean close, settle as timed out anyway; the
+      // caller treats it as a transient failure and retries, and a surviving child can
+      // only write content-addressed objects, never a ref.
+      forceTimer = setTimeout(() => {
+        try { child.stdout?.destroy(); } catch { /* already closed */ }
+        try { child.stderr?.destroy(); } catch { /* already closed */ }
+        finish(null, null);
+      }, 2000);
+    }, timeoutMs);
     const finish = (status, error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (forceTimer) clearTimeout(forceTimer);
       resolve({ status, stdout: out.text, stderr: err.text, error, timedOut });
     };
     // Capture capped at maxBuffer: past the cap the stream is destroyed, not buffered.
@@ -164,7 +180,13 @@ export function makeFetchBase({ run = null, timeoutMs = 120_000, maxBuffer = 102
       };
       const options = { cwd: temp, timeoutMs, maxBuffer, env };
       /** @param {...string} args */
-      const gitArgs = (...args) => [...hardening(), '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always', '-c', 'protocol.ssh.allow=always', '-c', 'core.sshCommand=ssh', '-c', 'credential.helper=', ...args];
+      // maintenance.auto=false: the fetch writes into the real object store from a
+      // private git dir that only ever sees its own ref (refs/orch/base/tip), so a
+      // Git auto-maintenance repack/prune triggered by the fetch would treat objects
+      // reachable only from real branches as garbage and discard them. The fetch
+      // must never trigger maintenance; the real repository's own maintenance is
+      // the owner's business, not the daemon's.
+      const gitArgs = (...args) => [...hardening(), '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always', '-c', 'protocol.ssh.allow=always', '-c', 'core.sshCommand=ssh', '-c', 'credential.helper=', '-c', 'maintenance.auto=false', ...args];
       const fetchArgs = gitArgs('fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', url, refspec);
       const timed = await Promise.resolve(invoke(fetchArgs, options));
       if (timed?.timedOut) return { ok: false, reason: 'git fetch timed out', transient: true };

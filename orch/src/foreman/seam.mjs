@@ -198,8 +198,9 @@ async function runSeam(ctx) {
 /**
  * The seam body. Never throws for an expected failure; the wrapping `seam` also catches the
  * unexpected ones. The intent record (state `claiming`) is written before the claim so a
- * crash can never strand a claim without a record: a refused or failed claim deletes it
- * again, a success without a token leaves it for recovery to report, and only a token turns
+ * crash can never strand a claim without a record: a confirmed refusal deletes it again,
+ * any other failed claim leaves it for recovery (publication is uncertain), a success
+ * without a token leaves it for recovery to report, and only a token turns
  * it into the `creating` record. Cleanup runs on every path, removal first: the claim is
  * released only after the worktree is gone (a later bound removal needs the original token),
  * so a removal that failed while the worktree is still there intentionally keeps the claim
@@ -285,8 +286,10 @@ async function seamBody(ctx) {
   // 3b. The intent record, written BEFORE the claim so a crash between the claim and the
   // first record cannot strand the claim. A refusal or a failure that published no claim
   // deletes it again; a success without a token (or a crash before the update) leaves it in
-  // state `claiming`, which recovery never removes anything for and only reports.
-  const intent = { state: 'claiming', wp, plan, commit, started: new Date(now()).toISOString(), slice };
+  // state `claiming`, which recovery never removes anything for and only reports. The
+  // claiming actor is recorded with it: recovery must release the claim as the actor that
+  // took it, not as whoever the settings name when recovery runs.
+  const intent = { state: 'claiming', wp, plan, commit, started: new Date(now()).toISOString(), slice, actor };
   if (!putScratch(intent)) {
     return { ok: false, error: `the seam could not record its scratch state: the store failed or another seam's record for ${item} is in the way`, transient: true };
   }
@@ -299,10 +302,16 @@ async function seamBody(ctx) {
     return { ok: false, error: `the seam claim failed: ${scrub(error)}`, transient: true };
   }
   if (!claim || !claim.ok) {
-    const why = claim && claim.exitCode === 3
+    // Exit code 3 is a refusal: someone else holds the package, so nothing was published
+    // and the intent can go. Any other non-OK result is uncertain - the claim may have been
+    // published (for example, an audit append failed after the claim itself succeeded) - so
+    // the `claiming` record stays for recovery to report instead of stranding a claim that
+    // no record can name.
+    const refused = claim && claim.exitCode === 3;
+    const why = refused
       ? `the seam claim was refused: held by ${scrub(claim.out?.holder?.by ?? 'unknown')}`
       : `the seam claim failed: ${scrub((claim && (claim.error || claim.text)) || 'unknown failure')}`;
-    return { ok: false, error: `${why}${dropIntent()}`, transient: true };
+    return { ok: false, error: refused ? `${why}${dropIntent()}` : `${why}; the seam scratch record is kept for recovery because claim publication is uncertain`, transient: true };
   }
   const token = typeof claim.out?.token === 'string' && claim.out.token ? claim.out.token : null;
   if (!token) {
@@ -508,36 +517,30 @@ async function seamBody(ctx) {
  * place, while a removal that failed because the worktree is already gone proceeds to the
  * idempotent release. A `claiming` record (the claim may be held without a recorded token)
  * and a tokenless record are never removed anything for: both are reported and kept for
- * manual inspection. A record whose recovery fails is left in place and reported; a record of
- * an active seam is skipped, not touched. The record is deleted only while its stored value
- * is still the exact string this recovery read, so a racing actor's replacement record is
- * never deleted. Safe to call every tick and when nothing exists. Never throws for an
- * expected failure.
- * @param {{store: any, call: (argv: string[], options?: any) => Promise<any>, settings: () => any, releaseBound: ReleaseBound, locateWorktree: LocateWorktree}} o
+ * manual inspection. The claim is released as the actor recorded with the scratch record:
+ * the Foreman actor may have changed since the seam ran, and releasing as the current
+ * actor would report success while the original claim is still held - so a record with no
+ * actor is reported and kept instead. A record whose recovery fails is left in place and
+ * reported; a record of an active seam is skipped, not touched. The record is deleted only
+ * while its stored value is still the exact string this recovery read, so a racing actor's
+ * replacement record is never deleted. Safe to call every tick and when nothing exists.
+ * Never throws for an expected failure.
+ * @param {{store: any, call: (argv: string[], options?: any) => Promise<any>, releaseBound: ReleaseBound, locateWorktree: LocateWorktree}} o
  * @returns {Promise<{recovered: string[], failed: {key: string | null, error: string}[], skipped: string[]}>}
  */
-export async function recoverSeamScratch({ store, call, settings, releaseBound, locateWorktree }) {
+export async function recoverSeamScratch({ store, call, releaseBound, locateWorktree }) {
   const recovered = [];
   const failed = [];
   const skipped = [];
-  if (!store || typeof store !== 'object' || typeof call !== 'function' || typeof settings !== 'function' ||
+  if (!store || typeof store !== 'object' || typeof call !== 'function' ||
       typeof releaseBound !== 'function' || typeof locateWorktree !== 'function') {
-    return { recovered, failed: [{ key: null, error: 'recoverSeamScratch needs a store, a call, a settings function, a releaseBound and a locateWorktree' }], skipped };
+    return { recovered, failed: [{ key: null, error: 'recoverSeamScratch needs a store, a call, a releaseBound and a locateWorktree' }], skipped };
   }
   let rows;
   try {
     rows = store.q("SELECT key, value FROM kv WHERE key LIKE 'seam-scratch:%' ORDER BY key").all();
   } catch (error) {
     return { recovered, failed: [{ key: null, error: scrub(error) }], skipped };
-  }
-  let actor = null;
-  try {
-    actor = settings()?.actor;
-  } catch {
-    actor = null;
-  }
-  if (typeof actor !== 'string' || !actor.trim()) {
-    return { recovered, failed: rows.map((row) => ({ key: String(row.key), error: 'the Foreman settings carry no actor' })), skipped };
   }
   for (const row of rows) {
     const key = String(row.key);
@@ -568,6 +571,15 @@ export async function recoverSeamScratch({ store, call, settings, releaseBound, 
     // the release to a claim, so the record is reported and kept for manual inspection.
     if (!token) {
       failed.push({ key, error: 'the seam scratch record has no claim token; inspect it by hand' });
+      continue;
+    }
+    // The claim is released as the actor that took it, recorded with the scratch: the
+    // settings actor may have changed since the seam ran, and a release as the current
+    // actor would report success while the original claim is still held. A record with no
+    // actor names nobody to release as, so it is reported and kept.
+    const actor = typeof rec.actor === 'string' && rec.actor.trim() ? rec.actor : null;
+    if (!actor) {
+      failed.push({ key, error: 'the seam scratch record names no claiming actor; inspect it by hand' });
       continue;
     }
     const bound = { expectedClaimToken: token };

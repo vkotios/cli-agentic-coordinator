@@ -469,7 +469,7 @@ test('canary 6b: a paused Foreman and integratePlanItems false leave pending ite
   const { itemId } = pendingItem(fx, 'a', 'snap-a', { 'a.txt': 'changed\n' });
   // A leftover scratch record with a token but no worktree and no claim: recovery has
   // nothing to remove or release, so it reports the record recovered and deletes it.
-  fx.store.kvSet(`seam-scratch:${itemId}`, JSON.stringify({ state: 'present', wp: itemId, plan: planId, commit: fx.A, started: new Date().toISOString(), slice: 'seam-a1-aaaaaaaa', claimToken: 'cafebabe', item: itemId }));
+  fx.store.kvSet(`seam-scratch:${itemId}`, JSON.stringify({ state: 'present', wp: itemId, plan: planId, commit: fx.A, started: new Date().toISOString(), slice: 'seam-a1-aaaaaaaa', claimToken: 'cafebabe', item: itemId, actor: 'foreman' }));
   const d = realDispatcher(fx);
 
   setSettings(fx.store, { paused: true, integratePlanItems: true, delivery: deliveryOn });
@@ -508,7 +508,7 @@ test('canary 7: a stale seam scratch record with a real leftover worktree and cl
   const worktreePath = wt.out.path;
   assert.ok(fs.existsSync(worktreePath), 'the leftover worktree exists on disk');
   // The kv record, written exactly the way seam.mjs writes its `present` state.
-  fx.store.kvSet(`seam-scratch:${itemId}`, JSON.stringify({ state: 'present', wp, plan: planId, commit: fx.A, started: new Date().toISOString(), slice, claimToken, item: itemId, worktreeId, path: worktreePath }));
+  fx.store.kvSet(`seam-scratch:${itemId}`, JSON.stringify({ state: 'present', wp, plan: planId, commit: fx.A, started: new Date().toISOString(), slice, claimToken, item: itemId, worktreeId, path: worktreePath, actor: 'foreman' }));
   assert.equal(worktreeCount(fx.repo), 2, 'the leftover worktree is registered in the repo');
   setSettings(fx.store, { integratePlanItems: false, delivery: deliveryOn });
   const d = realDispatcher(fx);

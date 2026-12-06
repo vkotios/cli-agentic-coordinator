@@ -60,6 +60,66 @@ function privateDir(prefix) {
 // `update-ref` actually writes).
 export const hardening = () => ['-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NO_HOOKS}`, '-c', 'core.pager=cat', '-c', 'diff.external=', '-c', 'core.untrackedCache=false', '-c', 'submodule.recurse=false', '-c', `core.attributesFile=${empty()}`, '-c', 'core.useReplaceRefs=false'];
 
+/**
+ * The filters a checkout of `baseline` would run, as command-line config that clears
+ * each one. A worktree add checks out files, and an attribute-selected filter runs the
+ * program the repository config names for it -- a worker-writable config can point that
+ * at anything. The hardening flags cannot neutralise it (they only replace the
+ * info/attributes file; the tracked .gitattributes still selects the filter), so the
+ * worktree add clears every filter the baseline tree names. Clearing a filter leaves the
+ * raw bytes in place (git treats an undefined, non-required filter as a no-op on
+ * checkout), so the checkout succeeds with intact content. The one exception is
+ * canonical git-lfs: when filter.lfs.smudge/clean are exactly the standard `git-lfs`
+ * invocations and no long-running process filter is set, the name is left alone so LFS
+ * files check out as real content instead of pointers. Returns null when a filter name
+ * cannot be expressed as a command-line config key (fail closed: the worktree add is
+ * refused rather than running a filter that cannot be cleared); returns [] when the
+ * enumeration itself fails (the baseline is bad anyway and the add will fail too).
+ * The names come from the immutable baseline tree, and command-line config overrides
+ * whatever program the (mutable) repository config names at add time, so there is no
+ * check-then-run window here. `ls-tree`, `check-attr` and `config --get` only read; none
+ * of them executes an attribute-selected program.
+ * @param {string} repo the project's main checkout
+ * @param {string} baseline a commit id
+ * @returns {string[]|null}
+ */
+export function checkoutFilterFlags(repo, baseline) {
+  const flags = [];
+  try {
+    const ls = spawnSync('git', ['ls-tree', '-r', '-z', '--name-only', baseline], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 * 1024, env: safeEnv() });
+    if (ls.status !== 0 || !ls.stdout) return flags;
+    const paths = ls.stdout.split('\0').filter(Boolean);
+    if (!paths.length) return flags;
+    const attr = spawnSync('git', ['check-attr', '--stdin', '-z', 'filter'], { cwd: repo, input: `${paths.join('\0')}\0`, encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 * 1024, env: safeEnv() });
+    if (attr.status !== 0 || !attr.stdout) return flags;
+    const names = new Set();
+    const parts = attr.stdout.split('\0');
+    for (let i = 0; i + 2 < parts.length; i += 3) {
+      const value = parts[i + 2];
+      if (value && value !== 'unspecified' && value !== 'unset') names.add(value);
+    }
+    for (const name of names) {
+      if (!/^[A-Za-z0-9._-]+$/.test(name)) return null; // cannot be cleared by -c: refuse
+    }
+    if (names.has('lfs') && isCanonicalLfs(repo)) names.delete('lfs');
+    for (const name of [...names].sort()) {
+      flags.push('-c', `filter.${name}.smudge=`, '-c', `filter.${name}.clean=`, '-c', `filter.${name}.process=`, '-c', `filter.${name}.required=false`);
+    }
+  } catch { /* enumeration is best-effort: the hardening flags still apply */ }
+  return flags;
+}
+
+/** True when filter.lfs is the standard git-lfs program, not a worker-chosen script. */
+function isCanonicalLfs(repo) {
+  const get = (key) => {
+    try {
+      const r = spawnSync('git', ['config', '--get', key], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 10000, env: safeEnv() });
+      return r.status === 0 ? r.stdout.trim() : null;
+    } catch { return null; }
+  };
+  return get('filter.lfs.smudge') === 'git-lfs smudge -- %f' && get('filter.lfs.clean') === 'git-lfs clean -- %f' && get('filter.lfs.process') === null;
+}
+
 function readSmall(file, max = SMALL) {
   const st = fs.statSync(file);
   if (!st.isFile() || st.size > max) throw new Error(`${path.basename(file)} is not a regular file of a sensible size`);

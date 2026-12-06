@@ -10,7 +10,7 @@ import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { TEST_ROOT } from './helpers.mjs';
 import { Store, SCHEMA_VERSION } from '../src/foreman/store.mjs';
-import { TRANSITIONS, STATES, LIVE_PLAN_STATES, isLivePlanState, DELIVERING_PLAN_STATES, isDeliveringPlanState, DELIVERY_EVENT_KINDS, validatePlan, planSha256 } from '../src/foreman/schema.mjs';
+import { TRANSITIONS, STATES, LIVE_PLAN_STATES, isLivePlanState, DELIVERING_PLAN_STATES, isDeliveringPlanState, DELIVERY_EVENT_KINDS, validatePlan, planSha256, pathsOverlap } from '../src/foreman/schema.mjs';
 import { addProject, submitPlan, approvePlan, abandonPlan } from '../src/foreman/api.mjs';
 import { enqueueLegacyFixture, fixtureTask } from './foreman-fixtures.mjs';
 import { DEFAULT_SETTINGS, readSettings, saveSettings, validateDeliverySettings, deliveryFor, isDeliveryRemote } from '../src/foreman/settings.mjs';
@@ -775,6 +775,11 @@ test('delivery settings: delivery.url accepts exactly the three owner-facing for
     'ext::git wrapper',
     'fd::17',
     '-https://host.example/x',
+    'HTTPS://host.example/x',
+    'Https://host.example/x',
+    'SSH://host.example/x',
+    'ssh://-host.example/x',
+    'https://-host.example/x',
     'https://host.example/x y',
     'https://host.example/x\n',
     'https://',
@@ -791,6 +796,10 @@ test('delivery settings: delivery.url accepts exactly the three owner-facing for
   // A password is refused with a message that says so; a wrong transport names the accepted forms.
   assert.throws(() => validateDeliverySettings({ url: 'https://u:p@host.example/x' }), /password/);
   assert.throws(() => validateDeliverySettings({ url: 'file:///tmp/repo' }), /https:\/\/ or ssh:\/\//);
+  // The scheme must be lowercase as written (new URL() would normalize HTTPS:// away,
+  // but git receives the original string), and a hostname must not start with '-'.
+  assert.throws(() => validateDeliverySettings({ url: 'HTTPS://host.example/x' }), /lowercase/);
+  assert.throws(() => validateDeliverySettings({ url: 'ssh://-host.example/x' }), /must not start with "-"/);
   // The URL flows through deliveryFor, and a partial patch never wipes it.
   assert.equal(deliveryFor({ delivery: { enabled: true, remote: 'origin', url: 'https://host.example/p', projects: { alpha: {} } } }, 'alpha').url, 'https://host.example/p');
   const { store, done } = fresh('delivery-settings-url');
@@ -804,6 +813,16 @@ test('delivery settings: delivery.url accepts exactly the three owner-facing for
     assert.equal(readSettings(store).delivery.url, null, 'null unsets it');
     assert.throws(() => saveSettings(store, { delivery: { url: 'https://u:p@host.example/x' } }, 'test'), /password/);
   } finally { done(); }
+});
+
+test('pathsOverlap treats canonically equivalent Unicode spellings as the same path', () => {
+  // 'café' in NFC (single code point é) vs NFD (e + combining acute): the same file on
+  // disk, so a scope check and a seam overlap check must agree about it.
+  assert.equal(pathsOverlap('caf\u00e9/x', 'cafe\u0301/x'), true, 'NFC vs NFD overlap');
+  assert.equal(pathsOverlap('caf\u00e9', 'cafe\u0301'), true, 'NFC vs NFD, no trailing slash');
+  assert.equal(pathsOverlap('caf\u00e9/x', 'caf\u00e9/y'), false, 'different files still differ');
+  assert.equal(pathsOverlap('src', 'src/file.js'), true, 'directory prefix still overlaps');
+  assert.equal(pathsOverlap('src', 'src-other/file.js'), false, 'a shared prefix is not a directory');
 });
 
 test('delivery plans: DELIVERING_PLAN_STATES is exact and isDeliveringPlanState agrees', () => {

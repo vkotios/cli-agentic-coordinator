@@ -1764,6 +1764,7 @@ test('dispatcher L2: transient fetch failures retry ready and permanent failures
     else assert.equal(it.park_tag, 'base-stale', name);
     if (!transient) assert.match(it.park_reason, pattern, name);
     const run = store.currentRun(it.id);
+    if (transient) assert.match(run.result.reason, pattern, name);
     assert.equal(run.state, 'abandoned', name);
     assert.equal(run.result.plan_base, transient ? 'fetch-unavailable' : 'stale', name);
     assert.deepEqual(bases, [], `${name}: no worktree was created`);

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { makeFetchBase, spawnCapture } from '../src/foreman/fetch-base.mjs';
 
@@ -120,6 +122,22 @@ test('fetchBase never reads the repository config: a hostile remote url and ssh 
   assert.equal(fs.existsSync(marker), false, 'the hostile core.sshCommand never ran');
 });
 
+test('fetchBase never runs a hostile ssh command from the repository config (real git)', { timeout: 60000 }, async (t) => {
+  // The stub-run test above proves the fetch arguments are right; this one proves the
+  // marker check itself can fail: real git runs, and only Foreman's pinned
+  // `-c core.sshCommand=ssh` (not the repository config) selects the ssh program. The
+  // fetch fails - example.invalid never resolves - but the marker must stay unwritten.
+  const { repo, bare } = repos(t);
+  const marker = path.join(repo, 'ran.txt');
+  git(repo, 'config', 'remote.origin.url', path.join(bare, 'missing.git'));
+  git(repo, 'config', 'core.sshCommand', `node -e "require('fs').writeFileSync('${marker.replaceAll('\\', '/')}','x')"`);
+  const realRun = async (args, options) => spawnCapture('git', args, { ...options, timeoutMs: 15000 });
+  const result = await makeFetchBase({ run: realRun, timeoutMs: 15000 })({ repo, remote: 'origin', url: 'ssh://git@example.invalid:29418/delivery.git', branch: 'main' });
+  assert.equal(result.ok, false, 'the unreachable host fails the fetch');
+  assert.equal(result.transient, true);
+  assert.equal(fs.existsSync(marker), false, 'the hostile core.sshCommand never ran under real git');
+});
+
 test('fetchBase rejects hostile remotes, branches and urls before invoking git', async (t) => {
   const { repo } = repos(t);
   let called = false;
@@ -146,6 +164,53 @@ test('fetchBase redacts credential URLs from failure reasons', async (t) => {
   assert.match(redacted.reason, /https:\/\/\[redacted\]@example\.invalid\/repo denied/);
 });
 
+test('fetchBase disables Git auto-maintenance on the fetch', async (t) => {
+  const { repo } = repos(t);
+  const seen = [];
+  const run = (args) => { seen.push(args); return { status: 128, stdout: '', stderr: 'fatal: the remote is unreachable' }; };
+  await makeFetchBase({ run })({ repo, remote: 'origin', url: OWNER_URL, branch: 'main' });
+  assert.equal(seen.length, 1, 'only the fetch ran (the failure never reached the read-back)');
+  assert.ok(seen[0].includes('-c') && seen[0].includes('maintenance.auto=false'), 'the fetch must not trigger Git auto-maintenance');
+});
+
+test('fetchBase does not let Git auto-maintenance discard a commit reachable only from a real branch', async (t) => {
+  const { repo, bare, head } = repos(t);
+  git(repo, 'config', 'user.name', 'orch-test');
+  git(repo, 'config', 'user.email', 'orch-test@example.invalid');
+  // A commit reachable only from a real branch: the private fetch git dir never
+  // sees this ref, so an auto-maintenance repack/prune triggered by the fetch
+  // would treat it as garbage.
+  git(repo, 'checkout', '-qb', 'feature');
+  fs.writeFileSync(path.join(repo, 'feature.txt'), 'feature work');
+  git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'feature');
+  const feature = git(repo, 'rev-parse', 'HEAD');
+  git(repo, 'checkout', '-q', 'main');
+  // Age the commit object past gc.pruneExpire (2 weeks) so a prune would take it.
+  const objPath = path.join(repo, '.git', 'objects', feature.slice(0, 2), feature.slice(2));
+  const old = new Date(Date.now() - 30 * 24 * 3600 * 1000);
+  fs.utimesSync(objPath, old, old);
+  // Flood the object store past gc.auto (6700 loose objects) so the fetch trips
+  // the auto-maintenance check.
+  const objectsDir = path.join(repo, '.git', 'objects');
+  for (let i = 0; i < 6800; i++) {
+    const content = Buffer.from(`blob ${String(i).length + 1}\0x${i}`, 'utf8');
+    const sha = crypto.createHash('sha1').update(content).digest('hex');
+    const dir = path.join(objectsDir, sha.slice(0, 2));
+    const file = path.join(dir, sha.slice(2));
+    if (!fs.existsSync(file)) { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(file, zlib.deflateSync(content)); }
+  }
+  const fetched = await makeFetchBase({ run: substitutingRun(bare) })({ repo, remote: 'origin', url: OWNER_URL, branch: 'main' });
+  assert.deepEqual(fetched, { ok: true, sha: head });
+  const resolves = () => { try { git(repo, 'cat-file', '-e', `${feature}^{commit}`); return true; } catch { return false; } };
+  // Auto-maintenance runs detached, so the prune lands after the fetch returns:
+  // poll, since the bug shows up within a second and five seconds is ample margin.
+  for (let i = 0; i < 20; i++) {
+    assert.equal(resolves(), true, 'a commit reachable only from a real branch must survive the fetch');
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  assert.equal(resolves(), true);
+});
+
 test('spawnCapture captures a successful command', async () => {
   const result = await spawnCapture('git', ['--version'], { timeoutMs: 15_000, maxBuffer: 64 * 1024 });
   assert.equal(result.status, 0);
@@ -160,6 +225,22 @@ test('spawnCapture kills a real hanging process on the timeout', async () => {
   assert.equal(result.timedOut, true);
   assert.equal(result.status, null);
   assert.ok(Date.now() - started < 15_000, 'the timeout resolves instead of hanging');
+});
+
+test('spawnCapture settles as timed out when a surviving descendant holds the pipes open', { timeout: 30000 }, async () => {
+  // The child exits at once, but a detached grandchild inherits stdout and sleeps: the
+  // `close` event never fires, so without the forced settle the call would hang even
+  // though the timeout already killed the child's own process group.
+  const started = Date.now();
+  const res = await spawnCapture(process.execPath, ['-e', `
+    const { spawn } = require('node:child_process');
+    const g = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { detached: true, stdio: ['ignore', 'inherit', 'ignore'] });
+    g.unref();
+  `], { timeoutMs: 100 });
+  const elapsed = Date.now() - started;
+  assert.equal(res.timedOut, true, 'the timeout is reported');
+  assert.equal(res.status, null);
+  assert.ok(elapsed < 10000, `the call settled in ${elapsed}ms instead of waiting for the 20s grandchild`);
 });
 
 test('spawnCapture caps captured output at maxBuffer', async () => {

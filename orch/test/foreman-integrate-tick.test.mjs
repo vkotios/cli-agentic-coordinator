@@ -129,7 +129,7 @@ test('switch off: no seam call, but scratch recovery and reconcile still run', a
   const { planId, ids } = makePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }], 'g1');
   const { itemId, S } = pendingItem({ ...fx, idsOf: () => ids }, planId, 'a', 'snap-a');
   // A leftover seam scratch record and a `preparing` integrate row.
-  fx.store.kvSet(`seam-scratch:${itemId}`, JSON.stringify({ state: 'present', wp: itemId, plan: planId, commit: fx.A, slice: 'seam-x', claimToken: 'tok', worktreeId: 'wt-1', item: itemId }));
+  fx.store.kvSet(`seam-scratch:${itemId}`, JSON.stringify({ state: 'present', wp: itemId, plan: planId, commit: fx.A, slice: 'seam-x', claimToken: 'tok', worktreeId: 'wt-1', item: itemId, actor: 'foreman' }));
   const row = fx.store.beginDelivery({ plan: planId, item: itemId, kind: 'integrate', beforeSha: fx.A, targetSha: S, data: { ref: planBranchRef(planId) }, actor: 'test' });
   setSettings(fx.store, {}); // integratePlanItems defaults to false
   const { d, calls } = dispatcherFor(fx);
@@ -147,7 +147,7 @@ test('paused: no seam call, but scratch recovery and reconcile still run', async
   const fx = baseSetup(t, 'paused');
   const { planId, ids } = makePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }], 'g1');
   const { itemId, S } = pendingItem({ ...fx, idsOf: () => ids }, planId, 'a', 'snap-a');
-  fx.store.kvSet(`seam-scratch:${itemId}`, JSON.stringify({ state: 'present', wp: itemId, plan: planId, commit: fx.A, slice: 'seam-x', claimToken: 'tok', worktreeId: 'wt-1', item: itemId }));
+  fx.store.kvSet(`seam-scratch:${itemId}`, JSON.stringify({ state: 'present', wp: itemId, plan: planId, commit: fx.A, slice: 'seam-x', claimToken: 'tok', worktreeId: 'wt-1', item: itemId, actor: 'foreman' }));
   const row = fx.store.beginDelivery({ plan: planId, item: itemId, kind: 'integrate', beforeSha: fx.A, targetSha: S, data: { ref: planBranchRef(planId) }, actor: 'test' });
   setSettings(fx.store, { paused: true, integratePlanItems: true, delivery: deliveryOn });
   const { d, calls } = dispatcherFor(fx);

@@ -440,7 +440,7 @@ export async function reconcileReviews(d, settings) {
   await cancelAbandonedReviews(d, settings);
   // Finish the release after a crash between the committed decision and release.
   const completed = d.store.q(`SELECT r.* FROM reviews r JOIN items i ON i.id = r.item
-    WHERE r.state IN ('finished','abandoned') AND i.state IN ('needs-review','parked')
+    WHERE r.state IN ('finished','abandoned') AND i.state IN ('needs-review','parked','integration-pending')
       AND r.id = (SELECT id FROM reviews WHERE item = r.item ORDER BY round DESC LIMIT 1)`).all();
   for (const row of completed) {
     // Pending requests still need the claim to finish. Give-up and changed
