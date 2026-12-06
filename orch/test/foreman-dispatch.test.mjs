@@ -1341,7 +1341,7 @@ test('requeueItem prefers active review claim B over earlier worker claim A on t
 
 // ---- L2: plan branches for delivery-enabled plans --------------------------------------
 
-const DELIVERY_ON = { delivery: { enabled: true, remote: 'origin', projects: { alpha: {} } } };
+const DELIVERY_ON = { delivery: { enabled: true, remote: 'origin', url: 'https://example.invalid/repo.git', projects: { alpha: {} } } };
 
 /** A plan item body: routed to the fake worker, no structured task (so no routing policy is needed). */
 function planItem(over = {}) {
@@ -1384,14 +1384,14 @@ test('dispatcher L2: a plan item of a delivery-enabled project launches from the
   const res = addPlan(store, [{ id: 'a', ...planItem() }]);
   const head = gitOut(repo, 'rev-parse', 'HEAD');
   const fetchCalls = [];
-  const fetchBase = async ({ repo: r, remote, branch }) => { fetchCalls.push({ repo: r, remote, branch }); return { ok: true, sha: head }; };
+  const fetchBase = async ({ repo: r, remote, url, branch }) => { fetchCalls.push({ repo: r, remote, url, branch }); return { ok: true, sha: head }; };
   const { bases, wrapped } = baseRecorder(call);
   const d = make({ call: wrapped, fetchBase });
   await d.launchNext(d.settings);
   const it = store.getItem(res.mapping.a);
   assert.equal(it.state, 'running', it.park_reason);
   assert.deepEqual(bases, [head], 'the worktree is created at the plan branch tip');
-  assert.deepEqual(fetchCalls, [{ repo, remote: 'origin', branch: 'main' }]);
+  assert.deepEqual(fetchCalls, [{ repo, remote: 'origin', url: 'https://example.invalid/repo.git', branch: 'main' }]);
   const plan = store.getPlan(res.plan.id);
   assert.equal(plan.branch, `orch/plan/${res.plan.id}`);
   assert.equal(plan.base, 'main');
@@ -1752,4 +1752,58 @@ test('dispatcher L2: transient fetch failures retry ready and permanent failures
     assert.deepEqual(bases, [], `${name}: no worktree was created`);
     assert.equal(readClaim(d.cfg, it.id).state, 'absent', `${name}: no claim is held`);
   }
+});
+
+test('dispatcher L2: five consecutive transient fetch failures park the item base-stale', { timeout: 150000 }, async (t) => {
+  const { store, call, make } = setup(t, 'fm-l2b-fetch-bound', { settings: DELIVERY_ON });
+  const res = addPlan(store, [{ id: 'a', ...planItem() }]);
+  const { bases, wrapped } = baseRecorder(call);
+  const it = store.getItem(res.mapping.a);
+  const route = it.spec.route;
+  const d = make({ call: wrapped, fetchBase: async () => ({ ok: false, transient: true, reason: 'busy' }) });
+  for (let i = 1; i <= 4; i++) {
+    const run = store.startRun(it.id, route, 'foreman');
+    await d.start(store.getItem(it.id), store.getProject('alpha'), run, route, d.settings, null);
+    const after = store.getItem(it.id);
+    assert.equal(after.state, 'ready', `try ${i}: the item stays ready`);
+    assert.equal(after.park_tag, null, `try ${i}: nothing is parked`);
+    assert.equal(store.kvGet(`fetch-transient:${it.id}`), String(i), `try ${i}: the counter counts consecutive transients`);
+  }
+  const run = store.startRun(it.id, route, 'foreman');
+  await d.start(store.getItem(it.id), store.getProject('alpha'), run, route, d.settings, null);
+  const after = store.getItem(it.id);
+  assert.equal(after.state, 'parked', 'the fifth consecutive transient failure parks the item');
+  assert.equal(after.park_tag, 'base-stale');
+  assert.match(after.park_reason, /fetch unavailable after 5 tries: busy/);
+  assert.equal(store.kvGet(`fetch-transient:${it.id}`), null, 'the counter is deleted with the park');
+  const runRow = store.currentRun(it.id);
+  assert.equal(runRow.state, 'abandoned');
+  assert.equal(runRow.result.plan_base, 'stale');
+  assert.deepEqual(bases, [], 'no worktree was created');
+  assert.equal(readClaim(d.cfg, it.id).state, 'absent', 'no claim is held');
+});
+
+test('dispatcher L2: a successful fetch resets the transient-failure counter', { timeout: 150000 }, async (t) => {
+  const { repo, store, call, make } = setup(t, 'fm-l2b-fetch-reset', { settings: DELIVERY_ON });
+  const res = addPlan(store, [{ id: 'a', ...planItem() }]);
+  const head = gitOut(repo, 'rev-parse', 'HEAD');
+  const { bases, wrapped } = baseRecorder(call);
+  const it = store.getItem(res.mapping.a);
+  const route = it.spec.route;
+  let fetches = 0;
+  const d = make({ call: wrapped, fetchBase: async () => {
+    fetches++;
+    return fetches <= 2 ? { ok: false, transient: true, reason: 'busy' } : { ok: true, sha: head };
+  } });
+  for (let i = 1; i <= 2; i++) {
+    const run = store.startRun(it.id, route, 'foreman');
+    await d.start(store.getItem(it.id), store.getProject('alpha'), run, route, d.settings, null);
+    assert.equal(store.getItem(it.id).state, 'ready', `try ${i}`);
+    assert.equal(store.kvGet(`fetch-transient:${it.id}`), String(i), `try ${i}`);
+  }
+  const run = store.startRun(it.id, route, 'foreman');
+  await d.start(store.getItem(it.id), store.getProject('alpha'), run, route, d.settings, null);
+  assert.equal(store.kvGet(`fetch-transient:${it.id}`), null, 'a successful fetch deletes the counter');
+  assert.deepEqual(bases, [head], 'the launch proceeded from the plan branch tip');
+  assert.equal(gitOut(repo, 'rev-parse', `refs/heads/orch/plan/${res.plan.id}`), head, 'the plan branch was created');
 });

@@ -242,7 +242,7 @@ function pbSetup(t, name) {
   const repo = path.join(base, 'repo');
   const A = makeRepo(repo, { 'a.txt': 'one\n' });
   addProject(store, { id: 'alpha', repo }, 'test');
-  saveSettings(store, { delivery: { enabled: true, remote: 'origin', projects: { alpha: {} } } }, 'test');
+  saveSettings(store, { delivery: { enabled: true, remote: 'origin', url: 'https://example.invalid/repo.git', projects: { alpha: {} } } }, 'test');
   return { base, repo, store, A, project: store.getProject('alpha'), delivery: deliveryFor(readSettings(store), 'alpha') };
 }
 
@@ -264,7 +264,7 @@ test('ensurePlanBranch: happy path creates the branch at the fetched sha and rec
   let fetchCalls = 0;
   const fetchBase = async (input) => {
     fetchCalls++;
-    assert.deepEqual(input, { repo, remote: 'origin', branch: 'main' });
+    assert.deepEqual(input, { repo, remote: 'origin', url: 'https://example.invalid/repo.git', branch: 'main' });
     return { ok: true, sha: A };
   };
   const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase, actor: 'test' });
@@ -386,6 +386,42 @@ test('ensurePlanBranch: fetch failures, bad shas and an invalid remote each fail
     assert.equal(store.getPlan(res.plan.id).branch, null);
     assert.equal(store.listDeliveries({ plan: res.plan.id }).length, 0);
   }
+});
+
+test('ensurePlanBranch: a missing delivery.url is a non-transient failure and the fetch is never called', async (t) => {
+  const { repo, store, A, project, delivery } = pbSetup(t, 'no-url');
+  const res = livePlan(store);
+  const before = snapshotRefs(repo);
+  let called = 0;
+  const fetchBase = async () => { called++; return { ok: true, sha: A }; };
+  const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery: { ...delivery, url: null }, fetchBase, actor: 'test' });
+  assert.equal(result.ok, false);
+  assert.equal(result.transient, undefined, 'the failure is not transient, so the dispatcher parks base-stale');
+  assert.match(result.reason, /delivery\.url is not configured/);
+  assert.equal(called, 0, 'the fetch is never called');
+  assert.equal(store.getPlan(res.plan.id).branch, null);
+  assert.equal(store.listDeliveries({ plan: res.plan.id }).length, 0);
+  assertRefsUnchanged(repo, before);
+});
+
+test('ensurePlanBranch: a thrown fetch redacts credentials from the reason and caps it at 300 characters', async (t) => {
+  const { repo, store, project, delivery } = pbSetup(t, 'fetch-redaction');
+  const res = livePlan(store);
+  const before = snapshotRefs(repo);
+  const fetchBase = async () => { throw new Error(`unable to access 'https://user:secret@example.invalid/repo.git/': failed`); };
+  const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase, actor: 'test' });
+  assert.equal(result.ok, false);
+  assert.equal(result.transient, true);
+  assert.match(result.reason, /fetch failed: unable to access 'https:\/\/\[redacted\]@example\.invalid\/repo\.git\/': failed/);
+  assert.doesNotMatch(result.reason, /user|secret/);
+  assert.ok(result.reason.length <= 300, 'the reason is capped');
+  // A long thrown message is capped too.
+  const long = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: async () => { throw new Error('x'.repeat(500)); }, actor: 'test' });
+  assert.equal(long.transient, true);
+  assert.equal(long.reason.length, 300, 'the reason is capped at 300 characters');
+  assert.equal(store.getPlan(res.plan.id).branch, null);
+  assert.equal(store.listDeliveries({ plan: res.plan.id }).length, 0);
+  assertRefsUnchanged(repo, before);
 });
 
 test('ensurePlanBranch: an existing branch is used as it is, and follows a real advance of its tip', async (t) => {
@@ -599,7 +635,7 @@ test('ensurePlanBranch: a full refs/heads/... default branch works like the shor
   const repo = path.join(base, 'repo');
   const A = makeRepo(repo, { 'a.txt': 'one\n' });
   addProject(store, { id: 'alpha', repo, defaultBranch: 'refs/heads/main' }, 'test');
-  saveSettings(store, { delivery: { enabled: true, remote: 'origin', projects: { alpha: {} } } }, 'test');
+  saveSettings(store, { delivery: { enabled: true, remote: 'origin', url: 'https://example.invalid/repo.git', projects: { alpha: {} } } }, 'test');
   const project = store.getProject('alpha');
   const delivery = deliveryFor(readSettings(store), 'alpha');
   const res = livePlan(store);

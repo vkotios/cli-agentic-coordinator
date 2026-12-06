@@ -32,7 +32,7 @@ export const DEFAULT_SETTINGS = {
   /** Owner attention notifications (P2B-S2): opt-in toast/command channels, quiet hours, daily digest time, GUI base URL. */
   attention: { notify: { toast: false, command: null }, quietHours: null, digestTime: null, guiUrl: null },
   /** Plan delivery (L1): off until `enabled` is true and `projects` names the project. */
-  delivery: { enabled: false, remote: 'origin', draft: false, reviewAgents: ['coderabbitai[bot]', 'cubic-dev-ai[bot]'], prFeedbackRounds: 3, seniorReviewFiles: 20, merge: 'owner', projects: {} },
+  delivery: { enabled: false, remote: 'origin', url: null, draft: false, reviewAgents: ['coderabbitai[bot]', 'cubic-dev-ai[bot]'], prFeedbackRounds: 3, seniorReviewFiles: 20, merge: 'owner', projects: {} },
   review: DEFAULT_REVIEW_SETTINGS,
 };
 
@@ -128,9 +128,44 @@ export function validateAttentionSettings(attention) {
   return attention;
 }
 
-const DELIVERY_KEYS = new Set(['enabled', 'remote', 'draft', 'reviewAgents', 'prFeedbackRounds', 'seniorReviewFiles', 'merge', 'projects']);
+const DELIVERY_KEYS = new Set(['enabled', 'remote', 'url', 'draft', 'reviewAgents', 'prFeedbackRounds', 'seniorReviewFiles', 'merge', 'projects']);
 const DELIVERY_REMOTE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const DELIVERY_AGENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,38}(\[bot\])?$/;
+const DELIVERY_URL_MAX = 300;
+const DELIVERY_URL_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/\S+$/;
+const DELIVERY_URL_SCP = /^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*:\S+$/;
+
+/**
+ * The problem with a candidate `delivery.url`, or null when it is acceptable. The URL is the
+ * TRUSTED source of the remote location (the fetch never reads the repository config), so
+ * only the three owner-facing forms are accepted: `https://host/path`, `ssh://[user@]host[:port]/path`
+ * and the scp-like `user@host:path`. A password component (`user:pass@`) is refused in every
+ * form, and so are a leading `-`, whitespace, control characters, lengths over 300 and every
+ * other transport (`file:`, `ext::`, `fd::`, `git:`, `http:`, a bare local path, ...): the fetch
+ * itself allows only https and ssh.
+ * @param {unknown} url
+ * @returns {string|null}
+ */
+function deliveryUrlProblem(url) {
+  if (typeof url !== 'string' || url.length === 0 || url.length > DELIVERY_URL_MAX) {
+    return 'delivery.url must be a string of 1 to 300 characters';
+  }
+  if (url.startsWith('-')) return 'delivery.url must not start with "-"';
+  if (/[\s\x00-\x1f\x7f]/.test(url)) return 'delivery.url must not contain whitespace or control characters';
+  if (DELIVERY_URL_SCHEME.test(url)) {
+    let parsed = null;
+    try { parsed = new URL(url); } catch { parsed = null; }
+    if (!parsed || (parsed.protocol !== 'https:' && parsed.protocol !== 'ssh:')) {
+      return 'delivery.url must be an https:// or ssh:// URL, an scp-like user@host:path, or null';
+    }
+    if (!parsed.hostname) return 'delivery.url must name a host';
+    if (parsed.password) return 'delivery.url must not carry a password (user:pass@ is refused)';
+    return null;
+  }
+  // The scp-like form: the user part cannot contain ':', so no password can hide in it.
+  if (DELIVERY_URL_SCP.test(url)) return null;
+  return 'delivery.url must be an https:// or ssh:// URL, an scp-like user@host:path, or null';
+}
 
 /**
  * Strictly validate a `delivery` settings patch (L1). Only keys present in the patch are
@@ -152,6 +187,13 @@ export function validateDeliverySettings(delivery) {
     const remote = delivery.remote;
     if (typeof remote !== 'string' || !DELIVERY_REMOTE.test(remote)) {
       throw new Error('delivery.remote must be a remote name of 1 to 64 letters, digits, dots, underscores or hyphens, starting with a letter or digit');
+    }
+  }
+  if (Object.hasOwn(delivery, 'url')) {
+    const url = delivery.url;
+    if (url !== null) {
+      const problem = deliveryUrlProblem(url);
+      if (problem) throw new Error(problem);
     }
   }
   if (Object.hasOwn(delivery, 'reviewAgents')) {
@@ -233,6 +275,7 @@ export function deliveryFor(settings, projectId) {
   const project = isPlainObject(projects[projectId]) ? projects[projectId] : {};
   return {
     remote: delivery.remote,
+    url: typeof delivery.url === 'string' && delivery.url ? delivery.url : null,
     draft: delivery.draft,
     reviewAgents: [...(Array.isArray(delivery.reviewAgents) ? delivery.reviewAgents : [])],
     prFeedbackRounds: delivery.prFeedbackRounds,

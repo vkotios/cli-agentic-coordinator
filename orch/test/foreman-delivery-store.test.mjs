@@ -714,6 +714,64 @@ test('delivery settings: isDeliveryRemote accepts exactly what the remote settin
   }
 });
 
+test('delivery settings: delivery.url accepts exactly the three owner-facing forms', () => {
+  const accepted = [
+    'https://host.example/path/repo.git',
+    'https://host.example',
+    'https://user@host.example/path',
+    'ssh://host.example/path',
+    'ssh://user@host.example:29418/path',
+    'git@github.com:org/repo.git',
+    `https://example.invalid/${'a'.repeat(276)}`,
+  ];
+  for (const url of accepted) {
+    assert.equal(validateDeliverySettings({ url }).url, url, url);
+  }
+  // null unsets the URL.
+  assert.equal(validateDeliverySettings({ url: null }).url, null);
+  const refused = [
+    'https://u:p@host.example/x',
+    'ssh://u:p@host.example/x',
+    'user:pass@host.example:path',
+    'http://host.example/x',
+    'git://host.example/x',
+    'file:///tmp/repo',
+    '/tmp/repo',
+    'C:\\tmp\\repo',
+    'ext::git wrapper',
+    'fd::17',
+    '-https://host.example/x',
+    'https://host.example/x y',
+    'https://host.example/x\n',
+    'https://',
+    'host:path',
+    '',
+    'a'.repeat(301),
+    7,
+    {},
+    ['https://host.example/x'],
+  ];
+  for (const url of refused) {
+    assert.throws(() => validateDeliverySettings({ url: /** @type {any} */ (url) }), /delivery\.url/, JSON.stringify(url));
+  }
+  // A password is refused with a message that says so; a wrong transport names the accepted forms.
+  assert.throws(() => validateDeliverySettings({ url: 'https://u:p@host.example/x' }), /password/);
+  assert.throws(() => validateDeliverySettings({ url: 'file:///tmp/repo' }), /https:\/\/ or ssh:\/\//);
+  // The URL flows through deliveryFor, and a partial patch never wipes it.
+  assert.equal(deliveryFor({ delivery: { enabled: true, remote: 'origin', url: 'https://host.example/p', projects: { alpha: {} } } }, 'alpha').url, 'https://host.example/p');
+  const { store, done } = fresh('delivery-settings-url');
+  try {
+    assert.equal(readSettings(store).delivery.url, null, 'the default is null');
+    saveSettings(store, { delivery: { url: 'ssh://git@example.invalid:29418/repo.git' } }, 'test');
+    assert.equal(readSettings(store).delivery.url, 'ssh://git@example.invalid:29418/repo.git');
+    saveSettings(store, { delivery: { remote: 'upstream' } }, 'test');
+    assert.equal(readSettings(store).delivery.url, 'ssh://git@example.invalid:29418/repo.git', 'the earlier url survives a partial patch');
+    saveSettings(store, { delivery: { url: null } }, 'test');
+    assert.equal(readSettings(store).delivery.url, null, 'null unsets it');
+    assert.throws(() => saveSettings(store, { delivery: { url: 'https://u:p@host.example/x' } }, 'test'), /password/);
+  } finally { done(); }
+});
+
 test('delivery plans: DELIVERING_PLAN_STATES is exact and isDeliveringPlanState agrees', () => {
   assert.deepEqual([...DELIVERING_PLAN_STATES], ['integrating', 'plan-review', 'pr-open']);
   for (const state of ['integrating', 'plan-review', 'pr-open']) assert.equal(isDeliveringPlanState(state), true, state);

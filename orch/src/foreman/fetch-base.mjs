@@ -1,12 +1,35 @@
+// The base fetch (L3e-1): the one place Foreman runs `git fetch`, and the trust decision
+// that shapes it (F9). The repository's own `.git/config` is the COMMON config shared by
+// every worker worktree, so it is worker-writable (the git.mjs header states this threat
+// model): a worker could set remote.<name>.url, url.<x>.insteadOf, core.sshCommand,
+// credential.helper or include.path and make the fetch pull an attacker's commit or run a
+// command as the daemon. The fetch therefore NEVER reads the repository config: git runs
+// against a Foreman-owned private git directory (a fresh temp dir holding only a HEAD and
+// a config with nothing but `repositoryformatversion = 0`), with GIT_CONFIG_NOSYSTEM=1 and
+// GIT_CONFIG_GLOBAL pointed at an empty file, so no system, owner-global or repository
+// config is read at all. Credential helpers and the owner's global git config are
+// intentionally NOT used: a private HTTPS remote must be reachable without a credential
+// helper (an ssh agent for ssh:// URLs, or a public remote). The remote location comes only
+// from the owner setting `delivery.url` (validated in settings.mjs), fetched directly by
+// URL; `delivery.remote` stays a label. Fetched objects are written into the real
+// repository's object directory (GIT_OBJECT_DIRECTORY, resolved through the hardened
+// openInspection of git.mjs, never by reading the config), the fetched tip is read back
+// from the private dir's own ref and verified present in the real repository through the
+// hardened resolveCommit; the real repository gets NO new ref (the plan branch creation
+// that follows is what makes the objects reachable). The transport allowlist allows only
+// https and ssh (GIT_ALLOW_PROTOCOL plus protocol.* overrides), core.sshCommand is pinned
+// to `ssh` and credential helpers are disabled, so nothing from any config can redirect
+// the fetch or run a program.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { hardening } from './git.mjs';
+import { spawn } from 'node:child_process';
+import { hardening, openInspection, resolveCommit } from './git.mjs';
 import { safeEnv } from './env.mjs';
 import { isDeliveryRemote } from './settings.mjs';
 
 const SHA40 = /^[0-9a-f]{40}$/;
+const DESTINATION = 'refs/orch/base/tip';
 
 /** @param {unknown} branch @returns {string|null} */
 function branchRef(branch) {
@@ -24,46 +47,133 @@ function cleanReason(value) {
     .slice(0, 300);
 }
 
-/** Create a bounded fetcher that writes fetched objects and one owned ref to the real repository. */
-/** @param {{run?: (args: string[], options: any) => any, timeoutMs?: number, maxBuffer?: number}} [options] */
-/** @returns {import('./plan-branch.mjs').FetchBase} */
+/** Kill a whole process tree where possible: the group on POSIX, taskkill /T on Windows. */
+function killTree(child) {
+  if (child.pid == null) return;
+  try {
+    if (process.platform === 'win32') {
+      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    } else {
+      process.kill(-child.pid, 'SIGKILL');
+    }
+  } catch {
+    try { child.kill('SIGKILL'); } catch { /* already gone */ }
+  }
+}
+
+/**
+ * Run a command asynchronously and capture its output: the daemon never blocks on a
+ * child process. stdout and stderr are captured as strings capped at `maxBuffer`
+ * (the stream is destroyed past the cap), and a kill timer on `timeoutMs` kills the
+ * process tree where possible; a timeout resolves with `timedOut: true` and a null
+ * status instead of hanging the caller. A spawn failure resolves with `error` set,
+ * it never rejects.
+ * @param {string} command
+ * @param {string[]} args
+ * @param {{cwd?: string, env?: Record<string, string>, timeoutMs?: number, maxBuffer?: number}} [options]
+ * @returns {Promise<{status: number|null, stdout: string, stderr: string, error: Error|null, timedOut: boolean}>}
+ */
+export function spawnCapture(command, args, { cwd, env, timeoutMs = 120_000, maxBuffer = 1024 * 1024 } = {}) {
+  return new Promise((resolve) => {
+    /** @type {import('node:child_process').ChildProcess} */
+    let child;
+    try {
+      child = spawn(command, args, { cwd, env, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      resolve({ status: null, stdout: '', stderr: '', error: /** @type {Error} */ (error), timedOut: false });
+      return;
+    }
+    const out = { text: '', capped: false };
+    const err = { text: '', capped: false };
+    let timedOut = false;
+    let settled = false;
+    const timer = setTimeout(() => { timedOut = true; killTree(child); }, timeoutMs);
+    const finish = (status, error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ status, stdout: out.text, stderr: err.text, error, timedOut });
+    };
+    // Capture capped at maxBuffer: past the cap the stream is destroyed, not buffered.
+    const capture = (stream, sink) => {
+      stream.setEncoding('utf8');
+      stream.on('data', (chunk) => {
+        if (sink.capped) return;
+        sink.text += chunk;
+        if (sink.text.length >= maxBuffer) {
+          sink.capped = true;
+          sink.text = sink.text.slice(0, maxBuffer);
+          stream.destroy();
+        }
+      });
+    };
+    capture(child.stdout, out);
+    capture(child.stderr, err);
+    child.on('error', (error) => finish(null, error));
+    child.on('close', (code) => finish(timedOut ? null : code, null));
+  });
+}
+
+/**
+ * Create a bounded fetcher that fetches the owner-configured `url` into the real
+ * repository's object store without ever reading the repository config (see the file
+ * header). `run` is injectable for tests and may return a promise or a plain object;
+ * by default it is the async `spawnCapture` above, so a hanging fetch is killed on
+ * `timeoutMs` instead of blocking the daemon.
+ * @param {{run?: (args: string[], options: any) => any, timeoutMs?: number, maxBuffer?: number}} [options]
+ * @returns {import('./plan-branch.mjs').FetchBase}
+ */
 export function makeFetchBase({ run = null, timeoutMs = 120_000, maxBuffer = 1024 * 1024 } = {}) {
-  const invoke = run ?? ((args, options) => spawnSync('git', args, options));
-  /** @param {{repo: string, remote: string, branch: string}} input */
-  return async ({ repo, remote, branch }) => {
+  const invoke = run ?? ((args, options) => spawnCapture('git', args, options));
+  /** @param {{repo: string, remote: string, url: string, branch: string}} input */
+  return async ({ repo, remote, url, branch }) => {
     const sourceRef = branchRef(branch);
     if (!isDeliveryRemote(remote)) return { ok: false, reason: 'invalid delivery remote', transient: false };
     if (!sourceRef) return { ok: false, reason: 'invalid branch name', transient: false };
-    const name = sourceRef.replace(/^refs\//, '').replace(/[^A-Za-z0-9._/-]/g, '_').replaceAll('/', '_');
-    const destination = `refs/orch/base/${name}`;
-    const refspec = `+${sourceRef}:${destination}`;
+    if (typeof url !== 'string' || !url || url.length > 300 || url.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(url)) {
+      return { ok: false, reason: 'invalid delivery url', transient: false };
+    }
+    const refspec = `+${sourceRef}:${DESTINATION}`;
     let temp = null;
     try {
+      // The real repository's object directory, resolved through the hardened helper
+      // (never by reading the repository config).
+      const inspection = openInspection(repo);
+      if ('error' in inspection) return { ok: false, reason: cleanReason(inspection.error), transient: true };
+      const objects = path.join(inspection.common, 'objects');
+      inspection.close();
+      // The Foreman-owned private git dir: HEAD plus a minimal config, nothing else
+      // (git refuses a gitdir without objects/ and refs/, so the two empty dirs exist).
       temp = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-fetch-base-'));
+      const gitdir = path.join(temp, 'git');
+      fs.mkdirSync(path.join(gitdir, 'objects'), { recursive: true });
+      fs.mkdirSync(path.join(gitdir, 'refs'), { recursive: true });
+      fs.writeFileSync(path.join(gitdir, 'HEAD'), 'ref: refs/heads/orch-fetch-base\n');
+      fs.writeFileSync(path.join(gitdir, 'config'), '[core]\n\trepositoryformatversion = 0\n');
       const emptyConfig = path.join(temp, 'empty-config');
       fs.writeFileSync(emptyConfig, '', { mode: 0o600 });
       const env = {
-        ...safeEnv(), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: emptyConfig,
-        GIT_ATTR_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat',
+        ...safeEnv(), GIT_DIR: gitdir, GIT_OBJECT_DIRECTORY: objects,
+        GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: emptyConfig,
+        GIT_ATTR_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0',
+        LC_ALL: 'C', GIT_ALLOW_PROTOCOL: 'https:ssh',
       };
-      const options = { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: timeoutMs, maxBuffer, env };
+      const options = { cwd: temp, timeoutMs, maxBuffer, env };
       /** @param {...string} args */
-      const gitArgs = (...args) => [...hardening(), '-c', 'protocol.ext.allow=never', ...args];
-      const fetchArgs = gitArgs('-C', repo, 'fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--refmap=', remote, refspec);
-      let timer;
-      const timed = await Promise.race([
-        Promise.resolve().then(() => invoke(fetchArgs, options)),
-        new Promise((resolve) => { timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs); }),
-      ]).finally(() => clearTimeout(timer));
+      const gitArgs = (...args) => [...hardening(), '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always', '-c', 'protocol.ssh.allow=always', '-c', 'core.sshCommand=ssh', '-c', 'credential.helper=', ...args];
+      const fetchArgs = gitArgs('fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', url, refspec);
+      const timed = await Promise.resolve(invoke(fetchArgs, options));
       if (timed?.timedOut) return { ok: false, reason: 'git fetch timed out', transient: true };
       if (!timed || timed.status !== 0) {
         const raw = timed?.stderr || timed?.error?.message || 'git fetch failed';
         const missing = /couldn.t find remote ref|remote ref .* not found/i.test(String(raw));
         return { ok: false, reason: cleanReason(raw), transient: !missing };
       }
-      const read = await Promise.resolve(invoke(gitArgs('-C', repo, 'rev-parse', '--verify', `${destination}^{commit}`), options));
+      const read = await Promise.resolve(invoke(gitArgs('rev-parse', '--verify', `${DESTINATION}^{commit}`), options));
       const sha = String(read?.stdout ?? '').trim().toLowerCase();
-      if (read?.status !== 0 || !SHA40.test(sha)) return { ok: false, reason: cleanReason(read?.stderr || 'fetched ref did not resolve to a commit'), transient: true };
+      if (read?.timedOut || read?.status !== 0 || !SHA40.test(sha)) return { ok: false, reason: cleanReason(read?.stderr || 'fetched ref did not resolve to a commit'), transient: true };
+      // The sha must name a commit in the REAL repository; a mismatch is a transient failure.
+      if (resolveCommit(repo, sha) !== sha) return { ok: false, reason: `the fetched commit ${sha} is not present in the repository`, transient: true };
       return { ok: true, sha };
     } catch (error) {
       return { ok: false, reason: cleanReason(error?.message || error), transient: true };
