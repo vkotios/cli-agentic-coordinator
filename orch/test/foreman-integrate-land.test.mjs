@@ -777,3 +777,55 @@ test('abandonPlan: refused with foreman-delivery-in-flight while a preparing del
   assert.equal(abandoned.state, 'failed');
   assert.equal(store.events().filter((e) => e.kind === 'plan-abandoned').length, 1);
 });
+
+test('integrateItem: a seam that returns no verdict at all is seam-unavailable, not a parkable failure', async (t) => {
+  for (const [name, value] of [['undefined', undefined], ['null', null], ['string', 'ok']]) {
+    const { repo, store, planId, itemId, ref, A } = setup(t, `no-verdict-${name}`);
+    const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+    reviewPass(store, itemId, { snapshot: S, tree: treeOf(repo, S), baseline: A });
+    store.transition(itemId, 'integration-pending', { actor: 'test' });
+    const res = await integrateItem({ store, repo, plan: planId, item: itemId, snapshot: snapshotOf(repo, S, A), receiptId: 'r-nv', seam: async () => value, actor: 'test' });
+    assert.equal(res.ok, false, name);
+    assert.equal(res.reason, 'seam-unavailable', name);
+    assert.deepEqual(store.listDeliveries({ plan: planId }), [], 'no delivery row was written');
+    assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref is unchanged');
+  }
+});
+
+test('integrateItem: a plan abandoned after the delivery row but before the ref moves leaves the ref alone and abandons the row', async (t) => {
+  const { repo, store, planId, itemId, ref, A } = setup(t, 'abandon-after-row');
+  const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+  reviewPass(store, itemId, { snapshot: S, tree: treeOf(repo, S), baseline: A });
+  store.transition(itemId, 'integration-pending', { actor: 'test' });
+  const wrapped = new Proxy(store, { get(target, prop, receiver) {
+    if (prop === 'beginDelivery') return (/** @type {any} */ input) => { const row = target.beginDelivery(input); target.abandonPlan(planId, 'op', 'abandoned right after the row', { force: true }); return row; };
+    const value = Reflect.get(target, prop, target);
+    return typeof value === 'function' ? value.bind(target) : value;
+  } });
+  const res = await integrateItem({ store: wrapped, repo, plan: planId, item: itemId, snapshot: snapshotOf(repo, S, A), receiptId: 'r-aar', seam: async () => ({ ok: true }), actor: 'test' });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'plan-not-live', res.error);
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref was not moved');
+  const rows = store.listDeliveries({ plan: planId });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].state, 'abandoned', 'the row is abandoned, not preparing');
+});
+
+test('integratePlanItems: an item that parks consumes the limit, so the next item waits for a later call', async (t) => {
+  const { repo, store, planId, itemId, itemId2, A } = setup(t, 'limit-parks');
+  const Sa = side(repo, 'snap-a', A, { 'a-item.txt': 'from a\n' });
+  const Sb = side(repo, 'snap-b', A, { 'b-item.txt': 'from b\n' });
+  reviewPass(store, itemId, { runLabel: 'run-a', snapshot: Sa, tree: treeOf(repo, Sa), baseline: A });
+  ready(store, itemId2);
+  reviewPass(store, itemId2, { runLabel: 'run-b', snapshot: Sb, tree: treeOf(repo, Sb), baseline: A });
+  pending(store, itemId);
+  pending(store, itemId2);
+  let calls = 0;
+  const seam = async () => { calls += 1; return { ok: false, error: 'check failed' }; };
+  const res = await integratePlanItems({ store, repo, plan: planId, seam, actor: 'test', limit: 1 });
+  assert.equal(res.ok, true);
+  assert.equal(calls, 1, 'exactly one seam ran');
+  assert.equal(res.parked.length, 1, 'the failing item was parked');
+  assert.equal(res.more, true, 'the second item is still waiting');
+  assert.equal(store.getItem(itemId2).state, 'integration-pending');
+});

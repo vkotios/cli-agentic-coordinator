@@ -191,8 +191,11 @@ export async function integrateItem(input) {
   } catch (error) {
     return { ok: false, reason: 'seam-unavailable', error: oneLine(error), attempt: itemRow.attempt };
   }
-  if (!seamResult || seamResult.ok !== true) {
-    if (seamResult && seamResult.transient === true) {
+  if (!seamResult || typeof seamResult !== 'object') {
+    return { ok: false, reason: 'seam-unavailable', error: 'the seam check returned no verdict', attempt: itemRow.attempt };
+  }
+  if (seamResult.ok !== true) {
+    if (seamResult.transient === true) {
       return {
         ok: false,
         reason: 'seam-unavailable',
@@ -241,6 +244,19 @@ export async function integrateItem(input) {
       return { ok: false, reason: 'plan-not-live', error: oneLine(error) };
     }
     return { ok: false, reason: 'record-failed', error: oneLine(error) };
+  }
+  // 5b. Re-check the plan right before the ref moves: an operator in another process can
+  // abandon the plan between the row and the update. This narrows that window to the
+  // update itself (completeIntegration still refuses a plan that is not live); it cannot
+  // close it without a lock shared with the operator commands.
+  try {
+    const planNow = store.getPlan(plan);
+    if (!planNow || !isLivePlanState(planNow.state)) {
+      try { store.finishDelivery(row.id, 'abandoned', { reason: 'plan-not-live', plan }, actor); } catch { /* the row stays preparing for reconciliation */ }
+      return { ok: false, reason: 'plan-not-live', error: `plan ${plan} is no longer live; the ref was not moved` };
+    }
+  } catch (error) {
+    return { ok: false, reason: 'record-failed', error: oneLine(error), delivery: row.id };
   }
   // 6. Move the ref compare-and-swap.
   let advanced;
@@ -499,7 +515,10 @@ export async function integratePlanItems(input) {
       const res = /** @type {{reason: string, error?: string, attempt?: number}} */ (outcome);
       const parkTag = res.reason === 'seam-failed' ? 'check-failed'
         : res.reason === 'conflict' || res.reason === 'baseline-not-in-tip' ? 'base-stale' : null;
-      if (!parkTag) return { ok: false, reason: res.reason, error: res.error, item: id, integrated, parked };
+      if (!parkTag) {
+        const withDelivery = /** @type {{delivery?: number}} */ (outcome).delivery;
+        return { ok: false, reason: res.reason, error: res.error, item: id, ...(withDelivery !== undefined ? { delivery: withDelivery } : {}), integrated, parked };
+      }
       // A seam failure is the one parkable failure with an async gap before it: the operator
       // may have requeued (or otherwise moved) the item while the seam ran. Re-read it and
       // park only if it is still integration-pending at the attempt that was evaluated;

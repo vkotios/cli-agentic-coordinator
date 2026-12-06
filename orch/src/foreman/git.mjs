@@ -683,8 +683,10 @@ function hashPackedRefs(packed) {
  * real bytes are hashed then and again immediately after `update-ref` returns; when the two
  * differ (another git process packed refs between the copy and the update) the result is
  * `{ok: false, unknown: true}` and the caller must treat the outcome as unknown. This
- * narrows the stale-view window but does not close it: a pack that lands entirely between
- * the two hashes, or a concurrent loose write the copy already saw, still goes unnoticed.
+ * narrows the stale-view window but does not close it. What stays undetected: a torn read
+ * (the file is replaced while it is read), a file that appears and disappears again between
+ * the two hashes (both read as missing), a file grown past the size cap (its failed read maps
+ * to the missing marker), and a concurrent loose write the copy already saw.
  * The Foreman is assumed to be the only writer of its plan refs.
  *
  * The optional `options.afterUpdate` is a test-only hook: when a function, it runs after
