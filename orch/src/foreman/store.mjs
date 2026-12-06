@@ -726,9 +726,9 @@ export class Store {
    * Record the start of a ref move as a `preparing` row before any side effect, so a crash
    * leaves evidence to reconcile against the actual refs. The actor is required (the event
    * needs one). Returns the inserted row with `data` parsed.
-   * @param {{plan: string, item?: string|null, kind: string, beforeSha?: string|null, targetSha?: string|null, data?: any, actor: string}} param0
+   * @param {{plan: string, item?: string|null, kind: string, attempt?: number|null, beforeSha?: string|null, targetSha?: string|null, data?: any, actor: string}} param0
    */
-  beginDelivery({ plan, item = null, kind, beforeSha = null, targetSha = null, data = null, actor }) {
+  beginDelivery({ plan, item = null, kind, attempt = null, beforeSha = null, targetSha = null, data = null, actor }) {
     if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('a delivery needs an actor', 'foreman-actor');
     return this.tx(() => {
       if (!DELIVERY_KINDS.includes(kind)) throw new OrchError(`invalid delivery kind ${kind}`, 'foreman-bad-delivery');
@@ -744,9 +744,21 @@ export class Store {
       // new preparing row, or the ref could move for an item the store does not record as
       // pending.
       if (kind === 'integrate') {
-        const state = item === null || item === undefined ? null : (this.q('SELECT state FROM items WHERE id = ?').get(item)?.state ?? null);
+        const pendingRow = item === null || item === undefined ? null : this.q('SELECT state, attempt FROM items WHERE id = ?').get(item);
+        const state = pendingRow?.state ?? null;
         if (state !== 'integration-pending') {
           throw new OrchError(`an integrate delivery needs an integration-pending item, but item ${item ?? '(none)'} is ${state ?? 'missing'}`, 'foreman-bad-transition');
+        }
+        // The attempt guard closes the seam gap inside the transaction: a caller that read
+        // the item before an async seam may hold a stale attempt, and a row written against
+        // a moved item would record a ref move the store no longer stands behind.
+        if (attempt !== null && attempt !== undefined) {
+          if (typeof attempt !== 'number' || !Number.isInteger(attempt)) {
+            throw new OrchError('a delivery attempt must be an integer', 'foreman-bad-delivery');
+          }
+          if (pendingRow.attempt !== attempt) {
+            throw new OrchError(`an integrate delivery for item ${item} was evaluated at attempt ${attempt}, but the item is at attempt ${pendingRow.attempt}`, 'foreman-bad-transition');
+          }
         }
       }
       for (const sha of [beforeSha, targetSha]) {
@@ -846,9 +858,9 @@ export class Store {
    * such a review. When an advice restore is bound to that passing review (the
    * `accepted-restore:<item>` record names its review id), the accepted restored snapshot
    * tuple replaces the reviewed one, because the reviews row keeps the pre-revert
-   * evidence; a restore that cannot be matched to the passing review refuses the input.
-   * A record bound to an EARLIER review of this item is retired: the record outlived the
-   * review it authorized, so the current passing review's own tuple is used.
+   * evidence; a restore record that is unmatched or malformed refuses the input.
+   * A well-formed record bound to an EARLIER review of this item is retired: the record
+   * outlived the review it authorized, so the current passing review's own tuple is used.
    * @param {string} item
    * @returns {{receiptId: string, snapshot: {sha: string, tree: string, baseline: string}}|null}
    */
@@ -859,24 +871,25 @@ export class Store {
     if (!review) return null;
     // An advice restore bound to this passing review replaces the reviewed tuple: the
     // accepted-restore record is the binding authority (the reviews row keeps the
-    // pre-revert evidence). A restore record that cannot be matched to the passing review
-    // (wrong review id, unreadable, malformed tuple) refuses the input, unless it names an
-    // earlier review of this item: that record is retired and the passing review's own
-    // tuple is used instead.
+    // pre-revert evidence). A restore record that is unmatched or malformed (wrong review
+    // id, unreadable, malformed tuple) refuses the input; a well-formed record naming an
+    // earlier review of this item is retired and the passing review's own tuple is used
+    // instead.
     const raw = this.kvGet(`accepted-restore:${item}`);
     if (raw !== null) {
       let restored = null;
       try { restored = JSON.parse(raw); } catch { restored = null; }
       const boundId = restored && (typeof restored.reviewId === 'string' || typeof restored.reviewId === 'number') ? restored.reviewId : null;
-      const retired = boundId !== null && String(boundId) !== String(review.id) &&
+      const tupleOk = !!restored &&
+        typeof restored.snapshot === 'string' && !!restored.snapshot &&
+        typeof restored.tree === 'string' && !!restored.tree &&
+        typeof restored.baseline === 'string' && !!restored.baseline;
+      const retired = boundId !== null && tupleOk && String(boundId) !== String(review.id) &&
         !!this.q('SELECT 1 FROM reviews WHERE id = ? AND item = ?').get(boundId, item) && Number(boundId) < Number(review.id);
       if (retired) {
         return { receiptId: String(review.id), snapshot: { sha: review.snapshot, tree: review.snapshot_tree, baseline: review.baseline } };
       }
-      if (!restored || restored.reviewId !== review.id ||
-          typeof restored.snapshot !== 'string' || !restored.snapshot ||
-          typeof restored.tree !== 'string' || !restored.tree ||
-          typeof restored.baseline !== 'string' || !restored.baseline) return null;
+      if (!restored || restored.reviewId !== review.id || !tupleOk) return null;
       return { receiptId: String(review.id), snapshot: { sha: restored.snapshot, tree: restored.tree, baseline: restored.baseline } };
     }
     return { receiptId: String(review.id), snapshot: { sha: review.snapshot, tree: review.snapshot_tree, baseline: review.baseline } };

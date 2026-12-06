@@ -211,7 +211,7 @@ export async function integrateItem(input) {
   // 5. Record the intended ref move BEFORE the ref is touched.
   let row;
   try {
-    row = store.beginDelivery({ plan, item, kind: 'integrate', beforeSha: tip, targetSha: commit, data: { ref, receipt: receiptId, mode }, actor });
+    row = store.beginDelivery({ plan, item, kind: 'integrate', attempt: itemRow.attempt, beforeSha: tip, targetSha: commit, data: { ref, receipt: receiptId, mode }, actor });
   } catch (error) {
     return { ok: false, reason: 'record-failed', error: oneLine(error) };
   }

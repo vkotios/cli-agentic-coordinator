@@ -502,6 +502,28 @@ test('integratePlanItems: a seam that refuses while the operator requeues the it
   assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref is unchanged');
 });
 
+test('integratePlanItems: a seam that refuses while the attempt is raised leaves the item integration-pending and unparked', async (t) => {
+  const { repo, store, planId, itemId, ref, A } = setup(t, 'seam-attempt-raise');
+  const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+  reviewPass(store, itemId, { snapshot: S, tree: treeOf(repo, S), baseline: A });
+  store.transition(itemId, 'integration-pending', { actor: 'test' });
+  const before = store.getItem(itemId).attempt;
+  const seam = async () => {
+    store.q('UPDATE items SET attempt = attempt + 1 WHERE id = ?').run(itemId);
+    return { ok: false, error: 'nope' };
+  };
+  const res = await integratePlanItems({ store, repo, plan: planId, seam, actor: 'test' });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.integrated, []);
+  assert.deepEqual(res.parked, [], 'the raised attempt stands: the item is not parked');
+  const item = store.getItem(itemId);
+  assert.equal(item.state, 'integration-pending', 'the item stays integration-pending');
+  assert.equal(item.attempt, before + 1, 'the raised attempt is left as it is');
+  assert.equal(item.park_tag ?? null, null, 'no park tag was written');
+  assert.deepEqual(store.listDeliveries({ plan: planId }), [], 'no delivery row was written');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref is unchanged');
+});
+
 test('beginDelivery: an integrate row is refused for an item that left integration-pending', (t) => {
   const { repo, store, planId, itemId, ref, A } = setup(t, 'begin-guard');
   reviewPass(store, itemId);
@@ -582,6 +604,9 @@ test('integrationInputs: a stale restore bound to an earlier passing review is r
   // A record that names no review of this item still refuses the input.
   store.kvSet(`accepted-restore:${itemId}`, JSON.stringify({ ...record, reviewId: 999999 }));
   assert.equal(store.integrationInputs(itemId), null, 'an unknown review id refuses the input');
+  // A malformed record naming an earlier review still refuses: only a well-formed record is retired.
+  store.kvSet(`accepted-restore:${itemId}`, JSON.stringify({ reviewId: first.id }));
+  assert.equal(store.integrationInputs(itemId), null, 'an earlier-review record without a tuple refuses the input');
 });
 
 test('abandonPlan: refused with foreman-delivery-in-flight while a preparing delivery exists; reconcile still works, then abandon succeeds', (t) => {

@@ -469,6 +469,36 @@ test('deliveries: the actor is validated first and an item must belong to the pl
   } finally { done(); }
 });
 
+test('deliveries: an integrate delivery with a wrong attempt is refused inside the transaction and writes no row', () => {
+  const { store, done } = fresh('delivery-attempt');
+  try {
+    const res = submitPlan(store, plan(), 'test');
+    store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(res.mapping.a);
+    const attempt = store.getItem(res.mapping.a).attempt;
+    // A wrong attempt is refused with foreman-bad-transition before any write.
+    assert.throws(() => store.beginDelivery({ plan: res.plan.id, item: res.mapping.a, kind: 'integrate', attempt: attempt + 1, actor: 'test' }), code('foreman-bad-transition'));
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM deliveries').get().n, 0, 'no row was written');
+    assert.equal(store.events().filter((e) => e.kind === 'delivery-started').length, 0, 'no event was written');
+    // The right attempt is accepted.
+    const row = store.beginDelivery({ plan: res.plan.id, item: res.mapping.a, kind: 'integrate', attempt, actor: 'test' });
+    assert.equal(row.state, 'preparing');
+    // A non-integer attempt is refused as malformed input.
+    assert.throws(() => store.beginDelivery({ plan: res.plan.id, item: res.mapping.a, kind: 'integrate', attempt: /** @type {any} */ ('x'), actor: 'test' }), code('foreman-bad-delivery'));
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM deliveries').get().n, 1);
+  } finally { done(); }
+});
+
+test('deliveries: an integrate delivery for a ready item that never was integration-pending is refused', () => {
+  const { store, done } = fresh('delivery-strict-guard');
+  try {
+    const res = submitPlan(store, plan(), 'test');
+    assert.equal(store.getItem(res.mapping.a).state, 'ready');
+    assert.throws(() => store.beginDelivery({ plan: res.plan.id, item: res.mapping.a, kind: 'integrate', actor: 'test' }), code('foreman-bad-transition'));
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM deliveries').get().n, 0, 'no row was written');
+    assert.equal(store.events().filter((e) => e.kind === 'delivery-started').length, 0, 'no event was written');
+  } finally { done(); }
+});
+
 test('deliveries: a null finish keeps the recorded data and new data replaces it', () => {
   const { store, done } = fresh('delivery-data');
   try {
