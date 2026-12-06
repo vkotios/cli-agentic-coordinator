@@ -78,33 +78,40 @@ const treeOf = (repo, sha) => g(repo, 'rev-parse', `${sha}^{tree}`).trim();
 /**
  * Run the seam for one item at the plan tip A (the assembled commit under test).
  * @param {{base: string, store: any, repo: string, A: string, settings: () => any, call: any, dir: string}} fx
- * @param {{planId?: string, itemId?: string, commit?: string, runSetup?: (item: any, project: any, run: any, worktree: string, settings: any) => Promise<any>, releaseBound?: (input: any) => Promise<boolean>|boolean}} [input]
+ * @param {{planId?: string, itemId?: string, commit?: string, runSetup?: (item: any, project: any, run: any, worktree: string, settings: any) => Promise<any>, runCheck?: (check: any, options: any) => Promise<any>, releaseBound?: (input: any) => Promise<boolean>|boolean}} [input]
  * @returns {Promise<{ok: boolean, error?: string, transient?: boolean, check?: any}>}
  */
-async function callSeam(fx, { planId, itemId, commit = fx.A, runSetup, releaseBound } = {}) {
+async function callSeam(fx, { planId, itemId, commit = fx.A, runSetup, runCheck: checkRunner, releaseBound } = {}) {
   const seam = makeSeam({
     store: fx.store,
     call: fx.call,
     runSetup: runSetup ?? (async () => ({ ok: true })),
-    runCheck,
+    runCheck: checkRunner ?? runCheck,
     settings: fx.settings,
     dir: fx.base,
-    releaseBound,
+    releaseBound: releaseBound ?? fx.call.releaseBound,
+    locateWorktree: fx.call.locateWorktree,
   });
   return seam({ plan: planId, item: itemId, commit, tree: treeOf(fx.repo, commit), parent: fx.A, mode: 'fast-forward' });
 }
 
 /**
- * A fake orch CLI caller: claims and releases in memory (with token binding, like the real
- * one), and worktree create/remove run real git so the seam's HEAD checks are real. Every
- * invocation is logged; `fail` injects failures per command.
+ * A fake orch CLI caller: claims in memory with tokens, worktree create/remove run real
+ * git so the seam's HEAD checks are real, and the claim release is the injected
+ * `releaseBound` (the real orch caller rejects a claim binding on `release`, so the seam
+ * never makes one; the fake's releaseBound works over the same claim table and honours the
+ * token exactly like the dispatcher's releaseBoundClaim). `locateWorktree` answers from the
+ * same worktree table. Every invocation is logged; `fail` injects failures per command
+ * (`fail.create` true fails before creating, a string is thrown, `createLate` creates the
+ * real worktree and then fails).
  */
 function fakeCall({ repo, base }) {
   const claims = new Map(); // wp -> { by, token }
   const tokens = new Map(); // wp -> token, kept after release for assertions
-  const worktrees = new Map(); // id -> { path, wp }
+  const worktrees = new Map(); // id -> { path, wp, slice }
   const log = [];
-  const fail = { create: false, remove: false, release: false };
+  /** `create` true fails before creating, a string is thrown, `createLate` creates then fails. */
+  const fail = /** @type {{create: boolean|string, createLate: boolean, remove: boolean, release: boolean}} */ ({ create: false, createLate: false, remove: false, release: false });
   let counter = 0;
   const result = (ok, extra = {}) => ({ ok, exitCode: ok ? 0 : 2, out: null, text: '', error: null, ...extra });
   const call = async (argv, options = {}) => {
@@ -119,27 +126,21 @@ function fakeCall({ repo, base }) {
       tokens.set(wp, token);
       return result(true, { out: { wp, claim: 'acquired', by, token } });
     }
-    if (cmd === 'release') {
-      const wp = argv[1];
-      const rec = claims.get(wp);
-      if (!rec) return result(true, { exitCode: 3, out: { wp, release: 'not-claimed' } });
-      if (options.expectedClaimToken !== undefined && rec.token !== options.expectedClaimToken) return result(false, { error: 'the claim changed' });
-      if (fail.release) return result(false, { error: 'release refused (injected)' });
-      claims.delete(wp);
-      return result(true, { out: { wp, release: 'released' } });
-    }
     if (cmd === 'worktree' && sub === 'create') {
       const wp = argv[argv.indexOf('--wp') + 1];
       const baseSha = argv[argv.indexOf('--base') + 1];
       const slice = argv[argv.indexOf('--slice') + 1];
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/.test(slice)) return result(false, { error: `invalid slice "${slice}" (letters, digits, . _ -; max 60)` });
       const rec = claims.get(wp);
       if (options.expectedClaimToken !== undefined && (!rec || rec.token !== options.expectedClaimToken)) return result(false, { error: 'the claim changed' });
+      if (typeof fail.create === 'string') throw new Error(fail.create);
       if (fail.create) return result(false, { error: 'worktree create failed (injected)' });
       const wpath = path.join(base, 'seam-wt', `${slice}-${++counter}`);
       fs.mkdirSync(path.dirname(wpath), { recursive: true });
       g(repo, 'worktree', 'add', '--detach', wpath, baseSha);
       const id = `seam-wt-${counter}`;
-      worktrees.set(id, { path: wpath, wp });
+      worktrees.set(id, { path: wpath, wp, slice });
+      if (fail.createLate) return result(false, { error: 'worktree create failed after creating it (injected)' });
       return result(true, { out: { id, path: wpath } });
     }
     if (cmd === 'worktree' && sub === 'remove') {
@@ -153,16 +154,46 @@ function fakeCall({ repo, base }) {
     }
     return result(false, { error: `unexpected call: ${argv.join(' ')}` });
   };
+  /** The bound release over the claim table: true when the claim is no longer held by the token. */
+  const releaseBound = async ({ wp, actor, token }) => {
+    log.push({ argv: ['release', wp, '--by', actor], options: { expectedClaimToken: token } });
+    const rec = claims.get(wp);
+    if (typeof token !== 'string' || !token) return false; // nothing to bind to: never guess
+    if (!rec) return true; // already absent
+    if (rec.token !== token) return true; // replaced by a different token: not ours to touch
+    if (fail.release) return false;
+    claims.delete(wp);
+    return true;
+  };
+  /** Answers from the worktree table: the not-yet-removed worktree of a wp and slice. */
+  const locateWorktree = async ({ wp, slice }) => {
+    for (const [id, rec] of worktrees) {
+      if (rec.wp === wp && rec.slice === slice) return { id };
+    }
+    return null;
+  };
   call.claims = claims;
   call.tokens = tokens;
   call.worktrees = worktrees;
   call.log = log;
   call.fail = fail;
+  call.releaseBound = releaseBound;
+  call.locateWorktree = locateWorktree;
   return call;
 }
 
 const releaseCalls = (fx, wp) => fx.call.log.filter((e) => e.argv[0] === 'release' && e.argv[1] === wp);
 const seamLogs = (fx) => fs.readdirSync(path.join(fx.base, 'seam')).sort();
+
+/** Poll `fn` until it is true (or a deadline passes); for orchestrating a seam that is mid-run. */
+const waitUntil = async (fn, ms = 5000) => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (fn()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return fn();
+};
 
 // ---- the seam's happy paths ----------------------------------------------------------
 
@@ -175,7 +206,7 @@ test('pass with its own check: claim taken and released, worktree removed, scrat
   assert.deepEqual(claimEntry.argv, ['claim', ids.a, '--by', 'foreman']);
   const createEntry = fx.call.log.find((e) => e.argv[0] === 'worktree' && e.argv[1] === 'create');
   assert.equal(createEntry.options.expectedClaimToken, fx.call.tokens.get(ids.a), 'the worktree create is bound to the claim token');
-  assert.match(createEntry.argv[createEntry.argv.indexOf('--slice') + 1], new RegExp(`^seam-${ids.a}-a0$`));
+  assert.match(createEntry.argv[createEntry.argv.indexOf('--slice') + 1], /^seam-a0-[0-9a-f]{10}$/, 'the slice is the short deterministic name, never the raw item id');
   assert.equal(createEntry.argv[createEntry.argv.indexOf('--base') + 1], fx.A, 'the worktree is created at the assembled commit');
   const removeEntry = fx.call.log.find((e) => e.argv[0] === 'worktree' && e.argv[1] === 'remove');
   assert.equal(removeEntry.options.expectedClaimToken, fx.call.tokens.get(ids.a), 'the removal is bound to the claim token');
@@ -359,7 +390,7 @@ test('a check that spawns a missing executable: transient', async (t) => {
 
 // ---- cleanup and recovery --------------------------------------------------------------
 
-test('cleanup fails: transient even though the checks passed, and the scratch record is kept', async (t) => {
+test('cleanup removal failing keeps the claim and the record; a later recovery removes and then releases', async (t) => {
   const fx = setup(t, 'cleanup-remove-fails');
   const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
   fx.call.fail.remove = true;
@@ -372,7 +403,18 @@ test('cleanup fails: transient even though the checks passed, and the scratch re
   assert.equal(rec.state, 'cleanup-failed');
   assert.equal(rec.claimToken, fx.call.tokens.get(ids.a));
   assert.ok(rec.worktreeId, 'the record carries the worktree id for recovery');
-  assert.equal(fx.call.claims.size, 0, 'the release was still attempted and succeeded');
+  assert.equal(fx.call.claims.size, 1, 'the claim is intentionally kept: a bound removal later needs the original token');
+  assert.equal(fx.call.worktrees.size, 1, 'the worktree is still there');
+  assert.equal(releaseCalls(fx, ids.a).length, 0, 'no release was attempted');
+  fx.call.fail.remove = false;
+  const rec2 = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings, releaseBound: fx.call.releaseBound, locateWorktree: fx.call.locateWorktree });
+  assert.deepEqual(rec2, { recovered: [`seam-scratch:${ids.a}`], failed: [], skipped: [] });
+  const rm = fx.call.log.findIndex((e) => e.argv[0] === 'worktree' && e.argv[1] === 'remove');
+  const rel = fx.call.log.findIndex((e) => e.argv[0] === 'release' && e.argv[1] === ids.a);
+  assert.ok(rm >= 0 && rel >= 0 && rm < rel, 'recovery removes the worktree first and releases the claim only afterwards');
+  assert.equal(fx.call.worktrees.size, 0, 'the worktree is removed');
+  assert.equal(fx.call.claims.size, 0, 'the claim is released');
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'the record is deleted');
 });
 
 test('a failed claim release keeps the record and the claim', async (t) => {
@@ -397,16 +439,16 @@ test('recoverSeamScratch cleans up a record left by a simulated crash, and is a 
   assert.equal(wt.ok, true);
   const key = `seam-scratch:${wp}`;
   fx.store.kvSet(key, JSON.stringify({
-    state: 'present', claimToken: claim.out.token, wp, plan: 'alpha-plan-0001', commit: fx.A,
+    state: 'present', claimToken: claim.out.token, wp, slice: 'seam-crash', item: wp, plan: 'alpha-plan-0001', commit: fx.A,
     worktreeId: wt.out.id, path: wt.out.path, started: new Date().toISOString(),
   }));
-  const res = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings });
-  assert.deepEqual(res, { recovered: [key], failed: [] });
+  const res = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings, releaseBound: fx.call.releaseBound, locateWorktree: fx.call.locateWorktree });
+  assert.deepEqual(res, { recovered: [key], failed: [], skipped: [] });
   assert.equal(fx.store.kvGet(key), null, 'the key is deleted on success');
   assert.equal(fx.call.claims.size, 0, 'the claim is released');
   assert.equal(fx.call.worktrees.size, 0, 'the worktree is removed');
-  const again = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings });
-  assert.deepEqual(again, { recovered: [], failed: [] }, 'safe to call every tick');
+  const again = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings, releaseBound: fx.call.releaseBound, locateWorktree: fx.call.locateWorktree });
+  assert.deepEqual(again, { recovered: [], failed: [], skipped: [] }, 'safe to call every tick');
 });
 
 test('recoverSeamScratch leaves a record whose release fails and reports it', async (t) => {
@@ -414,27 +456,29 @@ test('recoverSeamScratch leaves a record whose release fails and reports it', as
   const wp = 'alpha-9998';
   const claim = await fx.call(['claim', wp, '--by', 'foreman']);
   const key = `seam-scratch:${wp}`;
-  fx.store.kvSet(key, JSON.stringify({ state: 'creating', claimToken: claim.out.token, wp, plan: 'p', commit: fx.A }));
+  fx.store.kvSet(key, JSON.stringify({ state: 'creating', claimToken: claim.out.token, wp, slice: 'seam-crash', item: wp, plan: 'p', commit: fx.A }));
   fx.call.fail.release = true;
-  const res = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings });
+  const res = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings, releaseBound: fx.call.releaseBound, locateWorktree: fx.call.locateWorktree });
   assert.deepEqual(res.recovered, []);
+  assert.deepEqual(res.skipped, []);
   assert.equal(res.failed.length, 1);
   assert.equal(res.failed[0].key, key);
   assert.match(res.failed[0].error, /release failed/);
   assert.ok(fx.store.kvGet(key), 'the record is left in place');
+  assert.equal(fx.call.claims.size, 1, 'the claim is left held with it');
 });
 
-test('the claim is always released on every path (asserted via the fake call log)', async (t) => {
+test('the claim is released exactly once on every path whose worktree removal succeeded (asserted via the fake call log)', async (t) => {
   const modifies = ['node', '-e', "require('fs').writeFileSync('a.txt', 'x\\n')"];
   const scenarios = {
-    'worktree create fails': { fail: { create: true } },
-    'setup fails': { setupArgv: ['node', '--version'], runSetup: async () => ({ ok: false, reason: 'no' }) },
-    'check errors': { acceptance: [{ kind: 'command', argv: ['no-such-exe-xyz', '--version'] }] },
-    'check fails': { acceptance: FAILING },
-    'check modifies the checkout': { acceptance: [{ kind: 'command', argv: modifies }] },
-    'cleanup remove fails': { fail: { remove: true } },
-    'cleanup release fails': { fail: { release: true } },
-    'everything passes': {},
+    'worktree create fails': { fail: { create: true }, releases: 1, held: 0 },
+    'setup fails': { setupArgv: ['node', '--version'], runSetup: async () => ({ ok: false, reason: 'no' }), releases: 1, held: 0 },
+    'check errors': { acceptance: [{ kind: 'command', argv: ['no-such-exe-xyz', '--version'] }], releases: 1, held: 0 },
+    'check fails': { acceptance: FAILING, releases: 1, held: 0 },
+    'check modifies the checkout': { acceptance: [{ kind: 'command', argv: modifies }], releases: 1, held: 0 },
+    'cleanup remove fails': { fail: { remove: true }, releases: 0, held: 1 },
+    'cleanup release fails': { fail: { release: true }, releases: 1, held: 1 },
+    'everything passes': { releases: 1, held: 0 },
   };
   for (const [name, options] of Object.entries(scenarios)) {
     await test(name, async (t) => {
@@ -445,8 +489,11 @@ test('the claim is always released on every path (asserted via the fake call log
       assert.equal(res.ok, name === 'everything passes', `${name}: ${res.error ?? 'passed'}`);
       assert.ok(fx.call.log.some((e) => e.argv[0] === 'claim' && e.argv[1] === ids.a), 'a claim was taken');
       const release = releaseCalls(fx, ids.a);
-      assert.equal(release.length, 1, `the claim on ${ids.a} is released exactly once`);
-      assert.equal(release[0].options.expectedClaimToken, fx.call.tokens.get(ids.a), 'the release is bound to the taken token');
+      assert.equal(release.length, options.releases, `the claim on ${ids.a} is released exactly ${options.releases} time(s)`);
+      if (options.releases) {
+        assert.equal(release[0].options.expectedClaimToken, fx.call.tokens.get(ids.a), 'the release is bound to the taken token');
+      }
+      assert.equal(fx.call.claims.size, options.held, options.held ? 'a failed cleanup intentionally keeps the claim' : 'no claim is left held');
     });
   }
 });
@@ -457,7 +504,7 @@ test('the seam never throws when call throws', async (t) => {
   const exploding = async () => {
     throw new Error('cli exploded');
   };
-  const seam = makeSeam({ store: fx.store, call: exploding, runSetup: async () => ({ ok: true }), runCheck, settings: fx.settings, dir: fx.base });
+  const seam = makeSeam({ store: fx.store, call: exploding, runSetup: async () => ({ ok: true }), runCheck, settings: fx.settings, dir: fx.base, releaseBound: async () => true, locateWorktree: async () => null });
   const res = await seam({ plan: planId, item: ids.a, commit: fx.A, tree: treeOf(fx.repo, fx.A), parent: fx.A, mode: 'fast-forward' });
   assert.equal(res.ok, false);
   assert.equal(res.transient, true);
@@ -469,11 +516,12 @@ test('the seam never throws when call throws', async (t) => {
     if (argv[0] === 'worktree') throw new Error('cli exploded on worktree');
     return inner(argv, options);
   };
-  const seam2 = makeSeam({ store: fx.store, call, runSetup: async () => ({ ok: true }), runCheck, settings: fx.settings, dir: fx.base });
+  const seam2 = makeSeam({ store: fx.store, call, runSetup: async () => ({ ok: true }), runCheck, settings: fx.settings, dir: fx.base, releaseBound: inner.releaseBound, locateWorktree: inner.locateWorktree });
   const res2 = await seam2({ plan: planId, item: ids.a, commit: fx.A, tree: treeOf(fx.repo, fx.A), parent: fx.A, mode: 'fast-forward' });
   assert.equal(res2.ok, false);
   assert.equal(res2.transient, true);
   assert.equal(inner.claims.size, 0, 'the claim is released even when the caller throws');
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'the scratch record is deleted');
 });
 
 // ---- store.integratedItemsOfPlan -------------------------------------------------------
@@ -497,7 +545,7 @@ test('integratedItemsOfPlan includes an item later marked done and excludes othe
   assert.deepEqual(fx.store.integratedItemsOfPlan('no-such-plan'), []);
 });
 
-test('an injected releaseBound is used instead of the unbound release call', async (t) => {
+test('an injected releaseBound is used instead of the fake one', async (t) => {
   const fx = setup(t, 'inject-release');
   const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
   const seen = [];
@@ -506,7 +554,10 @@ test('an injected releaseBound is used instead of the unbound release call', asy
   assert.deepEqual(res, { ok: true });
   assert.equal(seen.length, 1);
   assert.equal(seen[0].token, fx.call.tokens.get(ids.a));
-  assert.equal(releaseCalls(fx, ids.a).length, 0, 'no unbound release call is made');
+  assert.equal(seen[0].wp, ids.a);
+  assert.equal(seen[0].actor, 'foreman');
+  assert.equal(releaseCalls(fx, ids.a).length, 0, 'the fake releaseBound was never called');
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'the seam trusts the injected release');
 });
 
 test('a releaseBound that refuses keeps the scratch record and is transient', async (t) => {
@@ -516,4 +567,180 @@ test('a releaseBound that refuses keeps the scratch record and is transient', as
   assert.equal(res.ok, false);
   assert.equal(res.transient, true);
   assert.ok(fx.store.kvGet(`seam-scratch:${ids.a}`), 'the record is kept for recovery');
+});
+
+// ---- the review corrections (L3e-2) -----------------------------------------------------
+
+test('makeSeam refuses to build without a releaseBound and a locateWorktree', () => {
+  const base = { store: {}, call: async () => ({}), runSetup: async () => ({}), runCheck: async () => ({}), settings: () => ({}), dir: 'x' };
+  assert.throws(() => makeSeam(/** @type {any} */ (base)), /releaseBound and a locateWorktree/);
+  assert.throws(() => makeSeam(/** @type {any} */ ({ ...base, releaseBound: async () => true })), /locateWorktree/);
+  assert.throws(() => makeSeam(/** @type {any} */ ({ ...base, locateWorktree: async () => null })), /releaseBound/);
+});
+
+test('recoverSeamScratch reports the missing releaseBound and locateWorktree as failures', async () => {
+  const res = await recoverSeamScratch(/** @type {any} */ ({ store: {}, call: async () => ({}), settings: () => ({ actor: 'foreman' }) }));
+  assert.deepEqual(res.recovered, []);
+  assert.deepEqual(res.skipped, []);
+  assert.equal(res.failed.length, 1);
+  assert.match(res.failed[0].error, /releaseBound and a locateWorktree/);
+});
+
+test('a claim that succeeds without a token is a transient failure and nothing is released', async (t) => {
+  const fx = setup(t, 'claim-no-token');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  const inner = fx.call;
+  const call = async (argv, options) => {
+    const r = await inner(argv, options);
+    if (argv[0] === 'claim') return { ...r, out: { wp: argv[1], claim: 'acquired', by: 'foreman' } }; // no token
+    return r;
+  };
+  const seam = makeSeam({ store: fx.store, call, runSetup: async () => ({ ok: true }), runCheck, settings: fx.settings, dir: fx.base, releaseBound: inner.releaseBound, locateWorktree: inner.locateWorktree });
+  const res = await seam({ plan: planId, item: ids.a, commit: fx.A, tree: treeOf(fx.repo, fx.A), parent: fx.A, mode: 'fast-forward' });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, true);
+  assert.match(res.error, /succeeded without a token/);
+  assert.equal(fx.call.claims.size, 1, 'the claim is left held: no token can bind or release it');
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'no scratch record was written');
+  assert.equal(fx.call.log.some((e) => e.argv[0] === 'worktree'), false, 'no worktree command ran');
+  assert.equal(releaseCalls(fx, ids.a).length, 0, 'no release was attempted');
+});
+
+test('a create that made the real worktree but returned failure: cleanup locates and removes it', async (t) => {
+  const fx = setup(t, 'create-late-fails');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  fx.call.fail.createLate = true;
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, true);
+  assert.match(res.error, /worktree create failed/);
+  assert.equal(fx.call.worktrees.size, 0, 'the worktree create made is found through locateWorktree and removed');
+  assert.equal(fx.call.claims.size, 0, 'the claim is released after the removal');
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'the scratch record is deleted');
+  const removeEntry = fx.call.log.find((e) => e.argv[0] === 'worktree' && e.argv[1] === 'remove');
+  assert.ok(removeEntry, 'a removal ran');
+  assert.equal(removeEntry.options.expectedClaimToken, fx.call.tokens.get(ids.a), 'the located removal is bound to the claim token');
+});
+
+test('recovery removes a worktree whose record never learned the id (simulated crash)', async (t) => {
+  const fx = setup(t, 'crash-locate');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  const wp = ids.a;
+  const claim = await fx.call(['claim', wp, '--by', 'foreman']);
+  assert.equal(claim.ok, true);
+  const slice = `seam-a0-${crypto.createHash('sha1').update(ids.a).digest('hex').slice(0, 10)}`;
+  const wt = await fx.call(['worktree', 'create', '--repo', fx.repo, '--wp', wp, '--slice', slice, '--by', 'foreman', '--base', fx.A]);
+  assert.equal(wt.ok, true);
+  // The process 'crashed' right after create made the worktree, before the record learned the id.
+  fx.store.kvSet(`seam-scratch:${ids.a}`, JSON.stringify({
+    state: 'creating', claimToken: claim.out.token, wp, slice, item: ids.a, plan: planId, commit: fx.A, started: new Date().toISOString(),
+  }));
+  const res = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings, releaseBound: fx.call.releaseBound, locateWorktree: fx.call.locateWorktree });
+  assert.deepEqual(res, { recovered: [`seam-scratch:${ids.a}`], failed: [], skipped: [] });
+  assert.equal(fx.call.worktrees.size, 0, 'the worktree is located by wp and slice and removed');
+  assert.equal(fx.call.claims.size, 0, 'the claim is released after the removal');
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'the record is deleted');
+});
+
+test('recovery during a running seam skips it and leaves it alone', async (t) => {
+  const fx = setup(t, 'recover-active');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  let releaseCheck = /** @type {() => void} */ (() => {});
+  const gate = new Promise((resolve) => { releaseCheck = () => resolve(); });
+  const seamPromise = callSeam(fx, {
+    planId,
+    itemId: ids.a,
+    runCheck: async () => {
+      await gate;
+      return { status: 'pass' };
+    },
+  });
+  assert.equal(await waitUntil(() => fx.call.worktrees.size === 1), true, 'the seam created its worktree');
+  const res = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings, releaseBound: fx.call.releaseBound, locateWorktree: fx.call.locateWorktree });
+  assert.deepEqual(res, { recovered: [], failed: [], skipped: [`seam-scratch:${ids.a}`] }, 'the active seam is skipped, not failed');
+  assert.ok(fx.store.kvGet(`seam-scratch:${ids.a}`), 'its scratch record is untouched');
+  assert.equal(fx.call.claims.size, 1, 'its claim is still held');
+  assert.equal(fx.call.worktrees.size, 1, 'its worktree is still there');
+  releaseCheck();
+  const seamRes = await seamPromise;
+  assert.deepEqual(seamRes, { ok: true }, 'the running seam finished normally');
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null);
+  assert.equal(fx.call.claims.size, 0);
+  assert.equal(fx.call.worktrees.size, 0);
+});
+
+test('a leftover scratch record blocks a new seam until recovery runs', async (t) => {
+  const fx = setup(t, 'leftover-blocks');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  fx.store.kvSet(`seam-scratch:${ids.a}`, JSON.stringify({
+    state: 'cleanup-failed', claimToken: 'old-token', wp: ids.a, slice: 'seam-a0-deadbeefca', item: ids.a,
+    plan: planId, commit: fx.A, started: new Date().toISOString(),
+  }));
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, true);
+  assert.match(res.error, /a previous seam scratch for .* is still recorded; recovery must run first/);
+  assert.equal(fx.call.log.some((e) => e.argv[0] === 'claim'), false, 'no claim was taken');
+  assert.equal(fx.call.log.some((e) => e.argv[0] === 'worktree'), false, 'no worktree command ran');
+  const rec = JSON.parse(fx.store.kvGet(`seam-scratch:${ids.a}`));
+  assert.equal(rec.claimToken, 'old-token', 'the leftover record is not overwritten');
+});
+
+test('a 120-character item id still yields a short valid slice, and the record keeps the real id', async (t) => {
+  const fx = setup(t, 'long-item-id');
+  const { planId } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  const longId = `long-${'x'.repeat(115)}`;
+  assert.equal(longId.length, 120);
+  const checked = validateItem({ ...baseItem(), project: 'alpha' });
+  assert.equal(checked.ok, true, checked.errors?.join('\n'));
+  const seq = Number(fx.store.q("SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM items WHERE project = 'alpha'").get().n);
+  fx.store._insertItemRow(checked.item, longId, seq, planId, 'test');
+  // The fake enforces the real slice rule, so an over-long slice would fail create outright.
+  const direct = await fx.call(['worktree', 'create', '--repo', fx.repo, '--wp', longId, '--slice', `seam-${longId}-a0`, '--by', 'foreman', '--base', fx.A]);
+  assert.equal(direct.ok, false, 'the fake refuses an invalid slice');
+  assert.match(direct.error, /invalid slice/);
+  fx.call.fail.remove = true; // keep the scratch record so its content can be inspected
+  const res = await callSeam(fx, { planId, itemId: longId });
+  assert.equal(res.ok, false, 'the kept record turns the seam into a transient failure');
+  assert.equal(res.transient, true);
+  const createEntry = fx.call.log.find((e) => e.argv[0] === 'worktree' && e.argv[1] === 'create' && e.argv[e.argv.indexOf('--wp') + 1] === longId && e.options.expectedClaimToken !== undefined);
+  assert.ok(createEntry, 'the seam created its worktree');
+  const slice = createEntry.argv[createEntry.argv.indexOf('--slice') + 1];
+  assert.match(slice, /^seam-a0-[0-9a-f]{10}$/, 'the slice is the sha1-derived name');
+  assert.ok(slice.length <= 60, 'the slice respects the 60-character limit');
+  const rec = JSON.parse(fx.store.kvGet(`seam-scratch:${longId}`));
+  assert.equal(rec.item, longId, 'the record keeps the real item id');
+  assert.equal(rec.slice, slice);
+  assert.equal(rec.wp, longId);
+  fx.call.fail.remove = false;
+  const rec2 = await recoverSeamScratch({ store: fx.store, call: fx.call, settings: fx.settings, releaseBound: fx.call.releaseBound, locateWorktree: fx.call.locateWorktree });
+  assert.deepEqual(rec2, { recovered: [`seam-scratch:${longId}`], failed: [], skipped: [] });
+});
+
+test('a URL with credentials in a thrown create error is redacted, single-line and capped', async (t) => {
+  const fx = setup(t, 'redact-create');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  fx.call.fail.create = `clone failed: https://alice:hunter2@example.com/repo.git refused ${'detail '.repeat(80)}`;
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, true);
+  assert.match(res.error, /worktree create failed/);
+  assert.match(res.error, /https:\/\/\[redacted\]@example\.com\/repo\.git/);
+  assert.equal(res.error.includes('hunter2'), false, 'the userinfo never reaches the error');
+  assert.equal(res.error.includes('\n'), false, 'the error is a single line');
+  assert.ok(res.error.length <= 'the seam worktree create failed: '.length + 300, 'the interpolated error is capped at 300 characters');
+  assert.equal(fx.call.claims.size, 0, 'nothing was created, so the claim is released');
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null);
+});
+
+test('a URL with credentials in a check log tail is redacted', async (t) => {
+  const fx = setup(t, 'redact-tail');
+  const argv = ['node', '-e', 'console.error("denied: https://alice:hunter2@example.com/x"); process.exit(1)'];
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem({ acceptance: [{ kind: 'command', argv }] }) }]);
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, false);
+  assert.match(res.error, /exited 1/);
+  assert.match(res.error, /https:\/\/\[redacted\]@example\.com\/x/);
+  assert.equal(res.error.includes('hunter2'), false, 'neither the echoed argv nor the log tail leaks the userinfo');
 });
