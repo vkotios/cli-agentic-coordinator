@@ -116,12 +116,18 @@ export function assembleItem(input) {
  *   2. the plan exists, is live, has a branch and a 40-hex head_sha, the item belongs to
  *      the plan and is integration-pending, and the plan ref resolves to the recorded head;
  *   3. assembleItem builds the next tip commit (its failure is returned unchanged);
- *   4. the seam check runs on the assembled commit and must return `{ok: true}`; the item is
- *      re-read after the seam (the async gap) and must still be integration-pending at the
- *      same attempt;
- *   5. a `preparing` integrate delivery row is written BEFORE the ref is touched;
+ *   4. the seam check runs on the assembled commit and must return `{ok: true}`; a
+ *      `{ok: false, transient: true}` result, and a seam that throws, is infrastructure
+ *      trouble (`seam-unavailable`): nothing is written or moved and the item stays
+ *      integration-pending; only a non-transient refusal is a verdict (`seam-failed`);
+ *      the item is re-read after the seam (the async gap) and must still be
+ *      integration-pending at the same attempt;
+ *   5. a `preparing` integrate delivery row is written BEFORE the ref is touched; a plan
+ *      that stopped being live during the seam refuses the row (`plan-not-live`) and the
+ *      ref never moves;
  *   6. the ref is advanced compare-and-swap (the row fails only when the ref is proven
- *      still at the tip; otherwise it stays `preparing` for reconcile);
+ *      still at the tip; otherwise it stays `preparing` for reconcile; an `unknown: true`
+ *      advance returns `ref-update-unknown` and likewise leaves the row `preparing`);
  *   7. the ref and the new commit are read back and must match the assembly (a definitive
  *      mismatch fails the row; an unknown or transient read-back leaves it `preparing`);
  *   8. one store transaction records the plan head, the item state and the delivery.
@@ -175,14 +181,28 @@ export async function integrateItem(input) {
   }
   if (!assembled || assembled.ok !== true) return /** @type {{ok: false, reason: string, error?: string}} */ (assembled);
   const { commit, tree, mode } = assembled;
-  // 4. Seam check on the assembled commit. Still no write.
+  // 4. Seam check on the assembled commit. Still no write. A `{ok: false, transient: true}`
+  // result, and a seam that throws, is infrastructure trouble, not a verdict about the
+  // commit: nothing is written or moved, and the item stays integration-pending so a
+  // later call can retry it. Only a non-transient refusal is a verdict (`seam-failed`).
   let seamResult;
   try {
     seamResult = await seam({ plan, item, commit, tree, parent: tip, mode });
   } catch (error) {
-    return { ok: false, reason: 'seam-failed', error: oneLine(error), attempt: itemRow.attempt };
+    return { ok: false, reason: 'seam-unavailable', error: oneLine(error), attempt: itemRow.attempt };
   }
   if (!seamResult || seamResult.ok !== true) {
+    if (seamResult && seamResult.transient === true) {
+      return {
+        ok: false,
+        reason: 'seam-unavailable',
+        error: typeof seamResult.error === 'string' ? seamResult.error : 'the seam check did not return a verdict',
+        seam: seamResult,
+        // The attempt the item was evaluated at, so a caller can tell an operator action
+        // during the seam (a requeue, a new round) from the item it asked to integrate.
+        attempt: itemRow.attempt,
+      };
+    }
     return {
       ok: false,
       reason: 'seam-failed',
@@ -213,6 +233,13 @@ export async function integrateItem(input) {
   try {
     row = store.beginDelivery({ plan, item, kind: 'integrate', attempt: itemRow.attempt, beforeSha: tip, targetSha: commit, data: { ref, receipt: receiptId, mode }, actor });
   } catch (error) {
+    // A plan that stopped being live during the seam (an operator abandoned it while the
+    // seam ran) refuses the row with foreman-plan-state: the ref must not move, so this
+    // is a normal plan-not-live failure, not a record failure. Every other refusal keeps
+    // the existing record-failed mapping.
+    if (error && typeof error === 'object' && error.code === 'foreman-plan-state') {
+      return { ok: false, reason: 'plan-not-live', error: oneLine(error) };
+    }
     return { ok: false, reason: 'record-failed', error: oneLine(error) };
   }
   // 6. Move the ref compare-and-swap.
@@ -224,6 +251,12 @@ export async function integrateItem(input) {
   }
   if (!advanced || advanced.ok !== true) {
     const error = (advanced && advanced.error) || 'the ref was not advanced';
+    // An unknown:true advance (the packed-refs guard fired) says nothing about whether the
+    // ref moved: the row must stay `preparing` so reconcileIntegrations decides against
+    // the actual ref, and the row is never finished here, failed or otherwise.
+    if (advanced && advanced.unknown === true) {
+      return { ok: false, reason: 'ref-update-unknown', error, delivery: row.id };
+    }
     // The ref may still have moved (a crash mid-update, a partial write): only a read-back
     // proving it is still at the tip fails the row; anything else stays `preparing` so
     // reconcileIntegrations decides against the actual ref.
@@ -402,20 +435,34 @@ export function reconcileIntegrations(input) {
  * unresolved row. A `conflict` or `baseline-not-in-tip` failure parks the item
  * (`base-stale`) and moves on; a `seam-failed` failure parks it (`check-failed`) only if a
  * re-read shows it is still integration-pending at the evaluated attempt (the seam is an
- * async gap an operator can act in) and moves on; any other failure stops the run and is
+ * async gap an operator can act in) and moves on; a `seam-unavailable`, `plan-not-live`
+ * or `ref-update-unknown` failure stops the run without parking (the item stays
+ * integration-pending for a later retry); any other failure stops the run and is
  * returned unchanged.
+ * The optional `limit` caps how many items integrateItem is called for (a seam run),
+ * whatever the outcome; reconcile is not limited and always runs first. The `ok: true`
+ * result always carries `more`: true when the limit stopped the run while further
+ * integration-pending items remained, false otherwise. An invalid limit (zero, negative,
+ * non-integer) is refused with reason 'invalid-input'.
  * Never throws for an expected failure.
- * @param {{store: any, repo: string, plan: string, seam: (input: {plan: string, item: string, commit: string, tree: string, parent: string, mode: string}) => any, actor: string, git?: any}} input
- * @returns {Promise<{ok: true, integrated: {item: string, commit: string, delivery: number}[], parked: {item: string, reason: string}[]} | {ok: false, reason: string, error?: string, item?: string, delivery?: number, integrated?: {item: string, commit: string, delivery: number}[], parked?: {item: string, reason: string}[]}>}
+ * @param {{store: any, repo: string, plan: string, seam: (input: {plan: string, item: string, commit: string, tree: string, parent: string, mode: string}) => any, actor: string, git?: any, limit?: number}} input
+ * @returns {Promise<{ok: true, integrated: {item: string, commit: string, delivery: number}[], parked: {item: string, reason: string}[], more: boolean} | {ok: false, reason: string, error?: string, item?: string, delivery?: number, integrated?: {item: string, commit: string, delivery: number}[], parked?: {item: string, reason: string}[]}>}
  */
 export async function integratePlanItems(input) {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) {
     return { ok: false, reason: 'invalid-input', error: 'refused: integratePlanItems needs an input object' };
   }
-  const { store, repo, plan, seam, actor, git = defaultGit } = input;
+  const { store, repo, plan, seam, actor, git = defaultGit, limit } = input;
   if (!store || typeof store !== 'object' || typeof repo !== 'string' || !repo ||
       typeof plan !== 'string' || !plan || typeof seam !== 'function' || typeof actor !== 'string' || !actor.trim()) {
     return { ok: false, reason: 'invalid-input', error: 'refused: integratePlanItems needs a store, a repo, a plan id, a seam function and a non-empty actor' };
+  }
+  let maxCalls = Infinity;
+  if (limit !== undefined) {
+    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit <= 0) {
+      return { ok: false, reason: 'invalid-input', error: 'refused: integratePlanItems limit must be a positive integer' };
+    }
+    maxCalls = limit;
   }
   const reconciled = reconcileIntegrations({ store, repo, plan, actor, git });
   if (reconciled.ok !== true) return /** @type {{ok: false, reason: string, error?: string}} */ (reconciled);
@@ -434,7 +481,11 @@ export async function integratePlanItems(input) {
   } catch (error) {
     return { ok: false, reason: 'record-failed', error: oneLine(error), integrated, parked };
   }
+  let calls = 0;
   for (const { id } of pending) {
+    // The limit counts items integrateItem was called for (a seam run), whatever the
+    // outcome; an item stopped before its call (no review receipt) is not counted.
+    if (calls >= maxCalls) break;
     let inputs;
     try {
       inputs = store.integrationInputs(id);
@@ -443,6 +494,7 @@ export async function integratePlanItems(input) {
     }
     if (!inputs) return { ok: false, reason: 'no-review-receipt', item: id, integrated, parked };
     const outcome = await integrateItem({ store, repo, plan, item: id, snapshot: inputs.snapshot, receiptId: inputs.receiptId, seam, actor, git });
+    calls += 1;
     if (outcome.ok !== true) {
       const res = /** @type {{reason: string, error?: string, attempt?: number}} */ (outcome);
       const parkTag = res.reason === 'seam-failed' ? 'check-failed'
@@ -471,5 +523,7 @@ export async function integratePlanItems(input) {
     }
     integrated.push({ item: id, commit: outcome.commit, delivery: outcome.delivery });
   }
-  return { ok: true, integrated, parked };
+  // `more` is true only when the limit stopped the run while pending items remained
+  // unattempted; a run that reached every pending item reports false.
+  return { ok: true, integrated, parked, more: calls < pending.length };
 }

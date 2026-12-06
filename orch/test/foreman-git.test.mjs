@@ -12,7 +12,7 @@ import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { TEST_ROOT } from './helpers.mjs';
 import { makeRepo } from './wf-helpers.mjs';
-import { gitSafe, openInspection, carryReviewTree, reviewTree as inspectReviewTree, refAbsent } from '../src/foreman/git.mjs';
+import { gitSafe, openInspection, carryReviewTree, reviewTree as inspectReviewTree, refAbsent, advanceRef } from '../src/foreman/git.mjs';
 import { IGNORED_LISTING_BUDGET, ignoredOutsideAllowlist } from '../src/foreman/acceptance.mjs';
 import { worktreeFingerprint } from '../src/foreman/progress.mjs';
 
@@ -486,4 +486,35 @@ test('git: refAbsent is false when packed-refs exists but could not be copied', 
   fs.rmSync(packedPath, { recursive: true, force: true });
   assert.equal(refAbsent(c.dir, 'refs/heads/loose'), false, 'the loose ref is still not absent');
   assert.equal(refAbsent(c.dir, 'refs/heads/never-made'), true, 'the missing name is absent again');
+});
+
+test('git: advanceRef reports unknown when packed-refs changes during the update, and the old behaviour when it does not', (t) => {
+  const c = setup(t, 'advance-packed-race');
+  const head = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  const ref = 'refs/heads/orch/plan/alpha-plan-0001';
+  sh(c.dir, 'update-ref', ref, head);
+  const tree = sh(c.dir, 'rev-parse', `${head}^{tree}`).trim();
+  const first = sh(c.dir, 'commit-tree', tree, '-p', head, '-m', 'first').trim();
+  const second = sh(c.dir, 'commit-tree', tree, '-p', first, '-m', 'second').trim();
+  sh(c.dir, 'pack-refs', '--all');
+  const packedPath = path.join(c.dir, '.git', 'packed-refs');
+  assert.equal(fs.existsSync(packedPath), true, 'the fixture really packed its refs');
+  // Unchanged packed-refs: the old behaviour (a clean move) is kept.
+  assert.deepEqual(advanceRef(c.dir, ref, first, head), { ok: true });
+  assert.equal(sh(c.dir, 'rev-parse', ref).trim(), first, 'the ref moved');
+  // packed-refs changes between the update and the second hash: the result is unknown.
+  // The mutation appends a valid packed line (git rejects `#` comment lines), so the file
+  // stays usable and the change is purely the concurrent pack this guard watches for.
+  const res = advanceRef(c.dir, ref, second, first, {
+    afterUpdate: () => fs.appendFileSync(packedPath, `${second} refs/heads/orch/plan/probe\n`),
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.unknown, true);
+  assert.equal(res.error, 'packed-refs changed during the ref update; the result is unknown');
+  assert.equal(sh(c.dir, 'rev-parse', ref).trim(), second, 'the ref itself still moved');
+  assert.equal(sh(c.dir, 'rev-parse', 'refs/heads/orch/plan/probe').trim(), second, 'the appended line is a valid packed ref');
+  // A non-function afterUpdate is refused without touching the ref.
+  const bad = advanceRef(c.dir, ref, second, second, { afterUpdate: /** @type {any} */ (7) });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /afterUpdate/);
 });

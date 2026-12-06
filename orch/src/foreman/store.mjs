@@ -732,7 +732,8 @@ export class Store {
     if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('a delivery needs an actor', 'foreman-actor');
     return this.tx(() => {
       if (!DELIVERY_KINDS.includes(kind)) throw new OrchError(`invalid delivery kind ${kind}`, 'foreman-bad-delivery');
-      if (!this.getPlan(plan)) throw new OrchError(`no such plan: ${plan}`, 'foreman-no-plan');
+      const planRow = this.getPlan(plan);
+      if (!planRow) throw new OrchError(`no such plan: ${plan}`, 'foreman-no-plan');
       if (item !== null && item !== undefined) {
         const row = this.q('SELECT plan_id FROM items WHERE id = ?').get(item);
         if (!row) throw new OrchError(`no such item: ${item}`, 'foreman-no-item');
@@ -744,6 +745,13 @@ export class Store {
       // new preparing row, or the ref could move for an item the store does not record as
       // pending.
       if (kind === 'integrate') {
+        // The plan-live guard closes the abandon-during-the-seam gap inside the
+        // transaction: an operator can abandon the plan while the seam runs, and the
+        // ref must not move for a plan that is no longer live. Other delivery kinds
+        // are unchanged.
+        if (!isLivePlanState(planRow.state)) {
+          throw new OrchError(`plan ${plan} is ${planRow.state}; only a live plan can take an integrate delivery`, 'foreman-plan-state');
+        }
         const pendingRow = item === null || item === undefined ? null : this.q('SELECT state, attempt FROM items WHERE id = ?').get(item);
         const state = pendingRow?.state ?? null;
         if (state !== 'integration-pending') {

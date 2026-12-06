@@ -79,6 +79,34 @@ function ready(store, itemId) {
   store.q("UPDATE items SET state = 'ready' WHERE id = ?").run(itemId);
 }
 
+/** A plan with three independent integration-pending items (the limit tests need more than two). */
+function setupThree(t, name) {
+  const base = path.join(TEST_ROOT, `fm-land-${name}-${crypto.randomBytes(3).toString('hex')}`);
+  fs.mkdirSync(base, { recursive: true });
+  const store = Store.open(base);
+  t.after(() => { store.close(); fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const repo = path.join(base, 'repo');
+  const A = makeRepo(repo, { 'a.txt': 'one\n' });
+  addProject(store, { id: 'alpha', repo }, 'test');
+  const res = submitPlan(store, plan({ items: [
+    { id: 'a', ...baseItem() },
+    { id: 'b', ...baseItem({ title: 'Second thing', allowlist: ['b.mjs'] }) },
+    { id: 'c', ...baseItem({ title: 'Third thing', allowlist: ['c.mjs'] }) },
+  ] }), 'test');
+  store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+  approvePlan(store, res.plan.id, res.sha256, 'test');
+  const ref = planBranchRef(res.plan.id);
+  store.setPlanBranch(res.plan.id, { branch: planBranchName(res.plan.id), base: 'main', baseSha: A, headSha: A }, 'test');
+  g(repo, 'update-ref', ref, A);
+  const ids = [res.mapping.a, res.mapping.b, res.mapping.c];
+  ids.forEach((id, i) => {
+    const S = side(repo, `snap-${i}`, A, { [`item-${i}.txt`]: `from ${i}\n` });
+    reviewPass(store, id, { runLabel: `run-${i}`, snapshot: S, tree: treeOf(repo, S), baseline: A });
+    pending(store, id);
+  });
+  return { base, repo, store, planId: res.plan.id, ids, ref, A };
+}
+
 const treeOf = (repo, sha) => g(repo, 'rev-parse', `${sha}^{tree}`).trim();
 const snapshotOf = (repo, sha, baseline) => ({ sha, tree: treeOf(repo, sha), baseline });
 
@@ -240,6 +268,79 @@ test('integratePlanItems: a seam refusal parks check-failed with no ref move; a 
     assert.equal(store.getItem(itemId).state, 'integration-pending', 'the item stays integration-pending');
     assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the real ref is unchanged');
     assert.equal(store.getPlan(planId).head_sha, A);
+  }
+});
+
+test('integratePlanItems: a transient seam and a throwing seam each stop the batch as seam-unavailable without parking', async (t) => {
+  const block = async (name, seam, receipt) => {
+    const { repo, store, planId, itemId, itemId2, ref, A } = setup(t, name);
+    const Sa = side(repo, 'snap-a', A, { 'a-item.txt': 'from a\n' });
+    const Sb = side(repo, 'snap-b', A, { 'b-item.txt': 'from b\n' });
+    reviewPass(store, itemId, { runLabel: 'run-a', snapshot: Sa, tree: treeOf(repo, Sa), baseline: A });
+    ready(store, itemId2);
+    reviewPass(store, itemId2, { runLabel: 'run-b', snapshot: Sb, tree: treeOf(repo, Sb), baseline: A });
+    pending(store, itemId);
+    pending(store, itemId2);
+    let calls = 0;
+    const counting = async (input) => { calls += 1; return seam(input); };
+    const res = await integratePlanItems({ store, repo, plan: planId, seam: counting, actor: 'test' });
+    assert.equal(res.ok, false, receipt);
+    assert.equal(res.reason, 'seam-unavailable', receipt);
+    assert.equal(res.item, itemId, receipt);
+    assert.deepEqual(res.integrated, [], receipt);
+    assert.deepEqual(res.parked, [], 'a seam-unavailable stop never parks');
+    assert.equal(calls, 1, 'the batch stops at the first item');
+    assert.equal(store.getItem(itemId).state, 'integration-pending', 'the item stays integration-pending for a retry');
+    assert.equal(store.getItem(itemId2).state, 'integration-pending', 'the second item was not touched');
+    assert.deepEqual(store.listDeliveries({ plan: planId }), [], 'no delivery row was written');
+    assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref is unchanged');
+    assert.equal(store.getPlan(planId).head_sha, A);
+  };
+  await block('seam-transient', async () => ({ ok: false, transient: true, error: 'seam runner down' }), 'transient');
+  await block('seam-throw', async () => { throw new Error('boom'); }, 'throw');
+});
+
+test('integratePlanItems: limit 1 with three pending items runs exactly one seam and reports more:true', async (t) => {
+  const { repo, store, planId, ids, ref, A } = setupThree(t, 'limit-one');
+  let calls = 0;
+  const seam = async () => { calls += 1; return { ok: true }; };
+  const res = await integratePlanItems({ store, repo, plan: planId, seam, actor: 'test', limit: 1 });
+  assert.equal(res.ok, true);
+  assert.equal(calls, 1, 'exactly one seam ran');
+  assert.equal(res.integrated.length, 1);
+  assert.equal(res.integrated[0].item, ids[0]);
+  assert.deepEqual(res.parked, []);
+  assert.equal(res.more, true, 'two pending items remain');
+  assert.equal(store.getItem(ids[0]).state, 'integrated');
+  assert.equal(store.getItem(ids[1]).state, 'integration-pending', 'the second item was not attempted');
+  assert.equal(store.getItem(ids[2]).state, 'integration-pending', 'the third item was not attempted');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), res.integrated[0].commit);
+  assert.equal(store.getPlan(planId).head_sha, res.integrated[0].commit);
+  void A;
+});
+
+test('integratePlanItems: a limit larger than the pending count reports more:false; invalid limits are refused', async (t) => {
+  const { repo, store, planId, ids, ref, A } = setupThree(t, 'limit-big');
+  let calls = 0;
+  const seam = async () => { calls += 1; return { ok: true }; };
+  const res = await integratePlanItems({ store, repo, plan: planId, seam, actor: 'test', limit: 5 });
+  assert.equal(res.ok, true);
+  assert.equal(calls, 3, 'every pending item ran its seam');
+  assert.deepEqual(res.integrated.map((i) => i.item), ids, 'all three integrated in seq order');
+  assert.deepEqual(res.parked, []);
+  assert.equal(res.more, false, 'nothing remains');
+  assert.equal(store.getPlan(planId).head_sha, res.integrated[2].commit);
+  assert.equal(g(repo, 'rev-parse', ref).trim(), res.integrated[2].commit);
+  void A;
+  const second = setup(t, 'limit-bad');
+  for (const bad of [0, -1, 2.5, NaN, '2']) {
+    let ran = 0;
+    const never = async () => { ran += 1; return { ok: true }; };
+    const refused = await integratePlanItems({ store: second.store, repo: second.repo, plan: second.planId, seam: never, actor: 'test', limit: /** @type {any} */ (bad) });
+    assert.equal(refused.ok, false, `limit ${String(bad)}`);
+    assert.equal(refused.reason, 'invalid-input', `limit ${String(bad)}`);
+    assert.equal(ran, 0, `no seam ran for limit ${String(bad)}`);
+    assert.deepEqual(second.store.listDeliveries({ plan: second.planId }), [], `nothing was written for limit ${String(bad)}`);
   }
 });
 
@@ -522,6 +623,54 @@ test('integratePlanItems: a seam that refuses while the attempt is raised leaves
   assert.equal(item.park_tag ?? null, null, 'no park tag was written');
   assert.deepEqual(store.listDeliveries({ plan: planId }), [], 'no delivery row was written');
   assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref is unchanged');
+});
+
+test('integrateItem: a plan abandoned during the seam is plan-not-live with no row and no ref move', async (t) => {
+  const { repo, store, planId, itemId, ref, A } = setup(t, 'abandon-seam');
+  const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+  reviewPass(store, itemId, { snapshot: S, tree: treeOf(repo, S), baseline: A });
+  store.transition(itemId, 'integration-pending', { actor: 'test' });
+  const seam = async () => {
+    store.abandonPlan(planId, 'op', 'superseded during the seam');
+    return { ok: true };
+  };
+  const res = await integrateItem({ store, repo, plan: planId, item: itemId, snapshot: snapshotOf(repo, S, A), receiptId: 'r-ab', seam, actor: 'test' });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'plan-not-live');
+  assert.match(res.error, new RegExp(planId), 'the error names the plan');
+  assert.match(res.error, /failed/, 'the error names the plan state');
+  assert.deepEqual(store.listDeliveries({ plan: planId }), [], 'no delivery row was written');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref is unchanged');
+  assert.equal(store.getPlan(planId).head_sha, A, 'head_sha is unchanged');
+  assert.equal(store.getItem(itemId).state, 'integration-pending', 'the item stays integration-pending');
+});
+
+test('integratePlanItems: a plan abandoned during the seam stops the batch as plan-not-live without parking', async (t) => {
+  const { repo, store, planId, itemId, itemId2, ref, A } = setup(t, 'abandon-batch');
+  const Sa = side(repo, 'snap-a', A, { 'a-item.txt': 'from a\n' });
+  const Sb = side(repo, 'snap-b', A, { 'b-item.txt': 'from b\n' });
+  reviewPass(store, itemId, { runLabel: 'run-a', snapshot: Sa, tree: treeOf(repo, Sa), baseline: A });
+  ready(store, itemId2);
+  reviewPass(store, itemId2, { runLabel: 'run-b', snapshot: Sb, tree: treeOf(repo, Sb), baseline: A });
+  pending(store, itemId);
+  pending(store, itemId2);
+  let calls = 0;
+  const seam = async () => {
+    calls += 1;
+    store.abandonPlan(planId, 'op', 'superseded during the seam');
+    return { ok: true };
+  };
+  const res = await integratePlanItems({ store, repo, plan: planId, seam, actor: 'test' });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'plan-not-live');
+  assert.equal(res.item, itemId);
+  assert.deepEqual(res.integrated, []);
+  assert.deepEqual(res.parked, [], 'a plan-not-live stop never parks');
+  assert.equal(calls, 1, 'the batch stops at the first item');
+  assert.deepEqual(store.listDeliveries({ plan: planId }), [], 'no delivery row was written');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref is unchanged');
+  assert.equal(store.getItem(itemId).state, 'integration-pending', 'the item stays integration-pending');
+  assert.equal(store.getItem(itemId2).state, 'integration-pending', 'the second item was not touched');
 });
 
 test('beginDelivery: an integrate row is refused for an item that left integration-pending', (t) => {

@@ -361,7 +361,7 @@ test('integrateItem: at seam time the ref, head_sha and deliveries are still unt
   assert.deepEqual(seen.input, { plan: planId, item: itemId, commit: res.commit, tree: res.tree, parent: A, mode: 'fast-forward' }, 'the seam sees the assembled commit');
 });
 
-test('integrateItem: a failing, a throwing and an absent seam each leave everything as before', async (t) => {
+test('integrateItem: a failing, a transient, a throwing and an absent seam each leave everything as before', async (t) => {
   {
     const { repo, store, A } = setup(t, 'ii-seam-fail');
     const { planId, itemId, ref } = livePlan(store, repo, A);
@@ -375,14 +375,30 @@ test('integrateItem: a failing, a throwing and an absent seam each leave everyth
     assertUntouched(store, repo, planId, itemId, ref, A);
   }
   {
+    const { repo, store, A } = setup(t, 'ii-seam-transient');
+    const { planId, itemId, ref } = livePlan(store, repo, A);
+    pending(store, itemId);
+    const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+    const attempt = store.getItem(itemId).attempt;
+    const res = await integrateItem({ store, repo, plan: planId, item: itemId, snapshot: snapshotOf(repo, S, A), receiptId: 'r4t', seam: async () => ({ ok: false, transient: true, error: 'seam runner down' }), actor: 'test' });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'seam-unavailable');
+    assert.equal(res.error, 'seam runner down');
+    assert.deepEqual(res.seam, { ok: false, transient: true, error: 'seam runner down' }, 'the seam result is carried through');
+    assert.equal(res.attempt, attempt);
+    assertUntouched(store, repo, planId, itemId, ref, A);
+  }
+  {
     const { repo, store, A } = setup(t, 'ii-seam-throw');
     const { planId, itemId, ref } = livePlan(store, repo, A);
     pending(store, itemId);
     const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+    const attempt = store.getItem(itemId).attempt;
     const res = await integrateItem({ store, repo, plan: planId, item: itemId, snapshot: snapshotOf(repo, S, A), receiptId: 'r5', seam: async () => { throw new Error('boom'); }, actor: 'test' });
     assert.equal(res.ok, false);
-    assert.equal(res.reason, 'seam-failed');
+    assert.equal(res.reason, 'seam-unavailable');
     assert.match(res.error, /boom/);
+    assert.equal(res.attempt, attempt);
     assertUntouched(store, repo, planId, itemId, ref, A);
   }
   {
@@ -456,6 +472,41 @@ test('integrateItem: a lost compare-and-swap race is ref-advance-failed and leav
   assert.equal(store.getItem(itemId).state, 'integration-pending', 'the item stays integration-pending');
   assert.equal(store.getPlan(planId).head_sha, A, 'head_sha is unchanged');
   assert.equal(g(repo, 'rev-parse', ref).trim(), racer, 'the ref is where the racer put it');
+});
+
+test('integrateItem: an unknown:true advance is ref-update-unknown and leaves the row preparing for reconcile', async (t) => {
+  const { repo, store, A } = setup(t, 'ii-unknown');
+  const { planId, itemId, ref } = livePlan(store, repo, A);
+  pending(store, itemId);
+  const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+  const packedPath = path.join(repo, '.git', 'packed-refs');
+  g(repo, 'pack-refs', '--all');
+  assert.equal(fs.existsSync(packedPath), true, 'the fixture really packed its refs');
+  let commit = null;
+  const git = {
+    ...realGit,
+    advanceRef: (r, refName, newSha, oldSha) => advanceRef(r, refName, newSha, oldSha, {
+      // A valid packed line (git rejects `#` comment lines), so the file stays usable.
+      afterUpdate: () => fs.appendFileSync(packedPath, `${newSha} refs/heads/orch/plan/probe\n`),
+    }),
+  };
+  const seam = async (input) => { commit = input.commit; return { ok: true }; };
+  const res = await integrateItem({ store, repo, plan: planId, item: itemId, snapshot: snapshotOf(repo, S, A), receiptId: 'r-unk', seam, actor: 'test', git });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'ref-update-unknown');
+  assert.equal(typeof res.error, 'string');
+  assert.equal(store.getDelivery(res.delivery).state, 'preparing', 'the row is not finished');
+  assert.deepEqual(store.getDelivery(res.delivery).data, { ref, receipt: 'r-unk', mode: 'fast-forward' }, 'no failure was recorded on the row');
+  assert.equal(store.getItem(itemId).state, 'integration-pending', 'the item stays integration-pending');
+  assert.equal(store.getPlan(planId).head_sha, A, 'head_sha is unchanged');
+  // Reconcile resolves the row from the real ref: the update really landed.
+  assert.equal(g(repo, 'rev-parse', ref).trim(), commit, 'the ref is at the new commit');
+  const rec = /** @type {any} */ (reconcileIntegrations({ store, repo, plan: planId, actor: 'test' }));
+  if (!rec.ok) assert.fail(`reconcile refused: ${rec.reason}`);
+  assert.deepEqual(rec.results.map((r) => r.outcome), ['completed']);
+  assert.equal(store.getDelivery(res.delivery).state, 'done');
+  assert.equal(store.getItem(itemId).state, 'integrated');
+  assert.equal(store.getPlan(planId).head_sha, commit);
 });
 
 test('integrateItem: a lying read-back is read-back-mismatch, fails the row and does not move the ref back', async (t) => {

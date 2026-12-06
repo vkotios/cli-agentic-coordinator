@@ -515,7 +515,7 @@ const ZERO_SHA = '0000000000000000000000000000000000000000';
  * reports unknown, never absence, for a name it could not see in the packed file. Other
  * readers keep their behaviour: they see the loose refs and miss the packed ones.
  * @param {string} repo the project's main checkout
- * @param {(run: (args: string[], options?: {timeout?: number, maxBuffer?: number, env?: Record<string, string>}) => import('node:child_process').SpawnSyncReturns<string>) => any} fn
+ * @param {(run: (args: string[], options?: {timeout?: number, maxBuffer?: number, env?: Record<string, string>}) => import('node:child_process').SpawnSyncReturns<string>, packed?: {packed: string|null, packedPath: string}) => any} fn
  * @param {{write?: boolean, packedRefsRequired?: boolean}} [options]
  */
 function withRealRefs(repo, fn, { write = false, packedRefsRequired = false } = {}) {
@@ -530,9 +530,10 @@ function withRealRefs(repo, fn, { write = false, packedRefsRequired = false } = 
     fs.rmSync(refs, { recursive: true });
     fs.symlinkSync(path.join(inspection.common, 'refs'), refs, process.platform === 'win32' ? 'junction' : 'dir');
     const packedPath = path.join(inspection.common, 'packed-refs');
+    let packed = null;
     let packedCopied = false;
     try {
-      const packed = readSmall(packedPath, PACKED_REFS_MAX);
+      packed = readSmall(packedPath, PACKED_REFS_MAX);
       fs.writeFileSync(path.join(inspection.root, 'git', 'packed-refs'), packed);
       packedCopied = true;
     } catch { /* handled below: missing, or present but not a regular file of a sensible size */ }
@@ -542,7 +543,10 @@ function withRealRefs(repo, fn, { write = false, packedRefsRequired = false } = 
     if (packedRefsRequired && !packedCopied && fs.existsSync(packedPath)) {
       return fn(failedRun('refused: packed-refs exists but could not be copied into the inspection, so packed refs are invisible'));
     }
-    return fn(inspection.run);
+    // The exact packed-refs bytes the inspection saw (null when the file is missing), so a
+    // ref-writing call can hash them before and after its update and notice a concurrent
+    // pack. Other callers ignore the second argument.
+    return fn(inspection.run, { packed: packedCopied ? packed : null, packedPath });
   } finally {
     inspection.close();
   }
@@ -653,6 +657,17 @@ export function createRef(repo, ref, sha) {
 }
 
 /**
+ * Hash the real packed-refs bytes an inspection saw (a private helper next to advanceRef).
+ * A missing file hashes as a fixed marker, so a file that appears or disappears mid-update
+ * still compares unequal to a present one.
+ * @param {string|null|undefined} packed the exact bytes copied into the inspection, or null
+ * @returns {string} the sha256 hex digest
+ */
+function hashPackedRefs(packed) {
+  return crypto.createHash('sha256').update(packed === null || packed === undefined ? 'missing:packed-refs' : `present:${packed}`, 'utf8').digest('hex');
+}
+
+/**
  * Advance `ref` from `oldSha` to `newSha` as one compare-and-swap, and touch nothing else.
  * `ref` must be the one plan-branch shape (exactly as `createRef` validates it) and both ids
  * must be 40-hex in either case, lower-cased internally, and not all zeros: this function
@@ -663,13 +678,26 @@ export function createRef(repo, ref, sha) {
  * never be moved through it. git itself refuses the update when the ref is not at `oldSha`
  * (including a missing ref); every refusal is a normal return, never a throw. The worktree
  * and the index are never touched.
+ *
+ * Packed-refs race guard: `packed-refs` is copied once when the inspection opens, and its
+ * real bytes are hashed then and again immediately after `update-ref` returns; when the two
+ * differ (another git process packed refs between the copy and the update) the result is
+ * `{ok: false, unknown: true}` and the caller must treat the outcome as unknown. This
+ * narrows the stale-view window but does not close it: a pack that lands entirely between
+ * the two hashes, or a concurrent loose write the copy already saw, still goes unnoticed.
+ * The Foreman is assumed to be the only writer of its plan refs.
+ *
+ * The optional `options.afterUpdate` is a test-only hook: when a function, it runs after
+ * `update-ref` returns and before the second hash, so a test can mutate the real
+ * packed-refs file mid-update. It is not for production use.
  * @param {string} repo the project's main checkout
  * @param {string} ref
  * @param {string} newSha
  * @param {string} oldSha
- * @returns {{ok: boolean, error?: string}}
+ * @param {{afterUpdate?: () => void}} [options] test-only hook, run after update-ref
+ * @returns {{ok: boolean, error?: string, unknown?: true}}
  */
-export function advanceRef(repo, ref, newSha, oldSha) {
+export function advanceRef(repo, ref, newSha, oldSha, options = {}) {
   if (typeof ref !== 'string' || !PLAN_REF.test(ref) || ref.includes('..') || ref.endsWith('.lock') || ref.endsWith('.')) {
     return { ok: false, error: `refused: "${String(ref)}" is not a plan branch ref (refs/heads/orch/plan/<plan id>)` };
   }
@@ -683,7 +711,11 @@ export function advanceRef(repo, ref, newSha, oldSha) {
   if (target === ZERO_SHA || expected === ZERO_SHA) {
     return { ok: false, error: 'refused: the all-zero id never creates, moves or deletes a ref' };
   }
-  return withRealRefs(repo, (run) => {
+  const afterUpdate = options ? options.afterUpdate : undefined;
+  if (afterUpdate !== undefined && typeof afterUpdate !== 'function') {
+    return { ok: false, error: 'refused: afterUpdate must be a function' };
+  }
+  return withRealRefs(repo, (run, packedInfo = null) => {
     const type = run(['cat-file', '-t', target]);
     if (type.status === -1) return { ok: false, error: (type.stderr || 'the worktree could not be set up for inspection').split(/\r?\n/)[0] };
     if (type.status !== 0 || type.stdout.trim() !== 'commit') {
@@ -711,7 +743,21 @@ export function advanceRef(repo, ref, newSha, oldSha) {
     if (sym.status !== 1) {
       return { ok: false, error: (sym.stderr?.trim() || `git symbolic-ref failed for ${ref} (exit ${sym.status})`).split(/\r?\n/)[0] };
     }
+    const before = hashPackedRefs(packedInfo ? packedInfo.packed : null);
     const r = run(['update-ref', '--no-deref', ref, target, expected]);
+    if (typeof afterUpdate === 'function') {
+      try { afterUpdate(); } catch { /* a test-only hook failure must not mask the update result */ }
+    }
+    // The real packed-refs file is hashed again immediately after the update returns: a
+    // concurrent pack between the copy and the update may have made the compare-and-swap
+    // run against a stale packed view, so a change means the outcome is unknown.
+    let after = null;
+    try {
+      if (packedInfo) after = readSmall(packedInfo.packedPath, PACKED_REFS_MAX);
+    } catch { after = null; }
+    if (hashPackedRefs(after) !== before) {
+      return { ok: false, unknown: true, error: 'packed-refs changed during the ref update; the result is unknown' };
+    }
     if (r.status !== 0) return { ok: false, error: (r.stderr?.trim() || `git update-ref refused ${ref} (exit ${r.status})`).split(/\r?\n/)[0] };
     return { ok: true };
   }, { write: true });

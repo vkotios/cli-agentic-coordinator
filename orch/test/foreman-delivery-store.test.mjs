@@ -376,6 +376,8 @@ test('deliveries: begin, list and finish write rows and events, and every refusa
   const { store, done } = fresh('delivery-rows');
   try {
     const res = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, res.plan.id, res.sha256, 'test');
     const sha = 'a'.repeat(40);
     // An integrate delivery may only begin for an integration-pending item.
     store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(res.mapping.a);
@@ -473,6 +475,8 @@ test('deliveries: an integrate delivery with a wrong attempt is refused inside t
   const { store, done } = fresh('delivery-attempt');
   try {
     const res = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, res.plan.id, res.sha256, 'test');
     store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(res.mapping.a);
     const attempt = store.getItem(res.mapping.a).attempt;
     // A wrong attempt is refused with foreman-bad-transition before any write.
@@ -492,10 +496,40 @@ test('deliveries: an integrate delivery for a ready item that never was integrat
   const { store, done } = fresh('delivery-strict-guard');
   try {
     const res = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, res.plan.id, res.sha256, 'test');
     assert.equal(store.getItem(res.mapping.a).state, 'ready');
     assert.throws(() => store.beginDelivery({ plan: res.plan.id, item: res.mapping.a, kind: 'integrate', actor: 'test' }), code('foreman-bad-transition'));
     assert.equal(store.q('SELECT COUNT(*) AS n FROM deliveries').get().n, 0, 'no row was written');
     assert.equal(store.events().filter((e) => e.kind === 'delivery-started').length, 0, 'no event was written');
+  } finally { done(); }
+});
+
+test('deliveries: an integrate delivery on a non-live plan is refused with foreman-plan-state and writes no row; other kinds are unaffected', () => {
+  const { store, done } = fresh('delivery-plan-state');
+  try {
+    const res = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, res.plan.id, res.sha256, 'test');
+    store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(res.mapping.a);
+    const sha = 'a'.repeat(40);
+    const row = store.beginDelivery({ plan: res.plan.id, item: res.mapping.a, kind: 'integrate', beforeSha: sha, targetSha: 'b'.repeat(40), actor: 'test' });
+    assert.equal(row.state, 'preparing', 'a live plan takes the row');
+    store.finishDelivery(row.id, 'failed', { error: 'resolved' }, 'test');
+    abandonPlan(store, res.plan.id, 'test', 'superseded');
+    assert.equal(store.getPlan(res.plan.id).state, 'failed', 'the plan is no longer live');
+    assert.throws(
+      () => store.beginDelivery({ plan: res.plan.id, item: res.mapping.a, kind: 'integrate', beforeSha: sha, targetSha: 'b'.repeat(40), actor: 'test' }),
+      (e) => {
+        const err = /** @type {any} */ (e);
+        return err.code === 'foreman-plan-state' && String(err.message).includes(res.plan.id) && String(err.message).includes('failed');
+      },
+      'the refusal names the plan and its state',
+    );
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM deliveries').get().n, 1, 'no row was written');
+    assert.equal(store.events().filter((e) => e.kind === 'delivery-started').length, 1, 'no event was written');
+    const push = store.beginDelivery({ plan: res.plan.id, kind: 'push', actor: 'test' });
+    assert.equal(push.state, 'preparing', 'other delivery kinds are unchanged on a non-live plan');
   } finally { done(); }
 });
 
