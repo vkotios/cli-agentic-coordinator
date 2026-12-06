@@ -16,7 +16,7 @@ import { getAdapter } from '../adapters/index.mjs';
 import { canonicalId } from '../models.mjs';
 import { laneOccupancy } from '../commands.mjs';
 import { foremanDir } from './store.mjs';
-import { readSettings } from './settings.mjs';
+import { readSettings, deliveryFor } from './settings.mjs';
 import { runAcceptance, runCheck, tailOf, ignoredOutsideAllowlist, purgeIgnored, snapshotIgnored } from './acceptance.mjs';
 import { setupEnv } from './env.mjs';
 import { gitSafe, reviewTree, carryReviewTree } from './git.mjs';
@@ -34,6 +34,7 @@ import { decideAttempt } from './review-attempt.mjs';
 import { runFormatRepair } from './format-repair.mjs';
 import { effectiveTask, selectImplementation } from './task-routing.mjs';
 import { IgmClient } from './igm.mjs';
+import { ensurePlanBranch } from './plan-branch.mjs';
 
 const verifying = new WeakMap();
 const capturedTail = (file) => {
@@ -88,9 +89,9 @@ export function workerHandoffText(item, correction, learnings) {
 
 export class Dispatcher {
   /**
-   * @param {{store: any, stateRoot: string, call: (argv: string[], options?: any) => Promise<any>, progress?: any, now?: () => number, occupancy?: (cfg: any, lane: string) => Promise<any>, reviewQualified?: (project: string, review: any) => boolean, reviewRouteFacts?: (input: any) => any, resolveCorrection?: (input: any) => any, resolveAdvice?: (input: any) => any}} o
+   * @param {{store: any, stateRoot: string, call: (argv: string[], options?: any) => Promise<any>, progress?: any, now?: () => number, occupancy?: (cfg: any, lane: string) => Promise<any>, reviewQualified?: (project: string, review: any) => boolean, reviewRouteFacts?: (input: any) => any, resolveCorrection?: (input: any) => any, resolveAdvice?: (input: any) => any, fetchBase?: import('./plan-branch.mjs').FetchBase|null}} o
    */
-  constructor({ store, stateRoot, call, progress = null, now = () => Date.now(), occupancy = laneOccupancy, reviewQualified = (project, review) => isProjectQualified(store, project, review), reviewRouteFacts = () => null, resolveCorrection = null, resolveAdvice = () => null }) {
+  constructor({ store, stateRoot, call, progress = null, now = () => Date.now(), occupancy = laneOccupancy, reviewQualified = (project, review) => isProjectQualified(store, project, review), reviewRouteFacts = () => null, resolveCorrection = null, resolveAdvice = () => null, fetchBase = null }) {
     this.store = store;
     this.stateRoot = stateRoot;
     this.call = call;
@@ -119,6 +120,7 @@ export class Dispatcher {
       return { tier: next, route };
     });
     this.resolveAdvice = resolveAdvice;
+    this.fetchBase = fetchBase;
     this.cfg = loadConfig(stateRoot);
     this.dir = foremanDir(this.cfg.stateRoot);
   }
@@ -832,6 +834,41 @@ export class Dispatcher {
           claim.state !== 'ok' || claim.value.by !== actor || claim.value.token !== correction.claimToken) throw new Error('correction intent or claim changed');
     };
     if (correction) assertCorrection();
+    // L2: a new launch of a plan item of a delivery-enabled project starts from the plan
+    // branch tip, so the branch is ensured before the claim is taken. When the base cannot
+    // be brought up to date the run is abandoned and the item parks `base-stale`; when the
+    // plan left its live states in between (a replacement plan or a goal change submitted
+    // from another process) the run is abandoned and the item goes back to `ready`. No
+    // claim was taken, no worktree is created and there is nothing to release.
+    const deliveryCfg = deliveryFor(settings, project.id);
+    let planBase = null;
+    if (!correction && item.plan_id && deliveryCfg) {
+      const ensured = await ensurePlanBranch({ store: this.store, planId: item.plan_id, project, delivery: deliveryCfg, fetchBase: this.fetchBase, actor });
+      if (!ensured.ok) {
+        if (ensured.notLive) {
+          this.store.tx(() => {
+            this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { plan_base: 'not-live', reason: ensured.reason } });
+            if (this.store.getItem(item.id).state === 'running') this.store.transition(item.id, 'ready', { actor, reason: ensured.reason });
+          });
+          return;
+        }
+        this.store.tx(() => {
+          this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { plan_base: 'stale', reason: ensured.reason } });
+          if (this.store.getItem(item.id).state === 'running') this.store.transition(item.id, 'parked', { actor, parkTag: 'base-stale', reason: ensured.reason });
+        });
+        return;
+      }
+      // ensurePlanBranch awaits fetchBase, so the item may have left `running` in between
+      // (parked or requeued by an operator). Abandon only this launch: no claim is taken, no
+      // worktree is created, and the operator's state is left unchanged.
+      if (this.store.getItem(item.id)?.state !== 'running' || this.store.currentRun(item.id)?.id !== run.id) {
+        this.store.tx(() => {
+          this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { plan_base: 'item-no-longer-running' } });
+        });
+        return;
+      }
+      planBase = ensured.sha;
+    }
     const claim = correction ? { ok: true } : await this.call(['claim', wp, '--by', actor]);
     if (!claim.ok) {
       if (claim.exitCode === 3) {
@@ -845,7 +882,20 @@ export class Dispatcher {
     const claimToken = correction ? correction.claimToken : (claim.out?.token ?? readClaim(this.cfg, wp)?.value?.token ?? null);
     if (claimToken) this.store.kvSet(`run-claim:${run.id}`, claimToken);
     const bound = correction ? { expectedClaimToken: correction.claimToken } : undefined;
-    const wt = await this.call(['worktree', 'create', '--repo', project.repo, '--wp', wp, '--slice', run.slice, '--by', actor, '--base', correction?.mode === 'fresh' ? project.default_branch : correction?.source.baseline || project.default_branch], bound);
+    // L2: the worktree base. A new launch of a plan item of a delivery-enabled project
+    // starts from the plan branch tip; a correction never ensures the branch and starts
+    // from its recorded baseline (the plan tip it first ran from) in both modes when the
+    // item is a plan item of a delivery-enabled project. Everything else is unchanged.
+    const planItemDelivery = !!(item.plan_id && deliveryCfg);
+    let base;
+    if (correction) {
+      base = correction.mode === 'fresh'
+        ? (planItemDelivery ? correction.source.baseline || project.default_branch : project.default_branch)
+        : correction.source.baseline || project.default_branch;
+    } else {
+      base = planBase || project.default_branch;
+    }
+    const wt = await this.call(['worktree', 'create', '--repo', project.repo, '--wp', wp, '--slice', run.slice, '--by', actor, '--base', base], bound);
     if (!wt.ok || !wt.out?.path) throw new Error(`worktree create failed: ${wt.error || wt.text.slice(0, 300)}`);
     this.store.updateRun(run.id, { worktree: wt.out.path });
 
@@ -854,7 +904,7 @@ export class Dispatcher {
       const setup = await this.runSetup(item, project, run, wt.out.path, settings);
       if (!setup.ok) {
         this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { setup: 'failed', log: setup.log } });
-        this.store.transition(item.id, 'parked', { actor, parkTag: 'setup-failed', reason: setup.reason });
+        if (this.store.getItem(item.id).state === 'running') this.store.transition(item.id, 'parked', { actor, parkTag: 'setup-failed', reason: setup.reason });
         if (correction) await this.releaseBoundClaim(item, settings, correction.claimToken);
         else await this.releaseRunClaim(item, run, settings);
         return;

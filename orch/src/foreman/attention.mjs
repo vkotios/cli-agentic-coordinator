@@ -352,7 +352,7 @@ export async function deriveAttention(store, options = {}) {
       continue;
     }
 
-    if (!['done', 'archived'].includes(item.state)) {
+    if (!['done', 'archived', 'integrated'].includes(item.state)) {
       const prFlag = store.kvGet(`pr-feedback-limit:${item.id}`) || parseJsonSafe(store.kvGet(`pr-state:${item.id}`));
       const prReached =
         prFlag === '1' ||
@@ -377,7 +377,7 @@ export async function deriveAttention(store, options = {}) {
 
   for (const check of store.listChecks({ status: 'pending' })) {
     const item = itemById.get(check.item);
-    if (item && ['done', 'archived'].includes(item.state)) continue;
+    if (item && ['done', 'archived', 'integrated'].includes(item.state)) continue;
     pushUnique(
       makeEntry({
         id: `check:${check.id}`,
@@ -405,7 +405,7 @@ export async function deriveAttention(store, options = {}) {
 
   for (const review of deferredReviews) {
     const item = itemById.get(review.item);
-    if (!item || ['done', 'archived', 'parked'].includes(item.state)) continue;
+    if (!item || ['done', 'archived', 'parked', 'integrated'].includes(item.state)) continue;
     const info = parseDeferralInfo(store, review);
     const since =
       info.since ??

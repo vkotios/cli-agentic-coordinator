@@ -108,6 +108,37 @@ test('intake: invalid plans insert zero rows and report every error together', (
   } finally { done(); }
 });
 
+test('intake: a new item may not depend on an integrated item; a done target stays fine', () => {
+  const { store, done } = fresh('dep-integrated');
+  try {
+    // A plan whose first item reaches `integrated` on its own branch.
+    const first = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, first.plan.id, first.sha256, 'test');
+    store.q("UPDATE items SET state = 'integrated' WHERE id = ?").run(first.mapping.a);
+    // A new plan may not depend on it: the store counts an integrated prerequisite only
+    // within its own plan, so the dependent would stay blocked forever.
+    assert.throws(
+      () => submitPlan(store, {
+        project: 'alpha',
+        goal: { id: 'g2', text: 'After the integration' },
+        items: [{ id: 'next', ...baseItem({ allowlist: ['next.mjs'], depends_on: [first.mapping.a] }) }],
+      }, 'test'),
+      (/** @type {any} */ e) => e.code === 'foreman-bad-plan' &&
+        e.details.join('\n').includes(`items (next).depends_on: ${first.mapping.a} is integrated on its plan branch and only counts once it is done`),
+    );
+    // A done target is still accepted.
+    store.q("UPDATE items SET state = 'done' WHERE id = ?").run(first.mapping.a);
+    const okPlan = submitPlan(store, {
+      project: 'alpha',
+      goal: { id: 'g2', text: 'After the integration' },
+      items: [{ id: 'next', ...baseItem({ allowlist: ['next.mjs'], depends_on: [first.mapping.a] }) }],
+    }, 'test');
+    assert.equal(okPlan.mapping.next, 'alpha-0003');
+    assert.deepEqual(store.getItem('alpha-0003').depends_on, [first.mapping.a]);
+  } finally { done(); }
+});
+
 test('intake: plan approval gates dispatch; wrong sha refused; edit and replacement supersede', () => {
   const { store, done } = fresh('plan-life');
   try {
@@ -359,6 +390,97 @@ test('cli: enqueue --plan, plan list/approve with sha, and goal close refusal', 
   }
 });
 
+test('cli: foreman plan abandon returns the abandoned plan; refused with foreman-delivery-in-flight while a delivery is preparing', async () => {
+  const root = tempDir('cli-plan-abandon');
+  const stateRoot = path.join(root, 'state');
+  const env = { ...process.env, ORCH_STATE_ROOT: stateRoot };
+  try {
+    const repo = gitRepo(path.join(root, 'repo'));
+    const added = await orch(['foreman', 'project', 'add', '--id', 'alpha', '--repo', repo, '--json'], env);
+    assert.equal(added.code, 0, added.stdout + added.stderr);
+    const file = path.join(root, 'plan.json');
+    fs.writeFileSync(file, JSON.stringify(plan()));
+    const submitted = await orch(['enqueue', '--plan', file, '--json', '--by', 'cli'], env);
+    assert.equal(submitted.code, 0, submitted.stdout + submitted.stderr);
+    const sub = JSON.parse(submitted.stdout);
+    const goal = await orch(['foreman', 'goal', 'approve', 'g1', '--project', 'alpha', '--json'], env);
+    assert.equal(goal.code, 0, goal.stdout + goal.stderr);
+    const approved = await orch(['foreman', 'plan', 'approve', sub.plan.id, '--sha', sub.sha256, '--json'], env);
+    assert.equal(approved.code, 0, approved.stdout + approved.stderr);
+
+    // A preparing delivery refuses the abandonment and reports its error code.
+    const seed = Store.open(stateRoot);
+    const row = seed.beginDelivery({ plan: sub.plan.id, kind: 'plan-branch', actor: 'test' });
+    seed.close();
+    const refused = await orch(['foreman', 'plan', 'abandon', sub.plan.id, '--reason', 'not wanted', '--json'], env);
+    assert.equal(refused.code, 2, refused.stdout + refused.stderr);
+    const refusal = JSON.parse(refused.stdout);
+    assert.equal(refusal.refused, true);
+    assert.equal(refusal.code, 'foreman-delivery-in-flight');
+
+    // Once the delivery is resolved, the abandonment succeeds and returns the failed plan.
+    const seed2 = Store.open(stateRoot);
+    seed2.finishDelivery(row.id, 'abandoned', null, 'test');
+    seed2.close();
+    const ok = await orch(['foreman', 'plan', 'abandon', sub.plan.id, '--reason', 'not wanted', '--json'], env);
+    assert.equal(ok.code, 0, ok.stdout + ok.stderr);
+    const abandoned = JSON.parse(ok.stdout);
+    assert.equal(abandoned.id, sub.plan.id);
+    assert.equal(abandoned.state, 'failed');
+
+    // A failed plan is not live: a second abandonment is refused with its code.
+    const again = await orch(['foreman', 'plan', 'abandon', sub.plan.id, '--json'], env);
+    assert.equal(again.code, 2, again.stdout + again.stderr);
+    assert.equal(JSON.parse(again.stdout).code, 'foreman-plan-state');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cli: foreman plan abandon --force abandons a preparing delivery and fails the plan', async () => {
+  const root = tempDir('cli-plan-abandon-force');
+  const stateRoot = path.join(root, 'state');
+  const env = { ...process.env, ORCH_STATE_ROOT: stateRoot };
+  try {
+    const repo = gitRepo(path.join(root, 'repo'));
+    const added = await orch(['foreman', 'project', 'add', '--id', 'alpha', '--repo', repo, '--json'], env);
+    assert.equal(added.code, 0, added.stdout + added.stderr);
+    const file = path.join(root, 'plan.json');
+    fs.writeFileSync(file, JSON.stringify(plan()));
+    const submitted = await orch(['enqueue', '--plan', file, '--json', '--by', 'cli'], env);
+    assert.equal(submitted.code, 0, submitted.stdout + submitted.stderr);
+    const sub = JSON.parse(submitted.stdout);
+    const goal = await orch(['foreman', 'goal', 'approve', 'g1', '--project', 'alpha', '--json'], env);
+    assert.equal(goal.code, 0, goal.stdout + goal.stderr);
+    const approved = await orch(['foreman', 'plan', 'approve', sub.plan.id, '--sha', sub.sha256, '--json'], env);
+    assert.equal(approved.code, 0, approved.stdout + approved.stderr);
+
+    const seed = Store.open(stateRoot);
+    const row = seed.beginDelivery({ plan: sub.plan.id, kind: 'plan-branch', actor: 'test' });
+    seed.close();
+    // Without --force the abandonment is refused with foreman-delivery-in-flight.
+    const refused = await orch(['foreman', 'plan', 'abandon', sub.plan.id, '--json'], env);
+    assert.equal(refused.code, 2, refused.stdout + refused.stderr);
+    assert.equal(JSON.parse(refused.stdout).code, 'foreman-delivery-in-flight');
+    // With --force it succeeds: the plan is failed and the preparing delivery is abandoned.
+    const ok = await orch(['foreman', 'plan', 'abandon', sub.plan.id, '--reason', 'not wanted', '--force', '--json'], env);
+    assert.equal(ok.code, 0, ok.stdout + ok.stderr);
+    const abandoned = JSON.parse(ok.stdout);
+    assert.equal(abandoned.id, sub.plan.id);
+    assert.equal(abandoned.state, 'failed');
+    const seed2 = Store.open(stateRoot);
+    const delivery = seed2.getDelivery(row.id);
+    assert.equal(delivery.state, 'abandoned');
+    assert.deepEqual(delivery.data, { reason: 'plan abandoned by the operator with the delivery in flight', forced: true });
+    const ev = seed2.events().filter((e) => e.kind === 'plan-abandoned').at(-1);
+    assert.equal(ev.data.forced, true);
+    assert.deepEqual(ev.data.deliveries, [row.id]);
+    seed2.close();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('mcp: foreman_plan_submit submits a plan and refuses an invalid one atomically', async () => {
   const root = tempDir('mcp-plan');
   const stateRoot = path.join(root, 'state');
@@ -513,6 +635,72 @@ test('intake hardening: equivalent allowlists, replacement dep refusal, standalo
       () => submitPlan(store, { project: 'alpha', goal: { id: 'g-solo', text: 'Solo goal' }, items: [{ id: 'a', ...baseItem({ allowlist: ['after2.mjs'] }) }] }, 'actor'),
       (/** @type {any} */ e) => e.code === 'foreman-goal-met',
     );
+  } finally {
+    done();
+  }
+});
+
+test('intake: a replacement plan ignores an approved plan\'s items of its own goal but counts items of any other live plan', () => {
+  const { store, done } = fresh('live-plan-overlap');
+  try {
+    // An approved plan for g1 with one open item.
+    const first = submitPlan(store, { ...plan(), goal: { id: 'g1', text: 'First' } }, 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, first.plan.id, first.sha256, 'test');
+    // A replacement plan for the same goal may overlap the approved plan's item: the
+    // replacement supersedes that plan, so its items are not dispatchable any more.
+    const replacement = submitPlan(store, { ...plan(), goal: { id: 'g1', text: 'First' } }, 'test');
+    assert.equal(replacement.plan.state, 'proposed');
+    assert.equal(store.getPlan(first.plan.id).state, 'superseded');
+    // A same-goal plan that is being delivered (integrating) is not superseded by a
+    // replacement: the replacement is refused until the delivering plan is abandoned.
+    // The replacement is valid (its allowlists do not overlap the delivering plan's open
+    // items), so validation passes and the delivery guard refuses it.
+    approvePlan(store, replacement.plan.id, replacement.sha256, 'test');
+    store.q('UPDATE plans SET state = ? WHERE id = ?').run('integrating', replacement.plan.id);
+    assert.throws(
+      () => submitPlan(store, {
+        ...plan(),
+        goal: { id: 'g1', text: 'First' },
+        items: [
+          { id: 'a', ...baseItem({ allowlist: ['rep-a.mjs'] }) },
+          { id: 'b', ...baseItem({ title: 'Do another thing', allowlist: ['rep-b.mjs'], depends_on: ['a'] }) },
+        ],
+      }, 'test'),
+      (/** @type {any} */ e) => e.code === 'foreman-plan-delivering' && e.message.includes(replacement.plan.id) && /abandon/.test(e.message),
+    );
+    // An integrating plan's item under another goal is dispatchable: overlap must be ordered.
+    const other = submitPlan(store, { project: 'alpha', goal: { id: 'g2', text: 'Second' }, items: [{ id: 'a', ...baseItem({ allowlist: ['z.mjs'] }) }] }, 'test');
+    store.setGoalStatus('alpha', 'g2', 'approved', 'test');
+    approvePlan(store, other.plan.id, other.sha256, 'test');
+    store.q('UPDATE plans SET state = ? WHERE id = ?').run('integrating', other.plan.id);
+    assert.throws(
+      () => submitPlan(store, { project: 'alpha', goal: { id: 'g3', text: 'Third' }, items: [{ id: 'x', ...baseItem({ allowlist: ['z.mjs'] }) }] }, 'test'),
+      (/** @type {any} */ e) => e.code === 'foreman-bad-plan' && /overlaps open item/.test(e.details.join('\n')),
+    );
+  } finally {
+    done();
+  }
+});
+
+test('intake: a malformed replacement of a delivering goal reports the schema errors, not the delivery refusal', () => {
+  const { store, done } = fresh('malformed-vs-delivering');
+  try {
+    const first = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, first.plan.id, first.sha256, 'test');
+    store.q('UPDATE plans SET state = ? WHERE id = ?').run('integrating', first.plan.id);
+    // The submission is malformed (unknown dependency), so validation fails before the
+    // delivery guard runs: the error is foreman-bad-plan, not foreman-plan-delivering.
+    assert.throws(
+      () => submitPlan(store, {
+        ...plan(),
+        goal: { id: 'g1', text: 'Ship the intake' },
+        items: [{ id: 'a', ...baseItem({ depends_on: ['nope'] }) }],
+      }, 'test'),
+      (/** @type {any} */ e) => e.code === 'foreman-bad-plan' && /unknown dependency/.test(e.details.join('\n')),
+    );
+    assert.equal(store.listPlans({}).length, 1, 'the malformed submission inserted nothing');
   } finally {
     done();
   }

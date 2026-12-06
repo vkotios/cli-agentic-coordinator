@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { OrchError } from '../errors.mjs';
 import { loadConfig } from '../config.mjs';
 import { Store } from './store.mjs';
-import { validateItem, validatePlan, planSha256, isProjectId, validateSetup, PARK_TAGS } from './schema.mjs';
+import { validateItem, validatePlan, planSha256, isProjectId, validateSetup, PARK_TAGS, isLivePlanState } from './schema.mjs';
 import { VERDICTS } from './progress.mjs';
 import { readRun } from '../store.mjs';
 import { reviewTree, gitSafe } from './git.mjs';
@@ -80,16 +80,17 @@ export function enqueue(store, raw, actor) {
  * edges are inserted in one transaction and `{ plan, goal, mapping, sha256 }` is returned.
  */
 export function submitPlan(store, raw, actor) {
-  // A replacement plan for the same (project, goal) supersedes the goal's earlier plan, so
-  // those items can no longer run concurrently with the batch; only items that are actually
-  // dispatchable right now (open, approved goal, approved plan or no plan) can overlap.
+  // Only items that are actually dispatchable right now (open, approved goal) can overlap
+  // with the batch: items of an approved plan of the same goal are ignored because the
+  // replacement supersedes that plan, while items of any other live plan are counted.
   const goalId = raw && typeof raw === 'object' && !Array.isArray(raw) && raw.goal && typeof raw.goal === 'object' && typeof raw.goal.id === 'string' ? raw.goal.id.trim() : null;
+  const projectId = raw && typeof raw === 'object' && !Array.isArray(raw) && typeof raw.project === 'string' ? raw.project.trim() : null;
   const dispatchable = (i) => {
     if (['done', 'archived', 'integrated'].includes(i.state)) return false;
     if (goalId && i.goal_ref === goalId && i.plan_id && store.getPlan(i.plan_id)?.state === 'approved') return false;
     const goal = store.q('SELECT status FROM goals WHERE project = ? AND id = ?').get(i.project, i.goal_ref);
     if (goal?.status !== 'approved') return false;
-    if (i.plan_id) return store.getPlan(i.plan_id)?.state === 'approved';
+    if (i.plan_id) return isLivePlanState(store.getPlan(i.plan_id)?.state);
     return true;
   };
   const ctx = {
@@ -114,11 +115,20 @@ export function submitPlan(store, raw, actor) {
           errors.push(`items (${entry.localId}).depends_on: ${dep} is archived and cannot be satisfied`);
           continue;
         }
-        if (['done', 'integrated'].includes(target.state) || !target.plan_id) continue;
+        // An integrated item lives on another plan's branch, and the store counts an
+        // integrated prerequisite only within its own plan, so a new item depending on
+        // it would stay blocked forever.
+        if (target.state === 'integrated') {
+          errors.push(`items (${entry.localId}).depends_on: ${dep} is integrated on its plan branch and only counts once it is done`);
+          continue;
+        }
+        if (target.state === 'done' || !target.plan_id) continue;
         const targetPlan = store.getPlan(target.plan_id);
         const supersededByThis = targetPlan?.project === checked.plan.project && targetPlan?.goal === checked.plan.goal.id && targetPlan?.state === 'approved';
         if (targetPlan?.state === 'superseded' || supersededByThis) {
           errors.push(`items (${entry.localId}).depends_on: ${dep} belongs to a superseded plan and will not run; complete it or include it in this plan`);
+        } else if (targetPlan?.state === 'failed' || targetPlan?.state === 'merged') {
+          errors.push(`items (${entry.localId}).depends_on: ${dep} belongs to a ${targetPlan.state} plan and will never run`);
         }
       }
     }
@@ -126,6 +136,10 @@ export function submitPlan(store, raw, actor) {
   if (!checked.ok || errors.length) {
     throw Object.assign(new OrchError(`plan refused:\n  - ${errors.join('\n  - ')}`, 'foreman-bad-plan'), { details: errors });
   }
+  // A plan that is being delivered protects its goal. The guard runs after the submission
+  // is validated, so a malformed replacement reports its schema errors instead of the
+  // delivery refusal.
+  if (projectId && goalId) store.assertNoDeliveringPlan(projectId, goalId, 'a replacement plan');
   const sha256 = planSha256(checked.plan);
   return store.insertPlanBatch(checked.plan, sha256, actor);
 }
@@ -135,7 +149,12 @@ export function approvePlan(store, id, sha256, actor) {
   return store.approvePlan(id, sha256, actor);
 }
 
-/** Close a goal as 'met' once every one of its items is done or archived; otherwise refuse with the open items. */
+/** Abandon a live plan: it becomes failed and stops dispatching; its branch ref is left alone. `options.force` also abandons a preparing delivery in flight. */
+export function abandonPlan(store, id, actor, reason = null, options = {}) {
+  return store.abandonPlan(id, actor, reason, options);
+}
+
+/** Close a goal as 'met' once every one of its items is done, archived or integrated; otherwise refuse with the open items. */
 export function closeGoal(store, project, id, actor) {
   return store.closeGoal(project, id, actor);
 }
