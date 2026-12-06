@@ -52,7 +52,9 @@ function killTree(child) {
   if (child.pid == null) return;
   try {
     if (process.platform === 'win32') {
-      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      // A taskkill that cannot start fails asynchronously: fall back to killing the child itself.
+      killer.on('error', () => { try { child.kill('SIGKILL'); } catch { /* already gone */ } });
     } else {
       process.kill(-child.pid, 'SIGKILL');
     }
@@ -103,7 +105,8 @@ export function spawnCapture(command, args, { cwd, env, timeoutMs = 120_000, max
         if (sink.text.length >= maxBuffer) {
           sink.capped = true;
           sink.text = sink.text.slice(0, maxBuffer);
-          stream.destroy();
+          // Keep draining (and discarding) so a verbose child never gets a broken pipe.
+          stream.resume();
         }
       });
     };
@@ -156,6 +159,7 @@ export function makeFetchBase({ run = null, timeoutMs = 120_000, maxBuffer = 102
         ...safeEnv(), GIT_DIR: gitdir, GIT_OBJECT_DIRECTORY: objects,
         GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: emptyConfig,
         GIT_ATTR_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0',
+        ...(process.env.SSH_AUTH_SOCK ? { SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK } : {}),
         LC_ALL: 'C', GIT_ALLOW_PROTOCOL: 'https:ssh',
       };
       const options = { cwd: temp, timeoutMs, maxBuffer, env };

@@ -1610,10 +1610,27 @@ test('dispatcher L2: an operator park during the fetch leaves the item parked an
   assert.equal(after.park_reason, 'by hand');
   const runRow = store.currentRun(it.id);
   assert.equal(runRow.state, 'abandoned');
-  assert.equal(runRow.result.plan_base, 'stale');
-  assert.match(runRow.result.reason, /boom/);
+  assert.equal(runRow.result.plan_base, 'item-no-longer-running');
   assert.deepEqual(bases, [], 'no worktree was created');
   assert.equal(readClaim(d.cfg, it.id).state, 'absent', 'no claim is held');
+});
+
+test('dispatcher L2: a stale transient fetch result neither counts toward the retry bound nor moves the item', { timeout: 150000 }, async (t) => {
+  const { store, call, make } = setup(t, 'fm-l2b-stale-transient', { settings: DELIVERY_ON });
+  const res = addPlan(store, [{ id: 'a', ...planItem() }]);
+  const it = store.getItem(res.mapping.a);
+  const route = it.spec.route;
+  const run = store.startRun(it.id, route, 'foreman');
+  const d = make({ call, fetchBase: async () => {
+    store.transition(it.id, 'parked', { actor: 'test', parkTag: 'operator', reason: 'by hand' });
+    return { ok: false, transient: true, reason: 'network down' };
+  } });
+  await d.start(store.getItem(it.id), store.getProject('alpha'), run, route, d.settings, null);
+  const after = store.getItem(it.id);
+  assert.equal(after.state, 'parked');
+  assert.equal(after.park_tag, 'operator');
+  assert.equal(store.kvGet(`fetch-transient:${it.id}`), null, 'a stale result does not count');
+  assert.equal(store.currentRun(it.id).result.plan_base, 'item-no-longer-running');
 });
 
 test('dispatcher L2: an operator park during a successful fetch abandons the run without claiming or launching', { timeout: 150000 }, async (t) => {

@@ -167,3 +167,10 @@ test('spawnCapture caps captured output at maxBuffer', async () => {
   assert.equal(result.status, 0);
   assert.equal(result.stdout.length, 1024, 'the captured output is capped');
 });
+
+test('spawnCapture keeps draining a producer that continues past the cap, so the child still exits 0', async () => {
+  const script = 'let n=0;const t=setInterval(()=>{process.stdout.write("y".repeat(8192));if(++n>=40){clearInterval(t);process.exit(0);}},5)';
+  const result = await spawnCapture(process.execPath, ['-e', script], { timeoutMs: 20_000, maxBuffer: 1024 });
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout.length, 1024);
+});

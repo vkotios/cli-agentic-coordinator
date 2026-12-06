@@ -850,6 +850,14 @@ export class Dispatcher {
       // later fetch starts from a clean slate.
       const transientKey = `fetch-transient:${item.id}`;
       if (ensured.ok || ensured.notLive) this.store.kvDelete(transientKey);
+      if (!ensured.ok && (this.store.getItem(item.id)?.state !== 'running' || this.store.currentRun(item.id)?.id !== run.id)) {
+        // The item left `running` or a newer run took over while the fetch was awaited: this
+        // stale result must not count toward the retry bound or move the newer run's item.
+        this.store.tx(() => {
+          this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { plan_base: 'item-no-longer-running' } });
+        });
+        return;
+      }
       if (!ensured.ok) {
         if (ensured.notLive) {
           this.store.tx(() => {
