@@ -230,16 +230,21 @@ test('spawnCapture kills a real hanging process on the timeout', async () => {
 test('spawnCapture settles as timed out when a surviving descendant holds the pipes open', { timeout: 30000 }, async () => {
   // The child exits at once, but a detached grandchild inherits stdout and sleeps: the
   // `close` event never fires, so without the forced settle the call would hang even
-  // though the timeout already killed the child's own process group.
+  // though the timeout already killed the child's own process group. The grandchild
+  // signals readiness on the inherited stdout first, and the test asserts that signal:
+  // without it, a slow Node startup could let the timeout kill the child before it
+  // spawns the descendant, and the assertions would pass without ever exercising the
+  // forced-settle fallback. The timeout gives the child 3s to start and spawn.
   const started = Date.now();
   const res = await spawnCapture(process.execPath, ['-e', `
     const { spawn } = require('node:child_process');
-    const g = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { detached: true, stdio: ['ignore', 'inherit', 'ignore'] });
+    const g = spawn(process.execPath, ['-e', 'process.stdout.write("READY\\\\n"); setTimeout(() => {}, 20000)'], { detached: true, stdio: ['ignore', 'inherit', 'ignore'] });
     g.unref();
-  `], { timeoutMs: 100 });
+  `], { timeoutMs: 3000 });
   const elapsed = Date.now() - started;
   assert.equal(res.timedOut, true, 'the timeout is reported');
   assert.equal(res.status, null);
+  assert.match(res.stdout, /READY/, 'the descendant started and inherited stdout before the timeout');
   assert.ok(elapsed < 10000, `the call settled in ${elapsed}ms instead of waiting for the 20s grandchild`);
 });
 

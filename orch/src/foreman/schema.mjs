@@ -300,13 +300,25 @@ const normalizeAllowlistPath = (p) => {
 };
 
 /** Do two allowlist paths touch the same file or directory? */
-export function pathsOverlap(a, b) {
+/**
+ * Whether two allowlist paths overlap (same path, or one contains the other). A path
+ * that fails to normalise overlaps everything: failing closed is safer than silently
+ * skipping a predecessor's checks. `caseInsensitive` is the repository's verified
+ * case mode (`core.ignorecase`): on a case-insensitive filesystem the same file can
+ * be named two ways, and those must count as the same path.
+ * @param {string} a
+ * @param {string} b
+ * @param {boolean} [caseInsensitive]
+ */
+export function pathsOverlap(a, b, caseInsensitive = false) {
   const pa = normalizeAllowlistPath(a);
   const pb = normalizeAllowlistPath(b);
   if (!pa || !pb) return true;
-  const na = pa.endsWith('/') ? pa : `${pa}/`;
-  const nb = pb.endsWith('/') ? pb : `${pb}/`;
-  return pa === pb || na.startsWith(nb) || nb.startsWith(na);
+  const ca = caseInsensitive ? pa.toLowerCase() : pa;
+  const cb = caseInsensitive ? pb.toLowerCase() : pb;
+  const na = ca.endsWith('/') ? ca : `${ca}/`;
+  const nb = cb.endsWith('/') ? cb : `${cb}/`;
+  return ca === cb || na.startsWith(nb) || nb.startsWith(na);
 }
 
 /**

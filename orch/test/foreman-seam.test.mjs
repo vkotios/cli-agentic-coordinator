@@ -20,8 +20,8 @@ import { makeSeam, recoverSeamScratch } from '../src/foreman/seam.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { cmdWorktree } from '../src/worktrees.mjs';
 import { cmdClaim, readClaim } from '../src/claims.mjs';
-import { beginResource, confirmResource, readResource } from '../src/resources.mjs';
-import { checkoutFilterFlags } from '../src/foreman/git.mjs';
+import { beginResource, confirmResource, readResource, listResources } from '../src/resources.mjs';
+import { checkoutFilterFlags, hardenedGitPrefix } from '../src/foreman/git.mjs';
 
 // ---- fixtures ------------------------------------------------------------------------
 
@@ -36,7 +36,9 @@ function setup(t, name, { setupArgv = null } = {}) {
   const repo = path.join(base, 'repo');
   const A = makeRepo(repo, { 'a.txt': 'one\n' });
   addProject(store, { id: 'alpha', repo, setup: setupArgv }, 'test');
-  const settings = () => ({ actor: 'foreman', acceptanceTimeoutSeconds: 60, maxLogBytes: 65536 });
+  // The gate the seam rechecks before taking a claim: integration on, delivery on
+  // for alpha (no URL: the canary configuration, integration without a plan-branch URL).
+  const settings = () => ({ actor: 'foreman', acceptanceTimeoutSeconds: 60, maxLogBytes: 65536, integratePlanItems: true, delivery: { enabled: true, projects: { alpha: {} } } });
   const call = fakeCall({ repo, base });
   return { base, store, repo, A, settings, call, dir: base };
 }
@@ -125,6 +127,9 @@ function fakeCall({ repo, base }) {
     if (cmd === 'claim') {
       const wp = argv[1];
       const by = argv[argv.indexOf('--by') + 1];
+      // A confirmed pre-publication failure: the package lock was held, so cmdClaim
+      // never ran and nothing was published; the seam may drop its intent and retry.
+      if (fail.claim === 'resource-locked') return result(false, { code: 'resource-locked', error: `operation locked: ${wp}; inspect an interrupted lock, never take it over automatically` });
       // An injected claim failure that is NOT a refusal (exit code 3): publication is
       // uncertain, e.g. an audit append failed after the claim itself succeeded.
       if (typeof fail.claim === 'string') return result(false, { error: fail.claim });
@@ -251,6 +256,52 @@ test('a claim failure keeps the scratch intent unless it is a confirmed refusal'
   assert.equal(res2.ok, false);
   assert.equal(res2.transient, true);
   assert.equal(fx2.store.kvGet(`seam-scratch:${live2.ids.a}`), null, 'a refused claim deletes the intent');
+});
+
+test('a resource-locked claim drops the scratch intent: nothing was published', async (t) => {
+  // Confirmed pre-publication failure: the package lock was held, so cmdClaim never
+  // ran and no claim exists to strand; the intent is deleted so the next tick retries.
+  const fx = setup(t, 'claim-locked');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  fx.call.fail.claim = 'resource-locked';
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, true);
+  assert.match(res.error, /locked/);
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'a pre-publication failure deletes the intent');
+  assert.equal(fx.call.claims.size, 0, 'no claim was published');
+});
+
+test('the seam refuses when the integration gate is off: no claim, no intent', async (t) => {
+  // The dispatcher checked the gate, but an operator switched integration off in the
+  // meantime; the seam rechecks immediately before the intent record and the claim.
+  const fx = setup(t, 'gate-off');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
+  fx.settings = () => ({ actor: 'foreman', acceptanceTimeoutSeconds: 60, maxLogBytes: 65536, integratePlanItems: false, delivery: { enabled: true, projects: { alpha: {} } } });
+  const res = await callSeam(fx, { planId, itemId: ids.a });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, true, 'the item stays integration-pending for a later tick');
+  assert.match(res.error, /integration is off/);
+  assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'no intent record was written');
+  assert.equal(fx.call.claims.size, 0, 'no claim was taken');
+  assert.equal(fx.call.worktrees.size, 0, 'no worktree was created');
+});
+
+test("a predecessor whose allowlist differs only in case overlaps when the repo is case-insensitive", async (t) => {
+  // The repository declares core.ignorecase, so Shared/A.mjs and shared/a.mjs are the
+  // same file and the predecessor's checks must run; on a case-sensitive repo the same
+  // pair is disjoint and they must not.
+  const fx = setup(t, 'pred-case');
+  g(fx.repo, 'config', 'core.ignorecase', 'true');
+  const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [
+    { id: 'a', ...baseItem({ title: 'Predecessor', allowlist: ['Shared/A.mjs'], acceptance: FAILING }) },
+    { id: 'b', ...baseItem({ title: 'Item', allowlist: ['shared/a.mjs'], depends_on: ['a'] }) },
+  ]);
+  integratePredecessor(fx.store, planId, ids.a);
+  const res = await callSeam(fx, { planId, itemId: ids.b });
+  assert.equal(res.ok, false);
+  assert.equal(res.transient, false);
+  assert.deepEqual(res.check, { item: ids.a, index: 2, argv: FAILING[0].argv }, "the predecessor's check ran: the paths overlap case-insensitively");
 });
 
 test('a rubric-only item passes: the checkout is still created and verified, no check runs', async (t) => {
@@ -502,7 +553,7 @@ test('recoverSeamScratch releases as the actor recorded with the scratch, not th
   // The operator reconfigures the Foreman actor before the next tick: recovery must still
   // release as the actor that took the claim, or the release would report success while
   // the original claim is still held.
-  fx.settings = () => ({ actor: 'someone-else', acceptanceTimeoutSeconds: 60, maxLogBytes: 65536 });
+  fx.settings = () => ({ actor: 'someone-else', acceptanceTimeoutSeconds: 60, maxLogBytes: 65536, integratePlanItems: true, delivery: { enabled: true, projects: { alpha: {} } } });
   fx.call.fail.remove = false;
   const rec = await recoverSeamScratch({ store: fx.store, call: fx.call, releaseBound: fx.call.releaseBound, locateWorktree: fx.call.locateWorktree });
   assert.deepEqual(rec, { recovered: [`seam-scratch:${ids.a}`], failed: [], skipped: [] });
@@ -511,6 +562,13 @@ test('recoverSeamScratch releases as the actor recorded with the scratch, not th
   assert.equal(release[0].argv[3], 'foreman', 'the release runs as the recorded actor, not the current one');
   assert.equal(fx.call.claims.size, 0, 'the claim is really gone, not just reported released');
   assert.equal(fx.store.kvGet(`seam-scratch:${ids.a}`), null, 'the record is deleted only after a real release');
+  // The removal that ran before the release carried the recorded actor and token too:
+  // the fake remover would have refused a removal bound to the wrong claim, so this
+  // proves recovery removes as the recorded actor, not just releases as it.
+  const remove = fx.call.log.find((c) => c.argv[0] === 'worktree' && c.argv[1] === 'remove');
+  assert.ok(remove, 'a worktree removal ran');
+  assert.equal(remove.argv[remove.argv.indexOf('--by') + 1], 'foreman', 'the removal runs as the recorded actor');
+  assert.equal(remove.options.expectedClaimToken, fx.call.tokens.get(ids.a), 'the removal is bound to the recorded claim token');
 });
 
 test('recoverSeamScratch keeps and reports a scratch record with no claiming actor', async (t) => {
@@ -563,6 +621,116 @@ test('worktree remove works from a confirmed resource when the record was never 
   const again = await cmdWorktree(cfg, { _: ['remove', id], force: true, 'delete-branch': true, by: 'foreman', json: true }, { log() {} }, { expectedClaimToken: token });
   assert.equal(again.remove, 'already-removed', 'a repeat remove is idempotent');
   assert.equal(readClaim(cfg, wp).state, 'ok', 'the claim is still held for the caller to release');
+});
+
+test('a worktree create refused for an unclearable filter leaves no resource intent', async (t) => {
+  // The filter name cannot be expressed as a -c key, so the create is refused. The
+  // validation runs before the resource intent is published, so recovery finds
+  // nothing to trip over with no worktree to remove.
+  const fx = setup(t, 'filter-refusal-no-intent');
+  const cfg = loadConfig(fx.base);
+  fs.writeFileSync(path.join(fx.repo, '.gitattributes'), '*.txt filter=evil/x\n', 'utf8');
+  const head = commitAll(fx.repo, 'attributes');
+  const claimed = await cmdClaim(cfg, { _: ['alpha-9995'], by: 'foreman' }, { log() {} });
+  assert.equal(claimed.exitCode, 0, 'the claim is taken');
+  if (!('token' in claimed)) throw new Error('the claim was refused');
+  await assert.rejects(
+    cmdWorktree(cfg, { _: ['create'], repo: fx.repo, wp: 'alpha-9995', slice: 'seam-refused', base: head, by: 'foreman', json: true }, { log() {} }, { expectedClaimToken: claimed.token }),
+    /refused/,
+  );
+  assert.deepEqual(listResources(cfg), [], 'no resource intent was published');
+  assert.equal(fs.existsSync(path.join(fx.repo, '.worktrees')), false, 'no worktree directory was created');
+});
+
+test('worktree remove finishes a cleanup left behind after git already removed the worktree', async (t) => {
+  // Git removed the worktree but the resource-state write failed, leaving the
+  // resource cleanup-pending: the retry must let removeResource verify the absence
+  // under the resource identity checks and finish, not refuse on the missing registration.
+  const fx = setup(t, 'already-gone-remove');
+  const cfg = loadConfig(fx.base);
+  const wp = 'alpha-9994';
+  const slice = 'seam-gone';
+  const claimed = await cmdClaim(cfg, { _: [wp], by: 'foreman' }, { log() {} });
+  assert.equal(claimed.exitCode, 0, 'the claim is taken');
+  if (!('token' in claimed)) throw new Error('the claim was refused');
+  const token = claimed.token;
+  const created = await cmdWorktree(cfg, { _: ['create'], repo: fx.repo, wp, slice, by: 'foreman', base: fx.A, json: true }, { log() {} }, { expectedClaimToken: token });
+  assert.equal(created.exitCode, 0, JSON.stringify(created));
+  const id = created.id;
+  g(fx.repo, 'worktree', 'remove', '--force', created.path);
+  g(fx.repo, 'worktree', 'prune');
+  assert.equal(fs.existsSync(created.path), false, 'git removed the worktree');
+  // Simulate the failed state write: the resource is cleanup-pending, not removed.
+  const resFile = path.join(fx.base, 'resources', `${id}.json`);
+  const res = JSON.parse(fs.readFileSync(resFile, 'utf8'));
+  res.state = 'cleanup-pending';
+  fs.writeFileSync(resFile, `${JSON.stringify(res, null, 2)}\n`, 'utf8');
+  const removed = await cmdWorktree(cfg, { _: ['remove', id], force: true, 'delete-branch': true, by: 'foreman', json: true }, { log() {} }, { expectedClaimToken: token });
+  assert.equal(removed.exitCode, 0, JSON.stringify(removed));
+  assert.equal(removed.remove, 'removed');
+  assert.equal(readResource(cfg, id).state, 'removed', 'the resource is removed');
+  assert.equal(fs.existsSync(created.path), false, 'the worktree is still gone');
+});
+
+test('checkoutFilterFlags pins canonical git-lfs commands instead of leaving them to the config', async (t) => {
+  const fx = setup(t, 'filter-flags-lfs');
+  fs.writeFileSync(path.join(fx.repo, '.gitattributes'), '*.bin filter=lfs\n', 'utf8');
+  fs.writeFileSync(path.join(fx.repo, 'b.bin'), 'binary', 'utf8');
+  const head = commitAll(fx.repo, 'attributes');
+  const read = (key) => ({ 'filter.lfs.smudge': 'git-lfs smudge -- %f', 'filter.lfs.clean': 'git-lfs clean -- %f', 'filter.lfs.process': null }[key] ?? null);
+  const flags = checkoutFilterFlags(fx.repo, head, read);
+  assert.ok(Array.isArray(flags), 'the enumeration runs');
+  assert.ok(flags.includes('filter.lfs.smudge=git-lfs smudge -- %f'), 'the canonical smudge is pinned');
+  assert.ok(flags.includes('filter.lfs.clean=git-lfs clean -- %f'), 'the canonical clean is pinned');
+  assert.ok(flags.includes('filter.lfs.process='), 'the process form is cleared so it cannot override the pinned pair');
+  assert.ok(!flags.includes('filter.lfs.smudge='), 'the smudge is pinned, not cleared');
+});
+
+test('checkoutFilterFlags pins the canonical LFS process filter and clears smudge/clean', async (t) => {
+  const fx = setup(t, 'filter-flags-lfs-process');
+  fs.writeFileSync(path.join(fx.repo, '.gitattributes'), '*.bin filter=lfs\n', 'utf8');
+  fs.writeFileSync(path.join(fx.repo, 'b.bin'), 'binary', 'utf8');
+  const head = commitAll(fx.repo, 'attributes');
+  const read = (key) => ({ 'filter.lfs.process': 'git-lfs filter-process' }[key] ?? null);
+  const flags = checkoutFilterFlags(fx.repo, head, read);
+  assert.ok(Array.isArray(flags), 'the enumeration runs');
+  assert.ok(flags.includes('filter.lfs.process=git-lfs filter-process'), 'the canonical process filter is pinned');
+  assert.ok(flags.includes('filter.lfs.smudge='), 'smudge is cleared under the process form');
+  assert.ok(flags.includes('filter.lfs.clean='), 'clean is cleared under the process form');
+});
+
+test('checkoutFilterFlags refuses when the filter enumeration fails', async (t) => {
+  const fx = setup(t, 'filter-flags-fail');
+  // A baseline that does not resolve: ls-tree fails, so the enumeration cannot list
+  // the filters and the checkout must be refused rather than run with no overrides.
+  assert.equal(checkoutFilterFlags(fx.repo, '0'.repeat(40)), null, 'an unresolvable baseline refuses');
+});
+
+test('checkoutFilterFlags reads attributes from the baseline tree, not the working tree', async (t) => {
+  const fx = setup(t, 'filter-flags-baseline');
+  fs.writeFileSync(path.join(fx.repo, '.gitattributes'), '*.txt filter=evil\n', 'utf8');
+  fs.writeFileSync(path.join(fx.repo, 'a.txt'), 'one\n', 'utf8');
+  const head = commitAll(fx.repo, 'baseline attributes');
+  // The working tree now names a different filter; the baseline's filter is the one
+  // that decides what the checkout of that commit runs.
+  fs.writeFileSync(path.join(fx.repo, '.gitattributes'), '*.txt filter=other\n', 'utf8');
+  const flags = checkoutFilterFlags(fx.repo, head);
+  assert.ok(Array.isArray(flags), 'the enumeration runs');
+  assert.ok(flags.includes('filter.evil.smudge='), "the baseline's filter is cleared");
+  assert.ok(!flags.includes('filter.other.smudge='), "the working tree's filter is not the baseline's");
+});
+
+test('hardenedGitPrefix covers the create checkout and the removal status alike', async (t) => {
+  const fx = setup(t, 'hardened-prefix');
+  fs.writeFileSync(path.join(fx.repo, '.gitattributes'), '*.txt filter=evil\n', 'utf8');
+  const head = commitAll(fx.repo, 'attributes');
+  const prefix = hardenedGitPrefix(fx.repo, head);
+  assert.ok(Array.isArray(prefix), 'the prefix is built');
+  assert.ok(prefix.includes('core.fsmonitor=false'), 'the hardening flags are in the prefix');
+  assert.ok(prefix.some((f) => f.startsWith('core.hooksPath=')), 'the hooks path is neutralised in the prefix');
+  assert.ok(prefix.includes('core.pager=cat'), 'the pager is neutralised in the prefix');
+  assert.ok(prefix.includes('filter.evil.smudge='), 'the baseline filter is cleared in the same prefix');
+  assert.equal(hardenedGitPrefix(fx.repo, '0'.repeat(40)), null, 'an unresolvable baseline refuses the prefix too');
 });
 
 test('checkoutFilterFlags clears the filters the baseline tree names', async (t) => {

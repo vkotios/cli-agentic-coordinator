@@ -106,7 +106,7 @@ function setSettings(store, over = {}) {
 const deliveryOn = { enabled: true, remote: 'origin', url: 'https://example.invalid/x.git', projects: { alpha: {} } };
 
 /** A dispatcher whose seam is the injected spy; `call` only answers the recovery's remove. */
-function dispatcherFor(fx, seam, call) {
+function dispatcherFor(fx, seam, call, opts = {}) {
   const calls = [];
   const fakeCall = call ?? (async (argv) => {
     calls.push(argv);
@@ -116,7 +116,7 @@ function dispatcherFor(fx, seam, call) {
   const seamSpy = seam
     ? (async (input) => { calls.push(['seam']); return seam(input); })
     : (async () => { calls.push(['seam']); return { ok: true }; });
-  const d = new Dispatcher({ store: fx.store, stateRoot: fx.base, call: fakeCall, integrationSeam: seamSpy, reviewQualified: () => true, reviewRouteFacts: () => null });
+  const d = new Dispatcher({ store: fx.store, stateRoot: fx.base, call: fakeCall, integrationSeam: seamSpy, reviewQualified: () => true, reviewRouteFacts: () => null, now: opts.now });
   return { d, calls, seamSpy };
 }
 
@@ -211,6 +211,70 @@ test('a seam-unavailable result neither parks nor throws and the item stays pend
   assert.equal(ticks.length, 1);
   assert.equal(ticks[0].data.reason, 'seam-unavailable');
   assert.equal(ticks[0].data.parked, 0);
+});
+
+test('the settings are re-read before each plan: a switch-off mid-tick admits no further plan', async (t) => {
+  const fx = baseSetup(t, 'recheck');
+  const p1 = makePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }], 'g1');
+  const p2 = makePlan(fx.store, fx.repo, fx.A, [{ id: 'b', ...baseItem({ allowlist: ['b.mjs'] }) }], 'g2');
+  const fx1 = { ...fx, idsOf: (id) => (id === p1.planId ? p1.ids : p2.ids) };
+  pendingItem(fx1, p1.planId, 'a', 'snap-a');
+  const i2 = pendingItem(fx1, p2.planId, 'b', 'snap-b');
+  setSettings(fx.store, { integratePlanItems: true, delivery: deliveryOn });
+  const { d, calls } = dispatcherFor(fx, async () => {
+    // The operator switches integration off while the first seam runs; the second
+    // plan must not be admitted on the stale pre-loop snapshot.
+    setSettings(fx.store, { integratePlanItems: false, delivery: deliveryOn });
+    return { ok: true };
+  });
+  await d.tick();
+  assert.equal(calls.filter((c) => c[0] === 'seam').length, 1, 'only the first plan ran a seam');
+  assert.equal(fx.store.getItem(i2.itemId).state, 'integration-pending', 'the second plan was not admitted after the switch-off');
+});
+
+test('deferred plans rotate least recently attempted first, instead of fixed order', async (t) => {
+  const fx = baseSetup(t, 'rotate');
+  const p1 = makePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }], 'g1');
+  const p2 = makePlan(fx.store, fx.repo, fx.A, [{ id: 'b', ...baseItem({ allowlist: ['b.mjs'] }) }], 'g2');
+  const fx1 = { ...fx, idsOf: (id) => (id === p1.planId ? p1.ids : p2.ids) };
+  pendingItem(fx1, p1.planId, 'a', 'snap-a');
+  pendingItem(fx1, p2.planId, 'b', 'snap-b');
+  setSettings(fx.store, { integratePlanItems: true, delivery: deliveryOn });
+  let now = 1000;
+  const order = [];
+  const { d } = dispatcherFor(fx, async (input) => {
+    order.push(input.plan);
+    return { ok: false, transient: true, error: 'seam down' };
+  }, undefined, { now: () => (now += 1000) });
+  // Tick 1 runs the fresh p1, tick 2 the fresh p2; both are then deferred. Tick 3
+  // must try p1 again (least recently attempted) and tick 4 must try p2, so a tick
+  // with only stuck plans still rotates through them instead of retrying the first.
+  await d.tick();
+  await d.tick();
+  await d.tick();
+  await d.tick();
+  assert.deepEqual(order, [p1.planId, p2.planId, p1.planId, p2.planId], 'the deferred plans alternate');
+  assert.equal(fx.store.getItem(p1.ids.a).state, 'integration-pending', 'no plan was parked by the rotation');
+  assert.equal(fx.store.getItem(p2.ids.b).state, 'integration-pending');
+});
+
+test('a pause issued during the seam stops new work from launching after the tick', async (t) => {
+  const fx = baseSetup(t, 'pause-mid-tick');
+  const { planId, ids } = makePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }], 'g1');
+  const { itemId } = pendingItem({ ...fx, idsOf: () => ids }, planId, 'a', 'snap-a');
+  setSettings(fx.store, { integratePlanItems: true, delivery: deliveryOn });
+  const { d } = dispatcherFor(fx, async () => {
+    // The operator pauses while the seam runs; the launch gate must read the fresh
+    // settings, not the snapshot from the start of the tick.
+    setSettings(fx.store, { paused: true, integratePlanItems: true, delivery: deliveryOn });
+    return { ok: true };
+  });
+  const launches = [];
+  const origLaunchNext = d.launchNext.bind(d);
+  d.launchNext = (/** @type {any} */ s) => { launches.push(s); return origLaunchNext(s); };
+  await d.tick();
+  assert.equal(launches.length, 0, 'no launch was attempted after the pause');
+  assert.equal(fx.store.getItem(itemId).state, 'integrated', 'the seam itself still ran');
 });
 
 test('an exception from the store is recorded as integrate-error and tick() still resolves', async (t) => {

@@ -15,6 +15,7 @@ import crypto from 'node:crypto';
 import { gitSafe } from './git.mjs';
 import { tailOf } from './acceptance.mjs';
 import { pathsOverlap } from './schema.mjs';
+import { integrationEnabledFor } from './settings.mjs';
 
 const HEX40 = /^[0-9a-f]{40}$/;
 const USERINFO = /([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]+@/g;
@@ -236,6 +237,19 @@ async function seamBody(ctx) {
   }
   // 2. The checks to run: this item's command checks first, then every overlapping
   // already-integrated predecessor's. Disjoint and cross-plan predecessors are not run.
+  // The overlap uses the repository's verified case mode: on a case-insensitive
+  // filesystem the same file can be named two ways, and the overlap check must treat
+  // those as the same path or a predecessor's checks are silently skipped.
+  // `core.ignorecase` is the mode git itself uses for path matching; an unset key
+  // means the default, which git sets at repository creation (true on Windows and
+  // macOS, false on Linux), and is read here as case-sensitive, matching the rest of
+  // the Foreman. Unreadable means the repository cannot be inspected at all, which
+  // is infrastructure trouble, not a verdict about the commit.
+  const caseMode = gitSafe(project.repo, ['config', '--bool', 'core.ignorecase']);
+  if (caseMode.status !== 0 && caseMode.status !== 1) {
+    return { ok: false, error: `the seam could not determine the repository case mode: ${scrub(caseMode.stderr || (caseMode.error && caseMode.error.message) || 'git config failed')}`, transient: true };
+  }
+  const ignoreCase = caseMode.status === 0 && caseMode.stdout.trim() === 'true';
   let predecessors;
   try {
     predecessors = store.integratedItemsOfPlan(plan);
@@ -244,7 +258,7 @@ async function seamBody(ctx) {
   }
   const allowlist = itemRow.spec?.allowlist ?? [];
   const overlapping = predecessors.filter((p) => p.id !== itemRow.id &&
-    (p.spec?.allowlist ?? []).some((a) => allowlist.some((b) => pathsOverlap(a, b))));
+    (p.spec?.allowlist ?? []).some((a) => allowlist.some((b) => pathsOverlap(a, b, ignoreCase))));
   const checks = [
     ...commandChecks(itemRow.spec).map((check) => ({ ...check, from: itemRow.id })),
     ...overlapping.flatMap((p) => commandChecks(p.spec).map((check) => ({ ...check, from: p.id }))),
@@ -283,7 +297,19 @@ async function seamBody(ctx) {
       return `; the seam scratch record could not be deleted: ${scrub(error)}`;
     }
   };
-  // 3b. The intent record, written BEFORE the claim so a crash between the claim and the
+  // 3b. The integration gate, rechecked immediately before the intent record and
+  // the claim: git work happened between the dispatcher's check and this seam, and
+  // an operator may have paused or switched integration off, or removed the project
+  // from delivery, in the meantime. When the gate is off the seam takes nothing and
+  // claims nothing; the transient result leaves the item integration-pending, so a
+  // later tick retries it when the gate is back on. This narrows the race but does
+  // not close it: the gate can still flip between this check and the claim, and
+  // closing that would need the settings write serialised with claim acquisition.
+  const gate = settings();
+  if (gate.paused || gate.integratePlanItems !== true || !integrationEnabledFor(gate, itemRow.project)) {
+    return { ok: false, error: 'refused: integration is off for this project (paused, switched off, or not delivery-enabled)', transient: true };
+  }
+  // The intent record, written BEFORE the claim so a crash between the claim and the
   // first record cannot strand the claim. A refusal or a failure that published no claim
   // deletes it again; a success without a token (or a crash before the update) leaves it in
   // state `claiming`, which recovery never removes anything for and only reports. The
@@ -303,15 +329,21 @@ async function seamBody(ctx) {
   }
   if (!claim || !claim.ok) {
     // Exit code 3 is a refusal: someone else holds the package, so nothing was published
-    // and the intent can go. Any other non-OK result is uncertain - the claim may have been
-    // published (for example, an audit append failed after the claim itself succeeded) - so
-    // the `claiming` record stays for recovery to report instead of stranding a claim that
-    // no record can name.
+    // and the intent can go. A `resource-locked` result is a confirmed pre-publication
+    // failure too: the package lock was held, so cmdClaim never ran and nothing was
+    // published, and the intent can go so the next tick retries the claim. Any other
+    // non-OK result is uncertain - the claim may have been published (for example, an
+    // audit append failed after the claim itself succeeded) - so the `claiming` record
+    // stays for recovery to report instead of stranding a claim that no record can name.
     const refused = claim && claim.exitCode === 3;
+    const prePublication = claim && claim.code === 'resource-locked';
+    const drop = refused || prePublication;
     const why = refused
       ? `the seam claim was refused: held by ${scrub(claim.out?.holder?.by ?? 'unknown')}`
-      : `the seam claim failed: ${scrub((claim && (claim.error || claim.text)) || 'unknown failure')}`;
-    return { ok: false, error: refused ? `${why}${dropIntent()}` : `${why}; the seam scratch record is kept for recovery because claim publication is uncertain`, transient: true };
+      : prePublication
+        ? 'the seam claim could not run: the package was locked by another operation'
+        : `the seam claim failed: ${scrub((claim && (claim.error || claim.text)) || 'unknown failure')}`;
+    return { ok: false, error: drop ? `${why}${dropIntent()}` : `${why}; the seam scratch record is kept for recovery because claim publication is uncertain`, transient: true };
   }
   const token = typeof claim.out?.token === 'string' && claim.out.token ? claim.out.token : null;
   if (!token) {

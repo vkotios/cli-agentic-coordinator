@@ -130,6 +130,9 @@ export class Dispatcher {
     // Consecutive `seam-unavailable` outcomes per plan, for deferring a stuck plan behind
     // fresh ones inside integrateTick. In-memory only: a restart forgets it harmlessly.
     this._seamUnavailableStreak = new Map();
+    // When each plan last had a seam attempt, for trying the deferred plans least
+    // recently attempted first instead of in fixed candidate order. Same lifetime.
+    this._seamLastAttempt = new Map();
     this.cfg = loadConfig(stateRoot);
     this.dir = foremanDir(this.cfg.stateRoot);
   }
@@ -149,9 +152,13 @@ export class Dispatcher {
     } catch (error) {
       this.store.event('integrate-error', { actor: settings.actor, data: { error: String(error && error.message ? error.message : error) } });
     }
-    if (!settings.paused) {
-      await launchReview(this, settings);
-      await this.launchNext(settings);
+    // The launch gate reads the settings FRESH, not the tick snapshot: integrateTick
+    // awaits (a seam can take minutes), and a pause issued during it must stop new
+    // work from starting. Recovery and reconciliation above already ran either way.
+    const fresh = this.settings;
+    if (!fresh.paused) {
+      await launchReview(this, fresh);
+      await this.launchNext(fresh);
     }
     return { counts: this.store.counts() };
   }
@@ -216,18 +223,30 @@ export class Dispatcher {
     // is deferred behind plans that have not just failed that way, so one stuck plan cannot
     // consume every tick's single seam attempt; it is retried once no fresh plan can run a
     // seam. The streak only reorders attempts within a tick - it never drops a plan.
+    // Within the deferred group, plans are tried least recently attempted first, so a
+    // tick with only stuck plans still rotates through them instead of retrying the
+    // first one every time. The fresh group keeps candidate order.
     const candidates = this.store.listPlans().filter((plan) =>
       pendingPlans.has(plan.id) && isLivePlanState(plan.state) && integrationEnabledFor(live, plan.project));
     const fresh = candidates.filter((plan) => (this._seamUnavailableStreak.get(plan.id) ?? 0) === 0);
-    const stale = candidates.filter((plan) => (this._seamUnavailableStreak.get(plan.id) ?? 0) > 0);
+    const stale = candidates.filter((plan) => (this._seamUnavailableStreak.get(plan.id) ?? 0) > 0)
+      .sort((a, b) => (this._seamLastAttempt.get(a.id) ?? 0) - (this._seamLastAttempt.get(b.id) ?? 0));
     for (const plan of [...fresh, ...stale]) {
       const project = this.store.getProject(plan.project);
       if (!project) continue;
+      // The settings are re-read before EACH plan, not just once before the loop:
+      // a seam takes real time (git work happens), and an operator may have paused
+      // or switched integration off, or removed the project from delivery, in the
+      // meantime. A stale snapshot must never admit a plan after a disable.
+      const current = this.settings;
+      if (current.paused || current.integratePlanItems !== true) return;
+      if (!integrationEnabledFor(current, plan.project)) continue;
       // The tick stops only when a seam actually ran for this plan: pre-seam failures (a
       // plan that is not ready, an item that is no longer pending) must not consume the
       // budget, and result counts must not be used to guess whether a seam ran.
       let seamRan = false;
       const seamForPlan = (/** @type {{plan: string, item: string, commit: string, tree: string, parent: string, mode: string}} */ input) => { seamRan = true; return seam(input); };
+      this._seamLastAttempt.set(plan.id, this.now());
       const result = await integratePlanItems({ store: this.store, repo: project.repo, plan: plan.id, seam: seamForPlan, actor, limit: 1 });
       // One event per call: plan, outcome counts and reason only -- never argv or output.
       this.store.event('integration-tick', {

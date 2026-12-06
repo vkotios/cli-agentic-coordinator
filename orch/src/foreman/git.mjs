@@ -57,8 +57,12 @@ function privateDir(prefix) {
 // The per-command overrides; built on first use so importing this module creates nothing.
 // `core.useReplaceRefs=false` makes every object read literal: a `refs/replace/` entry can
 // never make a commit look like a different one (the parent check must see the commit that
-// `update-ref` actually writes).
-export const hardening = () => ['-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NO_HOOKS}`, '-c', 'core.pager=cat', '-c', 'diff.external=', '-c', 'core.untrackedCache=false', '-c', 'submodule.recurse=false', '-c', `core.attributesFile=${empty()}`, '-c', 'core.useReplaceRefs=false'];
+// `update-ref` actually writes). `core.autocrlf=false` makes a checkout byte-identical to
+// the commit on every platform: on Windows the install default converts LF to CRLF on
+// checkout, so a scratch worktree would hold different bytes from the baseline it is
+// supposed to verify, and a content check would fail for a line-ending difference
+// rather than a real change. A verification checkout must match the commit, not the host.
+export const hardening = () => ['-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NO_HOOKS}`, '-c', 'core.pager=cat', '-c', 'diff.external=', '-c', 'core.untrackedCache=false', '-c', 'submodule.recurse=false', '-c', `core.attributesFile=${empty()}`, '-c', 'core.useReplaceRefs=false', '-c', 'core.autocrlf=false'];
 
 /**
  * The filters a checkout of `baseline` would run, as command-line config that clears
@@ -69,29 +73,35 @@ export const hardening = () => ['-c', 'core.fsmonitor=false', '-c', `core.hooksP
  * worktree add clears every filter the baseline tree names. Clearing a filter leaves the
  * raw bytes in place (git treats an undefined, non-required filter as a no-op on
  * checkout), so the checkout succeeds with intact content. The one exception is
- * canonical git-lfs: when filter.lfs.smudge/clean are exactly the standard `git-lfs`
- * invocations and no long-running process filter is set, the name is left alone so LFS
- * files check out as real content instead of pointers. Returns null when a filter name
- * cannot be expressed as a command-line config key (fail closed: the worktree add is
- * refused rather than running a filter that cannot be cleared); returns [] when the
- * enumeration itself fails (the baseline is bad anyway and the add will fail too).
- * The names come from the immutable baseline tree, and command-line config overrides
- * whatever program the (mutable) repository config names at add time, so there is no
- * check-then-run window here. `ls-tree`, `check-attr` and `config --get` only read; none
- * of them executes an attribute-selected program.
+ * canonical git-lfs: when filter.lfs is the standard `git-lfs` program (the smudge/clean
+ * pair, or the long-running process filter), the approved commands are PINNED on the
+ * command line, so the checkout runs exactly those and nothing the mutable config names
+ * in the meantime; LFS files then check out as real content instead of pointers.
+ * The attributes are resolved from the baseline commit's tree (`--source`), never from
+ * the current checkout: a worker's uncommitted .gitattributes change must not decide
+ * what the checkout of an older commit runs. Returns null when a filter name cannot be
+ * expressed as a command-line config key, or when the enumeration itself fails (fail
+ * closed: the worktree add is refused rather than running a filter that cannot be
+ * cleared or that was never listed); returns [] only when the baseline tree is empty
+ * or names no filters. The names come from the immutable baseline tree, and
+ * command-line config overrides whatever program the (mutable) repository config names
+ * at add time, so there is no check-then-run window here. `ls-tree`, `check-attr` and
+ * `config --get` only read; none of them executes an attribute-selected program.
+ * `--source` needs Git 2.36+; the project already requires 2.40+ (merge-tree).
  * @param {string} repo the project's main checkout
  * @param {string} baseline a commit id
+ * @param {(key: string) => string|null} [readConfig] a `git config --get` reader, injectable for tests
  * @returns {string[]|null}
  */
-export function checkoutFilterFlags(repo, baseline) {
+export function checkoutFilterFlags(repo, baseline, readConfig = (key) => readGitConfig(repo, key)) {
   const flags = [];
   try {
     const ls = spawnSync('git', ['ls-tree', '-r', '-z', '--name-only', baseline], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 * 1024, env: safeEnv() });
-    if (ls.status !== 0 || !ls.stdout) return flags;
-    const paths = ls.stdout.split('\0').filter(Boolean);
+    if (ls.status !== 0) return null;
+    const paths = (ls.stdout || '').split('\0').filter(Boolean);
     if (!paths.length) return flags;
-    const attr = spawnSync('git', ['check-attr', '--stdin', '-z', 'filter'], { cwd: repo, input: `${paths.join('\0')}\0`, encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 * 1024, env: safeEnv() });
-    if (attr.status !== 0 || !attr.stdout) return flags;
+    const attr = spawnSync('git', ['check-attr', '--stdin', '-z', '--source', baseline, 'filter'], { cwd: repo, input: `${paths.join('\0')}\0`, encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 * 1024, env: safeEnv() });
+    if (attr.status !== 0 || !attr.stdout) return null;
     const names = new Set();
     const parts = attr.stdout.split('\0');
     for (let i = 0; i + 2 < parts.length; i += 3) {
@@ -101,23 +111,73 @@ export function checkoutFilterFlags(repo, baseline) {
     for (const name of names) {
       if (!/^[A-Za-z0-9._-]+$/.test(name)) return null; // cannot be cleared by -c: refuse
     }
-    if (names.has('lfs') && isCanonicalLfs(repo)) names.delete('lfs');
+    if (names.has('lfs')) {
+      const lfs = canonicalLfsConfig(readConfig);
+      if (lfs) {
+        // Pin the approved commands and clear the other form, so the checkout runs
+        // exactly the standard git-lfs program even if the config changes first. A
+        // process filter takes precedence over smudge/clean, so the smudge/clean form
+        // must clear it, and the process form must clear smudge/clean.
+        if (lfs.kind === 'process') flags.push('-c', 'filter.lfs.process=git-lfs filter-process', '-c', 'filter.lfs.smudge=', '-c', 'filter.lfs.clean=');
+        else flags.push('-c', 'filter.lfs.smudge=git-lfs smudge -- %f', '-c', 'filter.lfs.clean=git-lfs clean -- %f', '-c', 'filter.lfs.process=');
+        names.delete('lfs');
+      }
+    }
     for (const name of [...names].sort()) {
       flags.push('-c', `filter.${name}.smudge=`, '-c', `filter.${name}.clean=`, '-c', `filter.${name}.process=`, '-c', `filter.${name}.required=false`);
     }
-  } catch { /* enumeration is best-effort: the hardening flags still apply */ }
+  } catch { return null; /* enumeration failed: refuse rather than guess */ }
   return flags;
 }
 
-/** True when filter.lfs is the standard git-lfs program, not a worker-chosen script. */
-function isCanonicalLfs(repo) {
-  const get = (key) => {
-    try {
-      const r = spawnSync('git', ['config', '--get', key], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 10000, env: safeEnv() });
-      return r.status === 0 ? r.stdout.trim() : null;
-    } catch { return null; }
-  };
-  return get('filter.lfs.smudge') === 'git-lfs smudge -- %f' && get('filter.lfs.clean') === 'git-lfs clean -- %f' && get('filter.lfs.process') === null;
+/**
+ * The command-line prefix for a git call that must not run any program the
+ * worker-writable repository config selects: the hardening flags plus the filter
+ * clearing/pinning for a checkout of `baseline`. One helper for the worktree create
+ * checkout and for every `git status` in the removal path, so the two cannot diverge.
+ * Returns null when the filter enumeration fails: the caller must refuse rather than
+ * run an unhardened call.
+ * @param {string} repo the project's main checkout
+ * @param {string} baseline a commit id the call checks out or inspects
+ * @param {(key: string) => string|null} [readConfig]
+ * @returns {string[]|null}
+ */
+export function hardenedGitPrefix(repo, baseline, readConfig) {
+  const filterFlags = checkoutFilterFlags(repo, baseline, readConfig);
+  if (filterFlags === null) return null;
+  return [...hardening(), ...filterFlags];
+}
+
+/** The reduced environment for a hardened git call: no daemon credentials, no prompts. */
+export function hardenedGitEnv() {
+  return { ...safeEnv(), GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true' };
+}
+
+/** One `git config --get` read, or null when the key is unset or unreadable. */
+function readGitConfig(repo, key) {
+  try {
+    const r = spawnSync('git', ['config', '--get', key], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 10000, env: safeEnv() });
+    return r.status === 0 ? r.stdout.trim() : null;
+  } catch { return null; }
+}
+
+/**
+ * The canonical git-lfs setup, if filter.lfs is the standard git-lfs program and not a
+ * worker-chosen script: either the long-running process filter (`git-lfs
+ * filter-process`, the modern standard, which takes precedence over smudge/clean) or
+ * the smudge/clean pair with no process filter. Anything else is not canonical, so the
+ * caller clears all three and the files check out as pointers rather than running a
+ * program Foreman did not approve.
+ * @param {(key: string) => string|null} readConfig
+ * @returns {{kind: 'process'|'smudge-clean'}|null}
+ */
+export function canonicalLfsConfig(readConfig) {
+  const smudge = readConfig('filter.lfs.smudge');
+  const clean = readConfig('filter.lfs.clean');
+  const process = readConfig('filter.lfs.process');
+  if (process === 'git-lfs filter-process') return { kind: 'process' };
+  if (smudge === 'git-lfs smudge -- %f' && clean === 'git-lfs clean -- %f' && process === null) return { kind: 'smudge-clean' };
+  return null;
 }
 
 function readSmall(file, max = SMALL) {
