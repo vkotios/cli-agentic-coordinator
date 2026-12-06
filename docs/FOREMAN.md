@@ -135,6 +135,16 @@ orch gui serve --no-foreman                                              # GUI o
 
 Screens: **Overview** (Foreman state and settings), **Queue** (items, progress checks and review audit/actions), **Claims**, **Runs**, and **Worktrees**. Changes use the shared engine and are audited with the browser session. Review quota data reflects recorded deferrals, not live quota admission. Long operations such as finish and cleanup apply run as jobs.
 
+## Plan integration (off by default)
+
+Two switches must both hold before the Foreman integrates anything: the global `integratePlanItems` setting (off by default, settable from the GUI's Plan integration card) AND plan delivery enabled for the project (`delivery.enabled` true and the project listed in `delivery.projects`). Delivery needs `delivery.url`: the fetch pulls exactly that owner-configured URL with https/ssh only and credential helpers disabled, so a private HTTPS remote must be reachable without one.
+
+On every tick the Foreman first recovers leftover seam scratch records (a crashed integration's worktree and claim) and reconciles every plan's `preparing` integrate delivery rows against the actual refs; neither starts a new seam, and both run even when paused or switched off. Only when unpaused and both switches hold does it start at most ONE seam per tick across all plans (oldest plan with integration-pending items first; the next plan waits for the next tick).
+
+A seam takes its own claim on the item's work package, creates a scratch worktree at the assembled commit (the item's reviewed snapshot assembled onto the plan tip), runs the project's setup command, then the item's own acceptance checks followed by those of every overlapping already-integrated item, and cleans up after itself. A transient failure (claim refused, setup or check could not run, cleanup failed) never parks the item: it stays integration-pending and a later tick retries it. Only a real check failure parks it (`check-failed`), and a stale base parks it `base-stale`. Turning the switch off later leaves items already integration-pending exactly where they are; nothing is moved or lost, and no new seam starts.
+
+Known limits: the packed-refs window between the ref update and its read-back is narrowed, not closed; and one Foreman must be the only writer of plan refs (two writers can race the compare-and-swap).
+
 ## Limits in this version
 
 One run at a time by default (`maxConcurrent`); raise it together with `lanes.local.permits`. Dependent items start from the project's default branch, so merge a dependency before accepting it. The tier-2 executor is manual unless one is supplied in code. orch's own git calls in worker worktrees (the scope guard, review, cleanup, ledger) use the repository's config and the user's global git config; closing that the same way needs their handling of `--exclude-standard`, `core.excludesFile` and worktree-private refs designed, so it is a separate piece of work.

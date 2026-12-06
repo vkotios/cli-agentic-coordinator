@@ -147,11 +147,12 @@ async function refresh(force) {
 const stateChip = (state, tag) => el('span', { class: `state ${state}`, text: tag ? `${state}:${tag}` : state });
 
 async function overview() {
-  const [o, reviewSettings, plansData] = await Promise.all([api('/api/overview'), api('/api/foreman/review-settings'), api('/api/plans')]);
+  const [o, reviewSettings, integration, plansData] = await Promise.all([api('/api/overview'), api('/api/foreman/review-settings'), api('/api/foreman/integration'), api('/api/plans')]);
   const learningSets = await Promise.all(o.projects.map(p => api(`/api/projects/${p.id}/learnings`)));
   const review = reviewSettings.review;
   const switchField = (label, value) => { const control = el('input', { type: 'checkbox', checked: value }); return { control, view: el('label', {}, control, ` ${label}`) }; };
   const enabled = switchField('Enable review', review.enabled);
+  const integrate = switchField('Integrate reviewed plan items onto plan branches', integration.integratePlanItems);
   const projects = o.projects.map(p => ({ id: p.id, ...switchField(p.id, review.projects.includes(p.id)) }));
   const booleans = ['improvementEscalation', 'acceptanceFailuresSendBack'].map(key => ({ key, ...switchField(key, review[key]) }));
   const numbers = ['maxConcurrent', 'maxFailedAttempts', 'improvementRounds', 'improvementFollowUps', 'escalationCorrections'].map(key => {
@@ -242,6 +243,13 @@ async function overview() {
         try { for (const x of structured) next[x.key] = JSON.parse(x.control.value); } catch { notice('Risk paths and tiers must be valid JSON.'); return; }
         await act('Review settings saved.', () => api('/api/foreman/review-settings', { version: reviewSettings.version, review: next }));
       } }, 'Save review settings')),
+    card('Plan integration',
+      el('p', { class: 'small', text: `Version ${integration.version}. Currently ${integration.integratePlanItems ? 'on' : 'off'}. Delivery is ${integration.delivery?.enabled ? 'enabled' : 'disabled'}${integration.delivery?.url ? ` (${integration.delivery.url})` : ''}.` }),
+      integrate.view,
+      el('p', { class: 'small', text: 'Only acts for projects enabled under delivery (delivery.projects).' }),
+      el('button', { onclick: async () => {
+        await act('Integration setting saved.', () => api('/api/foreman/integration', { version: integration.version, integratePlanItems: integrate.control.checked }));
+      } }, 'Save integration setting')),
     card('Local lane', el('div', { class: 'big', text: `${lane.used}/${lane.total} permits used` }),
       el('p', { class: 'small', text: lane.permits.map((p) => `#${p.permit} ${p.state === 'free' ? 'free' : p.holder_run || p.state}`).join(' · ') })),
     card('Inference gateway', gateway),

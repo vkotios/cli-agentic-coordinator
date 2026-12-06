@@ -16,18 +16,20 @@ import { getAdapter } from '../adapters/index.mjs';
 import { canonicalId } from '../models.mjs';
 import { laneOccupancy } from '../commands.mjs';
 import { foremanDir } from './store.mjs';
-import { readSettings, deliveryFor } from './settings.mjs';
+import { readSettings, deliveryFor, integrationEnabledFor } from './settings.mjs';
 import { runAcceptance, runCheck, tailOf, ignoredOutsideAllowlist, purgeIgnored, snapshotIgnored } from './acceptance.mjs';
 import { setupEnv } from './env.mjs';
 import { gitSafe, reviewTree, carryReviewTree } from './git.mjs';
-import { needsReview } from './schema.mjs';
+import { needsReview, isLivePlanState } from './schema.mjs';
 import { readRun, TERMINAL } from '../store.mjs';
 import { recordRun } from '../ledger.mjs';
 import { parkIntent } from './progress.mjs';
-import { worktreeRecordForDir } from '../worktrees.mjs';
-import { readResource, withWpOperation } from '../resources.mjs';
+import { worktreeRecordForDir, listWorktreeRecords } from '../worktrees.mjs';
+import { readResource, withWpOperation, listResources } from '../resources.mjs';
 import { readClaim, cmdRelease } from '../claims.mjs';
 import { reconcileReviews, launchReview, reviewRepoBusy } from './review-dispatch.mjs';
+import { makeSeam, recoverSeamScratch } from './seam.mjs';
+import { integratePlanItems, reconcileIntegrations } from './integrate.mjs';
 import { isProjectQualified } from './canary.mjs';
 import { parseCorrectionResponses } from './review-contract.mjs';
 import { decideAttempt } from './review-attempt.mjs';
@@ -89,9 +91,9 @@ export function workerHandoffText(item, correction, learnings) {
 
 export class Dispatcher {
   /**
-   * @param {{store: any, stateRoot: string, call: (argv: string[], options?: any) => Promise<any>, progress?: any, now?: () => number, occupancy?: (cfg: any, lane: string) => Promise<any>, reviewQualified?: (project: string, review: any) => boolean, reviewRouteFacts?: (input: any) => any, resolveCorrection?: (input: any) => any, resolveAdvice?: (input: any) => any, fetchBase?: import('./plan-branch.mjs').FetchBase|null}} o
+   * @param {{store: any, stateRoot: string, call: (argv: string[], options?: any) => Promise<any>, progress?: any, now?: () => number, occupancy?: (cfg: any, lane: string) => Promise<any>, reviewQualified?: (project: string, review: any) => boolean, reviewRouteFacts?: (input: any) => any, resolveCorrection?: (input: any) => any, resolveAdvice?: (input: any) => any, fetchBase?: import('./plan-branch.mjs').FetchBase|null, integrationSeam?: (input: any) => any}} o
    */
-  constructor({ store, stateRoot, call, progress = null, now = () => Date.now(), occupancy = laneOccupancy, reviewQualified = (project, review) => isProjectQualified(store, project, review), reviewRouteFacts = () => null, resolveCorrection = null, resolveAdvice = () => null, fetchBase = null }) {
+  constructor({ store, stateRoot, call, progress = null, now = () => Date.now(), occupancy = laneOccupancy, reviewQualified = (project, review) => isProjectQualified(store, project, review), reviewRouteFacts = () => null, resolveCorrection = null, resolveAdvice = () => null, fetchBase = null, integrationSeam = null }) {
     this.store = store;
     this.stateRoot = stateRoot;
     this.call = call;
@@ -121,6 +123,10 @@ export class Dispatcher {
     });
     this.resolveAdvice = resolveAdvice;
     this.fetchBase = fetchBase;
+    // Test-only: when set, integrateTick uses this seam instead of building the real one,
+    // so tests never create worktrees or take claims.
+    this.integrationSeam = integrationSeam;
+    this._integrationSeam = null;
     this.cfg = loadConfig(stateRoot);
     this.dir = foremanDir(this.cfg.stateRoot);
   }
@@ -134,11 +140,154 @@ export class Dispatcher {
     const settings = this.settings;
     await this.reconcile(settings);
     await reconcileReviews(this, settings);
+    // L3e-4: the plan-integration driver. An error here never fails the tick.
+    try {
+      await this.integrateTick(settings);
+    } catch (error) {
+      this.store.event('integrate-error', { actor: settings.actor, data: { error: String(error && error.message ? error.message : error) } });
+    }
     if (!settings.paused) {
       await launchReview(this, settings);
       await this.launchNext(settings);
     }
     return { counts: this.store.counts() };
+  }
+
+  // ---- plan integration (L3e-4) ---------------------------------------------------------
+
+  /**
+   * The plan-integration driver, one bounded step per tick. Always (even when paused or the
+   * switch is off): recover leftover seam scratch records, then reconcile every plan's
+   * `preparing` integrate delivery rows against the actual refs (neither starts a seam).
+   * Only when unpaused and `integratePlanItems` is on: at most ONE seam per tick across ALL
+   * plans -- plans with integration-pending items, oldest first, each project passing
+   * `integrationEnabledFor`; the tick stops after the first call in which a seam actually
+   * ran (integrated or parked non-empty, or a failure other than invalid-input /
+   * no-review-receipt). Never throws for an expected failure; tick() contains the rest.
+   */
+  async integrateTick(settings) {
+    const actor = settings.actor;
+    // a. Recover leftover seam scratch records after a crash or a failed cleanup.
+    const recovery = await recoverSeamScratch({
+      store: this.store,
+      call: this.call,
+      settings: () => this.settings,
+      releaseBound: (input) => this.releaseBound(input),
+      locateWorktree: (input) => this.locateWorktree(input),
+    });
+    if (recovery.recovered.length || recovery.failed.length || recovery.skipped.length) {
+      this.store.event('seam-recovery', { actor, data: { recovered: recovery.recovered, failed: recovery.failed, skipped: recovery.skipped } });
+    }
+    // b. Reconcile every plan that has a `preparing` integrate delivery row. Never starts a seam.
+    const preparingPlans = this.store.q("SELECT DISTINCT plan_id FROM deliveries WHERE state = 'preparing' AND kind = 'integrate'").all().map((r) => r.plan_id);
+    for (const planId of preparingPlans) {
+      const plan = this.store.getPlan(planId);
+      const project = plan && this.store.getProject(plan.project);
+      if (!plan || !project) continue;
+      const result = reconcileIntegrations({ store: this.store, repo: project.repo, plan: planId, actor });
+      if (!result.ok || result.results.length) {
+        this.store.event('integration-reconcile', {
+          actor,
+          data: {
+            plan: planId,
+            ok: result.ok === true,
+            results: result.ok === true ? result.results : [],
+            reason: result.ok === true ? null : (result.reason ?? null),
+            error: result.ok === true ? null : (result.error ?? null),
+          },
+        });
+      }
+    }
+    // c. One seam budget per tick across all plans, only when unpaused and the switch is on.
+    if (settings.paused || settings.integratePlanItems !== true) return;
+    const pendingPlans = new Set(this.store.q("SELECT DISTINCT plan_id FROM items WHERE state = 'integration-pending' AND plan_id IS NOT NULL").all().map((r) => r.plan_id));
+    if (!pendingPlans.size) return;
+    const seam = this.integrationSeam ?? this.buildIntegrationSeam();
+    for (const plan of this.store.listPlans()) {
+      if (!pendingPlans.has(plan.id) || !isLivePlanState(plan.state)) continue;
+      if (!integrationEnabledFor(settings, plan.project)) continue;
+      const project = this.store.getProject(plan.project);
+      if (!project) continue;
+      const result = await integratePlanItems({ store: this.store, repo: project.repo, plan: plan.id, seam, actor, limit: 1 });
+      // One event per call: plan, outcome counts and reason only -- never argv or output.
+      this.store.event('integration-tick', {
+        actor,
+        data: {
+          plan: plan.id,
+          ok: result.ok === true,
+          integrated: result.integrated?.length ?? 0,
+          parked: result.parked?.length ?? 0,
+          more: result.ok === true ? result.more : null,
+          reason: result.ok === true ? null : (result.reason ?? null),
+        },
+      });
+      const ran = (result.integrated?.length ?? 0) > 0 || (result.parked?.length ?? 0) > 0 ||
+        (result.ok !== true && !['invalid-input', 'no-review-receipt'].includes(result.reason));
+      if (ran) break;
+    }
+  }
+
+  /** The real integration seam, built once, lazily. Tests inject `integrationSeam` instead. */
+  buildIntegrationSeam() {
+    if (!this._integrationSeam) {
+      this._integrationSeam = makeSeam({
+        store: this.store,
+        call: this.call,
+        runSetup: (item, project, run, worktree, s) => this.runSetup(item, project, run, worktree, s),
+        runCheck,
+        settings: () => this.settings,
+        dir: this.dir,
+        releaseBound: (input) => this.releaseBound(input),
+        locateWorktree: (input) => this.locateWorktree(input),
+      });
+    }
+    return this._integrationSeam;
+  }
+
+  /**
+   * The bound claim release the seam needs (L3e-4 adapter around `releaseBoundClaim`): under
+   * the package lock, release only the claim that still carries `token` and belongs to
+   * `actor`. Returns true when the claim is now not held by that token -- released, already
+   * absent, or held by another actor or another token (never touched in those cases); false
+   * when the release failed or threw, or the claim is unreadable (never touched either).
+   * @param {{wp: string, actor: string, token: string|null}} input
+   * @returns {Promise<boolean>}
+   */
+  async releaseBound({ wp, actor, token }) {
+    try {
+      return await withWpOperation(this.cfg, wp, async () => {
+        const claim = readClaim(this.cfg, wp);
+        if (claim.state === 'absent') return true;
+        if (claim.state !== 'ok') return false;
+        if (claim.value.by !== actor || claim.value.token !== token) return true;
+        const result = await cmdRelease(this.cfg, { _: [wp], by: actor }, { log() {} });
+        return result.exitCode === 0 || result.release === 'not-claimed';
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The worktree locator the seam needs (L3e-4): the first not-removed worktree record whose
+   * wp and slice match (orch lowercases slices, see `sliceKey`), else the first not-removed
+   * `implementation` resource with the same wp and slice, else null. Throws when the state
+   * directory is unreadable (the seam treats a throw as "cannot decide").
+   * @param {{wp: string, slice: string}} input
+   * @returns {Promise<{id: string}|null>}
+   */
+  async locateWorktree({ wp, slice }) {
+    const wtDir = path.join(this.cfg.stateRoot, 'worktrees');
+    try { fs.readdirSync(wtDir); } catch (error) { if (error && error.code !== 'ENOENT') throw error; }
+    const wpLow = String(wp ?? '').toLowerCase();
+    const sliceLow = String(slice ?? '').toLowerCase();
+    const record = listWorktreeRecords(this.cfg).find((r) => !r.removed_at &&
+      String(r.wp ?? '').toLowerCase() === wpLow && String(r.slice ?? '').toLowerCase() === sliceLow);
+    if (record && record.id) return { id: record.id };
+    const resource = listResources(this.cfg).find((r) => r && r.kind === 'implementation' && r.state !== 'removed' &&
+      String(r.wp ?? '').toLowerCase() === wpLow && String(r.slice ?? '').toLowerCase() === sliceLow);
+    if (resource && resource.id) return { id: resource.id };
+    return null;
   }
 
   // ---- watching ------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { validateReviewSettings } from '../src/foreman/review-settings.mjs';
-import { readSettings, saveSettings } from '../src/foreman/settings.mjs';
+import { readSettings, saveSettings, integrationEnabledFor } from '../src/foreman/settings.mjs';
 
 const route = (tier, n) => ({ cli: `cli${tier}${n}`, model: `family${tier}${n}-model` });
 const config = () => ({ enabled: true, projects: ['alpha', 'beta'], riskPaths: { alpha: [], beta: [{ pattern: '^(src|test)/.+\\.(mjs|js)$', reason: 'code', lenses: ['tests'] }] }, tiers: Object.fromEntries([1, 2, 3].map(t => [`T${t}`, { reviewers: [route(t, 1), route(t, 2)], implementers: [route(t, 1)] }])) });
@@ -125,4 +125,31 @@ test('settings are read inside the save transaction for enabled and disabled pol
   assert.throws(() => validateReviewSettings({
     riskPaths: { alpha: [{ pattern: '^(?:a*/)*$', reason: 'backtrack', lenses: ['security'] }] },
   }, facts()), /invalid risk path regex/);
+});
+
+test('integratePlanItems defaults to false and saves as a strict boolean', () => {
+  const store = fixtureStore();
+  assert.equal(readSettings(store).integratePlanItems, false, 'off by default');
+  for (const bad of ['yes', 1, 0, null, {}, []]) {
+    assert.throws(() => saveSettings(store, { integratePlanItems: bad }, 'tester'), /integratePlanItems must be true or false/);
+  }
+  assert.equal(store.events().length, 0, 'a refused patch never persists');
+  saveSettings(store, { integratePlanItems: true }, 'tester');
+  assert.equal(readSettings(store).integratePlanItems, true);
+  saveSettings(store, { integratePlanItems: false }, 'tester');
+  assert.equal(readSettings(store).integratePlanItems, false);
+});
+
+test('integrationEnabledFor requires both the switch and delivery for the project', () => {
+  const delivery = (enabled, projects) => ({ enabled, remote: 'origin', url: 'https://example.invalid/x.git', projects });
+  const on = delivery(true, { alpha: {} });
+  assert.equal(integrationEnabledFor({}, 'alpha'), false, 'no switch, no delivery');
+  assert.equal(integrationEnabledFor({ integratePlanItems: true }, 'alpha'), false, 'no delivery');
+  assert.equal(integrationEnabledFor({ integratePlanItems: 'yes', delivery: on }, 'alpha'), false, 'the switch must be strictly true');
+  assert.equal(integrationEnabledFor({ integratePlanItems: false, delivery: on }, 'alpha'), false, 'switch off');
+  assert.equal(integrationEnabledFor({ integratePlanItems: true, delivery: delivery(false, { alpha: {} }) }, 'alpha'), false, 'delivery disabled');
+  assert.equal(integrationEnabledFor({ integratePlanItems: true, delivery: delivery(true, {}) }, 'alpha'), false, 'project not listed');
+  assert.equal(integrationEnabledFor({ integratePlanItems: true, delivery: delivery(true, { beta: {} }) }, 'alpha'), false, 'another project listed');
+  assert.equal(integrationEnabledFor({ integratePlanItems: true, delivery: on }, 'alpha'), true, 'both switches hold');
+  assert.equal(integrationEnabledFor({ integratePlanItems: true, delivery: on }, 'beta'), false);
 });

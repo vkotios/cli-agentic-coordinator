@@ -33,6 +33,8 @@ export const DEFAULT_SETTINGS = {
   attention: { notify: { toast: false, command: null }, quietHours: null, digestTime: null, guiUrl: null },
   /** Plan delivery (L1): off until `enabled` is true and `projects` names the project. */
   delivery: { enabled: false, remote: 'origin', url: null, draft: false, reviewAgents: ['coderabbitai[bot]', 'cubic-dev-ai[bot]'], prFeedbackRounds: 3, seniorReviewFiles: 20, merge: 'owner', projects: {} },
+  /** Plan integration (L3e-4): off by default; with delivery enabled for the project, reviewed plan items integrate onto the plan branch. */
+  integratePlanItems: false,
   review: DEFAULT_REVIEW_SETTINGS,
 };
 
@@ -284,6 +286,19 @@ export function deliveryFor(settings, projectId) {
   };
 }
 
+/**
+ * True only when BOTH switches hold for the project (L3e-4): the global
+ * `integratePlanItems` switch is on AND delivery is enabled for the project
+ * (`deliveryFor` is non-null, so `delivery.enabled` is true and `delivery.projects`
+ * lists the project). Pure: reads only the settings object it is given.
+ * @param {any} settings
+ * @param {string} projectId
+ * @returns {boolean}
+ */
+export function integrationEnabledFor(settings, projectId) {
+  return settings?.integratePlanItems === true && deliveryFor(settings, projectId) !== null;
+}
+
 // The seam is supplied by trusted application code, never by the settings patch.
 // By default, activation requires passing loop drills and project acceptance canary.
 export function loadReviewFacts(store, review) {
@@ -323,6 +338,9 @@ export function saveSettings(store, patch, actor, trusted = {}) {
   if (Object.hasOwn(patch, 'purgeIgnored') &&
       (!Array.isArray(patch.purgeIgnored) || !patch.purgeIgnored.every((pattern) => typeof pattern === 'string'))) {
     throw new Error('purgeIgnored must be a JSON array of strings');
+  }
+  if (Object.hasOwn(patch, 'integratePlanItems') && typeof patch.integratePlanItems !== 'boolean') {
+    throw new Error('integratePlanItems must be true or false');
   }
   if (Object.hasOwn(patch, 'attention')) validateAttentionSettings(patch.attention);
   if (Object.hasOwn(patch, 'delivery')) validateDeliverySettings(patch.delivery);
