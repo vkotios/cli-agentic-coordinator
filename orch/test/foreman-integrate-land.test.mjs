@@ -249,9 +249,9 @@ test('integratePlanItems: a leftover preparing row whose ref already moved is co
   const { repo, store, planId, itemId, itemId2, ref, A } = setup(t, 'reconcile-first');
   // Crash state: the ref moved to C, but the store still records A / integration-pending / preparing.
   const C = commitTree(repo, treeOf(repo, A), A, 'crashed integrate');
+  pending(store, itemId);
   const row = store.beginDelivery({ plan: planId, item: itemId, kind: 'integrate', beforeSha: A, targetSha: C, data: { ref, receipt: 'r-crash', mode: 'fast-forward' }, actor: 'test' });
   g(repo, 'update-ref', ref, C);
-  pending(store, itemId);
   // A second item is pending normally and must integrate after the reconcile.
   const Sb = side(repo, 'snap-b', A, { 'b-item.txt': 'from b\n' });
   ready(store, itemId2);
@@ -464,6 +464,44 @@ test('seam race: an item parked during the seam is refused after the seam with n
   assert.equal(store.getItem(itemId).state, 'parked', 'the operator park is left as it is');
 });
 
+test('seam race: an item whose attempt is raised during the seam is refused after the seam with no row and no ref move', async (t) => {
+  const { repo, store, planId, itemId, ref, A } = setup(t, 'seam-attempt');
+  const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+  reviewPass(store, itemId, { snapshot: S, tree: treeOf(repo, S), baseline: A });
+  store.transition(itemId, 'integration-pending', { actor: 'test' });
+  const seam = async () => {
+    store.q('UPDATE items SET attempt = attempt + 1 WHERE id = ?').run(itemId);
+    return { ok: true };
+  };
+  const res = await integrateItem({ store, repo, plan: planId, item: itemId, snapshot: snapshotOf(repo, S, A), receiptId: 'r-attempt', seam, actor: 'test' });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'item-not-pending', 'the item attempt is rechecked after the async seam');
+  assert.match(res.error, /attempt changed/);
+  assert.deepEqual(store.listDeliveries({ plan: planId }), [], 'no preparing row was written');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref is unchanged');
+  assert.equal(store.getPlan(planId).head_sha, A, 'head_sha is unchanged');
+  assert.equal(store.getItem(itemId).state, 'integration-pending', 'the item state is unchanged');
+});
+
+test('integratePlanItems: a seam that refuses while the operator requeues the item leaves it ready and unparked', async (t) => {
+  const { repo, store, planId, itemId, ref, A } = setup(t, 'seam-requeue');
+  const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
+  reviewPass(store, itemId, { snapshot: S, tree: treeOf(repo, S), baseline: A });
+  store.transition(itemId, 'integration-pending', { actor: 'test' });
+  const seam = async () => {
+    store.transition(itemId, 'ready', { actor: 'op', reason: 'requeued during the seam' });
+    return { ok: false, error: 'nope' };
+  };
+  const res = await integratePlanItems({ store, repo, plan: planId, seam, actor: 'test' });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.integrated, []);
+  assert.deepEqual(res.parked, [], 'the operator requeue stands: the item is not parked');
+  assert.equal(store.getItem(itemId).state, 'ready', 'the item is left ready');
+  assert.equal(store.getItem(itemId).park_tag ?? null, null, 'no park tag was written');
+  assert.deepEqual(store.listDeliveries({ plan: planId }), [], 'no delivery row was written');
+  assert.equal(g(repo, 'rev-parse', ref).trim(), A, 'the ref is unchanged');
+});
+
 test('beginDelivery: an integrate row is refused for an item that left integration-pending', (t) => {
   const { repo, store, planId, itemId, ref, A } = setup(t, 'begin-guard');
   reviewPass(store, itemId);
@@ -523,6 +561,27 @@ test('integrationInputs: an accepted restore bound to the passing review replace
   assert.equal(store.integrationInputs(itemId), null, 'an unreadable restore record refuses the input');
   store.kvDelete(`accepted-restore:${itemId}`);
   assert.deepEqual(store.integrationInputs(itemId).snapshot, { sha: S, tree: treeOf(repo, S), baseline: A }, 'no restore record: the reviewed tuple is used');
+});
+
+test('integrationInputs: a stale restore bound to an earlier passing review is retired; a record naming an unknown review still refuses', (t) => {
+  const { repo, store, itemId, A } = setup(t, 'inputs-stale-restore');
+  const S = side(repo, 'snap', A, { 'item.txt': 'one\n' });
+  const R = side(repo, 'restore', A, { 'item.txt': 'restored\n' });
+  const first = reviewPass(store, itemId, { snapshot: S, tree: treeOf(repo, S), baseline: A });
+  const record = { reviewId: first.id, runId: 1, run: 'run-1', claimToken: 'claim-secret', snapshot: R, tree: treeOf(repo, R), baseline: A, path: '/x', resourceId: 'r1' };
+  store.kvSet(`accepted-restore:${itemId}`, JSON.stringify(record));
+  // A later round passes with no restore of its own: the stale record must not block it.
+  ready(store, itemId);
+  const S2 = side(repo, 'snap-2', A, { 'item.txt': 'two\n' });
+  const second = reviewPass(store, itemId, { runLabel: 'run-2', snapshot: S2, tree: treeOf(repo, S2), baseline: A });
+  pending(store, itemId);
+  const inputs = store.integrationInputs(itemId);
+  assert.ok(inputs, 'the stale record does not block the input');
+  assert.equal(inputs.receiptId, String(second.id), 'the receipt is the current passing review');
+  assert.deepEqual(inputs.snapshot, { sha: S2, tree: treeOf(repo, S2), baseline: A }, 'the retired record leaves the passing review own tuple in use');
+  // A record that names no review of this item still refuses the input.
+  store.kvSet(`accepted-restore:${itemId}`, JSON.stringify({ ...record, reviewId: 999999 }));
+  assert.equal(store.integrationInputs(itemId), null, 'an unknown review id refuses the input');
 });
 
 test('abandonPlan: refused with foreman-delivery-in-flight while a preparing delivery exists; reconcile still works, then abandon succeeds', (t) => {

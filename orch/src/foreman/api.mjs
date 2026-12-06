@@ -115,7 +115,14 @@ export function submitPlan(store, raw, actor) {
           errors.push(`items (${entry.localId}).depends_on: ${dep} is archived and cannot be satisfied`);
           continue;
         }
-        if (['done', 'integrated'].includes(target.state) || !target.plan_id) continue;
+        // An integrated item lives on another plan's branch, and the store counts an
+        // integrated prerequisite only within its own plan, so a new item depending on
+        // it would stay blocked forever.
+        if (target.state === 'integrated') {
+          errors.push(`items (${entry.localId}).depends_on: ${dep} is integrated on its plan branch and only counts once it is done`);
+          continue;
+        }
+        if (target.state === 'done' || !target.plan_id) continue;
         const targetPlan = store.getPlan(target.plan_id);
         const supersededByThis = targetPlan?.project === checked.plan.project && targetPlan?.goal === checked.plan.goal.id && targetPlan?.state === 'approved';
         if (targetPlan?.state === 'superseded' || supersededByThis) {

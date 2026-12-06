@@ -117,7 +117,8 @@ export function assembleItem(input) {
  *      the plan and is integration-pending, and the plan ref resolves to the recorded head;
  *   3. assembleItem builds the next tip commit (its failure is returned unchanged);
  *   4. the seam check runs on the assembled commit and must return `{ok: true}`; the item is
- *      re-read after the seam (the async gap) and must still be integration-pending;
+ *      re-read after the seam (the async gap) and must still be integration-pending at the
+ *      same attempt;
  *   5. a `preparing` integrate delivery row is written BEFORE the ref is touched;
  *   6. the ref is advanced compare-and-swap (the row fails only when the ref is proven
  *      still at the tip; otherwise it stays `preparing` for reconcile);
@@ -179,7 +180,7 @@ export async function integrateItem(input) {
   try {
     seamResult = await seam({ plan, item, commit, tree, parent: tip, mode });
   } catch (error) {
-    return { ok: false, reason: 'seam-failed', error: oneLine(error) };
+    return { ok: false, reason: 'seam-failed', error: oneLine(error), attempt: itemRow.attempt };
   }
   if (!seamResult || seamResult.ok !== true) {
     return {
@@ -187,11 +188,14 @@ export async function integrateItem(input) {
       reason: 'seam-failed',
       error: seamResult && typeof seamResult.error === 'string' ? seamResult.error : 'the seam check refused the assembled commit',
       seam: seamResult ?? null,
+      // The attempt the item was evaluated at, so a caller can tell an operator action
+      // during the seam (a requeue, a new round) from the item it asked to integrate.
+      attempt: itemRow.attempt,
     };
   }
   // 4b. The seam is the async gap: re-read the item so an operator action during the seam
-  // (a park, a requeue) cannot slip a `preparing` row in for an item that is no longer
-  // integration-pending. Still no write.
+  // (a park, a requeue, a new round) cannot slip a `preparing` row in for an item that is
+  // no longer the integration-pending item that was assembled. Still no write.
   let itemAfterSeam;
   try {
     itemAfterSeam = store.getItem(item);
@@ -200,6 +204,9 @@ export async function integrateItem(input) {
   }
   if (!itemAfterSeam || itemAfterSeam.plan_id !== plan || itemAfterSeam.state !== 'integration-pending') {
     return { ok: false, reason: 'item-not-pending', error: `item ${item} is ${itemAfterSeam ? itemAfterSeam.state : 'gone'}; it is no longer an integration-pending item of plan ${plan}` };
+  }
+  if (itemAfterSeam.attempt !== itemRow.attempt) {
+    return { ok: false, reason: 'item-not-pending', error: `item ${item} attempt changed from ${itemRow.attempt} to ${itemAfterSeam.attempt} during the seam; it is no longer the integration-pending item that was assembled` };
   }
   // 5. Record the intended ref move BEFORE the ref is touched.
   let row;
@@ -393,8 +400,10 @@ export function reconcileIntegrations(input) {
  * passing review. A reconcile that leaves a row `retry-pending` stops the run with that
  * retryable failure (and its delivery id) instead of starting new deliveries on top of an
  * unresolved row. A `conflict` or `baseline-not-in-tip` failure parks the item
- * (`base-stale`) and moves on; a `seam-failed` failure parks it (`check-failed`) and moves
- * on; any other failure stops the run and is returned unchanged.
+ * (`base-stale`) and moves on; a `seam-failed` failure parks it (`check-failed`) only if a
+ * re-read shows it is still integration-pending at the evaluated attempt (the seam is an
+ * async gap an operator can act in) and moves on; any other failure stops the run and is
+ * returned unchanged.
  * Never throws for an expected failure.
  * @param {{store: any, repo: string, plan: string, seam: (input: {plan: string, item: string, commit: string, tree: string, parent: string, mode: string}) => any, actor: string, git?: any}} input
  * @returns {Promise<{ok: true, integrated: {item: string, commit: string, delivery: number}[], parked: {item: string, reason: string}[]} | {ok: false, reason: string, error?: string, item?: string, delivery?: number, integrated?: {item: string, commit: string, delivery: number}[], parked?: {item: string, reason: string}[]}>}
@@ -435,10 +444,23 @@ export async function integratePlanItems(input) {
     if (!inputs) return { ok: false, reason: 'no-review-receipt', item: id, integrated, parked };
     const outcome = await integrateItem({ store, repo, plan, item: id, snapshot: inputs.snapshot, receiptId: inputs.receiptId, seam, actor, git });
     if (outcome.ok !== true) {
-      const res = /** @type {{reason: string, error?: string}} */ (outcome);
+      const res = /** @type {{reason: string, error?: string, attempt?: number}} */ (outcome);
       const parkTag = res.reason === 'seam-failed' ? 'check-failed'
         : res.reason === 'conflict' || res.reason === 'baseline-not-in-tip' ? 'base-stale' : null;
       if (!parkTag) return { ok: false, reason: res.reason, error: res.error, item: id, integrated, parked };
+      // A seam failure is the one parkable failure with an async gap before it: the operator
+      // may have requeued (or otherwise moved) the item while the seam ran. Re-read it and
+      // park only if it is still integration-pending at the attempt that was evaluated;
+      // otherwise the operator's action stands and the item is left exactly as it is.
+      if (res.reason === 'seam-failed') {
+        let itemNow;
+        try {
+          itemNow = store.getItem(id);
+        } catch (error) {
+          return { ok: false, reason: 'record-failed', error: oneLine(error), item: id, integrated, parked };
+        }
+        if (!itemNow || itemNow.state !== 'integration-pending' || itemNow.attempt !== res.attempt) continue;
+      }
       try {
         store.transition(id, 'parked', { actor, parkTag, reason: res.error ?? res.reason, data: { plan, error: res.error ?? res.reason } });
       } catch (error) {

@@ -108,6 +108,37 @@ test('intake: invalid plans insert zero rows and report every error together', (
   } finally { done(); }
 });
 
+test('intake: a new item may not depend on an integrated item; a done target stays fine', () => {
+  const { store, done } = fresh('dep-integrated');
+  try {
+    // A plan whose first item reaches `integrated` on its own branch.
+    const first = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, first.plan.id, first.sha256, 'test');
+    store.q("UPDATE items SET state = 'integrated' WHERE id = ?").run(first.mapping.a);
+    // A new plan may not depend on it: the store counts an integrated prerequisite only
+    // within its own plan, so the dependent would stay blocked forever.
+    assert.throws(
+      () => submitPlan(store, {
+        project: 'alpha',
+        goal: { id: 'g2', text: 'After the integration' },
+        items: [{ id: 'next', ...baseItem({ allowlist: ['next.mjs'], depends_on: [first.mapping.a] }) }],
+      }, 'test'),
+      (/** @type {any} */ e) => e.code === 'foreman-bad-plan' &&
+        e.details.join('\n').includes(`items (next).depends_on: ${first.mapping.a} is integrated on its plan branch and only counts once it is done`),
+    );
+    // A done target is still accepted.
+    store.q("UPDATE items SET state = 'done' WHERE id = ?").run(first.mapping.a);
+    const okPlan = submitPlan(store, {
+      project: 'alpha',
+      goal: { id: 'g2', text: 'After the integration' },
+      items: [{ id: 'next', ...baseItem({ allowlist: ['next.mjs'], depends_on: [first.mapping.a] }) }],
+    }, 'test');
+    assert.equal(okPlan.mapping.next, 'alpha-0003');
+    assert.deepEqual(store.getItem('alpha-0003').depends_on, [first.mapping.a]);
+  } finally { done(); }
+});
+
 test('intake: plan approval gates dispatch; wrong sha refused; edit and replacement supersede', () => {
   const { store, done } = fresh('plan-life');
   try {

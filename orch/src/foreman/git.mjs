@@ -509,15 +509,21 @@ const ZERO_SHA = '0000000000000000000000000000000000000000';
  * directory would silently override an existing packed ref. A missing `packed-refs` file
  * stays fine: loose refs still resolve, and repositories without packed refs can still
  * create branches.
+ *
+ * With `packedRefsRequired: true` (a read that must see packed refs, currently only
+ * refAbsent), the same uncopyable `packed-refs` makes every run fail instead: the caller
+ * reports unknown, never absence, for a name it could not see in the packed file. Other
+ * readers keep their behaviour: they see the loose refs and miss the packed ones.
  * @param {string} repo the project's main checkout
  * @param {(run: (args: string[], options?: {timeout?: number, maxBuffer?: number, env?: Record<string, string>}) => import('node:child_process').SpawnSyncReturns<string>) => any} fn
- * @param {{write?: boolean}} [options]
+ * @param {{write?: boolean, packedRefsRequired?: boolean}} [options]
  */
-function withRealRefs(repo, fn, { write = false } = {}) {
+function withRealRefs(repo, fn, { write = false, packedRefsRequired = false } = {}) {
+  const failedRun = (message) => /** @type {any} */ (() => ({ status: -1, stdout: '', stderr: message, error: new Error(message) }));
   const inspection = openInspection(repo);
   if ('error' in inspection) {
     // A git setup failure behaves like a failed git run, never like an empty success.
-    return fn(/** @type {any} */ (() => ({ status: -1, stdout: '', stderr: inspection.error, error: new Error(inspection.error) })));
+    return fn(failedRun(inspection.error));
   }
   try {
     const refs = path.join(inspection.root, 'git', 'refs');
@@ -532,6 +538,9 @@ function withRealRefs(repo, fn, { write = false } = {}) {
     } catch { /* handled below: missing, or present but not a regular file of a sensible size */ }
     if (write && !packedCopied && fs.existsSync(packedPath)) {
       return { ok: false, error: 'refused: packed-refs exists but could not be copied into the inspection, so packed refs are invisible; refusing a ref write that could override one' };
+    }
+    if (packedRefsRequired && !packedCopied && fs.existsSync(packedPath)) {
+      return fn(failedRun('refused: packed-refs exists but could not be copied into the inspection, so packed refs are invisible'));
     }
     return fn(inspection.run);
   } finally {
@@ -558,10 +567,14 @@ export function resolveCommit(repo, ref) {
 
 /**
  * True only when git positively says `ref` does not exist: `show-ref --verify --quiet`
- * exits 1 exactly for a missing ref. Every other outcome (an existing ref, a git setup
+ * exits 1 exactly for a missing ref, and a follow-up `symbolic-ref -q` in the same run
+ * confirms the name is not a symbolic ref either (show-ref also exits 1 for a symbolic
+ * ref that exists but dangles). Every other outcome (an existing ref, a git setup
  * failure, a timeout, any other exit status) is false, because absence is never inferred
  * from an error. Refs that are empty, longer than 256 characters or start with `-` are
- * refused the way resolveCommit refuses them (false).
+ * refused the way resolveCommit refuses them (false). The read also refuses, exactly like
+ * a ref write, when packed-refs exists but could not be copied: a name that lives only in
+ * the packed file must not be reported absent.
  * @param {string} repo the project's main checkout
  * @param {string} ref a full ref (refs/heads/...)
  * @returns {boolean}
@@ -570,8 +583,13 @@ export function refAbsent(repo, ref) {
   if (typeof ref !== 'string' || !ref || ref.length > 256 || ref.startsWith('-')) return false;
   return withRealRefs(repo, (run) => {
     const r = run(['show-ref', '--verify', '--quiet', '--', ref]);
-    return r.status === 1;
-  });
+    if (r.status !== 1) return false;
+    // show-ref --verify also exits 1 for a symbolic ref that exists but dangles, so ask
+    // git directly: exit 0 means the name exists as a symbolic ref, exit 1 means it is
+    // really absent, anything else is unknown.
+    const sym = run(['symbolic-ref', '-q', '--', ref]);
+    return sym.status === 1;
+  }, { packedRefsRequired: true });
 }
 
 /**

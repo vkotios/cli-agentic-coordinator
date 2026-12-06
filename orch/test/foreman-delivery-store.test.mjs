@@ -377,6 +377,8 @@ test('deliveries: begin, list and finish write rows and events, and every refusa
   try {
     const res = submitPlan(store, plan(), 'test');
     const sha = 'a'.repeat(40);
+    // An integrate delivery may only begin for an integration-pending item.
+    store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(res.mapping.a);
     const delivery = store.beginDelivery({ plan: res.plan.id, item: res.mapping.a, kind: 'integrate', beforeSha: sha, targetSha: 'b'.repeat(40), data: { note: 'first' }, actor: 'test' });
     assert.equal(delivery.state, 'preparing');
     assert.equal(delivery.plan_id, res.plan.id);

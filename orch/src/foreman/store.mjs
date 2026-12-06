@@ -739,14 +739,13 @@ export class Store {
         if (row.plan_id !== plan) throw new OrchError(`item ${item} does not belong to plan ${plan}`, 'foreman-bad-delivery');
       }
       // L3c seam guard, inside the transaction: an integrate delivery may only begin while
-      // the item is still integration-pending. An item that already left integration-pending
-      // (its item-integration-pending event is recorded) must not get a new preparing row,
-      // or the ref could move for an item the store no longer records as pending.
+      // the item is integration-pending, whoever calls and whether the item ever was
+      // pending before. An item that is not integration-pending right now must not get a
+      // new preparing row, or the ref could move for an item the store does not record as
+      // pending.
       if (kind === 'integrate') {
         const state = item === null || item === undefined ? null : (this.q('SELECT state FROM items WHERE id = ?').get(item)?.state ?? null);
-        const leftPending = item !== null && item !== undefined &&
-          !!this.q("SELECT 1 FROM events WHERE item = ? AND kind = 'item-integration-pending' LIMIT 1").get(item);
-        if (state !== 'integration-pending' && (item === null || item === undefined || leftPending)) {
+        if (state !== 'integration-pending') {
           throw new OrchError(`an integrate delivery needs an integration-pending item, but item ${item ?? '(none)'} is ${state ?? 'missing'}`, 'foreman-bad-transition');
         }
       }
@@ -848,6 +847,8 @@ export class Store {
    * `accepted-restore:<item>` record names its review id), the accepted restored snapshot
    * tuple replaces the reviewed one, because the reviews row keeps the pre-revert
    * evidence; a restore that cannot be matched to the passing review refuses the input.
+   * A record bound to an EARLIER review of this item is retired: the record outlived the
+   * review it authorized, so the current passing review's own tuple is used.
    * @param {string} item
    * @returns {{receiptId: string, snapshot: {sha: string, tree: string, baseline: string}}|null}
    */
@@ -859,11 +860,19 @@ export class Store {
     // An advice restore bound to this passing review replaces the reviewed tuple: the
     // accepted-restore record is the binding authority (the reviews row keeps the
     // pre-revert evidence). A restore record that cannot be matched to the passing review
-    // (wrong review id, unreadable, malformed tuple) refuses the input.
+    // (wrong review id, unreadable, malformed tuple) refuses the input, unless it names an
+    // earlier review of this item: that record is retired and the passing review's own
+    // tuple is used instead.
     const raw = this.kvGet(`accepted-restore:${item}`);
     if (raw !== null) {
       let restored = null;
       try { restored = JSON.parse(raw); } catch { restored = null; }
+      const boundId = restored && (typeof restored.reviewId === 'string' || typeof restored.reviewId === 'number') ? restored.reviewId : null;
+      const retired = boundId !== null && String(boundId) !== String(review.id) &&
+        !!this.q('SELECT 1 FROM reviews WHERE id = ? AND item = ?').get(boundId, item) && Number(boundId) < Number(review.id);
+      if (retired) {
+        return { receiptId: String(review.id), snapshot: { sha: review.snapshot, tree: review.snapshot_tree, baseline: review.baseline } };
+      }
       if (!restored || restored.reviewId !== review.id ||
           typeof restored.snapshot !== 'string' || !restored.snapshot ||
           typeof restored.tree !== 'string' || !restored.tree ||
