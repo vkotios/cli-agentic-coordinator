@@ -28,7 +28,7 @@ import { cmdClaim, cmdRelease, readClaim } from '../src/claims.mjs';
 
 // ---- fixtures ------------------------------------------------------------------------
 
-function baseSetup(t, name) {
+function baseSetup(t, name, files = { 'a.txt': 'one\n' }) {
   const base = path.join(TEST_ROOT, `fm-canary-${name}-${crypto.randomBytes(3).toString('hex')}`);
   fs.mkdirSync(base, { recursive: true });
   const store = Store.open(base);
@@ -37,7 +37,7 @@ function baseSetup(t, name) {
     fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   const repo = path.join(base, 'repo');
-  const A = makeRepo(repo, { 'a.txt': 'one\n' });
+  const A = makeRepo(repo, files);
   g(repo, 'config', 'core.autocrlf', 'false'); // content checks compare bytes; never inherit a converting checkout
   addProject(store, { id: 'alpha', repo }, 'test');
   return { base, store, repo, A };
@@ -127,15 +127,52 @@ function setSettings(store, over = {}) {
 
 const deliveryOn = { enabled: true, projects: { alpha: {} } };
 
-/** A dispatcher with the REAL seam path: no injected seam, `call` is the real makeCall. */
+/** A dispatcher with the REAL seam path: no injected seam, `call` is the real makeCall. Every
+ * worktree path a real `worktree create` call returns is captured on fx.seamWorktrees so the
+ * cleanup invariants can assert the directory is gone from disk. */
 function realDispatcher(fx, wrapCall = null) {
   const real = makeCall(fx.base);
-  const call = wrapCall ? (argv, opts) => wrapCall(real, argv, opts) : real;
+  fx.seamWorktrees = [];
+  const capture = async (argv, opts) => {
+    const r = await real(argv, opts);
+    if (Array.isArray(argv) && argv[0] === 'worktree' && argv[1] === 'create' && r && r.ok === true && typeof r.out?.path === 'string') {
+      fx.seamWorktrees.push(r.out.path);
+    }
+    return r;
+  };
+  const call = wrapCall ? (argv, opts) => wrapCall(capture, argv, opts) : capture;
   return new Dispatcher({ store: fx.store, stateRoot: fx.base, call, reviewQualified: () => true, reviewRouteFacts: () => null });
 }
 
 const eventsOf = (store, kind) => store.events().filter((e) => e.kind === kind);
 const worktreeCount = (repo) => g(repo, 'worktree', 'list').trim().split(/\r?\n/).length;
+
+/** A check script that records every branch ref of the checkout it runs in -- the seam
+ * worktree shares the repository, so the plan branch ref it sees is the real one -- into
+ * `log`, one `<sha> <refname>` line per ref. */
+const recordRefs = (log) => `require('fs').appendFileSync(${JSON.stringify(log)}, require('child_process').execSync('git for-each-ref refs/heads --format="%(objectname) %(refname)"'));`;
+
+/** The plan branch tips a check recorded, in order: the sha of every recorded line that
+ * names the plan ref. Empty when the check never ran or recorded nothing. */
+function recordedTips(log, ref) {
+  let text;
+  try { text = fs.readFileSync(log, 'utf8'); } catch { return []; }
+  return text.split(/\r?\n/).filter((line) => line.endsWith(` ${ref}`)).map((line) => line.split(' ')[0]);
+}
+
+/** No seam resource remains: no scratch record, no worktree beyond the main checkout, no
+ * seam branch, and every worktree directory the real seam created during the test is gone
+ * from disk (the paths are captured from the real `worktree create` calls). */
+function assertNoSeamResources(fx) {
+  const scratches = fx.store.q("SELECT key FROM kv WHERE key LIKE 'seam-scratch:%'").all();
+  assert.deepEqual(scratches, [], 'no seam-scratch kv record is left');
+  const worktrees = g(fx.repo, 'worktree', 'list').trim().split(/\r?\n/);
+  assert.equal(worktrees.length, 1, `only the main checkout remains in git worktree list: ${worktrees.join(' | ')}`);
+  assert.equal(g(fx.repo, 'branch', '--list', 'orch/*seam*').trim(), '', 'no orch/*seam* branch is left');
+  for (const wt of fx.seamWorktrees ?? []) {
+    assert.equal(fs.existsSync(wt), false, `the seam worktree directory is gone from disk: ${wt}`);
+  }
+}
 
 /** The cleanup invariants every test asserts at the end (and between ticks where useful). */
 function assertClean(fx, planId) {
@@ -145,11 +182,7 @@ function assertClean(fx, planId) {
     const claim = readClaim(cfg, wp);
     assert.equal(claim.state, 'absent', `no claim is held for ${wp} (found ${claim.state})`);
   }
-  const scratches = fx.store.q("SELECT key FROM kv WHERE key LIKE 'seam-scratch:%'").all();
-  assert.deepEqual(scratches, [], 'no seam-scratch kv record is left');
-  const worktrees = g(fx.repo, 'worktree', 'list').trim().split(/\r?\n/);
-  assert.equal(worktrees.length, 1, `only the main checkout remains in git worktree list: ${worktrees.join(' | ')}`);
-  assert.equal(g(fx.repo, 'branch', '--list', 'orch/*seam*').trim(), '', 'no orch/*seam* branch is left');
+  assertNoSeamResources(fx);
 }
 
 // ---- canary 1: the happy path ----------------------------------------------------------
@@ -161,8 +194,12 @@ test('canary 1: two overlapping items integrate on consecutive ticks; the second
   // when the predecessor check runs inside the second item's seam on the assembled tree.
   const markerLog = path.join(fx.base, 'marker.log');
   const marker = () => { try { return fs.readFileSync(markerLog, 'utf8'); } catch { return ''; } };
-  const aCheck = `require('fs').appendFileSync(${JSON.stringify(markerLog)}, 'a:' + (require('fs').existsSync('shared/b.txt') ? '1' : '0') + String.fromCharCode(10));`;
-  const bCheck = `require('fs').appendFileSync(${JSON.stringify(markerLog)}, 'b' + String.fromCharCode(10));`;
+  // Each check also records the branch refs visible from its own checkout, so the test can
+  // prove the plan ref had not moved yet while the check was running.
+  const refLogA = path.join(fx.base, 'ref-a.log');
+  const refLogB = path.join(fx.base, 'ref-b.log');
+  const aCheck = `require('fs').appendFileSync(${JSON.stringify(markerLog)}, 'a:' + (require('fs').existsSync('shared/b.txt') ? '1' : '0') + String.fromCharCode(10)); ${recordRefs(refLogA)}`;
+  const bCheck = `require('fs').appendFileSync(${JSON.stringify(markerLog)}, 'b' + String.fromCharCode(10)); ${recordRefs(refLogB)}`;
   const { planId, ids, ref } = makePlan(fx, [
     { id: 'a', ...baseItem({ allowlist: ['shared/'], acceptance: [{ kind: 'command', argv: ['node', '-e', aCheck] }] }) },
     { id: 'b', ...baseItem({ title: 'Second thing', allowlist: ['shared/'], acceptance: [{ kind: 'command', argv: ['node', '-e', bCheck] }], depends_on: ['a'] }) },
@@ -179,6 +216,7 @@ test('canary 1: two overlapping items integrate on consecutive ticks; the second
   const first = g(fx.repo, 'rev-parse', ref).trim();
   assert.equal(fx.store.getPlan(planId).head_sha, first, 'the plan head is recorded after tick 1');
   assert.equal(marker(), 'a:0\n', 'the first item check ran once, without the second item file visible');
+  assert.deepEqual(recordedTips(refLogA, ref), [fx.A], "the first item's own check saw the plan ref still at the pre-integration tip");
   assertClean(fx, planId);
 
   await d.tick();
@@ -190,13 +228,17 @@ test('canary 1: two overlapping items integrate on consecutive ticks; the second
   assert.equal(g(fx.repo, 'show', `${head}:shared/a.txt`), 'from a\n', 'the assembled tree carries the first item change');
   assert.equal(g(fx.repo, 'show', `${head}:shared/b.txt`), 'from b\n', 'the assembled tree carries the second item change');
   assert.equal(marker(), 'a:0\nb\na:1\n', 'the second seam ran its own check and then the first item check against the assembled tree');
+  assert.deepEqual(recordedTips(refLogB, ref), [first], "the second item's own check saw the plan ref still at the first commit");
+  assert.deepEqual(recordedTips(refLogA, ref), [fx.A, first], 'the predecessor check inside the second seam saw the ref at the first commit, not at the commit it was about to create');
   assertClean(fx, planId);
 });
 
 // ---- canary 2: a textual conflict parks base-stale --------------------------------------
 
 test('canary 2: two items editing the same line differently - the second parks base-stale on tick 2 and the ref is unchanged by it', { timeout: 150000 }, async (t) => {
-  const fx = baseSetup(t, 'conflict');
+  // same.txt exists in the baseline, so both snapshots MODIFY it differently: a real
+  // textual conflict, not two unrelated file additions that could never collide.
+  const fx = baseSetup(t, 'conflict', { 'a.txt': 'one\n', 'same.txt': 'base\n' });
   const { planId, ids, ref } = makePlan(fx, [
     { id: 'a', ...baseItem({ allowlist: ['same.txt'] }) },
     { id: 'b', ...baseItem({ title: 'Second thing', allowlist: ['same.txt'], depends_on: ['a'] }) },
@@ -210,14 +252,16 @@ test('canary 2: two items editing the same line differently - the second parks b
   await d.tick();
   assert.equal(fx.store.getItem(ids.a).state, 'integrated', 'the first item integrated');
   const first = g(fx.repo, 'rev-parse', ref).trim();
+  assertClean(fx, planId);
 
   await d.tick();
   const parked = fx.store.getItem(ids.b);
   assert.equal(parked.state, 'parked', 'the second item parked');
   assert.equal(parked.park_tag, 'base-stale', 'the park tag is base-stale');
+  assert.equal(parked.park_reason, 'conflict', 'the park reason names the textual conflict');
   assert.equal(g(fx.repo, 'rev-parse', ref).trim(), first, 'the ref is unchanged by the parked item');
-  const doneForB = fx.store.listDeliveries({ plan: planId, state: 'done' }).filter((row) => row.item === ids.b);
-  assert.deepEqual(doneForB, [], 'no done delivery row for the parked item');
+  const rowsForB = fx.store.listDeliveries({ plan: planId }).filter((row) => row.item === ids.b);
+  assert.deepEqual(rowsForB, [], 'no delivery row of any state exists for the second item');
   assert.equal(fx.store.getItem(ids.a).state, 'integrated', 'the first item stays integrated');
   assertClean(fx, planId);
 });
@@ -226,8 +270,12 @@ test('canary 2: two items editing the same line differently - the second parks b
 
 test('canary 3a: an acceptance command that fails on the assembled commit parks check-failed with the command in the reason', { timeout: 150000 }, async (t) => {
   const fx = baseSetup(t, 'check-failed');
+  // The failing check first records the branch refs visible from its own checkout, so the
+  // test can prove the plan ref had not moved yet while the failing check was running.
+  const refLog = path.join(fx.base, 'ref-a.log');
+  const failCheck = `${recordRefs(refLog)} process.exit(1);`;
   const { planId, ids, ref } = makePlan(fx, [
-    { id: 'a', ...baseItem({ allowlist: ['a.mjs'], acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(1)'] }] }) },
+    { id: 'a', ...baseItem({ allowlist: ['a.mjs'], acceptance: [{ kind: 'command', argv: ['node', '-e', failCheck] }] }) },
   ], 'g1');
   pendingItem(fx, 'a', 'snap-a', { 'a.txt': 'changed\n' });
   setSettings(fx.store, { integratePlanItems: true, delivery: deliveryOn });
@@ -237,8 +285,9 @@ test('canary 3a: an acceptance command that fails on the assembled commit parks 
   const parked = fx.store.getItem(ids.a);
   assert.equal(parked.state, 'parked', 'the item parked');
   assert.equal(parked.park_tag, 'check-failed', 'the park tag is check-failed');
-  assert.match(parked.park_reason, /node -e process\.exit\(1\)/, 'the reason names the command');
+  assert.match(parked.park_reason, /process\.exit\(1\)/, 'the reason names the command');
   assert.match(parked.park_reason, /exited 1/, 'the reason names the exit');
+  assert.deepEqual(recordedTips(refLog, ref), [fx.A], 'the failing check saw the plan ref still at the pre-integration tip');
   assert.equal(g(fx.repo, 'rev-parse', ref).trim(), fx.A, 'the ref is unchanged');
   assert.deepEqual(fx.store.listDeliveries({ plan: planId }), [], 'no delivery row exists');
   assertClean(fx, planId);
@@ -266,6 +315,7 @@ test('canary 3b: two independently passing items whose combination fails the ear
   await d.tick();
   assert.equal(fx.store.getItem(ids.a).state, 'integrated', 'the first item integrated (its check passes alone)');
   const first = g(fx.repo, 'rev-parse', ref).trim();
+  assertClean(fx, planId);
 
   await d.tick();
   const parked = fx.store.getItem(ids.b);
@@ -274,6 +324,25 @@ test('canary 3b: two independently passing items whose combination fails the ear
   assert.match(parked.park_reason, /exited 1/, 'the reason names the failing predecessor check');
   assert.equal(g(fx.repo, 'rev-parse', ref).trim(), first, 'the ref stays at the first item commit');
   assert.equal(fx.store.getItem(ids.a).state, 'integrated', 'the first item stays integrated');
+  assertClean(fx, planId);
+});
+
+test('canary 3c: an acceptance command that exceeds its explicit per-check timeout parks check-failed and the ref never moves', { timeout: 150000 }, async (t) => {
+  const fx = baseSetup(t, 'timeout');
+  const { planId, ids, ref } = makePlan(fx, [
+    { id: 'a', ...baseItem({ allowlist: ['a.mjs'], acceptance: [{ kind: 'command', argv: ['node', '-e', 'setInterval(()=>{},1000)'], timeout_s: 2 }] }) },
+  ], 'g1');
+  pendingItem(fx, 'a', 'snap-a', { 'a.txt': 'changed\n' });
+  setSettings(fx.store, { integratePlanItems: true, delivery: deliveryOn });
+  const d = realDispatcher(fx);
+
+  await d.tick();
+  const parked = fx.store.getItem(ids.a);
+  assert.equal(parked.state, 'parked', 'the item parked');
+  assert.equal(parked.park_tag, 'check-failed', 'the park tag is check-failed');
+  assert.match(parked.park_reason, /timed out/, 'the reason names the timeout');
+  assert.equal(g(fx.repo, 'rev-parse', ref).trim(), fx.A, 'the ref is unchanged');
+  assert.deepEqual(fx.store.listDeliveries({ plan: planId }), [], 'no delivery row exists');
   assertClean(fx, planId);
 });
 
@@ -379,9 +448,11 @@ test('canary 6: a claim held by another actor makes the seam unavailable - no pa
   assert.equal(ticks[0].data.reason, 'seam-unavailable', 'the tick recorded a transient seam failure');
   assert.equal(ticks[0].data.parked, 0);
   assert.equal(ticks[0].data.integrated, 0);
-  assert.equal(readClaim(cfg, wp).value.by, 'owner', 'the foreign claim was not touched');
-  assert.equal(fx.store.kvGet(`seam-scratch:${itemId}`), null, 'the refused seam left no scratch record');
-  assert.equal(worktreeCount(fx.repo), 1, 'no worktree was created');
+  const held = readClaim(cfg, wp);
+  assert.equal(held.state, 'ok', 'the foreign claim is still held');
+  assert.equal(held.value.by, 'owner', 'the foreign claim was not touched');
+  assert.equal(held.value.token, foreignToken, 'the foreign claim token is unchanged');
+  assertNoSeamResources(fx);
 
   await cmdRelease(cfg, { _: [wp], by: 'owner' }, { log() {} });
   await d.tick();
