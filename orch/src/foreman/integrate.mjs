@@ -419,6 +419,18 @@ export function reconcileIntegrations(input) {
   } catch (error) {
     return { ok: false, reason: 'record-failed', error: oneLine(error) };
   }
+  if (planRow && !isLivePlanState(planRow.state)) {
+    // A plan that left its live states with an integrate row still `preparing` (replaced,
+    // failed or abandoned after the crash) would otherwise strand the item: the in-flight guard
+    // keeps it integration-pending while no reconcile can ever resolve the row. The row is
+    // abandoned with the evidence of why; nothing is completed and no ref is touched here.
+    try {
+      for (const row of store.listDeliveries({ plan, state: 'preparing' })) {
+        if (row.kind !== 'integrate') continue;
+        try { store.finishDelivery(row.id, 'abandoned', { reason: 'plan-not-live', plan_state: planRow.state }, actor); } catch { /* the row stays preparing and the next tick retries */ }
+      }
+    } catch { /* an unreadable store is reported by the normal path below */ }
+  }
   if (!planRow || !isLivePlanState(planRow.state) || typeof planRow.branch !== 'string' || !planRow.branch) {
     return { ok: false, reason: 'plan-not-ready', error: `plan ${plan} is not a live plan with a branch` };
   }

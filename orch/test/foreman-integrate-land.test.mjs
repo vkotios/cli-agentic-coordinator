@@ -829,3 +829,20 @@ test('integratePlanItems: an item that parks consumes the limit, so the next ite
   assert.equal(res.more, true, 'the second item is still waiting');
   assert.equal(store.getItem(itemId2).state, 'integration-pending');
 });
+
+test('reconcileIntegrations: a plan that left its live states abandons its preparing integrate row so the item is not stranded', (t) => {
+  const { repo, store, planId, itemId, ref, A } = setup(t, 'reconcile-nonlive');
+  pending(store, itemId);
+  const C = commitTree(repo, treeOf(repo, A), A, 'target');
+  const row = store.beginDelivery({ plan: planId, item: itemId, kind: 'integrate', beforeSha: A, targetSha: C, data: { ref, receipt: 'r-nl', mode: 'fast-forward' }, actor: 'test' });
+  // The plan leaves its live states behind the Foreman's back (a replacement plan or a forced abandon in another process).
+  store.q("UPDATE plans SET state = 'failed' WHERE id = ?").run(planId);
+  assert.throws(() => store.transition(itemId, 'parked', { actor: 'test', parkTag: 'operator', reason: 'x' }), (e) => /** @type {any} */ (e).code === 'foreman-integration-in-flight');
+  const rec = /** @type {any} */ (reconcileIntegrations({ store, repo, plan: planId, actor: 'test' }));
+  assert.equal(rec.ok, false);
+  assert.equal(rec.reason, 'plan-not-ready');
+  assert.equal(store.getDelivery(row.id).state, 'abandoned', 'the row is abandoned with its evidence');
+  assert.equal(store.getDelivery(row.id).data.reason, 'plan-not-live');
+  store.transition(itemId, 'parked', { actor: 'test', parkTag: 'operator', reason: 'now possible' });
+  assert.equal(store.getItem(itemId).state, 'parked');
+});
