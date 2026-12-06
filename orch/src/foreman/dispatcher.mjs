@@ -836,18 +836,17 @@ export class Dispatcher {
     if (correction) assertCorrection();
     // L2: a new launch of a plan item of a delivery-enabled project starts from the plan
     // branch tip, so the branch is ensured before the claim is taken. When the base cannot
-    // be brought up to date the run is abandoned and the item parks `base-stale`; when the
-    // plan left its live states in between (a replacement plan or a goal change submitted
-    // from another process) the run is abandoned and the item goes back to `ready`. No
-    // claim was taken, no worktree is created and there is nothing to release.
+    // be brought up to date the run is abandoned; transient fetch failures and a plan that
+    // left its live states return the item to `ready`, while a confirmed stale base parks it.
+    // No claim was taken, no worktree is created and there is nothing to release.
     const deliveryCfg = deliveryFor(settings, project.id);
     let planBase = null;
     if (!correction && item.plan_id && deliveryCfg) {
       const ensured = await ensurePlanBranch({ store: this.store, planId: item.plan_id, project, delivery: deliveryCfg, fetchBase: this.fetchBase, actor });
       if (!ensured.ok) {
-        if (ensured.notLive) {
+        if (ensured.notLive || ensured.transient) {
           this.store.tx(() => {
-            this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { plan_base: 'not-live', reason: ensured.reason } });
+            this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { plan_base: ensured.transient ? 'fetch-unavailable' : 'not-live', reason: ensured.reason } });
             if (this.store.getItem(item.id).state === 'running') this.store.transition(item.id, 'ready', { actor, reason: ensured.reason });
           });
           return;

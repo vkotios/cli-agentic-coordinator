@@ -1720,19 +1720,20 @@ test('dispatcher L2: a correction of a plan item never ensures the plan branch',
   assert.ok(runRow.run_id, 'the correction started a worker (worker run id recorded)');
 });
 
-test('dispatcher L2: a throwing fetch, a refused fetch and a diverged base each park base-stale with their reason', { timeout: 150000 }, async (t) => {
-  /** @type {Array<[string, (o: {repo: string, head: string}) => any, RegExp]>} */
+test('dispatcher L2: transient fetch failures retry ready and permanent failures park base-stale', { timeout: 150000 }, async (t) => {
+  /** @type {Array<[string, (o: {repo: string, head: string}) => any, RegExp, boolean]>} */
   const cases = [
-    ['fetch-throws', () => async () => { throw new Error('boom'); }, /fetch failed: boom/],
-    ['fetch-refuses', () => async () => ({ ok: false, reason: 'no network' }), /no network/],
+    ['fetch-throws', () => async () => { throw new Error('boom'); }, /fetch failed: boom/, true],
+    ['fetch-transient', () => async () => ({ ok: false, transient: true, reason: 'busy' }), /busy/, true],
+    ['fetch-refuses', () => async () => ({ ok: false, reason: 'missing branch' }), /missing branch/, false],
     ['diverged', ({ repo, head }) => {
       fs.writeFileSync(path.join(repo, 'c.txt'), 'three\n');
       gitOut(repo, 'add', '-A');
       gitOut(repo, 'commit', '-m', 'local advance'); // the local default branch moves past the fetched tip
       return async () => ({ ok: true, sha: head });
-    }, /base is stale/],
+    }, /base is stale/, false],
   ];
-  for (const [name, makeFetch, pattern] of cases) {
+  for (const [name, makeFetch, pattern, transient] of cases) {
     const { repo, store, call, make } = setup(t, `fm-l2b-stale-${name}`, { settings: DELIVERY_ON });
     const res = addPlan(store, [{ id: 'a', ...planItem() }]);
     const head = gitOut(repo, 'rev-parse', 'HEAD');
@@ -1741,12 +1742,13 @@ test('dispatcher L2: a throwing fetch, a refused fetch and a diverged base each 
     const d = make({ call: wrapped, fetchBase });
     await d.launchNext(d.settings);
     const it = store.getItem(res.mapping.a);
-    assert.equal(it.state, 'parked', name);
-    assert.equal(it.park_tag, 'base-stale', name);
-    assert.match(it.park_reason, pattern, name);
+    assert.equal(it.state, transient ? 'ready' : 'parked', name);
+    if (transient) assert.equal(it.park_tag, null, name);
+    else assert.equal(it.park_tag, 'base-stale', name);
+    if (!transient) assert.match(it.park_reason, pattern, name);
     const run = store.currentRun(it.id);
     assert.equal(run.state, 'abandoned', name);
-    assert.equal(run.result.plan_base, 'stale', name);
+    assert.equal(run.result.plan_base, transient ? 'fetch-unavailable' : 'stale', name);
     assert.deepEqual(bases, [], `${name}: no worktree was created`);
     assert.equal(readClaim(d.cfg, it.id).state, 'absent', `${name}: no claim is held`);
   }

@@ -38,7 +38,7 @@ function fullRef(branch) {
 /**
  * The contract of the injected fetch: after a fetch, the remote's `branch` points to `sha`
  * and its objects are already present in `repo`.
- * @typedef {(input: {repo: string, remote: string, branch: string}) => Promise<{ok: boolean, sha?: string, reason?: string}>} FetchBase
+ * @typedef {(input: {repo: string, remote: string, branch: string}) => Promise<{ok: boolean, sha?: string, reason?: string, transient?: boolean}>} FetchBase
  */
 
 /**
@@ -97,7 +97,7 @@ function nullReason(git, repo, fallback) {
  *   5. the ref is created through hardened git, read back, and only then recorded (a failed
  *      read-back or a transient recording failure leaves the row `preparing`).
  * @param {{store: any, planId: string, project: {repo: string, default_branch: string}, delivery: any, fetchBase: FetchBase|null, actor: string, git?: PlanBranchGit}} param0
- * @returns {Promise<{ok: boolean, sha?: string, created?: boolean, reason?: string, notLive?: boolean}>}
+ * @returns {Promise<{ok: boolean, sha?: string, created?: boolean, reason?: string, notLive?: boolean, transient?: boolean}>}
  */
 export async function ensurePlanBranch({ store, planId, project, delivery, fetchBase, actor, git = { resolveCommit, isAncestor, createRef, checkRepo, refAbsent } }) {
   const repo = project.repo;
@@ -193,9 +193,9 @@ export async function ensurePlanBranch({ store, planId, project, delivery, fetch
   try {
     fetched = await fetchBase({ repo, remote: delivery.remote, branch: project.default_branch });
   } catch (error) {
-    return { ok: false, reason: `fetch failed: ${String(error && error.message ? error.message : error)}` };
+    return { ok: false, transient: true, reason: `fetch failed: ${String(error && error.message ? error.message : error)}` };
   }
-  if (!fetched || fetched.ok !== true) return { ok: false, reason: String(fetched?.reason ?? 'fetch failed') };
+  if (!fetched || fetched.ok !== true) return { ok: false, ...(fetched?.transient === true ? { transient: true } : {}), reason: String(fetched?.reason ?? 'fetch failed') };
   const sha = typeof fetched.sha === 'string' ? fetched.sha.toLowerCase() : '';
   if (!SHA40.test(sha)) return { ok: false, reason: `fetch returned an invalid sha: ${JSON.stringify(fetched.sha ?? null)}` };
   if (git.resolveCommit(repo, sha) !== sha) return { ok: false, reason: nullReason(git, repo, `the fetched commit ${sha} is not present in the repository`) };

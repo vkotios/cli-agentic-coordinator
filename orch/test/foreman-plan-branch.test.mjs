@@ -346,6 +346,7 @@ test('ensurePlanBranch: fetch failures, bad shas and an invalid remote each fail
   const cases = [
     ['no fetch configured', null, null],
     ['fetch throws', async () => { throw new Error('boom'); }, /fetch failed: boom/],
+    ['fetch transient', async () => ({ ok: false, transient: true, reason: 'busy' }), /busy/],
     ['fetch refuses', async () => ({ ok: false, reason: 'no network' }), /no network/],
     ['bad sha', async () => ({ ok: true, sha: 'zz' }), /invalid sha/],
     ['sha not present locally', async () => ({ ok: true, sha: 'c'.repeat(40) }), /not present/],
@@ -356,6 +357,7 @@ test('ensurePlanBranch: fetch failures, bad shas and an invalid remote each fail
     const before = snapshotRefs(repo);
     const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase, actor: 'test' });
     assert.equal(result.ok, false, name);
+    if (name === 'fetch throws' || name === 'fetch transient') assert.equal(result.transient, true, name);
     if (pattern) assert.match(result.reason, pattern, name);
     assert.equal(store.getPlan(res.plan.id).branch, null, name);
     assert.equal(store.listDeliveries({ plan: res.plan.id }).length, 0, name);
