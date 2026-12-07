@@ -1,0 +1,222 @@
+// Slice 2 (L7 interfaces): CLI `orch foreman plan show|review|fix-item|feedback-resolve`,
+// `orch foreman settings --delivery|--integrate-plan-items`, and MCP `foreman_plan_*` / `foreman_items` (L7-1..L7-5).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { TEST_ROOT, orch } from './helpers.mjs';
+import { makeRepo, commitAll, g } from './wf-helpers.mjs';
+import { Store } from '../src/foreman/store.mjs';
+import { addProject, submitPlan, approvePlan } from '../src/foreman/api.mjs';
+import { readSettings } from '../src/foreman/settings.mjs';
+import { fixtureTask } from './foreman-fixtures.mjs';
+import { planBranchName } from '../src/foreman/plan-branch.mjs';
+import { TOOLS, toolList, toArgv, callTool } from '../src/mcp.mjs';
+
+function makeEnv(t, name) {
+  const root = path.join(TEST_ROOT, `fm-l7-${name}-${crypto.randomBytes(3).toString('hex')}`);
+  fs.mkdirSync(root, { recursive: true });
+  const repo = path.join(root, 'repo');
+  const A = makeRepo(repo, { 'README.md': 'base\n' });
+  const store = Store.open(root);
+  addProject(store, { id: 'alpha', repo }, 'test');
+  t.after(() => {
+    try { store.close(); } catch { /* closed */ }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  return { root, repo, store, A };
+}
+
+test('CLI foreman settings supports --delivery (with L7-3 project check) and --integrate-plan-items', async (t) => {
+  const { root, store } = makeEnv(t, 'settings');
+  store.close();
+
+  const badProj = await orch([
+    'foreman', 'settings', '--state-root', root,
+    '--delivery', JSON.stringify({ enabled: true, projects: { unregistered: {} } }),
+    '--json',
+  ]);
+  assert.notEqual(badProj.code, 0);
+  assert.match(badProj.stderr + badProj.stdout, /unknown project/i);
+
+  const okSet = await orch([
+    'foreman', 'settings', '--state-root', root,
+    '--integrate-plan-items', 'true',
+    '--delivery', JSON.stringify({
+      enabled: true,
+      url: 'https://github.com/org/repo.git',
+      seniorReviewMode: 'always',
+      merge: 'auto',
+      reviewAgents: ['coderabbitai[bot]'],
+      ownerLogins: ['vkotios'],
+      projects: { alpha: {} },
+    }),
+    '--by', 'owner',
+    '--json',
+  ]);
+  assert.equal(okSet.code, 0, okSet.stderr);
+  const parsed = JSON.parse(okSet.stdout);
+  assert.equal(parsed.integratePlanItems, true);
+  assert.equal(parsed.delivery.enabled, true);
+  assert.equal(parsed.delivery.seniorReviewMode, 'always');
+  assert.equal(parsed.delivery.merge, 'auto');
+
+  const verifyStore = Store.open(root);
+  try {
+    const s = readSettings(verifyStore);
+    assert.equal(s.integratePlanItems, true);
+    assert.equal(s.delivery.url, 'https://github.com/org/repo.git');
+    assert.deepEqual(s.delivery.ownerLogins, ['vkotios']);
+  } finally {
+    verifyStore.close();
+  }
+});
+
+test('CLI foreman plan show, review (approve/reject), fix-item, feedback-resolve, and abandon', async (t) => {
+  const { root, repo, store, A } = makeEnv(t, 'plan-cli');
+  const sub = submitPlan(store, {
+    project: 'alpha',
+    goal: { id: 'g1', text: 'Ship L7 CLI' },
+    items: [{
+      id: 's1',
+      title: 'Step one',
+      handoff: 'TASK: step one',
+      allowlist: ['src/a.mjs'],
+      acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
+      task: fixtureTask(),
+    }],
+  }, 'test');
+  store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+  approvePlan(store, sub.plan.id, sub.sha256, 'test');
+  const branch = planBranchName(sub.plan.id);
+  const dBr = store.beginDelivery({ plan: sub.plan.id, kind: 'plan-branch', targetSha: A, actor: 'test' });
+  store.setPlanBranch(sub.plan.id, { branch, base: 'main', baseSha: A, headSha: A }, 'test');
+  store.finishDelivery(dBr.id, 'done', null, 'test');
+
+  g(repo, 'checkout', '-q', '-B', branch, A);
+  fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'src/a.mjs'), 'export const a = 1;\n');
+  const B = commitAll(repo, 's1');
+  g(repo, 'checkout', '-q', 'main');
+
+  const item1 = sub.mapping.s1;
+  store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(item1);
+  const dInt = store.beginDelivery({ plan: sub.plan.id, item: item1, kind: 'integrate', beforeSha: A, targetSha: B, actor: 'test' });
+  store.completeIntegration({ plan: sub.plan.id, item: item1, delivery: dInt.id, fromSha: A, toSha: B, actor: 'test' });
+
+  const receiptHash = 'c'.repeat(64);
+  store.setPlanReview(sub.plan.id, {
+    headSha: B,
+    receipt: { planId: sub.plan.id, headSha: B, receiptHash, seniorReview: { required: true, verdict: 'pending', triggers: ['risk-path'] } },
+    actor: 'foreman',
+  });
+  store.close();
+
+  const shown = await orch(['foreman', 'plan', 'show', sub.plan.id, '--state-root', root, '--json']);
+  assert.equal(shown.code, 0, shown.stderr);
+  const showObj = JSON.parse(shown.stdout);
+  assert.equal(showObj.plan.state, 'plan-review');
+  assert.equal(showObj.receipt.receiptHash, receiptHash);
+  assert.equal(showObj.items.length, 1);
+
+  const rejected = await orch([
+    'foreman', 'plan', 'review', sub.plan.id, '--reject', '--head', B, '--reason', 'add coverage', '--by', 'owner', '--state-root', root, '--json',
+  ]);
+  assert.equal(rejected.code, 0, rejected.stderr);
+  assert.equal(JSON.parse(rejected.stdout).state, 'integrating');
+
+  const s2 = Store.open(root);
+  s2.setPlanReview(sub.plan.id, {
+    headSha: B,
+    receipt: { planId: sub.plan.id, headSha: B, receiptHash, seniorReview: { required: true, verdict: 'pending', triggers: ['risk-path'] } },
+    actor: 'foreman',
+  });
+  s2.close();
+
+  const approved = await orch([
+    'foreman', 'plan', 'review', sub.plan.id, '--approve', '--head', B, '--receipt', receiptHash, '--by', 'owner', '--state-root', root, '--json',
+  ]);
+  assert.equal(approved.code, 0, approved.stderr);
+
+  const s3 = Store.open(root);
+  const dPr = s3.beginDelivery({ plan: sub.plan.id, kind: 'pr', beforeSha: A, targetSha: B, data: { action: 'open' }, actor: 'foreman' });
+  s3.recordPlanPr(sub.plan.id, {
+    prNumber: 77,
+    headSha: B,
+    url: 'https://github.com/org/repo/pull/77',
+    repo: 'org/repo',
+    provider: 'github-gh',
+    delivery: dPr.id,
+    expectedFromState: 'plan-review',
+    approvedReviewHash: receiptHash,
+    actor: 'foreman',
+  });
+  s3.kvSet(`plan-pr-feedback:${sub.plan.id}`, JSON.stringify({ round: 1, seenIds: ['comment:1'], lastHeadSha: B, pendingBlocking: true }));
+  s3.close();
+
+  const resolvedFb = await orch([
+    'foreman', 'plan', 'feedback-resolve', sub.plan.id, '--head', B, '--note', 'handled in followup', '--by', 'owner', '--state-root', root, '--json',
+  ]);
+  assert.equal(resolvedFb.code, 0, resolvedFb.stderr);
+
+  const fixAdded = await orch([
+    'foreman', 'plan', 'fix-item', sub.plan.id,
+    '--item', JSON.stringify({
+      title: 'Fix typo',
+      handoff: 'Fix typo',
+      allowlist: ['src/fix.mjs'],
+      acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
+      task: fixtureTask(),
+    }),
+    '--by', 'foreman',
+    '--state-root', root,
+    '--json',
+  ]);
+  assert.equal(fixAdded.code, 0, fixAdded.stderr);
+  assert.equal(JSON.parse(fixAdded.stdout).item.plan_id, sub.plan.id);
+
+  // Invalid fix item exits cleanly with refusal
+  const badFix = await orch([
+    'foreman', 'plan', 'fix-item', sub.plan.id, '--item', JSON.stringify({ title: 'missing' }), '--state-root', root, '--json',
+  ]);
+  assert.equal(badFix.code, 2);
+  assert.equal(JSON.parse(badFix.stdout).refused, true);
+});
+
+test('MCP L7 plan tools map to CLI argvs and foreman_items covers all states (L7-2)', async () => {
+  const list = toolList();
+  const itemsTool = list.find((tl) => tl.name === 'foreman_items');
+  assert.ok(itemsTool);
+  assert.match(itemsTool.description, /integration-pending/);
+  assert.match(itemsTool.description, /integrated/);
+
+  for (const name of [
+    'foreman_plan_list',
+    'foreman_plan_show',
+    'foreman_plan_review',
+    'foreman_plan_abandon',
+    'foreman_plan_fix_item',
+    'foreman_plan_feedback_resolve',
+  ]) {
+    assert.ok(Object.hasOwn(TOOLS, name), `missing MCP tool ${name}`);
+  }
+
+  assert.deepEqual(toArgv('foreman_plan_list', { project: 'alpha' }), ['plan', 'list', '--project', 'alpha']);
+  assert.deepEqual(toArgv('foreman_plan_show', { plan: 'alpha-plan-0001' }), ['plan', 'show', 'alpha-plan-0001']);
+  assert.deepEqual(
+    toArgv('foreman_plan_review', { plan: 'alpha-plan-0001', approve: true, head: 'a'.repeat(40), receipt: 'b'.repeat(64), by: 'owner' }),
+    ['plan', 'review', 'alpha-plan-0001', '--approve', '--head', 'a'.repeat(40), '--receipt', 'b'.repeat(64), '--by', 'owner'],
+  );
+  assert.deepEqual(
+    toArgv('foreman_plan_abandon', { plan: 'alpha-plan-0001', reason: 'superseded', force: true, by: 'owner' }),
+    ['plan', 'abandon', 'alpha-plan-0001', '--reason', 'superseded', '--force', '--by', 'owner'],
+  );
+  assert.deepEqual(
+    toArgv('foreman_plan_feedback_resolve', { plan: 'alpha-plan-0001', head: 'a'.repeat(40), note: 'done', by: 'owner' }),
+    ['plan', 'feedback-resolve', 'alpha-plan-0001', '--head', 'a'.repeat(40), '--note', 'done', '--by', 'owner'],
+  );
+
+  const errMissingHead = await callTool('foreman_plan_review', { plan: 'alpha-plan-0001', approve: true });
+  assert.equal(errMissingHead.isError, true);
+});

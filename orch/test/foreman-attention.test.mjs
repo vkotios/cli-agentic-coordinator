@@ -545,17 +545,25 @@ test('deriveAttention surfaces plan-level plan-review, ci-failed, pr-feedback-li
     store.kvSet('plan-delivery-state:alpha-plan-0002', JSON.stringify({ status: 'ci-failed', at: '2026-12-01T11:30:00.000Z' }));
     store.kvSet('plan-review-rejected:alpha-plan-0003', JSON.stringify({ headSha: b, actor: 'owner', reason: 'needs rework', at: '2026-12-01T11:20:00.000Z' }));
 
-    const entries = await deriveAttention(store, { stateRoot: root, foremanRunning: true });
+    const entries = await deriveAttention(store, { stateRoot: root, foremanRunning: true, guiUrl: 'http://127.0.0.1:7842/' });
     const p1 = entries.find((e) => e.plan === 'alpha-plan-0001');
     const p2 = entries.find((e) => e.plan === 'alpha-plan-0002');
     const p3 = entries.find((e) => e.plan === 'alpha-plan-0003');
     assert.equal(p1.reason, 'plan-review');
     assert.equal(p1.action, 'review-plan');
     assert.equal(p1.item, null);
+    assert.equal(p1.guiUrl, 'http://127.0.0.1:7842/#plan=alpha-plan-0001');
     assert.equal(p2.reason, 'integration-ci-failed');
     assert.equal(p2.action, 'resolve-ci-failure');
     assert.equal(p3.reason, 'delivery-blocked');
     assert.equal(p3.action, 'resolve-delivery');
+
+    const digestWithPlans = await buildDigest(store, { stateRoot: root }, { since: '24h' });
+    assert.equal(digestWithPlans.plans.total, 3);
+    assert.equal(digestWithPlans.plans.planReview, 1);
+    assert.equal(digestWithPlans.plans.prOpen, 1);
+    assert.equal(digestWithPlans.plans.integrating, 1);
+    assert.match(formatDigestText(digestWithPlans), /Plans:.*integrating 1.*plan-review 1.*pr-open 1|Plans:/);
 
     store.kvSet('plan-delivery-state:alpha-plan-0002', JSON.stringify({ status: 'pr-feedback-limit', at: '2026-12-01T12:00:00.000Z' }));
     const entries2 = await deriveAttention(store, { stateRoot: root, foremanRunning: true });

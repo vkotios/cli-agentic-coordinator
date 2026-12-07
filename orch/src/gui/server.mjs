@@ -58,6 +58,34 @@ const stripUrlUserinfo = (url) => {
   return out;
 };
 
+const sanitizeDeliverySettings = (delivery) => {
+  const d = delivery || {};
+  const rawProjects = d.projects && typeof d.projects === 'object' && !Array.isArray(d.projects) ? d.projects : {};
+  /** @type {Record<string, any>} */
+  const projects = {};
+  for (const [id, entry] of Object.entries(rawProjects)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    projects[id] = {
+      ...entry,
+      ...(Object.hasOwn(entry, 'url') ? { url: stripUrlUserinfo(entry.url) } : {}),
+    };
+  }
+  return {
+    enabled: d.enabled === true,
+    remote: d.remote ?? 'origin',
+    url: stripUrlUserinfo(d.url ?? null),
+    draft: d.draft === true,
+    provider: d.provider ?? 'github-gh',
+    seniorReviewMode: d.seniorReviewMode ?? 'auto',
+    seniorReviewFiles: d.seniorReviewFiles ?? 20,
+    prFeedbackRounds: d.prFeedbackRounds ?? 3,
+    merge: d.merge ?? 'owner',
+    reviewAgents: Array.isArray(d.reviewAgents) ? d.reviewAgents : [],
+    ownerLogins: Array.isArray(d.ownerLogins) ? d.ownerLogins : [],
+    projects,
+  };
+};
+
 /**
  * @param {{stateRoot?: string|null, host?: string, port?: number, allowedHosts?: string[], igm?: any, log?: (s: string) => void, now?: () => number, inProcessForeman?: boolean, call?: any}} options
  * @returns {Promise<{server: http.Server, port: number, host: string, close: () => Promise<void>, sessions: Sessions}>}
@@ -177,21 +205,47 @@ export async function startGui(options = {}) {
     const settings = settingsNow();
     return {
       integratePlanItems: settings.integratePlanItems === true,
-      delivery: {
-        enabled: settings.delivery?.enabled === true,
-        remote: settings.delivery?.remote ?? null,
-        url: stripUrlUserinfo(settings.delivery?.url ?? null),
-      },
+      delivery: sanitizeDeliverySettings(settings.delivery),
+      registeredProjects: store.listProjects().map((p) => p.id),
       version: store.getSetting('foreman').version,
     };
   });
   route('POST', '/api/foreman/integration', async ({ body, session }) => store.tx(() => {
     if (!passwordSet) throw new OrchError('integration settings require an authenticated operator session', 'foreman-operator-required');
     need(Number.isInteger(body.version) && body.version === store.getSetting('foreman').version, 'settings changed; reload before saving', 409);
-    need(typeof body.integratePlanItems === 'boolean', 'integratePlanItems must be true or false', 400);
-    saveSettings(store, { integratePlanItems: body.integratePlanItems }, `gui:${session.id}`);
-    audit(session, 'integration-setting', { integratePlanItems: body.integratePlanItems }, true);
-    return { integratePlanItems: readSettings(store).integratePlanItems === true, version: store.getSetting('foreman').version };
+    need(body.integratePlanItems !== undefined || body.delivery !== undefined, 'nothing to update: pass integratePlanItems and/or delivery', 400);
+    const patch = {};
+    if (body.integratePlanItems !== undefined) {
+      need(typeof body.integratePlanItems === 'boolean', 'integratePlanItems must be true or false', 400);
+      patch.integratePlanItems = body.integratePlanItems;
+    }
+    if (body.delivery !== undefined) {
+      need(body.delivery && typeof body.delivery === 'object' && !Array.isArray(body.delivery), 'delivery must be an object', 400);
+      if (Object.hasOwn(body.delivery, 'projects')) {
+        const projMap = body.delivery.projects;
+        need(projMap && typeof projMap === 'object' && !Array.isArray(projMap), 'delivery.projects must be an object', 400);
+        for (const pid of Object.keys(projMap)) {
+          need(store.getProject(pid), `unknown project in delivery.projects: ${pid}`, 400);
+        }
+      }
+      patch.delivery = body.delivery;
+    }
+    try {
+      saveSettings(store, patch, `gui:${session.id}`);
+    } catch (error) {
+      if (error instanceof Error && /^(?:delivery\.|invalid |unknown )/.test(error.message)) {
+        throw new HttpError(400, error.message);
+      }
+      throw error;
+    }
+    audit(session, 'integration-setting', { integratePlanItems: patch.integratePlanItems ?? null, hasDelivery: Boolean(patch.delivery) }, true);
+    const updated = readSettings(store);
+    return {
+      integratePlanItems: updated.integratePlanItems === true,
+      delivery: sanitizeDeliverySettings(updated.delivery),
+      registeredProjects: store.listProjects().map((p) => p.id),
+      version: store.getSetting('foreman').version,
+    };
   }));
   route('GET', '/api/items/([a-z0-9-]+-\\d{4,})/review', async ({ params }) => fm.showOperatorReview(store, params[0]));
   route('GET', '/api/items/([a-z0-9-]+-\\d{4,})/superseded', async ({ params }) => fm.listSupersededAttempts(store, params[0], cfg.stateRoot));
@@ -271,9 +325,51 @@ export async function startGui(options = {}) {
     return receipt;
   });
   route('GET', '/api/plans', async ({ query }) => ({ plans: store.listPlans({ project: query.get('project') || undefined, goal: query.get('goal') || undefined }) }));
+  route('GET', '/api/plans/([^/]+)', async ({ params }) => {
+    const view = fm.showPlan(store, decodeURIComponent(params[0]));
+    return { ...view, pr: view.pr ? { ...view.pr, url: stripUrlUserinfo(view.pr.url) } : null };
+  });
   route('POST', '/api/plans/([^/]+)/approve', async ({ params, body, session }) => {
-    const plan = fm.approvePlan(store, params[0], typeof body.sha256 === 'string' ? body.sha256 : '', `gui:${session.id}`);
-    audit(session, 'plan:approve', { plan: params[0] }, true);
+    const id = decodeURIComponent(params[0]);
+    const plan = fm.approvePlan(store, id, typeof body.sha256 === 'string' ? body.sha256 : '', `gui:${session.id}`);
+    audit(session, 'plan:approve', { plan: id }, true);
+    return plan;
+  });
+  route('POST', '/api/plans/([^/]+)/review', async ({ params, body, session }) => {
+    if (!passwordSet) throw new OrchError('plan review requires an authenticated operator session', 'foreman-operator-required');
+    const id = decodeURIComponent(params[0]);
+    need(body.decision === 'approve' || body.decision === 'reject', 'decision must be "approve" or "reject"', 400);
+    need(typeof body.headSha === 'string' && body.headSha.trim().length > 0, 'headSha is required', 400);
+    if (body.decision === 'reject') reasonOf(body);
+    const plan = fm.reviewPlan(store, id, {
+      decision: body.decision,
+      headSha: body.headSha.trim().toLowerCase(),
+      receiptHash: typeof body.receiptHash === 'string' ? body.receiptHash.trim().toLowerCase() : null,
+      reason: body.reason === undefined || body.reason === null ? null : String(body.reason),
+    }, `gui:${session.id}`);
+    audit(session, 'plan:review', { plan: id, decision: body.decision, headSha: body.headSha }, true);
+    return plan;
+  });
+  route('POST', '/api/plans/([^/]+)/abandon', async ({ params, body, session }) => {
+    const id = decodeURIComponent(params[0]);
+    const reason = body.reason === undefined || body.reason === null ? null : String(body.reason);
+    const plan = fm.abandonPlan(store, id, `gui:${session.id}`, reason, { force: body.force === true });
+    audit(session, 'plan:abandon', { plan: id, force: body.force === true }, true, reason ? { reason } : {});
+    return plan;
+  });
+  route('POST', '/api/plans/([^/]+)/fix-item', async ({ params, body, session }) => {
+    const id = decodeURIComponent(params[0]);
+    need(body.item && typeof body.item === 'object' && !Array.isArray(body.item), 'item must be an object', 400);
+    const res = fm.addPlanFixItem(store, id, body.item, `gui:${session.id}`);
+    audit(session, 'plan:fix-item', { plan: id, item: res.item.id }, true);
+    return res;
+  });
+  route('POST', '/api/plans/([^/]+)/feedback-resolve', async ({ params, body, session }) => {
+    const id = decodeURIComponent(params[0]);
+    need(typeof body.headSha === 'string' && body.headSha.trim().length > 0, 'headSha is required', 400);
+    const note = body.note === undefined || body.note === null ? null : String(body.note);
+    const plan = fm.resolvePlanFeedback(store, id, { headSha: body.headSha.trim().toLowerCase(), note }, `gui:${session.id}`);
+    audit(session, 'plan:feedback-resolve', { plan: id, headSha: body.headSha }, true);
     return plan;
   });
 

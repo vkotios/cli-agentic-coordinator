@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { OrchError } from '../errors.mjs';
-import { openStore, addProject, setProjectSetup, enqueue, submitPlan, approvePlan, abandonPlan, closeGoal, parkItem, requeueItem, archiveItem, acceptItem, summary, answerCheck, requestCheckNow, showOperatorReview, startOperatorReview, validateOperatorReview, skipOperatorAdvice, readOperatorReviewDiff, publicForemanEvent, overrideOperatorReviewPass, overrideOperatorReviewChanges, addProjectLearning, listProjectLearnings, promoteProjectLearning, listSupersededAttempts, cleanupSupersededAttempt } from './api.mjs';
+import { openStore, addProject, setProjectSetup, enqueue, submitPlan, approvePlan, abandonPlan, showPlan, reviewPlan, addPlanFixItem, resolvePlanFeedback, closeGoal, parkItem, requeueItem, archiveItem, acceptItem, summary, answerCheck, requestCheckNow, showOperatorReview, startOperatorReview, validateOperatorReview, skipOperatorAdvice, readOperatorReviewDiff, publicForemanEvent, overrideOperatorReviewPass, overrideOperatorReviewChanges, addProjectLearning, listProjectLearnings, promoteProjectLearning, listSupersededAttempts, cleanupSupersededAttempt } from './api.mjs';
 import { runForeman } from './daemon.mjs';
 import { foremanHolder } from './lock.mjs';
 import { readSettings, saveSettings } from './settings.mjs';
@@ -173,6 +173,29 @@ export async function cmdForeman(args, io = console, options = {}) {
         if (args.defaultRoute) patch.defaultRoute = JSON.parse(args.defaultRoute);
         if (args.purgeIgnored !== undefined) patch.purgeIgnored = JSON.parse(args.purgeIgnored);
         if (args.review !== undefined) patch.review = JSON.parse(args.review);
+        if (args.delivery !== undefined) {
+          let deliveryPatch;
+          try {
+            deliveryPatch = JSON.parse(String(args.delivery));
+          } catch {
+            throw new OrchError('--delivery must be valid JSON', 'foreman-bad-settings');
+          }
+          if (deliveryPatch && typeof deliveryPatch === 'object' && !Array.isArray(deliveryPatch) &&
+              deliveryPatch.projects && typeof deliveryPatch.projects === 'object' && !Array.isArray(deliveryPatch.projects)) {
+            for (const pid of Object.keys(deliveryPatch.projects)) {
+              if (!store.getProject(pid)) {
+                throw new OrchError(`unknown project in delivery.projects: ${pid}`, 'foreman-no-project');
+              }
+            }
+          }
+          patch.delivery = deliveryPatch;
+        }
+        const integrateRaw = args['integrate-plan-items'] !== undefined ? args['integrate-plan-items'] : args.integratePlanItems;
+        if (integrateRaw !== undefined) {
+          if (integrateRaw === true || integrateRaw === 'true') patch.integratePlanItems = true;
+          else if (integrateRaw === false || integrateRaw === 'false') patch.integratePlanItems = false;
+          else throw new OrchError('--integrate-plan-items must be true or false', 'foreman-bad-settings');
+        }
         const hasConvenienceAttention =
           args['attention-toast'] !== undefined ||
           args['attention-command'] !== undefined ||
@@ -244,7 +267,14 @@ export async function cmdForeman(args, io = console, options = {}) {
           }
           patch.attention = attentionPatch;
         }
-        if (Object.keys(patch).length) saveSettings(store, patch, actor);
+        if (Object.keys(patch).length) {
+          try {
+            saveSettings(store, patch, actor);
+          } catch (error) {
+            if (error instanceof OrchError) throw error;
+            throw new OrchError(error instanceof Error ? error.message : String(error), 'foreman-bad-settings');
+          }
+        }
         const now = readSettings(store);
         out(args, io, now, Object.entries(now).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join('\n'));
         return { ...now, exitCode: 0 };
@@ -370,10 +400,101 @@ export async function cmdForeman(args, io = console, options = {}) {
           out(args, io, { plans }, plans.map((p) => `${p.id}  ${p.state}  ${p.project}/${p.goal}  sha256 ${p.sha256}`).join('\n') || 'no plans');
           return { plans, exitCode: 0 };
         }
+        if (a1 === 'show' && a2) {
+          const view = showPlan(store, a2);
+          const p = view.plan;
+          const lines = [
+            `${p.id}  ${p.state}  ${p.project}/${p.goal}  sha256 ${p.sha256}`,
+            `branch ${p.branch ?? 'none'}  base ${p.base ?? 'none'}  head ${p.head_sha ?? 'none'}${p.pr_number ? `  pr #${p.pr_number}` : ''}${view.pr?.url ? ` (${view.pr.url})` : ''}`,
+            `items: ${view.items.map((i) => `${i.id}:${i.state}`).join(', ') || 'none'}`,
+          ];
+          if (view.deliveryState?.status) lines.push(`deliveryState: ${view.deliveryState.status}`);
+          if (view.receipt?.receiptHash) lines.push(`receipt: ${view.receipt.receiptHash} (seniorReview: ${view.receipt.seniorReview?.verdict ?? 'unknown'})`);
+          if (view.feedback?.pendingBlocking) lines.push(`pendingFeedback: round ${view.feedback.round} on ${view.feedback.lastHeadSha}`);
+          out(args, io, view, lines.join('\n'));
+          return { ...view, exitCode: 0 };
+        }
         if (a1 === 'approve' && a2) {
           if (!args.sha) throw new OrchError('plan approval needs --sha <sha256> (the hash shown by enqueue --plan / plan list)', 'missing-arg');
           const plan = approvePlan(store, a2, String(args.sha), actor);
           out(args, io, plan, `plan ${plan.id} approved (sha256 ${plan.sha256})`);
+          return { ...plan, exitCode: 0 };
+        }
+        if (a1 === 'review' && a2) {
+          const wantsApprove = args.approve === true;
+          const wantsReject = args.reject === true;
+          if (wantsApprove === wantsReject) {
+            throw new OrchError('usage: orch foreman plan review <plan> (--approve --receipt <sha256> | --reject --reason <r>) --head <sha>', 'missing-arg');
+          }
+          if (typeof args.head !== 'string' || !args.head.trim()) {
+            throw new OrchError('plan review needs --head <sha>', 'missing-arg');
+          }
+          if (wantsApprove && (typeof args.receipt !== 'string' || !args.receipt.trim())) {
+            throw new OrchError('plan review approval needs --receipt <sha256>', 'missing-arg');
+          }
+          if (wantsReject && (typeof args.reason !== 'string' || !args.reason.trim())) {
+            throw new OrchError('plan review rejection needs --reason <r>', 'missing-arg');
+          }
+          const plan = reviewPlan(store, a2, {
+            decision: wantsApprove ? 'approve' : 'reject',
+            headSha: String(args.head).trim().toLowerCase(),
+            receiptHash: args.receipt ? String(args.receipt).trim().toLowerCase() : null,
+            reason: args.reason === undefined ? null : String(args.reason),
+          }, actor);
+          out(args, io, plan, `plan ${plan.id} senior review ${wantsApprove ? 'approved' : 'rejected'} (${plan.state})`);
+          return { ...plan, exitCode: 0 };
+        }
+        if (a1 === 'fix-item' && a2) {
+          let rawText;
+          if (typeof args.item === 'string' && args.item.trim()) {
+            const v = args.item;
+            if (!v.trimStart().startsWith('{')) {
+              const file = path.resolve(v);
+              if (!fs.existsSync(file) || !fs.statSync(file).isFile()) {
+                throw new OrchError(`--item file does not exist: ${file}`, 'foreman-bad-item');
+              }
+              rawText = fs.readFileSync(file, 'utf8');
+            } else {
+              rawText = v;
+            }
+          } else if (typeof args.file === 'string' && args.file.trim()) {
+            const file = path.resolve(args.file);
+            if (!fs.existsSync(file) || !fs.statSync(file).isFile()) {
+              throw new OrchError(`--file does not exist: ${file}`, 'foreman-bad-item');
+            }
+            rawText = fs.readFileSync(file, 'utf8');
+          } else {
+            throw new OrchError('usage: orch foreman plan fix-item <plan> --item <json|file>', 'missing-arg');
+          }
+          let parsedItem;
+          try {
+            parsedItem = JSON.parse(rawText);
+          } catch (error) {
+            throw new OrchError(`fix item is not valid JSON (${error.message})`, 'foreman-bad-item');
+          }
+          try {
+            const res = addPlanFixItem(store, a2, parsedItem, actor);
+            out(args, io, res, `fix item ${res.item.id} added to plan ${res.plan.id} (${res.plan.state})`);
+            return { ...res, exitCode: 0 };
+          } catch (error) {
+            if (error instanceof OrchError && ['foreman-bad-item', 'foreman-plan-state', 'foreman-delivery-in-flight'].includes(error.code)) {
+              const details = /** @type {any} */ (error).details || [error.message];
+              const view = { refused: true, code: error.code, message: error.message, errors: details };
+              io.log(args.json ? JSON.stringify(view, null, 2) : error.message);
+              return { ...view, exitCode: 2 };
+            }
+            throw error;
+          }
+        }
+        if (a1 === 'feedback-resolve' && a2) {
+          if (typeof args.head !== 'string' || !args.head.trim()) {
+            throw new OrchError('feedback-resolve needs --head <sha>', 'missing-arg');
+          }
+          const plan = resolvePlanFeedback(store, a2, {
+            headSha: String(args.head).trim().toLowerCase(),
+            note: args.note === undefined ? null : String(args.note),
+          }, actor);
+          out(args, io, plan, `plan ${plan.id} PR feedback resolved for head ${args.head}`);
           return { ...plan, exitCode: 0 };
         }
         if (a1 === 'abandon' && a2) {
@@ -390,7 +511,7 @@ export async function cmdForeman(args, io = console, options = {}) {
             throw error;
           }
         }
-        throw new OrchError('usage: orch foreman plan list [--project <id>] [--goal <id>] | approve <plan> --sha <sha256> | abandon <plan> [--reason <r>] [--force]', 'missing-arg');
+        throw new OrchError('usage: orch foreman plan list [--project <id>] [--goal <id>] | show <plan> | approve <plan> --sha <sha256> | review <plan> (--approve --receipt <sha256> | --reject --reason <r>) --head <sha> | fix-item <plan> --item <json|file> | feedback-resolve <plan> --head <sha> [--note <n>] | abandon <plan> [--reason <r>] [--force]', 'missing-arg');
       }
       case 'items': {
         const items = store.listItems({ project: args.project, state: args.state }).map(({ spec, ...rest }) => rest);

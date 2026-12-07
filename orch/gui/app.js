@@ -9,7 +9,27 @@ let epoch = 0;          // bumps on sign-in/out so a late response never repopul
 let timer = null;
 let busy = false;       // a refresh is in flight (polls never overlap)
 let lastHtml = '';      // the rendered screen; an unchanged poll leaves the DOM alone
-const ui = { expanded: new Set(), project: '', state: '', runDetail: null, stream: 'stdout', job: null, preview: null };
+const ui = { expanded: new Set(), expandedPlans: new Set(), project: '', state: '', runDetail: null, stream: 'stdout', job: null, preview: null };
+
+function applyHashRoute() {
+  const raw = (window.location.hash || '').replace(/^#/, '');
+  if (raw.startsWith('item=')) {
+    const id = decodeURIComponent(raw.slice(5));
+    if (id) { screen = 'queue'; ui.expanded.add(id); screenChanged = true; }
+  } else if (raw.startsWith('plan=')) {
+    const id = decodeURIComponent(raw.slice(5));
+    if (id) { screen = 'overview'; ui.expandedPlans.add(id); screenChanged = true; }
+  }
+}
+window.addEventListener('hashchange', () => { applyHashRoute(); if (!$('app').hidden) refresh(true); });
+
+const safeExternalHref = (raw) => {
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : null;
+  } catch { return null; }
+};
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -98,6 +118,7 @@ function signedOut(message = '') {
 }
 async function signedIn(session) {
   epoch += 1; csrf = session.csrf_token;
+  applyHashRoute();
   $('login').hidden = true; $('app').hidden = false; $('signout').hidden = false;
   $('connection').textContent = 'CONNECTED'; $('connection').className = 'badge';
   await refresh(true);
@@ -192,6 +213,66 @@ async function overview() {
       : el('div', {}, el('div', { class: 'big', text: o.igm.chat_slots ? `${o.igm.chat_slots.total - (o.igm.chat_slots.available ?? 0)}/${o.igm.chat_slots.total} slots busy` : 'slots unknown' }),
         el('p', { class: 'small', text: `${o.igm.loaded_model || 'no model'} · queued ${o.igm.admission?.queue?.length ?? 0} · mode ${o.igm.admission?.mode ?? '?'} · reserved ${o.igm.admission?.reserved_now ?? 0}` }));
   const plans = plansData.plans || [];
+  const planDetails = new Map(await Promise.all(plans.filter((p) => ui.expandedPlans.has(p.id)).map(async (p) => [p.id, await api(`/api/plans/${encodeURIComponent(p.id)}`).catch(() => null)])));
+  const delivery = integration.delivery || {};
+  const registeredProjectIds = integration.registeredProjects || o.projects.map((p) => p.id);
+  const deliveryEnabled = switchField('Enable delivery', delivery.enabled === true);
+  const deliveryDraft = switchField('Create PRs as drafts', delivery.draft === true);
+  const deliveryRemote = el('input', { value: delivery.remote || 'origin', 'aria-label': 'Delivery remote' });
+  const deliveryUrl = el('input', { value: delivery.url || '', placeholder: 'https://github.com/org/repo.git', 'aria-label': 'Delivery URL' });
+  const deliveryProvider = el('input', { value: delivery.provider || 'github-gh', 'aria-label': 'Delivery provider' });
+  const deliveryMerge = el('select', { 'aria-label': 'Merge policy' }, ['owner', 'auto'].map((m) => el('option', { value: m, text: m, selected: m === (delivery.merge || 'owner') })));
+  const deliveryReviewMode = el('select', { 'aria-label': 'Senior review mode' }, ['auto', 'always'].map((m) => el('option', { value: m, text: m, selected: m === (delivery.seniorReviewMode || 'auto') })));
+  const deliveryReviewFiles = el('input', { type: 'number', min: '1', max: '500', value: String(delivery.seniorReviewFiles ?? 20), 'aria-label': 'Senior review file threshold' });
+  const deliveryFeedbackRounds = el('input', { type: 'number', min: '1', max: '10', value: String(delivery.prFeedbackRounds ?? 3), 'aria-label': 'PR feedback rounds' });
+  const deliveryAgents = el('input', { value: (delivery.reviewAgents || []).join(', '), placeholder: 'coderabbitai[bot], ...', 'aria-label': 'Review agents' });
+  const deliveryOwners = el('input', { value: (delivery.ownerLogins || []).join(', '), placeholder: 'owner login(s)', 'aria-label': 'Owner logins' });
+  const deliveryProjects = registeredProjectIds.map((pid) => ({ id: pid, ...switchField(pid, Boolean(delivery.projects && Object.hasOwn(delivery.projects, pid))) }));
+  const planRows = plans.map((p) => {
+    const open = ui.expandedPlans.has(p.id);
+    const detail = planDetails.get(p.id);
+    const row = el('div', { id: `plan-${p.id}` },
+      el('div', { class: 'item' }, stateChip(p.state),
+        el('span', { class: 'grow' }, el('b', { text: p.id }), ` · ${p.project}/${p.goal}`, p.branch ? ` · ${p.branch}` : '', p.head_sha ? ` · ${p.head_sha.slice(0, 8)}` : '', p.pr_number ? ` · PR #${p.pr_number}` : ''),
+        el('button', { class: 'secondary small', 'aria-expanded': String(open), onclick: () => { if (open) ui.expandedPlans.delete(p.id); else ui.expandedPlans.add(p.id); screenChanged = true; refresh(true); } }, open ? 'Hide' : 'Details')));
+    if (open && detail) {
+      const prHref = safeExternalHref(detail.pr?.url);
+      const awaitingReview = p.state === 'plan-review' || (p.state === 'pr-open' && detail.deliveryState?.status === 'plan-review-required');
+      const livePlan = ['proposed', 'approved', 'integrating', 'plan-review', 'pr-open'].includes(p.state);
+      const actionBtns = [];
+      if (awaitingReview && detail.receipt?.receiptHash && p.head_sha) {
+        actionBtns.push(el('button', { class: 'small', onclick: async () => {
+          const answer = await ask({ title: `Approve senior review for ${p.id}?`, text: `Type the receipt sha256 (${detail.receipt.receiptHash}) to approve head ${p.head_sha.slice(0, 8)}.`, action: 'Approve review', detail: JSON.stringify(detail.receipt, null, 2), reason: true });
+          if (answer) await act(`Senior review approved for ${p.id}.`, () => api(`/api/plans/${encodeURIComponent(p.id)}/review`, { decision: 'approve', headSha: p.head_sha, receiptHash: answer.reason }));
+        } }, 'Approve review'));
+        actionBtns.push(el('button', { class: 'danger small', onclick: async () => {
+          const answer = await ask({ title: `Reject senior review for ${p.id}?`, text: 'Record why this plan revision needs rework.', action: 'Reject review', reason: true });
+          if (answer) await act(`Senior review rejected for ${p.id}.`, () => api(`/api/plans/${encodeURIComponent(p.id)}/review`, { decision: 'reject', headSha: p.head_sha, reason: answer.reason }));
+        } }, 'Reject review…'));
+      }
+      if (detail.feedback?.pendingBlocking && p.head_sha) {
+        actionBtns.push(el('button', { class: 'secondary small', onclick: async () => {
+          const answer = await ask({ title: `Resolve PR feedback for ${p.id}?`, text: `Mark feedback resolved on head ${p.head_sha.slice(0, 8)}.`, action: 'Resolve feedback', reason: true });
+          if (answer) await act(`Feedback resolved for ${p.id}.`, () => api(`/api/plans/${encodeURIComponent(p.id)}/feedback-resolve`, { headSha: p.head_sha, note: answer.reason }));
+        } }, 'Resolve feedback…'));
+      }
+      if (livePlan) {
+        actionBtns.push(el('button', { class: 'danger small', onclick: async () => {
+          const answer = await ask({ title: `Abandon plan ${p.id}?`, text: 'The plan becomes failed and stops dispatching.', action: 'Abandon plan', reason: true });
+          if (answer) await act(`Plan ${p.id} abandoned.`, () => api(`/api/plans/${encodeURIComponent(p.id)}/abandon`, { reason: answer.reason }));
+        } }, 'Abandon…'));
+      }
+      row.append(el('div', { class: 'detail' },
+        el('div', { class: 'small', text: `branch ${p.branch || 'none'} · base ${p.base || 'none'} · head ${p.head_sha || 'none'}` }),
+        prHref ? el('div', { class: 'small' }, 'PR: ', el('a', { href: prHref, target: '_blank', rel: 'noopener noreferrer', text: detail.pr.url })) : null,
+        detail.deliveryState ? el('p', { class: 'error', text: `Delivery state (${detail.deliveryState.status}): ${detail.deliveryState.error || detail.deliveryState.reason || ''}` }) : null,
+        detail.receipt ? el('div', { class: 'small', text: `Receipt ${detail.receipt.receiptHash?.slice(0, 12) || '?'} · seniorReview: ${detail.receipt.seniorReview?.verdict || 'unknown'}${(detail.receipt.seniorReview?.triggers || []).length ? ` (${detail.receipt.seniorReview.triggers.join(', ')})` : ''}` }) : null,
+        detail.feedback?.pendingBlocking ? el('div', { class: 'small', text: `Pending PR feedback round ${detail.feedback.round} (${(detail.feedback.items || []).length} item(s))` }) : null,
+        el('div', { class: 'small', text: `Items (${detail.items.length}): ${detail.items.map((i) => `${i.id}:${i.state}`).join(', ') || 'none'}` }),
+        actionBtns.length ? el('div', { class: 'actions' }, actionBtns) : null));
+    }
+    return row;
+  });
   const goals = o.goals.map((g) => {
     const done = g.progress?.done ?? 0;
     const total = g.progress?.total ?? 0;
@@ -243,13 +324,47 @@ async function overview() {
         try { for (const x of structured) next[x.key] = JSON.parse(x.control.value); } catch { notice('Risk paths and tiers must be valid JSON.'); return; }
         await act('Review settings saved.', () => api('/api/foreman/review-settings', { version: reviewSettings.version, review: next }));
       } }, 'Save review settings')),
-    card('Plan integration',
-      el('p', { class: 'small', text: `Version ${integration.version}. Currently ${integration.integratePlanItems ? 'on' : 'off'}. Delivery is ${integration.delivery?.enabled ? 'enabled' : 'disabled'}${integration.delivery?.url ? ` (${integration.delivery.url})` : ''}.` }),
-      integrate.view,
-      el('p', { class: 'small', text: 'Only acts for projects enabled under delivery (delivery.projects).' }),
+    card('Plans', el('div', { class: 'list' }, planRows.length ? planRows : el('p', { class: 'small', text: 'No plans yet.' }))),
+    card('Plan integration & delivery',
+      el('p', { class: 'small', text: `Version ${integration.version}. Integrate items: ${integration.integratePlanItems ? 'on' : 'off'}. Delivery: ${delivery.enabled ? 'enabled' : 'disabled'}${delivery.url ? ` (${delivery.url})` : ''}.` }),
+      integrate.view, deliveryEnabled.view, deliveryDraft.view,
+      el('label', {}, 'Remote', deliveryRemote),
+      el('label', {}, 'URL', deliveryUrl),
+      el('label', {}, 'Provider', deliveryProvider),
+      el('label', {}, 'Merge mode', deliveryMerge),
+      el('label', {}, 'Senior review mode', deliveryReviewMode),
+      el('label', {}, 'Senior review files threshold', deliveryReviewFiles),
+      el('label', {}, 'PR feedback rounds limit', deliveryFeedbackRounds),
+      el('label', {}, 'Review agents (comma-separated)', deliveryAgents),
+      el('label', {}, 'Owner logins (comma-separated)', deliveryOwners),
+      el('div', {}, el('span', { class: 'small', text: 'Delivery-enabled registered projects:' }), deliveryProjects.map((p) => p.view)),
       el('button', { onclick: async () => {
-        await act('Integration setting saved.', () => api('/api/foreman/integration', { version: integration.version, integratePlanItems: integrate.control.checked }));
-      } }, 'Save integration setting')),
+        const prevProjects = delivery.projects || {};
+        /** @type {Record<string, any>} */
+        const nextProjects = {};
+        for (const p of deliveryProjects) {
+          if (p.control.checked) nextProjects[p.id] = prevProjects[p.id] || {};
+        }
+        const parseList = (raw) => raw.split(',').map((s) => s.trim()).filter(Boolean);
+        await act('Integration & delivery settings saved.', () => api('/api/foreman/integration', {
+          version: integration.version,
+          integratePlanItems: integrate.control.checked,
+          delivery: {
+            enabled: deliveryEnabled.control.checked,
+            draft: deliveryDraft.control.checked,
+            remote: deliveryRemote.value.trim() || 'origin',
+            url: deliveryUrl.value.trim() || null,
+            provider: deliveryProvider.value.trim() || 'github-gh',
+            merge: deliveryMerge.value,
+            seniorReviewMode: deliveryReviewMode.value,
+            seniorReviewFiles: Number(deliveryReviewFiles.value),
+            prFeedbackRounds: Number(deliveryFeedbackRounds.value),
+            reviewAgents: parseList(deliveryAgents.value),
+            ownerLogins: parseList(deliveryOwners.value),
+            projects: nextProjects,
+          },
+        }));
+      } }, 'Save delivery settings')),
     card('Local lane', el('div', { class: 'big', text: `${lane.used}/${lane.total} permits used` }),
       el('p', { class: 'small', text: lane.permits.map((p) => `#${p.permit} ${p.state === 'free' ? 'free' : p.holder_run || p.state}`).join(' · ') })),
     card('Inference gateway', gateway),
@@ -303,7 +418,7 @@ async function queue() {
   const projects = overviewData.projects;
   const filters = el('div', { class: 'row' },
     el('select', { 'aria-label': 'Project', onchange: (e) => { ui.project = e.target.value; refresh(true); } }, el('option', { value: '', text: 'All projects' }), projects.map((p) => el('option', { value: p.id, text: p.id, selected: p.id === ui.project }))),
-    el('select', { 'aria-label': 'State', onchange: (e) => { ui.state = e.target.value; refresh(true); } }, el('option', { value: '', text: 'All states' }), ['ready', 'blocked', 'running', 'verifying', 'reviewing', 'awaiting-validation', 'needs-review', 'parked', 'done', 'archived'].map((s) => el('option', { value: s, text: s, selected: s === ui.state }))),
+    el('select', { 'aria-label': 'State', onchange: (e) => { ui.state = e.target.value; refresh(true); } }, el('option', { value: '', text: 'All states' }), ['ready', 'blocked', 'running', 'verifying', 'reviewing', 'awaiting-validation', 'needs-review', 'integration-pending', 'integrated', 'parked', 'done', 'archived'].map((s) => el('option', { value: s, text: s, selected: s === ui.state }))),
     projects.map((p) => el('button', { class: 'secondary small', onclick: async () => {
       const ok = await ask({ title: `${p.paused ? 'Resume' : 'Pause'} project ${p.id}?`, text: p.paused ? 'Its ready items can start again.' : 'None of its items will start. Running work finishes.', action: p.paused ? 'Resume' : 'Pause' });
       if (ok) await act(`Project ${p.id} ${p.paused ? 'resumed' : 'paused'}.`, () => api(`/api/projects/${p.id}/${p.paused ? 'resume' : 'pause'}`, {}));
@@ -412,7 +527,7 @@ function itemDetail({ item, events, checks, runs, review, superseded }) {
   if (!['running', 'verifying'].includes(item.state)) a.push(priority);
   return el('div', {},
     item.park_reason ? el('p', { class: 'error', text: `Parked (${item.park_tag}): ${item.park_reason}` }) : null,
-    el('div', { class: 'small', text: `project ${item.project} · goal ${item.goal_ref || 'none'} · size ${item.size} · latency ${item.latency} · attempt ${item.attempt} · depends on ${item.depends_on.join(', ') || 'nothing'}` }),
+    el('div', { class: 'small', text: `project ${item.project} · goal ${item.goal_ref || 'none'}${item.plan_id ? ` · plan ${item.plan_id}` : ''} · size ${item.size} · latency ${item.latency} · attempt ${item.attempt} · depends on ${item.depends_on.join(', ') || 'nothing'}` }),
     el('h3', { text: 'Acceptance' }), el('pre', { text: item.spec.acceptance.map((c) => c.kind === 'rubric' ? `rubric: ${c.text}` : `${c.kind}: ${c.argv.join(' ')}`).join('\n') }),
     el('h3', { text: 'Allowed files' }), el('pre', { text: item.spec.allowlist.join('\n') }),
     el('div', { class: 'actions' }, a),

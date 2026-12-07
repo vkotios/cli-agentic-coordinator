@@ -122,6 +122,7 @@
         "orch/test/foreman-purge.test.mjs",
         "orch/test/foreman-canary.test.mjs",
         "orch/test/foreman-gui.test.mjs",
+        "orch/test/foreman-l7-interfaces.test.mjs",
         "orch/test/foreman-notify.test.mjs",
         "orch/test/keeper.test.mjs",
         "orch/test/monitor.test.mjs",
