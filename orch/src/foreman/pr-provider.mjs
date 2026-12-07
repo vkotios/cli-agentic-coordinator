@@ -6,7 +6,8 @@ export const DEFAULT_PR_PROVIDER = 'github-gh';
 const SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 const PROVIDER_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
-const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const REPO_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const HOSTNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
 const REF_BAD_RE = /[\s\p{Cc}\p{Cf}]/u;
 const MERGE_STRATEGIES = new Set(['squash', 'merge', 'rebase']);
 const MERGE_MODES = new Set(['owner', 'auto']);
@@ -40,16 +41,39 @@ function assertSafeRef(value, label) {
   return value;
 }
 
-function assertSafeRepo(repo) {
+function assertSafeHostname(hostname, label = 'hostname') {
+  if (hostname === undefined || hostname === null) return null;
+  if (typeof hostname !== 'string' || !HOSTNAME_RE.test(hostname) || hostname.includes('..')) {
+    throw new Error(`${label} must be a valid hostname`);
+  }
+  return hostname.toLowerCase();
+}
+
+function parseSafeRepo(repo) {
   if (repo === undefined || repo === null) return null;
-  if (typeof repo !== 'string' || !REPO_RE.test(repo) || repo.includes('..')) {
-    throw new Error('repo must be in "owner/name" format');
+  if (typeof repo !== 'string' || repo.includes('..')) {
+    throw new Error('repo must be in "owner/name" or "host/owner/name" format');
   }
-  const [owner, name] = repo.split('/');
-  if (owner.startsWith('.') || owner.startsWith('-') || name.startsWith('.') || name.startsWith('-')) {
-    throw new Error('repo owner and name cannot start with "." or "-"');
+  const parts = repo.split('/');
+  if (parts.length !== 2 && parts.length !== 3) {
+    throw new Error('repo must be in "owner/name" or "host/owner/name" format');
   }
-  return repo;
+  const hostname = parts.length === 3 ? assertSafeHostname(parts[0], 'repo host') : null;
+  const [owner, name] = parts.length === 3 ? [parts[1], parts[2]] : parts;
+  if (!REPO_SEGMENT_RE.test(owner) || !REPO_SEGMENT_RE.test(name) || owner.startsWith('.') || owner.startsWith('-') || name.startsWith('.') || name.startsWith('-')) {
+    throw new Error('repo owner and name must be valid identifiers not starting with "." or "-"');
+  }
+  return {
+    repo,
+    hostname,
+    owner,
+    name,
+    ownerRepo: `${owner}/${name}`,
+  };
+}
+
+function assertSafeRepo(repo) {
+  return parseSafeRepo(repo)?.repo ?? null;
 }
 
 function assertSafeTitle(title) {
@@ -156,6 +180,28 @@ function normalizeGhState(state) {
   return 'unknown';
 }
 
+const PR_GRAPHQL_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number
+      url
+      state
+      headRefOid
+      baseRefName
+      isDraft
+      mergeStateStatus
+      isInMergeQueue
+      mergeQueueEntry {
+        id
+        state
+      }
+      autoMergeRequest {
+        enabledAt
+      }
+    }
+  }
+}`;
+
 const CHECKS_GRAPHQL_QUERY = `query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -226,7 +272,7 @@ function normalizeGraphqlCheck(node) {
  * Create the GitHub `gh` CLI implementation of the `PrProvider` contract.
  * Accepts an injectable `exec` runner `(bin, argv, opts) => Promise<{ code, stdout, stderr }>`
  * for unit testing without network access.
- * @param {{ exec?: Function, cwd?: string, timeoutMs?: number }} [options]
+ * @param {{ exec?: Function, cwd?: string, timeoutMs?: number, hostname?: string | null }} [options]
  */
 export function createGitHubGhProvider(options = {}) {
   if (!isPlainObject(options)) throw new Error('options must be an object');
@@ -236,6 +282,9 @@ export function createGitHubGhProvider(options = {}) {
   const exec = options.exec ?? defaultExec;
   const cwd = options.cwd;
   const timeoutMs = options.timeoutMs;
+  const defaultHostname = assertSafeHostname(options.hostname, 'options.hostname');
+  /** @type {{ hostname: string | null, owner: string, name: string, ownerRepo: string } | null} */
+  let cachedCheckoutTarget = null;
 
   async function runGh(argv, stdin) {
     const res = await exec('gh', argv, {
@@ -248,6 +297,41 @@ export function createGitHubGhProvider(options = {}) {
       throw new Error(`gh ${argv.slice(0, 2).join(' ')} failed: ${detail}`);
     }
     return res.stdout ?? '';
+  }
+
+  async function resolveApiTarget(repoInput) {
+    const parsed = parseSafeRepo(repoInput);
+    if (parsed) {
+      return {
+        hostname: parsed.hostname ?? defaultHostname,
+        owner: parsed.owner,
+        name: parsed.name,
+        ownerRepo: parsed.ownerRepo,
+      };
+    }
+    if (cachedCheckoutTarget) return cachedCheckoutTarget;
+
+    const stdout = await runGh(['repo', 'view', '--json', 'url,nameWithOwner']);
+    const data = parseJsonOutput(stdout, 'gh repo view');
+    const nameWithOwner = parseSafeRepo(data?.nameWithOwner);
+    if (!nameWithOwner || nameWithOwner.hostname !== null) {
+      throw new Error('gh repo view returned invalid nameWithOwner');
+    }
+    let resolvedHost = defaultHostname;
+    if (!resolvedHost && typeof data?.url === 'string' && data.url) {
+      try {
+        resolvedHost = assertSafeHostname(new URL(data.url).hostname, 'gh repo view url hostname');
+      } catch {
+        throw new Error('gh repo view returned invalid url');
+      }
+    }
+    cachedCheckoutTarget = {
+      hostname: resolvedHost,
+      owner: nameWithOwner.owner,
+      name: nameWithOwner.name,
+      ownerRepo: nameWithOwner.ownerRepo,
+    };
+    return cachedCheckoutTarget;
   }
 
   return {
@@ -277,28 +361,39 @@ export function createGitHubGhProvider(options = {}) {
       if (!isPlainObject(input)) throw new Error('getPr input must be an object');
       const number = assertPositiveInt(input.number, 'number');
       const repo = assertSafeRepo(input.repo);
+      const target = await resolveApiTarget(repo);
 
       const argv = [
-        'pr',
-        'view',
-        String(number),
-        '--json',
-        'number,url,state,headRefOid,baseRefName,isDraft,mergeStateStatus,autoMergeRequest',
+        'api',
+        'graphql',
+        ...(target.hostname ? ['--hostname', target.hostname] : []),
+        '-f',
+        `owner=${target.owner}`,
+        '-f',
+        `name=${target.name}`,
+        '-F',
+        `number=${number}`,
+        '-f',
+        `query=${PR_GRAPHQL_QUERY}`,
       ];
-      if (repo) argv.push('--repo', repo);
 
       const stdout = await runGh(argv);
-      const data = parseJsonOutput(stdout, 'gh pr view');
-      const headSha = assertValidSha(data.headRefOid, 'gh pr view headRefOid');
+      const payload = parseJsonOutput(stdout, 'gh api graphql getPr');
+      if (Array.isArray(payload?.errors) && payload.errors.length > 0) {
+        throw new Error(`gh api graphql getPr error: ${payload.errors.map((e) => e?.message || 'unknown').join('; ')}`);
+      }
+      const data = payload?.data?.repository?.pullRequest;
+      if (!isPlainObject(data)) throw new Error('gh api graphql getPr: missing pullRequest');
+      const headSha = assertValidSha(data.headRefOid, 'graphql pullRequest.headRefOid');
       return {
-        number: assertPositiveInt(data.number ?? number, 'gh pr view number'),
+        number: assertPositiveInt(data.number ?? number, 'graphql pullRequest.number'),
         url: typeof data.url === 'string' ? data.url : '',
         state: normalizeGhState(data.state),
         headSha,
         base: typeof data.baseRefName === 'string' ? data.baseRefName : '',
         draft: Boolean(data.isDraft),
         mergeStateStatus: typeof data.mergeStateStatus === 'string' ? data.mergeStateStatus : null,
-        queued: Boolean(data.autoMergeRequest || data.mergeQueueEntry),
+        queued: Boolean(data.isInMergeQueue || data.mergeQueueEntry || data.autoMergeRequest),
       };
     },
 
@@ -307,12 +402,13 @@ export function createGitHubGhProvider(options = {}) {
       if (!isPlainObject(input)) throw new Error('listFeedback input must be an object');
       const number = assertPositiveInt(input.number, 'number');
       const repo = assertSafeRepo(input.repo);
-      const repoPath = repo ?? '{owner}/{repo}';
+      const target = await resolveApiTarget(repo);
+      const hostArgs = target.hostname ? ['--hostname', target.hostname] : [];
 
       const [reviewsRaw, reviewCommentsRaw, issueCommentsRaw] = await Promise.all([
-        runGh(['api', '--paginate', '--slurp', `repos/${repoPath}/pulls/${number}/reviews?per_page=100`]),
-        runGh(['api', '--paginate', '--slurp', `repos/${repoPath}/pulls/${number}/comments?per_page=100`]),
-        runGh(['api', '--paginate', '--slurp', `repos/${repoPath}/issues/${number}/comments?per_page=100`]),
+        runGh(['api', ...hostArgs, '--paginate', '--slurp', `repos/${target.ownerRepo}/pulls/${number}/reviews?per_page=100`]),
+        runGh(['api', ...hostArgs, '--paginate', '--slurp', `repos/${target.ownerRepo}/pulls/${number}/comments?per_page=100`]),
+        runGh(['api', ...hostArgs, '--paginate', '--slurp', `repos/${target.ownerRepo}/issues/${number}/comments?per_page=100`]),
       ]);
 
       const reviews = flattenPaginatedJson(reviewsRaw, 'gh api reviews');
@@ -364,72 +460,108 @@ export function createGitHubGhProvider(options = {}) {
       const number = assertPositiveInt(input.number, 'number');
       const repo = assertSafeRepo(input.repo);
       const requireChecks = Boolean(input.requireChecks);
-      const [owner, name] = repo ? repo.split('/') : ['{owner}', '{repo}'];
+      const target = await resolveApiTarget(repo);
 
-      const checks = [];
-      let expectedOid = null;
-      let cursor = null;
-      const seenCursors = new Set();
+      const readPass = async () => {
+        const checks = [];
+        let expectedOid = null;
+        let cursor = null;
+        let paginated = false;
+        const seenCursors = new Set();
 
-      for (let page = 0; page < 50; page++) {
-        const argv = [
-          'api',
-          'graphql',
-          '-F',
-          `owner=${owner}`,
-          '-F',
-          `name=${name}`,
-          '-F',
-          `number=${number}`,
-          '-f',
-          `query=${CHECKS_GRAPHQL_QUERY}`,
-        ];
-        if (cursor !== null) argv.push('-f', `endCursor=${cursor}`);
+        for (let page = 0; page < 50; page++) {
+          const argv = [
+            'api',
+            'graphql',
+            ...(target.hostname ? ['--hostname', target.hostname] : []),
+            '-f',
+            `owner=${target.owner}`,
+            '-f',
+            `name=${target.name}`,
+            '-F',
+            `number=${number}`,
+            '-f',
+            `query=${CHECKS_GRAPHQL_QUERY}`,
+          ];
+          if (cursor !== null) argv.push('-f', `endCursor=${cursor}`);
 
-        const stdout = await runGh(argv);
-        const payload = parseJsonOutput(stdout, 'gh api graphql checks');
-        if (Array.isArray(payload?.errors) && payload.errors.length > 0) {
-          throw new Error(`gh api graphql checks error: ${payload.errors.map((e) => e?.message || 'unknown').join('; ')}`);
+          const stdout = await runGh(argv);
+          const payload = parseJsonOutput(stdout, 'gh api graphql checks');
+          if (Array.isArray(payload?.errors) && payload.errors.length > 0) {
+            throw new Error(`gh api graphql checks error: ${payload.errors.map((e) => e?.message || 'unknown').join('; ')}`);
+          }
+          const prNode = payload?.data?.repository?.pullRequest;
+          if (!isPlainObject(prNode)) throw new Error('gh api graphql checks: missing pullRequest');
+
+          const headRefOid = assertValidSha(prNode.headRefOid, 'graphql pullRequest.headRefOid');
+          const commitNode = prNode.commits?.nodes?.[0]?.commit;
+          const commitOid = assertValidSha(commitNode?.oid, 'graphql commit.oid');
+          if (headRefOid !== commitOid) {
+            throw new Error('PR headRefOid and commit.oid mismatch during check read');
+          }
+          if (expectedOid === null) expectedOid = commitOid;
+          else if (commitOid !== expectedOid) {
+            throw new Error('PR head changed while paginating checks');
+          }
+
+          const rollup = commitNode.statusCheckRollup;
+          if (!rollup) {
+            if (page > 0) {
+              throw new Error('gh api graphql checks: statusCheckRollup disappeared on continuation page');
+            }
+            break;
+          }
+          const contexts = rollup.contexts;
+          const nodes = Array.isArray(contexts?.nodes) ? contexts.nodes : [];
+          for (const node of nodes) {
+            const normalized = normalizeGraphqlCheck(node);
+            if (normalized) checks.push(normalized);
+          }
+
+          const pageInfo = contexts?.pageInfo;
+          if (!pageInfo?.hasNextPage) break;
+          if (page === 49) {
+            throw new Error('gh api graphql checks exceeded pagination limit');
+          }
+          if (typeof pageInfo.endCursor !== 'string' || !pageInfo.endCursor || seenCursors.has(pageInfo.endCursor)) {
+            throw new Error('gh api graphql checks: invalid pagination cursor');
+          }
+          paginated = true;
+          seenCursors.add(pageInfo.endCursor);
+          cursor = pageInfo.endCursor;
         }
-        const prNode = payload?.data?.repository?.pullRequest;
-        if (!isPlainObject(prNode)) throw new Error('gh api graphql checks: missing pullRequest');
+        return { oid: expectedOid, checks, paginated };
+      };
 
-        const headRefOid = assertValidSha(prNode.headRefOid, 'graphql pullRequest.headRefOid');
-        const commitNode = prNode.commits?.nodes?.[0]?.commit;
-        const commitOid = assertValidSha(commitNode?.oid, 'graphql commit.oid');
-        if (headRefOid !== commitOid) {
-          throw new Error('PR headRefOid and commit.oid mismatch during check read');
+      let snapshot = await readPass();
+      if (snapshot.paginated) {
+        let coherent = false;
+        let currentSig = JSON.stringify(snapshot);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const next = await readPass();
+          const nextSig = JSON.stringify(next);
+          if (nextSig === currentSig) {
+            snapshot = next;
+            coherent = true;
+            break;
+          }
+          snapshot = next;
+          currentSig = nextSig;
         }
-        if (expectedOid === null) expectedOid = commitOid;
-        else if (commitOid !== expectedOid) {
-          throw new Error('PR head changed while paginating checks');
+        if (!coherent) {
+          throw new Error('PR check states changed during multi-page pagination');
         }
-
-        const rollup = commitNode.statusCheckRollup;
-        if (!rollup) break;
-        const contexts = rollup.contexts;
-        const nodes = Array.isArray(contexts?.nodes) ? contexts.nodes : [];
-        for (const node of nodes) {
-          const normalized = normalizeGraphqlCheck(node);
-          if (normalized) checks.push(normalized);
-        }
-
-        const pageInfo = contexts?.pageInfo;
-        if (!pageInfo?.hasNextPage) break;
-        if (typeof pageInfo.endCursor !== 'string' || !pageInfo.endCursor || seenCursors.has(pageInfo.endCursor)) {
-          throw new Error('gh api graphql checks: invalid pagination cursor');
-        }
-        seenCursors.add(pageInfo.endCursor);
-        cursor = pageInfo.endCursor;
       }
 
-      const requiredChecks = checks.filter((c) => c.required);
+      const requiredChecks = snapshot.checks.filter((c) => c.required);
       const allRequiredPass = requiredChecks.every((c) => c.bucket === 'pass' || c.bucket === 'skipping');
       const allRequiredGreen = requireChecks ? requiredChecks.length > 0 && allRequiredPass : allRequiredPass;
 
       return {
-        headSha: expectedOid,
-        checks,
+        number,
+        ...(repo ? { repo } : {}),
+        headSha: snapshot.oid,
+        checks: snapshot.checks,
         requiredCount: requiredChecks.length,
         allRequiredGreen,
       };
@@ -449,12 +581,11 @@ export function createGitHubGhProvider(options = {}) {
       const argv = ['pr', 'merge', String(number), `--${strategy}`, '--match-head-commit', expectedHeadSha];
       if (repo) argv.push('--repo', repo);
 
-      const stdout = await runGh(argv);
+      await runGh(argv);
       return {
         number,
         expectedHeadSha,
         strategy,
-        queued: /\bmerge queue\b/i.test(stdout),
       };
     },
   };
@@ -517,7 +648,7 @@ export function createPrProvider(name = DEFAULT_PR_PROVIDER, options = {}) {
  *   number: number,
  *   repo?: string | null,
  *   receipt: { headSha: string, receiptHash: string, seniorReview?: { required: boolean, verdict: string } },
- *   checks: { allRequiredGreen: boolean, headSha?: string | null },
+ *   checks: { allRequiredGreen: boolean, headSha?: string | null, number?: number, repo?: string | null },
  *   hasOpenBlockingComments: boolean | (() => Promise<boolean> | boolean),
  *   recheckBlockingComments?: () => Promise<boolean> | boolean,
  *   strategy?: 'squash' | 'merge' | 'rebase',
@@ -585,6 +716,12 @@ export async function executeSafeMerge(options) {
   if (!isPlainObject(options.checks) || options.checks.allRequiredGreen !== true) {
     return { action: 'blocked', merged: false, reason: 'checks-not-green' };
   }
+  if (options.checks.number !== undefined && options.checks.number !== number) {
+    return { action: 'blocked', merged: false, reason: 'checks-pr-mismatch' };
+  }
+  if (options.checks.repo !== undefined && options.repo !== undefined && options.checks.repo !== options.repo) {
+    return { action: 'blocked', merged: false, reason: 'checks-repo-mismatch' };
+  }
   if (options.checks.headSha === undefined || options.checks.headSha === null) {
     return { action: 'blocked', merged: false, reason: 'missing-checks-head' };
   }
@@ -600,7 +737,7 @@ export async function executeSafeMerge(options) {
   if (await recheckFn()) {
     return { action: 'blocked', merged: false, reason: 'open-blocking-comments' };
   }
-  const mergeRes = await options.provider.mergePr({
+  await options.provider.mergePr({
     number,
     expectedHeadSha: headSha,
     ...(options.strategy ? { strategy: options.strategy } : {}),
@@ -618,7 +755,7 @@ export async function executeSafeMerge(options) {
       headSha,
     };
   }
-  if (readback?.state === 'open' && (readback.queued === true || mergeRes?.queued === true)) {
+  if (readback?.state === 'open' && readback.queued === true) {
     return {
       action: 'queued',
       merged: false,

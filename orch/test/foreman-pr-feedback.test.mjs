@@ -139,6 +139,20 @@ test('fencePrFeedback clamps oversized item bodies, sanitizes header fields, and
   assert.equal(capped.includedCount, 2);
   assert.equal(capped.truncated, true);
   assert.match(capped.prompt, /truncated to 2 of 5 items/);
+
+  // Surrogate-pair emoji budget uses code-point accounting and omits an item whose label exceeds budget
+  const emojiRes = fencePrFeedback(
+    [{ id: '1', kind: 'review', author: 'coderabbitai[bot]', body: '😀'.repeat(100) }],
+    { nonce: 'n3', prNumber: 5, headSha: HEAD_SHA, maxTotalChars: 100 }
+  );
+  assert.equal(emojiRes.includedCount, 1);
+  assert.equal(emojiRes.truncated, true);
+  const tooSmall = fencePrFeedback(
+    [{ id: '1', kind: 'review', author: 'coderabbitai[bot]', body: 'hi' }],
+    { nonce: 'n4', prNumber: 5, headSha: HEAD_SHA, maxTotalChars: 10 }
+  );
+  assert.equal(tooSmall.includedCount, 0);
+  assert.equal(tooSmall.truncated, true);
 });
 
 test('checkFeedbackRoundLimit enforces round bounds', () => {

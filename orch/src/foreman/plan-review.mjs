@@ -29,6 +29,7 @@ function cleanInlineCell(value, limit = 200) {
 function cleanCodeSpan(value, limit = 120) {
   return String(value)
     .replace(/[\p{Cc}\p{Cf}`]+/gu, '')
+    .replace(/\|/g, '\\|')
     .trim()
     .slice(0, limit);
 }

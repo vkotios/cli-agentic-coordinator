@@ -48,17 +48,33 @@ test('createGitHubGhProvider creates ready PR with body on stdin and reads back 
       if (argv[0] === 'pr' && argv[1] === 'create') {
         return { code: 0, stdout: 'https://github.com/org/repo/pull/69\n', stderr: '' };
       }
-      if (argv[0] === 'pr' && argv[1] === 'view') {
+      if (argv[0] === 'repo' && argv[1] === 'view') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ nameWithOwner: 'org/repo', url: 'https://github.com/org/repo' }),
+          stderr: '',
+        };
+      }
+      if (argv[0] === 'api' && argv[1] === 'graphql') {
         return {
           code: 0,
           stdout: JSON.stringify({
-            number: 69,
-            url: 'https://github.com/org/repo/pull/69',
-            state: 'OPEN',
-            headRefOid: HEAD_SHA.toUpperCase(),
-            baseRefName: 'main',
-            isDraft: false,
-            mergeStateStatus: 'CLEAN',
+            data: {
+              repository: {
+                pullRequest: {
+                  number: 69,
+                  url: 'https://github.com/org/repo/pull/69',
+                  state: 'OPEN',
+                  headRefOid: HEAD_SHA.toUpperCase(),
+                  baseRefName: 'main',
+                  isDraft: false,
+                  mergeStateStatus: 'CLEAN',
+                  isInMergeQueue: false,
+                  mergeQueueEntry: null,
+                  autoMergeRequest: null,
+                },
+              },
+            },
           }),
           stderr: '',
         };
@@ -97,6 +113,7 @@ test('createGitHubGhProvider creates ready PR with body on stdin and reads back 
   assert.equal(pr.state, 'open');
   assert.equal(pr.headSha, HEAD_SHA);
   assert.equal(pr.draft, false);
+  assert.equal(pr.queued, false);
 
   // Draft PR sets --draft and rejects unsafe refs/repos
   await provider.createPr({
@@ -107,6 +124,35 @@ test('createGitHubGhProvider creates ready PR with body on stdin and reads back 
     draft: true,
   });
   assert.ok(calls[2].argv.includes('--draft'));
+
+  // getPr detects mergeQueueEntry / isInMergeQueue even when autoMergeRequest is null
+  const mqProvider = createGitHubGhProvider({
+    exec: async () => ({
+      code: 0,
+      stdout: JSON.stringify({
+        data: {
+          repository: {
+            pullRequest: {
+              number: 88,
+              url: 'https://github.com/org/repo/pull/88',
+              state: 'OPEN',
+              headRefOid: HEAD_SHA,
+              baseRefName: 'main',
+              isDraft: false,
+              mergeStateStatus: 'CLEAN',
+              isInMergeQueue: true,
+              mergeQueueEntry: { id: 'mq-1', state: 'QUEUED' },
+              autoMergeRequest: null,
+            },
+          },
+        },
+      }),
+      stderr: '',
+    }),
+  });
+  const mqPr = await mqProvider.getPr({ number: 88, repo: 'org/repo' });
+  assert.equal(mqPr.state, 'open');
+  assert.equal(mqPr.queued, true);
 
   await assert.rejects(
     () => provider.createPr({ head: '--malicious', base: 'main', title: 'Bad', body: 'x' }),
@@ -200,18 +246,104 @@ test('createGitHubGhProvider normalizes listFeedback and getChecks', async () =>
   assert.equal(feedback[2].line, 10);
 
   const checks = await provider.getChecks({ number: 12, repo: 'org/repo' });
+  assert.equal(checks.number, 12);
+  assert.equal(checks.repo, 'org/repo');
   assert.equal(checks.headSha, HEAD_SHA);
   assert.equal(checks.allRequiredGreen, false);
   assert.equal(checks.requiredCount, 2);
   assert.equal(checks.checks.length, 3);
 });
 
-test('createGitHubGhProvider getChecks ignores failing optional checks, binds headSha to observed commit, and handles null rollup', async () => {
+test('createGitHubGhProvider getChecks resolves GHE host, uses string -f for numeric owner/repo, handles null rollup, and rejects torn pagination', async () => {
   let mode = 'optional-fail';
+  let pageCall = 0;
+  /** @type {string[][]} */
+  const gqlArgvs = [];
   const provider = createGitHubGhProvider({
     exec: async (_bin, argv) => {
+      if (argv[0] === 'repo' && argv[1] === 'view') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ nameWithOwner: '123/456', url: 'https://ghe.example.com/123/456' }),
+          stderr: '',
+        };
+      }
       assert.equal(argv[0], 'api');
       assert.equal(argv[1], 'graphql');
+      gqlArgvs.push(argv);
+      pageCall++;
+      if (mode === 'torn') {
+        const isPage2 = argv.includes('endCursor=C1');
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: {
+              repository: {
+                pullRequest: {
+                  headRefOid: OTHER_SHA,
+                  commits: {
+                    nodes: [
+                      {
+                        commit: {
+                          oid: OTHER_SHA,
+                          statusCheckRollup: {
+                            contexts: {
+                              pageInfo: { hasNextPage: !isPage2, endCursor: isPage2 ? null : 'C1' },
+                              nodes: [
+                                {
+                                  __typename: 'CheckRun',
+                                  name: isPage2 ? 'p2' : 'p1',
+                                  status: 'COMPLETED',
+                                  conclusion: Math.floor((pageCall - 1) / 2) % 2 === 0 ? 'SUCCESS' : 'FAILURE',
+                                  isRequired: true,
+                                },
+                              ],
+                            },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          }),
+          stderr: '',
+        };
+      }
+      if (mode === 'null-continuation') {
+        const isPage2 = argv.includes('endCursor=C1');
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: {
+              repository: {
+                pullRequest: {
+                  headRefOid: OTHER_SHA,
+                  commits: {
+                    nodes: [
+                      {
+                        commit: {
+                          oid: OTHER_SHA,
+                          statusCheckRollup: isPage2
+                            ? null
+                            : {
+                                contexts: {
+                                  pageInfo: { hasNextPage: true, endCursor: 'C1' },
+                                  nodes: [{ __typename: 'CheckRun', name: 'p1', status: 'COMPLETED', conclusion: 'SUCCESS', isRequired: true }],
+                                },
+                              },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          }),
+          stderr: '',
+        };
+      }
       const rollup =
         mode === 'null-rollup'
           ? null
@@ -242,13 +374,25 @@ test('createGitHubGhProvider getChecks ignores failing optional checks, binds he
   });
 
   const optFail = await provider.getChecks({ number: 22 });
+  assert.equal(optFail.number, 22);
   assert.equal(optFail.headSha, OTHER_SHA);
   assert.equal(optFail.allRequiredGreen, true);
   assert.equal(optFail.requiredCount, 1);
+  // Verifies GHE --hostname and string -f flags for numeric owner/name
+  assert.ok(gqlArgvs[0].includes('--hostname'));
+  assert.equal(gqlArgvs[0][gqlArgvs[0].indexOf('--hostname') + 1], 'ghe.example.com');
+  assert.equal(gqlArgvs[0][gqlArgvs[0].indexOf('owner=123') - 1], '-f');
+  assert.equal(gqlArgvs[0][gqlArgvs[0].indexOf('name=456') - 1], '-f');
 
   mode = 'null-rollup';
   assert.equal((await provider.getChecks({ number: 22, requireChecks: false })).allRequiredGreen, true);
   assert.equal((await provider.getChecks({ number: 22, requireChecks: true })).allRequiredGreen, false);
+
+  mode = 'null-continuation';
+  await assert.rejects(() => provider.getChecks({ number: 22 }), /continuation page/);
+
+  mode = 'torn';
+  await assert.rejects(() => provider.getChecks({ number: 22 }), /changed during multi-page pagination/);
 });
 
 test('createGitHubGhProvider mergePr requires expectedHeadSha and passes --match-head-commit', async () => {
@@ -363,6 +507,31 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
       mergeMode: 'auto',
       number: 55,
       receipt: approvedReceipt,
+      checks: { number: 99, allRequiredGreen: true, headSha: HEAD_SHA },
+      hasOpenBlockingComments: noBlockers,
+      checkpoint: async () => { events.push('checkpoint'); },
+    }),
+    { action: 'blocked', merged: false, reason: 'checks-pr-mismatch' }
+  );
+  assert.deepEqual(
+    await executeSafeMerge({
+      provider: fakeProvider,
+      mergeMode: 'auto',
+      number: 55,
+      repo: 'org/repo',
+      receipt: approvedReceipt,
+      checks: { number: 55, repo: 'other/repo', allRequiredGreen: true, headSha: HEAD_SHA },
+      hasOpenBlockingComments: noBlockers,
+      checkpoint: async () => { events.push('checkpoint'); },
+    }),
+    { action: 'blocked', merged: false, reason: 'checks-repo-mismatch' }
+  );
+  assert.deepEqual(
+    await executeSafeMerge({
+      provider: fakeProvider,
+      mergeMode: 'auto',
+      number: 55,
+      receipt: approvedReceipt,
       checks: { allRequiredGreen: true, headSha: OTHER_SHA },
       hasOpenBlockingComments: noBlockers,
       checkpoint: async () => { events.push('checkpoint'); },
@@ -412,9 +581,9 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
     'getPr:55',
   ]);
 
-  // Merge queue read-back is reported distinctly from readback-failed
+  // Merge queue read-back is reported distinctly from readback-failed even when mergePr returns no queued flag
   const queuedProvider = {
-    mergePr: async () => ({ number: 57, expectedHeadSha: HEAD_SHA, strategy: 'squash', queued: true }),
+    mergePr: async () => ({ number: 57, expectedHeadSha: HEAD_SHA, strategy: 'squash' }),
     getPr: async () => ({ number: 57, state: 'open', queued: true }),
   };
   const queuedRes = await executeSafeMerge({

@@ -201,16 +201,24 @@ export function fencePrFeedback(items, options) {
       body,
     };
 
-    if (normalizedItems.length >= maxItems || (normalizedItems.length > 0 && totalChars + entry.label.length + entry.body.length > maxTotalChars)) {
+    const bodyChars = Array.from(body);
+    const labelChars = Array.from(entry.label);
+    const entryLen = labelChars.length + bodyChars.length;
+
+    if (normalizedItems.length >= maxItems || (normalizedItems.length > 0 && totalChars + entryLen > maxTotalChars)) {
       truncated = true;
       break;
     }
-    if (normalizedItems.length === 0 && entry.label.length + entry.body.length > maxTotalChars) {
-      const budget = Math.max(0, maxTotalChars - entry.label.length);
-      entry.body = Array.from(entry.body).slice(0, budget).join('');
-      truncated = items.length > 1 || entry.body.length < body.length;
+    if (normalizedItems.length === 0 && entryLen > maxTotalChars) {
+      if (labelChars.length > maxTotalChars) {
+        truncated = true;
+        break;
+      }
+      const budget = Math.max(0, maxTotalChars - labelChars.length);
+      entry.body = bodyChars.slice(0, budget).join('');
+      truncated = items.length > 1 || budget < bodyChars.length;
     }
-    totalChars += entry.label.length + entry.body.length;
+    totalChars += labelChars.length + Array.from(entry.body).length;
     normalizedItems.push(entry);
   }
 
