@@ -69,8 +69,10 @@ function defaultExec(bin, argv, opts = {}) {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    let stdout = '';
-    let stderr = '';
+    /** @type {Buffer[]} */
+    const outChunks = [];
+    /** @type {Buffer[]} */
+    const errChunks = [];
     let outBytes = 0;
     let errBytes = 0;
     let settled = false;
@@ -87,12 +89,14 @@ function defaultExec(bin, argv, opts = {}) {
     }, timeoutMs);
 
     child.stdout.on('data', (chunk) => {
-      outBytes += chunk.length;
-      if (outBytes <= maxBytes) stdout += chunk.toString('utf8');
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      outBytes += buf.length;
+      if (outBytes <= maxBytes) outChunks.push(buf);
     });
     child.stderr.on('data', (chunk) => {
-      errBytes += chunk.length;
-      if (errBytes <= maxBytes) stderr += chunk.toString('utf8');
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      errBytes += buf.length;
+      if (errBytes <= maxBytes) errChunks.push(buf);
     });
     child.on('error', (err) => finish(err));
     child.on('close', (code) => {
@@ -100,9 +104,18 @@ function defaultExec(bin, argv, opts = {}) {
         finish(new Error(`${bin} output exceeded ${maxBytes} bytes`));
         return;
       }
-      finish(null, { code: code ?? 1, stdout, stderr });
+      finish(null, {
+        code: code ?? 1,
+        stdout: Buffer.concat(outChunks).toString('utf8'),
+        stderr: Buffer.concat(errChunks).toString('utf8'),
+      });
     });
 
+    child.stdin.on('error', (err) => {
+      const code = /** @type {any} */ (err)?.code;
+      if (code === 'EPIPE') return;
+      finish(err);
+    });
     if (typeof opts.stdin === 'string' && opts.stdin.length > 0) {
       child.stdin.write(opts.stdin);
     }
@@ -118,6 +131,17 @@ function parseJsonOutput(raw, context) {
   }
 }
 
+function flattenPaginatedJson(raw, context) {
+  const parsed = parseJsonOutput(raw, context);
+  if (!Array.isArray(parsed)) {
+    throw new Error(`${context} must return a JSON array`);
+  }
+  if (parsed.length > 0 && parsed.every(Array.isArray)) {
+    return parsed.flat();
+  }
+  return parsed;
+}
+
 function parsePrNumberFromCreateOutput(stdout) {
   const urlMatch = /\/pull\/(\d+)\b/.exec(stdout);
   if (urlMatch) return Number(urlMatch[1]);
@@ -130,6 +154,72 @@ function normalizeGhState(state) {
   const lower = typeof state === 'string' ? state.trim().toLowerCase() : '';
   if (lower === 'open' || lower === 'closed' || lower === 'merged') return lower;
   return 'unknown';
+}
+
+const CHECKS_GRAPHQL_QUERY = `query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      headRefOid
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            statusCheckRollup {
+              contexts(first: 100, after: $endCursor) {
+                pageInfo {
+                  hasNextPage
+                  endCursor
+                }
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    name
+                    status
+                    conclusion
+                    isRequired(pullRequestNumber: $number)
+                  }
+                  ... on StatusContext {
+                    context
+                    state
+                    isRequired(pullRequestNumber: $number)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+
+function normalizeGraphqlCheck(node) {
+  if (!isPlainObject(node)) return null;
+  if (node.__typename === 'StatusContext' || Object.hasOwn(node, 'context')) {
+    const rawState = typeof node.state === 'string' ? node.state.toUpperCase() : 'UNKNOWN';
+    let bucket = 'fail';
+    if (rawState === 'SUCCESS') bucket = 'pass';
+    else if (rawState === 'PENDING' || rawState === 'EXPECTED') bucket = 'pending';
+    return {
+      name: typeof node.context === 'string' ? node.context : '',
+      state: rawState,
+      bucket,
+      required: Boolean(node.isRequired),
+    };
+  }
+  const status = typeof node.status === 'string' ? node.status.toUpperCase() : 'UNKNOWN';
+  const conclusion = typeof node.conclusion === 'string' ? node.conclusion.toUpperCase() : null;
+  let bucket = 'fail';
+  if (status !== 'COMPLETED') bucket = 'pending';
+  else if (conclusion === 'SUCCESS' || conclusion === 'NEUTRAL') bucket = 'pass';
+  else if (conclusion === 'SKIPPED') bucket = 'skipping';
+  else if (conclusion === 'CANCELLED') bucket = 'cancel';
+  return {
+    name: typeof node.name === 'string' ? node.name : '',
+    state: status === 'COMPLETED' ? (conclusion ?? 'COMPLETED') : status,
+    bucket,
+    required: Boolean(node.isRequired),
+  };
 }
 
 /**
@@ -193,7 +283,7 @@ export function createGitHubGhProvider(options = {}) {
         'view',
         String(number),
         '--json',
-        'number,url,state,headRefOid,baseRefName,isDraft,mergeStateStatus',
+        'number,url,state,headRefOid,baseRefName,isDraft,mergeStateStatus,autoMergeRequest',
       ];
       if (repo) argv.push('--repo', repo);
 
@@ -208,6 +298,7 @@ export function createGitHubGhProvider(options = {}) {
         base: typeof data.baseRefName === 'string' ? data.baseRefName : '',
         draft: Boolean(data.isDraft),
         mergeStateStatus: typeof data.mergeStateStatus === 'string' ? data.mergeStateStatus : null,
+        queued: Boolean(data.autoMergeRequest || data.mergeQueueEntry),
       };
     },
 
@@ -219,18 +310,14 @@ export function createGitHubGhProvider(options = {}) {
       const repoPath = repo ?? '{owner}/{repo}';
 
       const [reviewsRaw, reviewCommentsRaw, issueCommentsRaw] = await Promise.all([
-        runGh(['api', `repos/${repoPath}/pulls/${number}/reviews?per_page=100`]),
-        runGh(['api', `repos/${repoPath}/pulls/${number}/comments?per_page=100`]),
-        runGh(['api', `repos/${repoPath}/issues/${number}/comments?per_page=100`]),
+        runGh(['api', '--paginate', '--slurp', `repos/${repoPath}/pulls/${number}/reviews?per_page=100`]),
+        runGh(['api', '--paginate', '--slurp', `repos/${repoPath}/pulls/${number}/comments?per_page=100`]),
+        runGh(['api', '--paginate', '--slurp', `repos/${repoPath}/issues/${number}/comments?per_page=100`]),
       ]);
 
-      const reviews = parseJsonOutput(reviewsRaw, 'gh api reviews');
-      const reviewComments = parseJsonOutput(reviewCommentsRaw, 'gh api pull comments');
-      const issueComments = parseJsonOutput(issueCommentsRaw, 'gh api issue comments');
-
-      if (!Array.isArray(reviews) || !Array.isArray(reviewComments) || !Array.isArray(issueComments)) {
-        throw new Error('gh api feedback endpoints must return JSON arrays');
-      }
+      const reviews = flattenPaginatedJson(reviewsRaw, 'gh api reviews');
+      const reviewComments = flattenPaginatedJson(reviewCommentsRaw, 'gh api pull comments');
+      const issueComments = flattenPaginatedJson(issueCommentsRaw, 'gh api issue comments');
 
       /** @type {Array<{ id: string, kind: string, author: string | null, body: string, path?: string | null, line?: number | null, state?: string | null, createdAt: string | null, commitSha?: string | null }>} */
       const out = [];
@@ -271,34 +358,79 @@ export function createGitHubGhProvider(options = {}) {
       return out;
     },
 
-    /** @param {{ number: number, headSha?: string, repo?: string | null, requireChecks?: boolean }} input */
+    /** @param {{ number: number, repo?: string | null, requireChecks?: boolean }} input */
     async getChecks(input) {
       if (!isPlainObject(input)) throw new Error('getChecks input must be an object');
       const number = assertPositiveInt(input.number, 'number');
       const repo = assertSafeRepo(input.repo);
-      const headSha = input.headSha !== undefined ? assertValidSha(input.headSha, 'headSha') : null;
       const requireChecks = Boolean(input.requireChecks);
+      const [owner, name] = repo ? repo.split('/') : ['{owner}', '{repo}'];
 
-      const argv = ['pr', 'checks', String(number), '--json', 'name,state,bucket,workflow'];
-      if (repo) argv.push('--repo', repo);
+      const checks = [];
+      let expectedOid = null;
+      let cursor = null;
+      const seenCursors = new Set();
 
-      const stdout = await runGh(argv);
-      const rows = parseJsonOutput(stdout, 'gh pr checks');
-      if (!Array.isArray(rows)) throw new Error('gh pr checks must return a JSON array');
+      for (let page = 0; page < 50; page++) {
+        const argv = [
+          'api',
+          'graphql',
+          '-F',
+          `owner=${owner}`,
+          '-F',
+          `name=${name}`,
+          '-F',
+          `number=${number}`,
+          '-f',
+          `query=${CHECKS_GRAPHQL_QUERY}`,
+        ];
+        if (cursor !== null) argv.push('-f', `endCursor=${cursor}`);
 
-      const checks = rows.map((row) => ({
-        name: typeof row?.name === 'string' ? row.name : '',
-        state: typeof row?.state === 'string' ? row.state : 'unknown',
-        bucket: typeof row?.bucket === 'string' ? row.bucket.toLowerCase() : 'unknown',
-        workflow: typeof row?.workflow === 'string' ? row.workflow : null,
-      }));
+        const stdout = await runGh(argv);
+        const payload = parseJsonOutput(stdout, 'gh api graphql checks');
+        if (Array.isArray(payload?.errors) && payload.errors.length > 0) {
+          throw new Error(`gh api graphql checks error: ${payload.errors.map((e) => e?.message || 'unknown').join('; ')}`);
+        }
+        const prNode = payload?.data?.repository?.pullRequest;
+        if (!isPlainObject(prNode)) throw new Error('gh api graphql checks: missing pullRequest');
 
-      const allPass = checks.every((c) => c.bucket === 'pass' || c.bucket === 'skipping');
-      const allRequiredGreen = requireChecks ? checks.length > 0 && allPass : allPass;
+        const headRefOid = assertValidSha(prNode.headRefOid, 'graphql pullRequest.headRefOid');
+        const commitNode = prNode.commits?.nodes?.[0]?.commit;
+        const commitOid = assertValidSha(commitNode?.oid, 'graphql commit.oid');
+        if (headRefOid !== commitOid) {
+          throw new Error('PR headRefOid and commit.oid mismatch during check read');
+        }
+        if (expectedOid === null) expectedOid = commitOid;
+        else if (commitOid !== expectedOid) {
+          throw new Error('PR head changed while paginating checks');
+        }
+
+        const rollup = commitNode.statusCheckRollup;
+        if (!rollup) break;
+        const contexts = rollup.contexts;
+        const nodes = Array.isArray(contexts?.nodes) ? contexts.nodes : [];
+        for (const node of nodes) {
+          const normalized = normalizeGraphqlCheck(node);
+          if (normalized) checks.push(normalized);
+        }
+
+        const pageInfo = contexts?.pageInfo;
+        if (!pageInfo?.hasNextPage) break;
+        if (typeof pageInfo.endCursor !== 'string' || !pageInfo.endCursor || seenCursors.has(pageInfo.endCursor)) {
+          throw new Error('gh api graphql checks: invalid pagination cursor');
+        }
+        seenCursors.add(pageInfo.endCursor);
+        cursor = pageInfo.endCursor;
+      }
+
+      const requiredChecks = checks.filter((c) => c.required);
+      const allRequiredPass = requiredChecks.every((c) => c.bucket === 'pass' || c.bucket === 'skipping');
+      const allRequiredGreen = requireChecks ? requiredChecks.length > 0 && allRequiredPass : allRequiredPass;
 
       return {
-        ...(headSha ? { headSha } : {}),
+        headSha: expectedOid,
         checks,
+        requiredCount: requiredChecks.length,
         allRequiredGreen,
       };
     },
@@ -317,8 +449,13 @@ export function createGitHubGhProvider(options = {}) {
       const argv = ['pr', 'merge', String(number), `--${strategy}`, '--match-head-commit', expectedHeadSha];
       if (repo) argv.push('--repo', repo);
 
-      await runGh(argv);
-      return { number, expectedHeadSha, strategy };
+      const stdout = await runGh(argv);
+      return {
+        number,
+        expectedHeadSha,
+        strategy,
+        queued: /\bmerge queue\b/i.test(stdout),
+      };
     },
   };
 }
@@ -369,17 +506,20 @@ export function createPrProvider(name = DEFAULT_PR_PROVIDER, options = {}) {
 /**
  * Enforce §6 safe-merge policy:
  * - In `'owner'` mode, never calls `checkpoint` or `provider.mergePr`.
- * - In `'auto'` mode, requires green checks, zero open blocking comments, a valid receipt,
- *   writes `checkpoint` BEFORE calling `provider.mergePr` with `expectedHeadSha`, and
- *   reads back `provider.getPr` AFTER merge (failing closed if not `'merged'`).
+ * - In `'auto'` mode, requires an approved (or not-required) senior review verdict,
+ *   green required checks bound to the receipt's `headSha`, zero open blocking comments
+ *   (checked both before and after `checkpoint`), writes `checkpoint` BEFORE calling
+ *   `provider.mergePr` with `expectedHeadSha`, and reads back `provider.getPr` AFTER merge
+ *   (distinguishing `'queued'` from `'readback-failed'`).
  * @param {{
  *   provider: { mergePr: Function, getPr: Function },
  *   mergeMode: 'owner' | 'auto',
  *   number: number,
  *   repo?: string | null,
- *   receipt: { headSha: string, receiptHash: string },
- *   checks: { allRequiredGreen: boolean, headSha?: string },
- *   hasOpenBlockingComments: boolean,
+ *   receipt: { headSha: string, receiptHash: string, seniorReview?: { required: boolean, verdict: string } },
+ *   checks: { allRequiredGreen: boolean, headSha?: string | null },
+ *   hasOpenBlockingComments: boolean | (() => Promise<boolean> | boolean),
+ *   recheckBlockingComments?: () => Promise<boolean> | boolean,
  *   strategy?: 'squash' | 'merge' | 'rebase',
  *   checkpoint?: (info: { number: number, headSha: string, receiptHash: string }) => Promise<void> | void,
  * }} options
@@ -393,12 +533,25 @@ export async function executeSafeMerge(options) {
     throw new Error('options.mergeMode must be "owner" or "auto"');
   }
   const number = assertPositiveInt(options.number, 'options.number');
-  if (typeof options.hasOpenBlockingComments !== 'boolean') {
-    throw new Error('options.hasOpenBlockingComments must be a boolean');
+  if (typeof options.hasOpenBlockingComments !== 'boolean' && typeof options.hasOpenBlockingComments !== 'function') {
+    throw new Error('options.hasOpenBlockingComments must be a boolean or function');
+  }
+  if (options.recheckBlockingComments !== undefined && typeof options.recheckBlockingComments !== 'function') {
+    throw new Error('options.recheckBlockingComments must be a function when provided');
   }
 
   if (options.mergeMode !== 'auto') {
     return { action: 'wait-owner', merged: false };
+  }
+
+  const recheckFn =
+    typeof options.recheckBlockingComments === 'function'
+      ? options.recheckBlockingComments
+      : typeof options.hasOpenBlockingComments === 'function'
+        ? options.hasOpenBlockingComments
+        : null;
+  if (!recheckFn) {
+    throw new Error('auto merge mode requires a callable hasOpenBlockingComments or recheckBlockingComments check');
   }
 
   if (!isPlainObject(options.receipt)) {
@@ -410,24 +563,44 @@ export async function executeSafeMerge(options) {
   }
   const receiptHash = options.receipt.receiptHash.toLowerCase();
 
-  if (options.hasOpenBlockingComments) {
+  const sr = options.receipt.seniorReview;
+  if (
+    !isPlainObject(sr) ||
+    typeof sr.required !== 'boolean' ||
+    typeof sr.verdict !== 'string' ||
+    sr.verdict === 'changes-requested' ||
+    (sr.required && sr.verdict !== 'approved') ||
+    (!sr.required && sr.verdict !== 'not-required')
+  ) {
+    return { action: 'blocked', merged: false, reason: 'senior-review-not-approved' };
+  }
+
+  const initialBlocked =
+    typeof options.hasOpenBlockingComments === 'function'
+      ? Boolean(await options.hasOpenBlockingComments())
+      : options.hasOpenBlockingComments;
+  if (initialBlocked) {
     return { action: 'blocked', merged: false, reason: 'open-blocking-comments' };
   }
   if (!isPlainObject(options.checks) || options.checks.allRequiredGreen !== true) {
     return { action: 'blocked', merged: false, reason: 'checks-not-green' };
   }
-  if (options.checks.headSha !== undefined) {
-    const checkSha = assertValidSha(options.checks.headSha, 'checks.headSha');
-    if (checkSha !== headSha) {
-      return { action: 'blocked', merged: false, reason: 'checks-stale-head' };
-    }
+  if (options.checks.headSha === undefined || options.checks.headSha === null) {
+    return { action: 'blocked', merged: false, reason: 'missing-checks-head' };
+  }
+  const checkSha = assertValidSha(options.checks.headSha, 'checks.headSha');
+  if (checkSha !== headSha) {
+    return { action: 'blocked', merged: false, reason: 'checks-stale-head' };
   }
   if (typeof options.checkpoint !== 'function') {
     throw new Error('options.checkpoint function is required in auto merge mode');
   }
 
   await options.checkpoint({ number, headSha, receiptHash });
-  await options.provider.mergePr({
+  if (await recheckFn()) {
+    return { action: 'blocked', merged: false, reason: 'open-blocking-comments' };
+  }
+  const mergeRes = await options.provider.mergePr({
     number,
     expectedHeadSha: headSha,
     ...(options.strategy ? { strategy: options.strategy } : {}),
@@ -437,18 +610,28 @@ export async function executeSafeMerge(options) {
     number,
     ...(options.repo ? { repo: options.repo } : {}),
   });
-  if (!readback || readback.state !== 'merged') {
+  if (readback?.state === 'merged') {
     return {
-      action: 'readback-failed',
-      merged: false,
-      state: readback?.state ?? 'unknown',
+      action: 'merged',
+      merged: true,
+      number,
+      headSha,
     };
   }
-
+  if (readback?.state === 'open' && (readback.queued === true || mergeRes?.queued === true)) {
+    return {
+      action: 'queued',
+      merged: false,
+      queued: true,
+      number,
+      headSha,
+      state: 'open',
+    };
+  }
   return {
-    action: 'merged',
-    merged: true,
-    number,
-    headSha,
+    action: 'readback-failed',
+    merged: false,
+    queued: false,
+    state: readback?.state ?? 'unknown',
   };
 }

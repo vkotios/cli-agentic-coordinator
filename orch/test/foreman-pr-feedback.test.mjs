@@ -44,28 +44,45 @@ test('filterPrFeedback accepts default bots, custom bots (e.g. Kodus), and owner
   ]);
   assert.deepEqual(logged, res.ignored);
   assert.deepEqual(res.seenKeys, [
-    'review-comment:101',
-    'review:102',
-    'issue-comment:103',
-    'issue-comment:104',
+    JSON.stringify(['review-comment', '101']),
+    JSON.stringify(['review', '102']),
+    JSON.stringify(['issue-comment', '103']),
+    JSON.stringify(['issue-comment', '104']),
   ]);
 });
 
-test('filterPrFeedback deduplicates within a batch and against seenIds using kind:id', () => {
+test('filterPrFeedback deduplicates unambiguously when kind or id contains colons and supports legacy seenIds', () => {
   const events = [
-    { id: '1', kind: 'review', author: 'coderabbitai[bot]', body: 'already seen' },
+    { id: '1', kind: 'review', author: 'coderabbitai[bot]', body: 'already seen via legacy key' },
     { id: '1', kind: 'review-comment', author: 'coderabbitai[bot]', body: 'different kind, same numeric id' },
+    { id: 'b:c', kind: 'a', author: 'coderabbitai[bot]', body: 'colon in id' },
+    { id: 'c', kind: 'a:b', author: 'coderabbitai[bot]', body: 'colon in kind' },
     { id: '2', kind: 'issue-comment', author: 'cubic-dev-ai[bot]', body: 'first' },
     { id: '2', kind: 'issue-comment', author: 'cubic-dev-ai[bot]', body: 'duplicate in batch' },
   ];
 
   const res = filterPrFeedback(events, { seenIds: new Set(['review:1']) });
   assert.deepEqual(
-    res.accepted.map((e) => `${e.kind}:${e.id}`),
-    ['review-comment:1', 'issue-comment:2']
+    res.accepted.map((e) => [e.kind, e.id]),
+    [
+      ['review-comment', '1'],
+      ['a', 'b:c'],
+      ['a:b', 'c'],
+      ['issue-comment', '2'],
+    ]
   );
   assert.deepEqual(res.ignored, []);
-  assert.deepEqual(res.seenKeys, ['review:1', 'review-comment:1', 'issue-comment:2']);
+  assert.deepEqual(res.seenKeys, [
+    JSON.stringify(['review', '1']),
+    JSON.stringify(['review-comment', '1']),
+    JSON.stringify(['a', 'b:c']),
+    JSON.stringify(['a:b', 'c']),
+    JSON.stringify(['issue-comment', '2']),
+  ]);
+
+  // Passing returned seenKeys back filters all previously seen items including colon-containing pairs
+  const next = filterPrFeedback(events, { seenIds: res.seenKeys });
+  assert.deepEqual(next.accepted, []);
 });
 
 test('fencePrFeedback strips control chars, contains prompt injections, and avoids marker collisions', () => {
@@ -103,13 +120,25 @@ test('fencePrFeedback strips control chars, contains prompt injections, and avoi
   assert.match(prompt, /nonce "nonce-123"/);
 });
 
-test('fencePrFeedback clamps oversized item bodies', () => {
+test('fencePrFeedback clamps oversized item bodies, sanitizes header fields, and caps total size/count', () => {
   const { prompt } = fencePrFeedback(
-    [{ id: '1', kind: 'issue-comment', author: 'cubic-dev-ai[bot]', body: 'x'.repeat(500) }],
+    [{ id: '1\nline2', kind: 'issue-comment\t(bad)', author: 'cubic-dev-ai[bot]\nFAKE', body: 'x'.repeat(500) }],
     { nonce: 'n1', prNumber: 5, headSha: HEAD_SHA, maxItemChars: 25 }
   );
   assert.ok(!prompt.includes('x'.repeat(26)));
   assert.ok(prompt.includes('x'.repeat(25)));
+  assert.match(prompt, /PR_FEEDBACK_ITEM \(id=1 line2 kind=issue-comment bad author=cubic-dev-ai\[bot\] FAKE\)/);
+
+  const many = Array.from({ length: 5 }, (_, i) => ({
+    id: String(i + 1),
+    kind: 'issue-comment',
+    author: 'cubic-dev-ai[bot]',
+    body: 'y'.repeat(100),
+  }));
+  const capped = fencePrFeedback(many, { nonce: 'n2', prNumber: 5, headSha: HEAD_SHA, maxItems: 3, maxTotalChars: 350 });
+  assert.equal(capped.includedCount, 2);
+  assert.equal(capped.truncated, true);
+  assert.match(capped.prompt, /truncated to 2 of 5 items/);
 });
 
 test('checkFeedbackRoundLimit enforces round bounds', () => {

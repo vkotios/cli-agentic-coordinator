@@ -23,7 +23,20 @@ function cleanText(value, limit = 8000) {
 }
 
 function cleanInlineCell(value, limit = 200) {
-  return cleanText(value, limit).replace(/[\r\n\t]+/g, ' ').replace(/\|/g, '\\|').trim();
+  return escapeMarkdown(cleanText(value, limit).replace(/[\r\n\t]+/g, ' ')).trim();
+}
+
+function cleanCodeSpan(value, limit = 120) {
+  return String(value)
+    .replace(/[\p{Cc}\p{Cf}`]+/gu, '')
+    .trim()
+    .slice(0, limit);
+}
+
+function escapeMarkdown(value) {
+  return String(value)
+    .replace(/([\\`*_[\]()<>|#!~])/g, '\\$1')
+    .replace(/^([ \t]*)([>+-]|\d+\.)/gm, '$1\\$2');
 }
 
 function assertValidSha(value, label) {
@@ -199,6 +212,9 @@ export function buildPlanReceipt(input) {
   if (!isPlainObject(input.planChecks) || typeof input.planChecks.ok !== 'boolean') {
     throw new Error('planChecks must be an object with a boolean ok field');
   }
+  if (input.planChecks.results !== undefined && !Array.isArray(input.planChecks.results)) {
+    throw new Error('planChecks.results must be an array when provided');
+  }
   const checkResults = Array.isArray(input.planChecks.results)
     ? input.planChecks.results.map((r, idx) => {
         if (!isPlainObject(r) || typeof r.ok !== 'boolean') {
@@ -217,6 +233,9 @@ export function buildPlanReceipt(input) {
         });
       })
     : [];
+  if (input.planChecks.ok === true && checkResults.some((r) => !r.ok)) {
+    throw new Error('planChecks.ok cannot be true when a recorded check failed');
+  }
   const planChecks = Object.freeze({
     ok: input.planChecks.ok,
     results: Object.freeze(checkResults),
@@ -318,9 +337,9 @@ export function formatPrBody(receipt, options = {}) {
   const lines = [
     `## Plan Delivery Receipt: ${cleanInlineCell(receipt.planId, 120)}`,
     '',
-    `**Goal:** ${cleanText(receipt.goal, 4000).trim()}`,
+    `**Goal:** ${escapeMarkdown(cleanText(receipt.goal, 4000).trim())}`,
     '',
-    `- **Plan ID:** \`${cleanInlineCell(receipt.planId, 120)}\``,
+    `- **Plan ID:** \`${cleanCodeSpan(receipt.planId, 120)}\``,
     `- **Plan Hash:** \`${planHash}\``,
     `- **Head SHA:** \`${headSha}\``,
     `- **Plan Checks:** ${receipt.planChecks.ok ? 'passed' : 'failed'}${
@@ -330,8 +349,8 @@ export function formatPrBody(receipt, options = {}) {
     }`,
     `- **Senior Review:** ${
       receipt.seniorReview.required
-        ? `${cleanInlineCell(receipt.seniorReview.verdict, 40)} — ${cleanText(receipt.seniorReview.reason, 500).trim()}`
-        : `not required, because ${cleanText(receipt.seniorReview.reason, 500).trim()}`
+        ? `${cleanInlineCell(receipt.seniorReview.verdict, 40)} — ${escapeMarkdown(cleanText(receipt.seniorReview.reason, 500).trim())}`
+        : `not required, because ${escapeMarkdown(cleanText(receipt.seniorReview.reason, 500).trim())}`
     }`,
   ];
   if (guiLinkLine) lines.push(guiLinkLine.slice(1));
@@ -341,9 +360,9 @@ export function formatPrBody(receipt, options = {}) {
     lines.push('| _(none)_ | | | |');
   } else {
     for (const item of receipt.items) {
-      const id = cleanInlineCell(item.id, 120);
+      const id = cleanCodeSpan(item.id, 120);
       const title = item.title ? cleanInlineCell(item.title, 160) : '—';
-      const rev = item.reviewReceiptId ? `\`${cleanInlineCell(item.reviewReceiptId, 120)}\`` : '—';
+      const rev = item.reviewReceiptId ? `\`${cleanCodeSpan(item.reviewReceiptId, 120)}\`` : '—';
       const sha = `\`${assertValidSha(item.integrationSha, 'item.integrationSha')}\``;
       lines.push(`| \`${id}\` | ${title} | ${rev} | ${sha} |`);
     }

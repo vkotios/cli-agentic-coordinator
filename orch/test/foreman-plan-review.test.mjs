@@ -162,25 +162,43 @@ test('buildPlanReceipt hashes deterministically, validates verdicts, and verifie
       }),
     /cannot be "not-required"/
   );
+
+  // planChecks.ok cannot contradict failed results or non-array results
+  assert.throws(
+    () =>
+      buildPlanReceipt({
+        ...input,
+        planChecks: { ok: true, results: [{ id: 'typecheck', ok: false }] },
+      }),
+    /cannot be true/
+  );
+  assert.throws(
+    () =>
+      buildPlanReceipt({
+        ...input,
+        planChecks: /** @type {any} */ ({ ok: true, results: 'bad' }),
+      }),
+    /must be an array/
+  );
 });
 
-test('formatPrBody renders receipt details, strips control chars, and validates guiUrl', () => {
+test('formatPrBody renders receipt details, escapes Markdown, strips control chars, and validates guiUrl', () => {
   const receipt = buildPlanReceipt({
     planId: 'plan-99',
-    goal: 'Fix\u0007 seam\u001b check',
+    goal: 'Fix\u0007 seam\u001b check [link](https://evil.example) **bold**',
     planHash: SHA256_PLAN,
     headSha: SHA_A,
     items: [{ id: 'i1', title: 'Part | One\nLine2', reviewReceiptId: 'rv-10', integrationSha: SHA_B }],
     planChecks: { ok: true, results: [{ id: 'unit', ok: true }] },
-    seniorReview: { required: false, verdict: 'not-required', reason: 'below threshold' },
+    seniorReview: { required: false, verdict: 'not-required', reason: 'below #threshold' },
     createdAt: '2026-12-06T00:00:00.000Z',
   });
 
   const body = formatPrBody(receipt, { guiUrl: 'https://localhost:4321/plans/plan-99' });
-  assert.match(body, /Fix seam check/);
+  assert.match(body, /Fix seam check \\\[link\\\]\\\(https:\/\/evil\.example\\\) \\\*\\\*bold\\\*\\\*/);
   assert.doesNotMatch(body, /[\u0007\u001b]/);
   assert.match(body, /Part \\\| One Line2/);
-  assert.match(body, /not required, because below threshold/);
+  assert.match(body, /not required, because below \\#threshold/);
   assert.match(body, /https:\/\/localhost:4321\/plans\/plan-99/);
   assert.match(body, new RegExp(receipt.receiptHash));
 

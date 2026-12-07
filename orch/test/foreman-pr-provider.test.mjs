@@ -121,34 +121,63 @@ test('createGitHubGhProvider creates ready PR with body on stdin and reads back 
 test('createGitHubGhProvider normalizes listFeedback and getChecks', async () => {
   const provider = createGitHubGhProvider({
     exec: async (_bin, argv) => {
-      if (argv[0] === 'api' && argv[1].includes('/pulls/12/reviews')) {
-        return {
-          code: 0,
-          stdout: JSON.stringify([{ id: 1, user: { login: 'coderabbitai[bot]' }, body: 'Review body', state: 'COMMENTED', submitted_at: '2026-12-06T00:00:00Z', commit_id: HEAD_SHA }]),
-          stderr: '',
-        };
-      }
-      if (argv[0] === 'api' && argv[1].includes('/pulls/12/comments')) {
-        return {
-          code: 0,
-          stdout: JSON.stringify([{ id: 2, user: { login: 'cubic-dev-ai[bot]' }, body: 'Inline fix', path: 'src/a.mjs', line: 10, created_at: '2026-12-06T00:01:00Z', commit_id: HEAD_SHA }]),
-          stderr: '',
-        };
-      }
-      if (argv[0] === 'api' && argv[1].includes('/issues/12/comments')) {
-        return {
-          code: 0,
-          stdout: JSON.stringify([{ id: 3, user: { login: 'kodus-ai[bot]' }, body: 'Summary note', created_at: '2026-12-06T00:02:00Z' }]),
-          stderr: '',
-        };
-      }
-      if (argv[0] === 'pr' && argv[1] === 'checks') {
+      if (argv[0] === 'api' && argv.includes('--paginate') && argv.includes('--slurp') && argv.some((a) => a.includes('/pulls/12/reviews'))) {
         return {
           code: 0,
           stdout: JSON.stringify([
-            { name: 'commit (ubuntu)', state: 'SUCCESS', bucket: 'pass', workflow: 'CI' },
-            { name: 'commit (windows)', state: 'FAILURE', bucket: 'fail', workflow: 'CI' },
+            [{ id: 1, user: { login: 'coderabbitai[bot]' }, body: 'Review body', state: 'COMMENTED', submitted_at: '2026-12-06T00:00:00Z', commit_id: HEAD_SHA }],
+            [{ id: 4, user: { login: 'cubic-dev-ai[bot]' }, body: 'Page 2 review', state: 'COMMENTED', submitted_at: '2026-12-06T00:03:00Z', commit_id: HEAD_SHA }],
           ]),
+          stderr: '',
+        };
+      }
+      if (argv[0] === 'api' && argv.includes('--paginate') && argv.includes('--slurp') && argv.some((a) => a.includes('/pulls/12/comments'))) {
+        return {
+          code: 0,
+          stdout: JSON.stringify([[{ id: 2, user: { login: 'cubic-dev-ai[bot]' }, body: 'Inline fix', path: 'src/a.mjs', line: 10, created_at: '2026-12-06T00:01:00Z', commit_id: HEAD_SHA }]]),
+          stderr: '',
+        };
+      }
+      if (argv[0] === 'api' && argv.includes('--paginate') && argv.includes('--slurp') && argv.some((a) => a.includes('/issues/12/comments'))) {
+        return {
+          code: 0,
+          stdout: JSON.stringify([[{ id: 3, user: { login: 'kodus-ai[bot]' }, body: 'Summary note', created_at: '2026-12-06T00:02:00Z' }]]),
+          stderr: '',
+        };
+      }
+      if (argv[0] === 'api' && argv[1] === 'graphql') {
+        const isPage2 = argv.includes('endCursor=CURSOR_1');
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: {
+              repository: {
+                pullRequest: {
+                  headRefOid: HEAD_SHA,
+                  commits: {
+                    nodes: [
+                      {
+                        commit: {
+                          oid: HEAD_SHA,
+                          statusCheckRollup: {
+                            contexts: {
+                              pageInfo: { hasNextPage: !isPage2, endCursor: isPage2 ? null : 'CURSOR_1' },
+                              nodes: isPage2
+                                ? [{ __typename: 'CheckRun', name: 'commit (windows)', status: 'COMPLETED', conclusion: 'FAILURE', isRequired: true }]
+                                : [
+                                    { __typename: 'CheckRun', name: 'commit (ubuntu)', status: 'COMPLETED', conclusion: 'SUCCESS', isRequired: true },
+                                    { __typename: 'CheckRun', name: 'advisory-lint', status: 'COMPLETED', conclusion: 'FAILURE', isRequired: false },
+                                  ],
+                            },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          }),
           stderr: '',
         };
       }
@@ -157,21 +186,69 @@ test('createGitHubGhProvider normalizes listFeedback and getChecks', async () =>
   });
 
   const feedback = await provider.listFeedback({ number: 12, repo: 'org/repo' });
-  assert.equal(feedback.length, 3);
+  assert.equal(feedback.length, 4);
   assert.deepEqual(
     feedback.map((f) => [f.kind, f.author]),
     [
       ['review', 'coderabbitai[bot]'],
+      ['review', 'cubic-dev-ai[bot]'],
       ['review-comment', 'cubic-dev-ai[bot]'],
       ['issue-comment', 'kodus-ai[bot]'],
     ]
   );
-  assert.equal(feedback[1].path, 'src/a.mjs');
-  assert.equal(feedback[1].line, 10);
+  assert.equal(feedback[2].path, 'src/a.mjs');
+  assert.equal(feedback[2].line, 10);
 
-  const checks = await provider.getChecks({ number: 12, headSha: HEAD_SHA });
+  const checks = await provider.getChecks({ number: 12, repo: 'org/repo' });
+  assert.equal(checks.headSha, HEAD_SHA);
   assert.equal(checks.allRequiredGreen, false);
-  assert.equal(checks.checks.length, 2);
+  assert.equal(checks.requiredCount, 2);
+  assert.equal(checks.checks.length, 3);
+});
+
+test('createGitHubGhProvider getChecks ignores failing optional checks, binds headSha to observed commit, and handles null rollup', async () => {
+  let mode = 'optional-fail';
+  const provider = createGitHubGhProvider({
+    exec: async (_bin, argv) => {
+      assert.equal(argv[0], 'api');
+      assert.equal(argv[1], 'graphql');
+      const rollup =
+        mode === 'null-rollup'
+          ? null
+          : {
+              contexts: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  { __typename: 'CheckRun', name: 'required-ci', status: 'COMPLETED', conclusion: 'SUCCESS', isRequired: true },
+                  { __typename: 'StatusContext', context: 'advisory-status', state: 'FAILURE', isRequired: false },
+                ],
+              },
+            };
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          data: {
+            repository: {
+              pullRequest: {
+                headRefOid: OTHER_SHA,
+                commits: { nodes: [{ commit: { oid: OTHER_SHA, statusCheckRollup: rollup } }] },
+              },
+            },
+          },
+        }),
+        stderr: '',
+      };
+    },
+  });
+
+  const optFail = await provider.getChecks({ number: 22 });
+  assert.equal(optFail.headSha, OTHER_SHA);
+  assert.equal(optFail.allRequiredGreen, true);
+  assert.equal(optFail.requiredCount, 1);
+
+  mode = 'null-rollup';
+  assert.equal((await provider.getChecks({ number: 22, requireChecks: false })).allRequiredGreen, true);
+  assert.equal((await provider.getChecks({ number: 22, requireChecks: true })).allRequiredGreen, false);
 });
 
 test('createGitHubGhProvider mergePr requires expectedHeadSha and passes --match-head-commit', async () => {
@@ -192,25 +269,38 @@ test('createGitHubGhProvider mergePr requires expectedHeadSha and passes --match
 
 test('executeSafeMerge respects owner mode, blocks on red checks/open comments, and checkpoints before merge + read-back', async () => {
   const events = [];
+  /** @type {any[]} */
+  const mergeArgs = [];
+  /** @type {any[]} */
+  const getPrArgs = [];
   let prState = 'open';
   const fakeProvider = {
-    mergePr: async ({ number, expectedHeadSha }) => {
-      events.push(`merge:${number}:${expectedHeadSha}`);
+    mergePr: async (args) => {
+      mergeArgs.push(args);
+      events.push(`merge:${args.number}:${args.expectedHeadSha}`);
       prState = 'merged';
-      return { number, expectedHeadSha, strategy: 'squash' };
+      return { number: args.number, expectedHeadSha: args.expectedHeadSha, strategy: 'squash' };
     },
-    getPr: async ({ number }) => {
-      events.push(`getPr:${number}`);
-      return { number, url: 'https://github.com/org/repo/pull/55', state: prState, headSha: HEAD_SHA, base: 'main', draft: false, mergeStateStatus: 'CLEAN' };
+    getPr: async (args) => {
+      getPrArgs.push(args);
+      events.push(`getPr:${args.number}`);
+      return { number: args.number, url: 'https://github.com/org/repo/pull/55', state: prState, headSha: HEAD_SHA, base: 'main', draft: false, mergeStateStatus: 'CLEAN' };
     },
   };
+
+  const approvedReceipt = {
+    headSha: HEAD_SHA,
+    receiptHash: RECEIPT_HASH,
+    seniorReview: { required: false, verdict: 'not-required' },
+  };
+  const noBlockers = async () => false;
 
   // Owner mode makes zero merge or checkpoint calls
   const ownerRes = await executeSafeMerge({
     provider: fakeProvider,
     mergeMode: 'owner',
     number: 55,
-    receipt: { headSha: HEAD_SHA, receiptHash: RECEIPT_HASH },
+    receipt: approvedReceipt,
     checks: { allRequiredGreen: true, headSha: HEAD_SHA },
     hasOpenBlockingComments: false,
     checkpoint: async () => { events.push('checkpoint-owner'); },
@@ -218,15 +308,27 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
   assert.deepEqual(ownerRes, { action: 'wait-owner', merged: false });
   assert.deepEqual(events, []);
 
-  // Auto mode blocked by open comments, red checks, or stale check head
+  // Auto mode blocked by seniorReview changes-requested, open comments, red checks, missing/stale check head
   assert.deepEqual(
     await executeSafeMerge({
       provider: fakeProvider,
       mergeMode: 'auto',
       number: 55,
-      receipt: { headSha: HEAD_SHA, receiptHash: RECEIPT_HASH },
+      receipt: { headSha: HEAD_SHA, receiptHash: RECEIPT_HASH, seniorReview: { required: true, verdict: 'changes-requested' } },
       checks: { allRequiredGreen: true, headSha: HEAD_SHA },
-      hasOpenBlockingComments: true,
+      hasOpenBlockingComments: noBlockers,
+      checkpoint: async () => { events.push('checkpoint'); },
+    }),
+    { action: 'blocked', merged: false, reason: 'senior-review-not-approved' }
+  );
+  assert.deepEqual(
+    await executeSafeMerge({
+      provider: fakeProvider,
+      mergeMode: 'auto',
+      number: 55,
+      receipt: approvedReceipt,
+      checks: { allRequiredGreen: true, headSha: HEAD_SHA },
+      hasOpenBlockingComments: async () => true,
       checkpoint: async () => { events.push('checkpoint'); },
     }),
     { action: 'blocked', merged: false, reason: 'open-blocking-comments' }
@@ -236,9 +338,9 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
       provider: fakeProvider,
       mergeMode: 'auto',
       number: 55,
-      receipt: { headSha: HEAD_SHA, receiptHash: RECEIPT_HASH },
+      receipt: approvedReceipt,
       checks: { allRequiredGreen: false, headSha: HEAD_SHA },
-      hasOpenBlockingComments: false,
+      hasOpenBlockingComments: noBlockers,
       checkpoint: async () => { events.push('checkpoint'); },
     }),
     { action: 'blocked', merged: false, reason: 'checks-not-green' }
@@ -248,48 +350,104 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
       provider: fakeProvider,
       mergeMode: 'auto',
       number: 55,
-      receipt: { headSha: HEAD_SHA, receiptHash: RECEIPT_HASH },
+      receipt: approvedReceipt,
+      checks: { allRequiredGreen: true },
+      hasOpenBlockingComments: noBlockers,
+      checkpoint: async () => { events.push('checkpoint'); },
+    }),
+    { action: 'blocked', merged: false, reason: 'missing-checks-head' }
+  );
+  assert.deepEqual(
+    await executeSafeMerge({
+      provider: fakeProvider,
+      mergeMode: 'auto',
+      number: 55,
+      receipt: approvedReceipt,
       checks: { allRequiredGreen: true, headSha: OTHER_SHA },
-      hasOpenBlockingComments: false,
+      hasOpenBlockingComments: noBlockers,
       checkpoint: async () => { events.push('checkpoint'); },
     }),
     { action: 'blocked', merged: false, reason: 'checks-stale-head' }
   );
   assert.deepEqual(events, []);
 
-  // Happy path: checkpoint -> mergePr -> getPr read-back
+  // Blocking comment arriving during checkpoint aborts mergePr
+  let commentsOpen = false;
+  const raceBlocked = await executeSafeMerge({
+    provider: fakeProvider,
+    mergeMode: 'auto',
+    number: 55,
+    receipt: approvedReceipt,
+    checks: { allRequiredGreen: true, headSha: HEAD_SHA },
+    hasOpenBlockingComments: async () => commentsOpen,
+    checkpoint: async () => {
+      events.push('checkpoint-race');
+      commentsOpen = true;
+    },
+  });
+  assert.deepEqual(raceBlocked, { action: 'blocked', merged: false, reason: 'open-blocking-comments' });
+  assert.deepEqual(events, ['checkpoint-race']);
+  events.length = 0;
+
+  // Happy path: checkpoint -> recheck -> mergePr -> getPr read-back
   const mergedRes = await executeSafeMerge({
     provider: fakeProvider,
     mergeMode: 'auto',
     number: 55,
     repo: 'org/repo',
-    receipt: { headSha: HEAD_SHA, receiptHash: RECEIPT_HASH },
+    receipt: { headSha: HEAD_SHA, receiptHash: RECEIPT_HASH, seniorReview: { required: true, verdict: 'approved' } },
     checks: { allRequiredGreen: true, headSha: HEAD_SHA },
     hasOpenBlockingComments: false,
+    recheckBlockingComments: noBlockers,
     checkpoint: async ({ number, headSha, receiptHash }) => {
       events.push(`checkpoint:${number}:${headSha}:${receiptHash}`);
     },
   });
   assert.deepEqual(mergedRes, { action: 'merged', merged: true, number: 55, headSha: HEAD_SHA });
+  assert.deepEqual(mergeArgs, [{ number: 55, expectedHeadSha: HEAD_SHA, repo: 'org/repo' }]);
+  assert.deepEqual(getPrArgs, [{ number: 55, repo: 'org/repo' }]);
   assert.deepEqual(events, [
     `checkpoint:55:${HEAD_SHA}:${RECEIPT_HASH}`,
     `merge:55:${HEAD_SHA}`,
     'getPr:55',
   ]);
 
-  // Read-back fails closed if PR is not merged
+  // Merge queue read-back is reported distinctly from readback-failed
+  const queuedProvider = {
+    mergePr: async () => ({ number: 57, expectedHeadSha: HEAD_SHA, strategy: 'squash', queued: true }),
+    getPr: async () => ({ number: 57, state: 'open', queued: true }),
+  };
+  const queuedRes = await executeSafeMerge({
+    provider: queuedProvider,
+    mergeMode: 'auto',
+    number: 57,
+    receipt: approvedReceipt,
+    checks: { allRequiredGreen: true, headSha: HEAD_SHA },
+    hasOpenBlockingComments: noBlockers,
+    checkpoint: async () => {},
+  });
+  assert.deepEqual(queuedRes, {
+    action: 'queued',
+    merged: false,
+    queued: true,
+    number: 57,
+    headSha: HEAD_SHA,
+    state: 'open',
+  });
+
+  // Read-back fails closed if PR is neither merged nor queued
   const failProvider = {
-    mergePr: async () => ({ number: 56, expectedHeadSha: HEAD_SHA, strategy: 'squash' }),
-    getPr: async () => ({ number: 56, state: 'open' }),
+    mergePr: async () => ({ number: 56, expectedHeadSha: HEAD_SHA, strategy: 'squash', queued: false }),
+    getPr: async () => ({ number: 56, state: 'open', queued: false }),
   };
   const failReadback = await executeSafeMerge({
     provider: failProvider,
     mergeMode: 'auto',
     number: 56,
-    receipt: { headSha: HEAD_SHA, receiptHash: RECEIPT_HASH },
+    receipt: approvedReceipt,
     checks: { allRequiredGreen: true, headSha: HEAD_SHA },
-    hasOpenBlockingComments: false,
+    hasOpenBlockingComments: noBlockers,
     checkpoint: async () => {},
   });
-  assert.deepEqual(failReadback, { action: 'readback-failed', merged: false, state: 'open' });
+  assert.deepEqual(failReadback, { action: 'readback-failed', merged: false, queued: false, state: 'open' });
 });
