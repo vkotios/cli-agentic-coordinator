@@ -29,7 +29,6 @@ function cleanInlineCell(value, limit = 200) {
 function cleanCodeSpan(value, limit = 120) {
   return String(value)
     .replace(/[\p{Cc}\p{Cf}`]+/gu, '')
-    .replace(/\|/g, '\\|')
     .trim()
     .slice(0, limit);
 }
@@ -361,9 +360,9 @@ export function formatPrBody(receipt, options = {}) {
     lines.push('| _(none)_ | | | |');
   } else {
     for (const item of receipt.items) {
-      const id = cleanCodeSpan(item.id, 120);
+      const id = cleanCodeSpan(item.id, 120).replace(/\|/g, '\\|');
       const title = item.title ? cleanInlineCell(item.title, 160) : '—';
-      const rev = item.reviewReceiptId ? `\`${cleanCodeSpan(item.reviewReceiptId, 120)}\`` : '—';
+      const rev = item.reviewReceiptId ? `\`${cleanCodeSpan(item.reviewReceiptId, 120).replace(/\|/g, '\\|')}\`` : '—';
       const sha = `\`${assertValidSha(item.integrationSha, 'item.integrationSha')}\``;
       lines.push(`| \`${id}\` | ${title} | ${rev} | ${sha} |`);
     }

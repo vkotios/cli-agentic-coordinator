@@ -76,6 +76,47 @@ function assertSafeRepo(repo) {
   return parseSafeRepo(repo)?.repo ?? null;
 }
 
+function formatRepoArg(target) {
+  return target.hostname ? `${target.hostname}/${target.ownerRepo}` : target.ownerRepo;
+}
+
+function sameRepoIdentity(a, b) {
+  const pa = parseSafeRepo(a);
+  const pb = parseSafeRepo(b);
+  if (!pa || !pb) return false;
+  if (pa.owner.toLowerCase() !== pb.owner.toLowerCase() || pa.name.toLowerCase() !== pb.name.toLowerCase()) {
+    return false;
+  }
+  if (pa.hostname && pb.hostname) {
+    return pa.hostname === pb.hostname;
+  }
+  return true;
+}
+
+function parsePrCreateOutput(stdout) {
+  const urlMatch = /(https?:\/\/[^\s]+\/pull\/(\d+))\b/.exec(stdout);
+  if (urlMatch) {
+    const number = Number(urlMatch[2]);
+    try {
+      const parsed = new URL(urlMatch[1]);
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      const pullIdx = parts.lastIndexOf('pull');
+      if (pullIdx >= 2) {
+        const owner = parts[pullIdx - 2];
+        const name = parts[pullIdx - 1];
+        const host = assertSafeHostname(parsed.hostname, 'created PR URL hostname');
+        const repoSpec = `${host}/${owner}/${name}`;
+        assertSafeRepo(repoSpec);
+        return { number, repo: repoSpec };
+      }
+    } catch { /* fall back to number-only if URL path is non-standard */ }
+    return { number, repo: null };
+  }
+  const numMatch = /^\s*(\d+)\s*$/m.exec(stdout);
+  if (numMatch) return { number: Number(numMatch[1]), repo: null };
+  throw new Error('Unable to parse created PR number from gh pr create output');
+}
+
 function assertSafeTitle(title) {
   if (!isNonEmptyString(title) || /[\p{Cc}\p{Cf}]/u.test(title)) {
     throw new Error('title must be a non-empty single-line string without control characters');
@@ -166,14 +207,6 @@ function flattenPaginatedJson(raw, context) {
   return parsed;
 }
 
-function parsePrNumberFromCreateOutput(stdout) {
-  const urlMatch = /\/pull\/(\d+)\b/.exec(stdout);
-  if (urlMatch) return Number(urlMatch[1]);
-  const numMatch = /^\s*(\d+)\s*$/m.exec(stdout);
-  if (numMatch) return Number(numMatch[1]);
-  throw new Error('Unable to parse created PR number from gh pr create output');
-}
-
 function normalizeGhState(state) {
   const lower = typeof state === 'string' ? state.trim().toLowerCase() : '';
   if (lower === 'open' || lower === 'closed' || lower === 'merged') return lower;
@@ -206,6 +239,14 @@ const CHECKS_GRAPHQL_QUERY = `query($owner: String!, $name: String!, $number: In
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       headRefOid
+      baseRef {
+        refUpdateRule {
+          requiredStatusCheckContexts
+        }
+        branchProtectionRule {
+          requiredStatusCheckContexts
+        }
+      }
       commits(last: 1) {
         nodes {
           commit {
@@ -283,8 +324,6 @@ export function createGitHubGhProvider(options = {}) {
   const cwd = options.cwd;
   const timeoutMs = options.timeoutMs;
   const defaultHostname = assertSafeHostname(options.hostname, 'options.hostname');
-  /** @type {{ hostname: string | null, owner: string, name: string, ownerRepo: string } | null} */
-  let cachedCheckoutTarget = null;
 
   async function runGh(argv, stdin) {
     const res = await exec('gh', argv, {
@@ -309,7 +348,6 @@ export function createGitHubGhProvider(options = {}) {
         ownerRepo: parsed.ownerRepo,
       };
     }
-    if (cachedCheckoutTarget) return cachedCheckoutTarget;
 
     const stdout = await runGh(['repo', 'view', '--json', 'url,nameWithOwner']);
     const data = parseJsonOutput(stdout, 'gh repo view');
@@ -325,17 +363,22 @@ export function createGitHubGhProvider(options = {}) {
         throw new Error('gh repo view returned invalid url');
       }
     }
-    cachedCheckoutTarget = {
+    return {
       hostname: resolvedHost,
       owner: nameWithOwner.owner,
       name: nameWithOwner.name,
       ownerRepo: nameWithOwner.ownerRepo,
     };
-    return cachedCheckoutTarget;
   }
 
   return {
     name: DEFAULT_PR_PROVIDER,
+
+    /** @param {string | null} [repoInput] */
+    async resolveRepo(repoInput = null) {
+      const target = await resolveApiTarget(repoInput);
+      return formatRepoArg(target);
+    },
 
     /** @param {{ head: string, base: string, title: string, body: string, draft?: boolean, repo?: string | null }} input */
     async createPr(input) {
@@ -346,14 +389,17 @@ export function createGitHubGhProvider(options = {}) {
       if (typeof input.body !== 'string') throw new Error('body must be a string');
       const draft = Boolean(input.draft);
       const repo = assertSafeRepo(input.repo);
+      const target = repo || defaultHostname ? await resolveApiTarget(repo) : null;
+      const repoArg = target ? formatRepoArg(target) : null;
 
       const argv = ['pr', 'create', '--head', head, '--base', base, '--title', title, '--body-file', '-'];
       if (draft) argv.push('--draft');
-      if (repo) argv.push('--repo', repo);
+      if (repoArg) argv.push('--repo', repoArg);
 
       const stdout = await runGh(argv, input.body);
-      const number = parsePrNumberFromCreateOutput(stdout);
-      return this.getPr({ number, ...(repo ? { repo } : {}) });
+      const created = parsePrCreateOutput(stdout);
+      const readbackRepo = created.repo ?? repoArg;
+      return this.getPr({ number: created.number, ...(readbackRepo ? { repo: readbackRepo } : {}) });
     },
 
     /** @param {{ number: number, repo?: string | null }} input */
@@ -464,6 +510,7 @@ export function createGitHubGhProvider(options = {}) {
 
       const readPass = async () => {
         const checks = [];
+        const expectedRequired = new Set();
         let expectedOid = null;
         let cursor = null;
         let paginated = false;
@@ -492,6 +539,13 @@ export function createGitHubGhProvider(options = {}) {
           }
           const prNode = payload?.data?.repository?.pullRequest;
           if (!isPlainObject(prNode)) throw new Error('gh api graphql checks: missing pullRequest');
+
+          for (const ctx of prNode.baseRef?.refUpdateRule?.requiredStatusCheckContexts ?? []) {
+            if (typeof ctx === 'string' && ctx) expectedRequired.add(ctx);
+          }
+          for (const ctx of prNode.baseRef?.branchProtectionRule?.requiredStatusCheckContexts ?? []) {
+            if (typeof ctx === 'string' && ctx) expectedRequired.add(ctx);
+          }
 
           const headRefOid = assertValidSha(prNode.headRefOid, 'graphql pullRequest.headRefOid');
           const commitNode = prNode.commits?.nodes?.[0]?.commit;
@@ -530,7 +584,7 @@ export function createGitHubGhProvider(options = {}) {
           seenCursors.add(pageInfo.endCursor);
           cursor = pageInfo.endCursor;
         }
-        return { oid: expectedOid, checks, paginated };
+        return { oid: expectedOid, checks, expectedRequired: [...expectedRequired].sort(), paginated };
       };
 
       let snapshot = await readPass();
@@ -553,15 +607,27 @@ export function createGitHubGhProvider(options = {}) {
         }
       }
 
-      const requiredChecks = snapshot.checks.filter((c) => c.required);
+      const requiredNames = new Set(snapshot.expectedRequired);
+      const finalChecks = snapshot.checks.map((c) => ({
+        ...c,
+        required: c.required || requiredNames.has(c.name),
+      }));
+      const seenNames = new Set(finalChecks.map((c) => c.name));
+      for (const reqName of requiredNames) {
+        if (!seenNames.has(reqName)) {
+          finalChecks.push({ name: reqName, state: 'MISSING', bucket: 'pending', required: true });
+        }
+      }
+
+      const requiredChecks = finalChecks.filter((c) => c.required);
       const allRequiredPass = requiredChecks.every((c) => c.bucket === 'pass' || c.bucket === 'skipping');
       const allRequiredGreen = requireChecks ? requiredChecks.length > 0 && allRequiredPass : allRequiredPass;
 
       return {
         number,
-        ...(repo ? { repo } : {}),
+        repo: formatRepoArg(target),
         headSha: snapshot.oid,
-        checks: snapshot.checks,
+        checks: finalChecks,
         requiredCount: requiredChecks.length,
         allRequiredGreen,
       };
@@ -577,15 +643,17 @@ export function createGitHubGhProvider(options = {}) {
         throw new Error('strategy must be "squash", "merge", or "rebase"');
       }
       const repo = assertSafeRepo(input.repo);
+      const target = await resolveApiTarget(repo);
+      const repoArg = formatRepoArg(target);
 
-      const argv = ['pr', 'merge', String(number), `--${strategy}`, '--match-head-commit', expectedHeadSha];
-      if (repo) argv.push('--repo', repo);
+      const argv = ['pr', 'merge', String(number), `--${strategy}`, '--match-head-commit', expectedHeadSha, '--repo', repoArg];
 
       await runGh(argv);
       return {
         number,
         expectedHeadSha,
         strategy,
+        repo: repoArg,
       };
     },
   };
@@ -643,7 +711,7 @@ export function createPrProvider(name = DEFAULT_PR_PROVIDER, options = {}) {
  *   `provider.mergePr` with `expectedHeadSha`, and reads back `provider.getPr` AFTER merge
  *   (distinguishing `'queued'` from `'readback-failed'`).
  * @param {{
- *   provider: { mergePr: Function, getPr: Function },
+ *   provider: { mergePr: Function, getPr: Function, resolveRepo?: (repo?: string | null) => Promise<string | null> },
  *   mergeMode: 'owner' | 'auto',
  *   number: number,
  *   repo?: string | null,
@@ -719,8 +787,16 @@ export async function executeSafeMerge(options) {
   if (options.checks.number !== undefined && options.checks.number !== number) {
     return { action: 'blocked', merged: false, reason: 'checks-pr-mismatch' };
   }
-  if (options.checks.repo !== undefined && options.repo !== undefined && options.checks.repo !== options.repo) {
-    return { action: 'blocked', merged: false, reason: 'checks-repo-mismatch' };
+
+  const explicitRepo = assertSafeRepo(options.repo);
+  const resolvedRepo =
+    typeof options.provider.resolveRepo === 'function'
+      ? await options.provider.resolveRepo(explicitRepo)
+      : explicitRepo;
+  if (options.checks.repo !== undefined && options.checks.repo !== null && resolvedRepo) {
+    if (!sameRepoIdentity(options.checks.repo, resolvedRepo)) {
+      return { action: 'blocked', merged: false, reason: 'checks-repo-mismatch' };
+    }
   }
   if (options.checks.headSha === undefined || options.checks.headSha === null) {
     return { action: 'blocked', merged: false, reason: 'missing-checks-head' };
@@ -737,17 +813,33 @@ export async function executeSafeMerge(options) {
   if (await recheckFn()) {
     return { action: 'blocked', merged: false, reason: 'open-blocking-comments' };
   }
-  await options.provider.mergePr({
+  const mergeRes = await options.provider.mergePr({
     number,
     expectedHeadSha: headSha,
     ...(options.strategy ? { strategy: options.strategy } : {}),
-    ...(options.repo ? { repo: options.repo } : {}),
+    ...(resolvedRepo ? { repo: resolvedRepo } : {}),
   });
   const readback = await options.provider.getPr({
     number,
-    ...(options.repo ? { repo: options.repo } : {}),
+    ...(resolvedRepo ? { repo: resolvedRepo } : {}),
   });
+  const readbackSha =
+    typeof readback?.headSha === 'string' && SHA_RE.test(readback.headSha)
+      ? readback.headSha.toLowerCase()
+      : null;
+  const isQueued = readback?.state === 'open' && (readback.queued === true || mergeRes?.queued === true);
+
   if (readback?.state === 'merged') {
+    if (readbackSha !== null && readbackSha !== headSha) {
+      return {
+        action: 'head-mismatch',
+        merged: false,
+        queued: false,
+        state: 'merged',
+        expectedHeadSha: headSha,
+        actualHeadSha: readbackSha,
+      };
+    }
     return {
       action: 'merged',
       merged: true,
@@ -755,7 +847,17 @@ export async function executeSafeMerge(options) {
       headSha,
     };
   }
-  if (readback?.state === 'open' && readback.queued === true) {
+  if (isQueued) {
+    if (readbackSha !== null && readbackSha !== headSha) {
+      return {
+        action: 'head-mismatch',
+        merged: false,
+        queued: true,
+        state: 'open',
+        expectedHeadSha: headSha,
+        actualHeadSha: readbackSha,
+      };
+    }
     return {
       action: 'queued',
       merged: false,

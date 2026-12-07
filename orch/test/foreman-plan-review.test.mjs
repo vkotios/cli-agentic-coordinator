@@ -184,7 +184,7 @@ test('buildPlanReceipt hashes deterministically, validates verdicts, and verifie
 
 test('formatPrBody renders receipt details, escapes Markdown, strips control chars, and validates guiUrl', () => {
   const receipt = buildPlanReceipt({
-    planId: 'plan-99',
+    planId: 'plan|99',
     goal: 'Fix\u0007 seam\u001b check [link](https://evil.example) **bold**',
     planHash: SHA256_PLAN,
     headSha: SHA_A,
@@ -195,6 +195,7 @@ test('formatPrBody renders receipt details, escapes Markdown, strips control cha
   });
 
   const body = formatPrBody(receipt, { guiUrl: 'https://localhost:4321/plans/plan-99' });
+  assert.match(body, /- \*\*Plan ID:\*\* `plan\|99`/);
   assert.match(body, /Fix seam check \\\[link\\\]\\\(https:\/\/evil\.example\\\) \\\*\\\*bold\\\*\\\*/);
   assert.doesNotMatch(body, /[\u0007\u001b]/);
   assert.match(body, /`i\\\|1` \| Part \\\| One Line2 \| `rv\\\|10`/);

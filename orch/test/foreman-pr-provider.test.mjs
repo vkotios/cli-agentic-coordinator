@@ -115,7 +115,7 @@ test('createGitHubGhProvider creates ready PR with body on stdin and reads back 
   assert.equal(pr.draft, false);
   assert.equal(pr.queued, false);
 
-  // Draft PR sets --draft and rejects unsafe refs/repos
+  // Draft PR sets --draft and honors created PR URL host/repo on read-back; hostname option propagates to createPr and mergePr
   await provider.createPr({
     head: 'orch/plan/p70',
     base: 'main',
@@ -124,6 +124,48 @@ test('createGitHubGhProvider creates ready PR with body on stdin and reads back 
     draft: true,
   });
   assert.ok(calls[2].argv.includes('--draft'));
+  assert.ok(calls[3].argv.includes('owner=org'));
+  assert.ok(calls[3].argv.includes('name=repo'));
+
+  const gheCalls = [];
+  const gheProvider = createGitHubGhProvider({
+    hostname: 'ghe.example.com',
+    exec: async (_bin, argv) => {
+      gheCalls.push(argv);
+      if (argv[0] === 'pr' && argv[1] === 'create') {
+        return { code: 0, stdout: 'https://ghe.example.com/org/repo/pull/70\n', stderr: '' };
+      }
+      if (argv[0] === 'api' && argv[1] === 'graphql') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: {
+              repository: {
+                pullRequest: {
+                  number: 70,
+                  url: 'https://ghe.example.com/org/repo/pull/70',
+                  state: 'OPEN',
+                  headRefOid: HEAD_SHA,
+                  baseRefName: 'main',
+                  isDraft: false,
+                  mergeStateStatus: 'CLEAN',
+                  isInMergeQueue: false,
+                  mergeQueueEntry: null,
+                  autoMergeRequest: null,
+                },
+              },
+            },
+          }),
+          stderr: '',
+        };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  await gheProvider.createPr({ head: 'h', base: 'main', title: 'GHE', body: 'b', repo: 'org/repo' });
+  assert.ok(gheCalls[0].includes('ghe.example.com/org/repo'));
+  await gheProvider.mergePr({ number: 70, expectedHeadSha: HEAD_SHA, repo: 'org/repo' });
+  assert.ok(gheCalls[2].includes('ghe.example.com/org/repo'));
 
   // getPr detects mergeQueueEntry / isInMergeQueue even when autoMergeRequest is null
   const mqProvider = createGitHubGhProvider({
@@ -356,6 +398,10 @@ test('createGitHubGhProvider getChecks resolves GHE host, uses string -f for num
                 ],
               },
             };
+      const baseRef =
+        mode === 'missing-required'
+          ? { refUpdateRule: { requiredStatusCheckContexts: ['required-ci', 'missing-required-job'] }, branchProtectionRule: null }
+          : null;
       return {
         code: 0,
         stdout: JSON.stringify({
@@ -363,6 +409,7 @@ test('createGitHubGhProvider getChecks resolves GHE host, uses string -f for num
             repository: {
               pullRequest: {
                 headRefOid: OTHER_SHA,
+                baseRef,
                 commits: { nodes: [{ commit: { oid: OTHER_SHA, statusCheckRollup: rollup } }] },
               },
             },
@@ -375,6 +422,7 @@ test('createGitHubGhProvider getChecks resolves GHE host, uses string -f for num
 
   const optFail = await provider.getChecks({ number: 22 });
   assert.equal(optFail.number, 22);
+  assert.equal(optFail.repo, 'ghe.example.com/123/456');
   assert.equal(optFail.headSha, OTHER_SHA);
   assert.equal(optFail.allRequiredGreen, true);
   assert.equal(optFail.requiredCount, 1);
@@ -383,6 +431,12 @@ test('createGitHubGhProvider getChecks resolves GHE host, uses string -f for num
   assert.equal(gqlArgvs[0][gqlArgvs[0].indexOf('--hostname') + 1], 'ghe.example.com');
   assert.equal(gqlArgvs[0][gqlArgvs[0].indexOf('owner=123') - 1], '-f');
   assert.equal(gqlArgvs[0][gqlArgvs[0].indexOf('name=456') - 1], '-f');
+
+  mode = 'missing-required';
+  const missingReq = await provider.getChecks({ number: 22, requireChecks: true });
+  assert.equal(missingReq.allRequiredGreen, false);
+  assert.equal(missingReq.requiredCount, 2);
+  assert.ok(missingReq.checks.some((c) => c.name === 'missing-required-job' && c.bucket === 'pending' && c.required));
 
   mode = 'null-rollup';
   assert.equal((await provider.getChecks({ number: 22, requireChecks: false })).allRequiredGreen, true);
@@ -558,14 +612,14 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
   assert.deepEqual(events, ['checkpoint-race']);
   events.length = 0;
 
-  // Happy path: checkpoint -> recheck -> mergePr -> getPr read-back
+  // Happy path: checkpoint -> recheck -> mergePr -> getPr read-back (equivalent repo identity spellings pass)
   const mergedRes = await executeSafeMerge({
     provider: fakeProvider,
     mergeMode: 'auto',
     number: 55,
     repo: 'org/repo',
     receipt: { headSha: HEAD_SHA, receiptHash: RECEIPT_HASH, seniorReview: { required: true, verdict: 'approved' } },
-    checks: { allRequiredGreen: true, headSha: HEAD_SHA },
+    checks: { number: 55, repo: 'ghe.example.com/ORG/REPO', allRequiredGreen: true, headSha: HEAD_SHA },
     hasOpenBlockingComments: false,
     recheckBlockingComments: noBlockers,
     checkpoint: async ({ number, headSha, receiptHash }) => {
@@ -581,13 +635,27 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
     'getPr:55',
   ]);
 
-  // Merge queue read-back is reported distinctly from readback-failed even when mergePr returns no queued flag
-  const queuedProvider = {
-    mergePr: async () => ({ number: 57, expectedHeadSha: HEAD_SHA, strategy: 'squash' }),
-    getPr: async () => ({ number: 57, state: 'open', queued: true }),
-  };
-  const queuedRes = await executeSafeMerge({
-    provider: queuedProvider,
+  // Cross-host repo mismatch blocks before checkpoint
+  assert.deepEqual(
+    await executeSafeMerge({
+      provider: fakeProvider,
+      mergeMode: 'auto',
+      number: 55,
+      repo: 'github.com/org/repo',
+      receipt: approvedReceipt,
+      checks: { number: 55, repo: 'ghe.example.com/org/repo', allRequiredGreen: true, headSha: HEAD_SHA },
+      hasOpenBlockingComments: noBlockers,
+      checkpoint: async () => { throw new Error('should not checkpoint'); },
+    }),
+    { action: 'blocked', merged: false, reason: 'checks-repo-mismatch' }
+  );
+
+  // Merge queue: accepts either mergePr queued:true or read-back queued:true, and checks read-back headSha
+  const queuedByMergeRes = await executeSafeMerge({
+    provider: {
+      mergePr: async () => ({ number: 57, expectedHeadSha: HEAD_SHA, strategy: 'squash', queued: true }),
+      getPr: async () => ({ number: 57, state: 'open', headSha: HEAD_SHA, queued: false }),
+    },
     mergeMode: 'auto',
     number: 57,
     receipt: approvedReceipt,
@@ -595,13 +663,55 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
     hasOpenBlockingComments: noBlockers,
     checkpoint: async () => {},
   });
-  assert.deepEqual(queuedRes, {
+  assert.deepEqual(queuedByMergeRes, {
     action: 'queued',
     merged: false,
     queued: true,
     number: 57,
     headSha: HEAD_SHA,
     state: 'open',
+  });
+
+  const headMismatchMerged = await executeSafeMerge({
+    provider: {
+      mergePr: async () => ({ number: 58, expectedHeadSha: HEAD_SHA, strategy: 'squash' }),
+      getPr: async () => ({ number: 58, state: 'merged', headSha: OTHER_SHA }),
+    },
+    mergeMode: 'auto',
+    number: 58,
+    receipt: approvedReceipt,
+    checks: { allRequiredGreen: true, headSha: HEAD_SHA },
+    hasOpenBlockingComments: noBlockers,
+    checkpoint: async () => {},
+  });
+  assert.deepEqual(headMismatchMerged, {
+    action: 'head-mismatch',
+    merged: false,
+    queued: false,
+    state: 'merged',
+    expectedHeadSha: HEAD_SHA,
+    actualHeadSha: OTHER_SHA,
+  });
+
+  const headMismatchQueued = await executeSafeMerge({
+    provider: {
+      mergePr: async () => ({ number: 59, expectedHeadSha: HEAD_SHA, strategy: 'squash' }),
+      getPr: async () => ({ number: 59, state: 'open', headSha: OTHER_SHA, queued: true }),
+    },
+    mergeMode: 'auto',
+    number: 59,
+    receipt: approvedReceipt,
+    checks: { allRequiredGreen: true, headSha: HEAD_SHA },
+    hasOpenBlockingComments: noBlockers,
+    checkpoint: async () => {},
+  });
+  assert.deepEqual(headMismatchQueued, {
+    action: 'head-mismatch',
+    merged: false,
+    queued: true,
+    state: 'open',
+    expectedHeadSha: HEAD_SHA,
+    actualHeadSha: OTHER_SHA,
   });
 
   // Read-back fails closed if PR is neither merged nor queued
