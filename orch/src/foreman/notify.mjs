@@ -335,15 +335,10 @@ function latestEventSeq(store, itemId, kinds) {
 function latestPlanEventSeq(store, planId, kinds) {
   if (!planId || !kinds.length) return null;
   const placeholders = kinds.map(() => '?').join(',');
-  const rows = store
-    .q(`SELECT seq, data_json FROM events WHERE kind IN (${placeholders}) ORDER BY seq DESC LIMIT 50`)
-    .all(...kinds);
-  for (const row of rows) {
-    if (!Number.isSafeInteger(row.seq)) continue;
-    const data = readJsonObject(row.data_json);
-    if (data.plan === planId) return row.seq;
-  }
-  return null;
+  const row = store
+    .q(`SELECT seq FROM events WHERE kind IN (${placeholders}) AND json_extract(data_json, '$.plan') = ? ORDER BY seq DESC LIMIT 1`)
+    .get(...kinds, planId);
+  return row && Number.isSafeInteger(row.seq) ? row.seq : null;
 }
 
 function eventKindsForEntry(entry) {
@@ -360,7 +355,7 @@ function eventKindsForEntry(entry) {
     return ['pr-feedback-limit', 'item-parked', 'item-awaiting-validation', 'item-integration-pending'];
   }
   if (entry.reason === 'pr-feedback-pending') return ['pr-feedback-received'];
-  if (entry.reason === 'delivery-blocked') return ['plan-review-rejected', 'delivery-tick', 'delivery-error'];
+  if (entry.reason === 'delivery-blocked') return ['plan-review-rejected', 'delivery-blocked'];
   if (entry.reason.startsWith('review-deferred:')) return ['review-deferred'];
   return [];
 }

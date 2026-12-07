@@ -849,5 +849,8 @@ test('createGitHubGhProvider findOpenPrByHead discovers open PR or returns null'
   const found = await provider.findOpenPrByHead({ head: 'orch/plan/alpha-plan-0001', base: 'main', repo: 'org/repo' });
   assert.equal(found?.number, 77);
   assert.equal(found?.headSha, HEAD_SHA);
-  assert.equal(calls.filter((a) => a[0] === 'pr' && a[1] === 'list').length, 2);
+  const listCalls = calls.filter((a) => a[0] === 'pr' && a[1] === 'list');
+  assert.equal(listCalls.length, 2);
+  assert.deepEqual(listCalls[0], ['pr', 'list', '--state', 'open', '--head', 'orch/plan/missing', '--limit', '1', '--json', 'number', '--base', 'main', '--repo', 'org/repo']);
+  assert.deepEqual(listCalls[1], ['pr', 'list', '--state', 'open', '--head', 'orch/plan/alpha-plan-0001', '--limit', '1', '--json', 'number', '--base', 'main', '--repo', 'org/repo']);
 });

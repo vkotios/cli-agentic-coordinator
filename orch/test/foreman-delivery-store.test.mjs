@@ -1271,12 +1271,20 @@ test('Store L4-L6 delivery lifecycle: setPlanReview, approvePlanReview, rejectPl
     const dBranch = store.beginDelivery({ plan: res.plan.id, kind: 'plan-branch', targetSha: a, actor: 'test' });
     store.setPlanBranch(res.plan.id, { branch: `orch/plan/${res.plan.id}`, base: 'main', baseSha: a, headSha: a }, 'test');
     store.finishDelivery(dBranch.id, 'done', null, 'test');
-    const item = Object.values(res.mapping)[0];
+    const [item, secondItem] = Object.values(res.mapping);
     store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(item);
     const dInt = store.beginDelivery({ plan: res.plan.id, item, kind: 'integrate', beforeSha: a, targetSha: b, actor: 'test' });
     store.completeIntegration({ plan: res.plan.id, item, delivery: dInt.id, fromSha: a, toSha: b, actor: 'test' });
 
     const pendingReceipt = { planId: res.plan.id, headSha: b, receiptHash, seniorReview: { required: true, verdict: 'pending', triggers: ['risk-path'] } };
+    // While secondItem is still unsettled, setPlanReview refuses
+    assert.throws(
+      () => store.setPlanReview(res.plan.id, { headSha: b, receipt: pendingReceipt, actor: 'foreman' }),
+      /unsettled items/,
+    );
+    if (secondItem) {
+      store.q("UPDATE items SET state = 'done' WHERE id = ?").run(secondItem);
+    }
     store.setPlanReview(res.plan.id, { headSha: b, receipt: pendingReceipt, actor: 'foreman' });
     assert.equal(store.getPlan(res.plan.id).state, 'plan-review');
 
@@ -1284,6 +1292,14 @@ test('Store L4-L6 delivery lifecycle: setPlanReview, approvePlanReview, rejectPl
     assert.equal(store.getPlan(res.plan.id).state, 'integrating');
 
     store.setPlanReview(res.plan.id, { headSha: b, receipt: pendingReceipt, actor: 'foreman' });
+    // Before approval, recordPlanPr with expectedFromState='plan-review' MUST refuse missing approval!
+    const dUnapproved = store.beginDelivery({ plan: res.plan.id, kind: 'pr', beforeSha: a, targetSha: b, data: { action: 'open' }, actor: 'foreman' });
+    assert.throws(
+      () => store.recordPlanPr(res.plan.id, { prNumber: 41, headSha: b, delivery: dUnapproved.id, expectedFromState: 'plan-review', actor: 'foreman' }),
+      /requires an owner approval/,
+    );
+    store.finishDelivery(dUnapproved.id, 'abandoned', { reason: 'test' }, 'test');
+
     assert.throws(() => store.approvePlanReview(res.plan.id, { headSha: b, receiptHash: 'd'.repeat(64), actor: 'owner' }), /mismatch/);
     store.approvePlanReview(res.plan.id, { headSha: b, receiptHash, actor: 'owner', reason: 'ship it' });
     // Pending receipt stays immutable (D3) while signed approval lives in plan-review-approval
@@ -1291,7 +1307,7 @@ test('Store L4-L6 delivery lifecycle: setPlanReview, approvePlanReview, rejectPl
     assert.equal(store.getPlanReceipt(res.plan.id).receiptHash, receiptHash);
     assert.equal(store.getPlanReviewApproval(res.plan.id).actor, 'owner');
 
-    // recordPlanPr refuses mismatched expectedFromState and enforces required approval (S2)
+    // recordPlanPr refuses mismatched expectedFromState and succeeds once approved (S2)
     const dBad = store.beginDelivery({ plan: res.plan.id, kind: 'pr', beforeSha: a, targetSha: b, data: { action: 'open' }, actor: 'foreman' });
     assert.throws(
       () => store.recordPlanPr(res.plan.id, { prNumber: 42, headSha: b, delivery: dBad.id, expectedFromState: 'integrating', actor: 'foreman' }),
@@ -1316,6 +1332,33 @@ test('Store L4-L6 delivery lifecycle: setPlanReview, approvePlanReview, rejectPl
     assert.equal(store.getPlanPr(res.plan.id).approvedReviewHash, receiptHash);
     assert.equal(store.getDelivery(dPr.id).state, 'done');
 
+    // addPlanFixItem rejects invalid/self dependencies and refuses while a merge is preparing (CodeRabbit #39, #40)
+    const dMergePrep = store.beginDelivery({ plan: res.plan.id, kind: 'pr', beforeSha: b, targetSha: b, data: { action: 'merge', prNumber: 42 }, actor: 'foreman' });
+    assert.throws(
+      () => addPlanFixItem(store, res.plan.id, {
+        title: 'Blocked during merge',
+        handoff: 'Wait for merge',
+        allowlist: ['a.mjs'],
+        acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
+        task: fixtureTask(),
+      }, 'foreman'),
+      /merge in progress/,
+    );
+    store.finishDelivery(dMergePrep.id, 'abandoned', { reason: 'test' }, 'test');
+
+    const selfDepId = `alpha-${String(Object.keys(res.mapping).length + 1).padStart(4, '0')}`;
+    assert.throws(
+      () => addPlanFixItem(store, res.plan.id, {
+        title: 'Self dep fix',
+        handoff: 'Bad self dep',
+        allowlist: ['a.mjs'],
+        depends_on: [selfDepId],
+        acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
+        task: fixtureTask(),
+      }, 'foreman'),
+      new RegExp(`depends_on: unknown item ${selfDepId}`),
+    );
+
     // addPlanFixItem attaches a fix item to pr-open plan and resolvePlanFeedback clears pendingBlocking (B1)
     store.kvSet(`plan-pr-feedback:${res.plan.id}`, JSON.stringify({ round: 1, seenIds: [], pendingBlocking: true, lastHeadSha: b }));
     resolvePlanFeedback(store, res.plan.id, { headSha: b, note: 'addressed out of band' }, 'owner');
@@ -1325,11 +1368,19 @@ test('Store L4-L6 delivery lifecycle: setPlanReview, approvePlanReview, rejectPl
       title: 'Address edge case',
       handoff: 'Fix edge case',
       allowlist: ['a.mjs'],
+      depends_on: [item],
       acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
       task: fixtureTask(),
     }, 'foreman');
     assert.equal(fixAdded.item.plan_id, res.plan.id);
     assert.equal(fixAdded.item.state, 'ready');
+    // markPlanMerged MUST refuse while the fix item is unsettled (Cubic #2)
+    assert.throws(
+      () => store.markPlanMerged(res.plan.id, { headSha: b, prNumber: 42, actor: 'foreman' }),
+      /unsettled items/,
+    );
+    assert.equal(store.listPlanItems(res.plan.id).length, Object.keys(res.mapping).length + 1);
+
     // Move fix item to done so markPlanMerged can finish
     store.q("UPDATE items SET state = 'done' WHERE id = ?").run(fixAdded.item.id);
 

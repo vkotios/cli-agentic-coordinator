@@ -570,11 +570,16 @@ test('deriveAttention surfaces plan-level plan-review, ci-failed, pr-feedback-li
     assert.equal(p2Pending.reason, 'pr-feedback-pending');
     assert.equal(p2Pending.action, 'resolve-pr-feedback');
 
-    store.kvSet('plan-delivery-state:alpha-plan-0002', JSON.stringify({ status: 'pr-closed', at: '2026-12-01T12:30:00.000Z' }));
+    store.kvSet('plan-delivery-state:alpha-plan-0002', JSON.stringify({ status: 'pr-closed', headSha: b, at: '2026-12-01T12:30:00.000Z', since: '2026-12-01T12:30:00.000Z' }));
     const entries4 = await deriveAttention(store, { stateRoot: root, foremanRunning: true });
     const p2Closed = entries4.find((e) => e.plan === 'alpha-plan-0002');
     assert.equal(p2Closed.reason, 'delivery-blocked');
     assert.equal(p2Closed.action, 'resolve-delivery');
+
+    // Head-SHA fencing: stale failure on an older head disappears once plan.head_sha advances
+    store.q('UPDATE plans SET head_sha = ? WHERE id = ?').run('d'.repeat(40), 'alpha-plan-0002');
+    const entries5 = await deriveAttention(store, { stateRoot: root, foremanRunning: true });
+    assert.equal(entries5.some((e) => e.plan === 'alpha-plan-0002'), false);
   } finally {
     store.close();
     fs.rmSync(root, { recursive: true, force: true });

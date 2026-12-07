@@ -296,14 +296,17 @@ export class Dispatcher {
     const actor = settings.actor;
     const providerFactory = this.prProviderFactory ?? createPrProvider;
     const preparing = this.store.q("SELECT DISTINCT plan_id FROM deliveries WHERE state = 'preparing' AND kind IN ('push', 'pr')").all().map((r) => r.plan_id);
+    const skipPlans = new Set();
     for (const planId of preparing) {
       const plan = this.store.getPlan(planId);
       const project = plan && this.store.getProject(plan.project);
       if (!plan || !project) continue;
       const deliv = deliveryFor(settings, plan.project);
       try {
-        await reconcilePlanDeliveries({ store: this.store, project, plan, delivery: deliv, actor, createProvider: providerFactory });
+        const recRes = await reconcilePlanDeliveries({ store: this.store, project, plan, delivery: deliv, actor, createProvider: providerFactory });
+        if (recRes?.waiting) skipPlans.add(planId);
       } catch (error) {
+        skipPlans.add(planId);
         this.store.event('delivery-error', { actor, data: { plan: planId, error: String(error && error.message ? error.message : error).slice(0, 300) } });
       }
     }
@@ -330,6 +333,7 @@ export class Dispatcher {
     ]);
 
     for (const candidate of [...fresh, ...deferred]) {
+      if (skipPlans.has(candidate.id)) continue;
       const current = this.settings;
       if (current.paused || current.integratePlanItems !== true) return;
       const deliv = deliveryFor(current, candidate.project);
@@ -358,7 +362,7 @@ export class Dispatcher {
           actor,
           data: { plan: candidate.id, error: String(error && error.message ? error.message : error).slice(0, 300) },
         });
-        continue;
+        break;
       }
 
       if (passiveActions.has(result.action)) continue;
@@ -377,10 +381,11 @@ export class Dispatcher {
       if (progressActions.has(result.action)) {
         this._deliveryDeferredStreak.delete(candidate.id);
         this._deliveryLastAttempt.delete(candidate.id);
-        break;
+      } else {
+        this._deliveryLastAttempt.set(candidate.id, this.now());
+        this._deliveryDeferredStreak.set(candidate.id, (this._deliveryDeferredStreak.get(candidate.id) ?? 0) + 1);
       }
-      this._deliveryLastAttempt.set(candidate.id, this.now());
-      this._deliveryDeferredStreak.set(candidate.id, (this._deliveryDeferredStreak.get(candidate.id) ?? 0) + 1);
+      break;
     }
   }
 
@@ -390,9 +395,14 @@ export class Dispatcher {
     const wp = `plan-checks-${plan.id}`;
     const slice = `checks-${String(plan.head_sha || '').slice(0, 8)}-${this.now()}`;
     const scratchKey = `seam-scratch:${wp}`;
+    if (this.store.kvGet(scratchKey) !== null) {
+      return { ok: false, infraError: true, results: [], error: `leftover scratch record ${scratchKey} is pending recovery` };
+    }
+    let lastScratchValue = null;
     const writeScratch = (state, extra = {}) => {
       try {
-        this.store.kvSet(scratchKey, JSON.stringify({ state, wp, slice, actor, ...extra }));
+        lastScratchValue = JSON.stringify({ state, wp, slice, actor, ...extra });
+        this.store.kvSet(scratchKey, lastScratchValue);
       } catch { /* best-effort */ }
     };
     writeScratch('claiming');
@@ -404,7 +414,9 @@ export class Dispatcher {
     }
     if (!claim?.ok) {
       if (claim?.exitCode === 3) {
-        try { this.store.kvDelete(scratchKey); } catch { /* ignore */ }
+        try {
+          if (this.store.kvGet(scratchKey) === lastScratchValue) this.store.kvDelete(scratchKey);
+        } catch { /* ignore */ }
       }
       return { ok: false, infraError: true, results: [], error: claim?.error || 'could not claim plan check slot' };
     }
@@ -416,7 +428,9 @@ export class Dispatcher {
     const bound = { expectedClaimToken: token };
     let worktreeId = null;
     let setupDone = false;
+    let createAttempted = false;
     try {
+      createAttempted = true;
       const wt = await this.call(['worktree', 'create', '--repo', project.repo, '--wp', wp, '--slice', slice, '--by', actor, '--base', plan.head_sha], bound);
       if (!wt.ok || !wt.out?.path) {
         return { ok: false, infraError: true, results: [], error: wt.error || 'could not create plan check worktree' };
@@ -435,6 +449,15 @@ export class Dispatcher {
             infraError: true,
             results: [{ id: 'setup', command: project.setup.argv.join(' '), ok: false }],
             error: `setup failed (${setupRes.status})`,
+          };
+        }
+        const status = gitSafe(wt.out.path, ['status', '--porcelain', '--ignore-submodules=all']);
+        if (status.status !== 0 || status.stdout.split(/\r?\n/).some((line) => line.trim().length > 0)) {
+          return {
+            ok: false,
+            infraError: true,
+            results: [{ id: 'setup', command: project.setup.argv.join(' '), ok: false }],
+            error: status.status !== 0 ? 'could not verify clean worktree after setup' : 'setup modified tracked or untracked non-ignored files',
           };
         }
       }
@@ -463,7 +486,15 @@ export class Dispatcher {
     } catch (error) {
       return { ok: false, infraError: !setupDone, results: [], error: String(error?.message || error).slice(0, 300) };
     } finally {
-      let removedOk = !worktreeId;
+      let removedOk = true;
+      if (!worktreeId && createAttempted) {
+        try {
+          const located = await this.locateWorktree({ wp, slice });
+          if (located?.id) worktreeId = located.id;
+        } catch {
+          removedOk = false;
+        }
+      }
       if (worktreeId) {
         try {
           const rm = await this.call(['worktree', 'remove', worktreeId, '--force', '--delete-branch', '--by', actor], bound);
@@ -474,7 +505,9 @@ export class Dispatcher {
       }
       const releasedOk = removedOk ? await this.releaseBound({ wp, actor, token }) : false;
       if (removedOk && releasedOk) {
-        try { this.store.kvDelete(scratchKey); } catch { /* best-effort */ }
+        try {
+          if (this.store.kvGet(scratchKey) === lastScratchValue) this.store.kvDelete(scratchKey);
+        } catch { /* best-effort */ }
       }
     }
   }

@@ -159,7 +159,7 @@ export function showPlan(store, id) {
   const plan = store.getPlan(id);
   if (!plan) throw new OrchError(`no such plan: ${id}`, 'foreman-no-plan');
   const goal = store.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal) ?? null;
-  const items = store.listItems({ project: plan.project, limit: 100000 }).filter((i) => i.plan_id === id);
+  const items = store.listPlanItems(id);
   const deliveries = store.listDeliveries({ plan: id });
   return {
     plan,

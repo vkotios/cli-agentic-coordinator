@@ -1,12 +1,8 @@
 // Hardened plan-branch push (L5): mirrors fetch-base.mjs's trust boundary so pushing a
 // plan tip never reads repository config, hooks, remotes, credential helpers, or
 // external transport helpers from the worker-writable `.git/config`.
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { spawnCapture } from './fetch-base.mjs';
-import { hardening, openInspection, resolveCommit } from './git.mjs';
-import { safeEnv } from './env.mjs';
+import { cleanGitReason, createPrivateGitSandbox, spawnCapture } from './fetch-base.mjs';
+import { resolveCommit } from './git.mjs';
 import { deliveryUrlProblem, isDeliveryRemote } from './settings.mjs';
 
 const SHA40 = /^[0-9a-f]{40}$/;
@@ -17,16 +13,6 @@ function isSafePlanBranch(branch) {
   if (typeof branch !== 'string' || !PLAN_BRANCH_RE.test(branch)) return false;
   if (branch.includes('..') || branch.endsWith('.lock') || branch.endsWith('/')) return false;
   return true;
-}
-
-/** @param {unknown} value */
-function cleanReason(value) {
-  return String(value || 'git push failed')
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, '$1[redacted]@')
-    .replace(/[\p{Cc}\p{Cf}]+/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 300);
 }
 
 /**
@@ -50,42 +36,13 @@ export function makePushBranch({ run = null, timeoutMs = 120_000, maxBuffer = 10
       return { ok: false, reason: `commit ${normalizedSha} does not resolve in repository`, transient: false };
     }
 
-    let temp = null;
+    let sandbox = null;
     try {
-      const inspection = openInspection(repo);
-      if ('error' in inspection) return { ok: false, reason: cleanReason(inspection.error), transient: true };
-      const objects = path.join(inspection.common, 'objects');
-      inspection.close();
+      sandbox = createPrivateGitSandbox(repo, 'orch-push-branch-', url);
+      if (sandbox.ok === false) return { ok: false, reason: sandbox.reason, transient: true };
 
-      temp = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-push-branch-'));
-      const gitdir = path.join(temp, 'git');
-      fs.mkdirSync(path.join(gitdir, 'objects'), { recursive: true });
-      fs.mkdirSync(path.join(gitdir, 'refs'), { recursive: true });
-      fs.writeFileSync(path.join(gitdir, 'HEAD'), 'ref: refs/heads/orch-push-branch\n');
-      fs.writeFileSync(path.join(gitdir, 'config'), '[core]\n\trepositoryformatversion = 0\n');
-      const emptyConfig = path.join(temp, 'empty-config');
-      fs.writeFileSync(emptyConfig, '', { mode: 0o600 });
-
-      const env = {
-        ...safeEnv(),
-        GIT_DIR: gitdir,
-        GIT_OBJECT_DIRECTORY: objects,
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_CONFIG_GLOBAL: emptyConfig,
-        GIT_ATTR_NOSYSTEM: '1',
-        GIT_TERMINAL_PROMPT: '0',
-        ...(process.env.SSH_AUTH_SOCK ? { SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK } : {}),
-        LC_ALL: 'C',
-        GIT_ALLOW_PROTOCOL: 'https:ssh',
-      };
       const pushArgs = [
-        ...hardening(),
-        '-c', 'protocol.allow=never',
-        '-c', 'protocol.https.allow=always',
-        '-c', 'protocol.ssh.allow=always',
-        '-c', 'core.sshCommand=ssh',
-        '-c', 'credential.helper=',
-        '-c', 'maintenance.auto=false',
+        ...sandbox.baseArgs,
         '-c', 'push.recurseSubmodules=no',
         'push',
         '--no-verify',
@@ -93,25 +50,23 @@ export function makePushBranch({ run = null, timeoutMs = 120_000, maxBuffer = 10
         url,
         `${normalizedSha}:refs/heads/${branch}`,
       ];
-      const res = await Promise.resolve(invoke(pushArgs, { cwd: temp, timeoutMs, maxBuffer, env }));
+      const res = await Promise.resolve(invoke(pushArgs, { cwd: sandbox.temp, timeoutMs, maxBuffer, env: sandbox.env }));
       if (res?.timedOut) return { ok: false, reason: 'git push timed out', transient: true };
       if (!res || res.status !== 0) {
         const raw = res?.stderr || res?.error?.message || 'git push failed';
         const rejected = /non-fast-forward|fetch first|rejected/i.test(String(raw));
         return {
           ok: false,
-          reason: cleanReason(raw),
+          reason: cleanGitReason(raw, 'git push failed', url),
           transient: !rejected,
           ...(rejected ? { rejected: true } : {}),
         };
       }
       return { ok: true, branch, headSha: normalizedSha };
     } catch (error) {
-      return { ok: false, reason: cleanReason(error?.message || error), transient: true };
+      return { ok: false, reason: cleanGitReason(error?.message || error, 'git push failed', url), transient: true };
     } finally {
-      if (temp) {
-        try { fs.rmSync(temp, { recursive: true, force: true }); } catch { /* harmless cleanup failure */ }
-      }
+      if (sandbox?.ok) sandbox.cleanup();
     }
   };
 }

@@ -74,8 +74,41 @@ function writeJsonKv(store, key, value) {
   store.kvSet(key, JSON.stringify(value));
 }
 
-function setDeliveryState(store, planId, state) {
-  writeJsonKv(store, `plan-delivery-state:${planId}`, state);
+const BLOCKED_DELIVERY_STATUSES = new Set([
+  'push-failed',
+  'pr-open-failed',
+  'pr-closed',
+  'base-mismatch',
+  'remote-head-diverged',
+  'merge-head-mismatch',
+  'stale-receipt',
+  'no-required-checks',
+  'merge-blocked',
+  'repo-mismatch',
+  'merged-with-unsettled-items',
+]);
+
+function setDeliveryState(store, planOrId, state, actor = 'foreman') {
+  const planId = typeof planOrId === 'string' ? planOrId : planOrId?.id;
+  const plan = typeof planOrId === 'string' ? store.getPlan(planOrId) : planOrId;
+  const headSha = state.headSha ?? plan?.head_sha ?? null;
+  const at = state.at ?? new Date().toISOString();
+  const prev = store.getPlanDeliveryState(planId);
+  const sameBlocker = Boolean(prev && prev.status === state.status && (prev.headSha ?? null) === headSha);
+  const since = sameBlocker ? (prev.since ?? prev.at ?? at) : at;
+  const next = { ...state, headSha, at, since };
+  writeJsonKv(store, `plan-delivery-state:${planId}`, next);
+  if (!sameBlocker && BLOCKED_DELIVERY_STATUSES.has(next.status)) {
+    store.event('delivery-blocked', {
+      actor,
+      data: {
+        plan: planId,
+        project: plan?.project ?? null,
+        status: next.status,
+        head_sha: headSha,
+      },
+    });
+  }
 }
 
 function clearDeliveryStateIfStatus(store, planId, statuses) {
@@ -363,11 +396,42 @@ async function runOrLoadPlanChecks({ store, plan, project, settings, runPlanChec
  * Reconcile leftover `preparing` `push` / `pr` deliveries for a plan across restarts (L5/L6).
  * Rediscovers already-created PRs via `findOpenPrByHead` and never retries a merge while remote state is unknown.
  */
-export async function reconcilePlanDeliveries({ store, project, plan, delivery, actor, createProvider = createPrProvider }) {
+export async function reconcilePlanDeliveries({ store, project, plan, delivery = null, actor, createProvider = createPrProvider }) {
   const preparing = store.listDeliveries({ plan: plan.id, state: 'preparing' })
     .filter((d) => d.kind === 'push' || d.kind === 'pr');
+  const planPr = store.getPlanPr(plan.id);
   for (const row of preparing) {
     if (row.kind === 'push') {
+      if (
+        row.data?.action === 'update-pr' &&
+        row.target_sha === plan.head_sha &&
+        plan.state === 'pr-open' &&
+        plan.pr_number &&
+        row.data?.receipt?.headSha === plan.head_sha
+      ) {
+        const providerName = planPr?.provider ?? row.data?.provider ?? delivery?.provider ?? null;
+        const repoArg = planPr?.repo ?? row.data?.repo ?? (delivery ? resolveTrustedRepo(delivery).repo : null);
+        if (!providerName || !isDeliveryProvider(providerName)) {
+          return { waiting: true, action: 'reconcile-error' };
+        }
+        let pr;
+        try {
+          const provider = createProvider(providerName, { cwd: project.repo });
+          pr = await provider.getPr({ number: plan.pr_number, ...(repoArg ? { repo: repoArg } : {}) });
+        } catch {
+          return { waiting: true, action: 'reconcile-error' };
+        }
+        if (pr?.headSha && pr.headSha.toLowerCase() === plan.head_sha) {
+          store.tx(() => {
+            store.finishDelivery(row.id, 'done', { branch: plan.branch, headSha: plan.head_sha }, actor);
+            writeJsonKv(store, `plan-receipt:${plan.id}`, row.data.receipt);
+            if (planPr) writeJsonKv(store, `plan-pr:${plan.id}`, { ...planPr, headSha: plan.head_sha });
+            clearDeliveryStateIfStatus(store, plan.id, ['push-failed', 'ci-failed', 'pr-feedback-limit', 'merge-blocked', 'plan-review-required']);
+            store.event('plan-receipt-renewed', { actor, data: { plan: plan.id, head_sha: plan.head_sha, receipt_hash: row.data.receipt.receiptHash } });
+          });
+          continue;
+        }
+      }
       if (row.target_sha && plan.head_sha && row.target_sha !== plan.head_sha) {
         store.finishDelivery(row.id, 'abandoned', { reason: 'plan head moved past preparing push' }, actor);
       } else {
@@ -382,42 +446,52 @@ export async function reconcilePlanDeliveries({ store, project, plan, delivery, 
         store.finishDelivery(row.id, 'done', { prNumber: plan.pr_number, headSha: plan.head_sha }, actor);
         continue;
       }
-      if (delivery && isDeliveryProvider(delivery.provider)) {
-        const repoInfo = resolveTrustedRepo(delivery);
-        if (repoInfo.ok) {
-          let provider;
-          try { provider = createProvider(delivery.provider, { cwd: project.repo }); } catch { provider = null; }
-          if (provider && typeof provider.findOpenPrByHead === 'function') {
-            try {
-              const existing = await provider.findOpenPrByHead({
-                head: plan.branch,
-                base: plan.base,
-                ...(repoInfo.repo ? { repo: repoInfo.repo } : {}),
-              });
-              if (existing && Number.isSafeInteger(existing.number) && existing.number > 0) {
-                if (existing.headSha && existing.headSha.toLowerCase() !== plan.head_sha) {
-                  store.finishDelivery(row.id, 'failed', { reason: 'discovered PR head mismatches plan head' }, actor);
-                  continue;
-                }
-                const storedReceipt = store.getPlanReceipt(plan.id);
-                const approval = plan.state === 'plan-review' ? store.getPlanReviewApproval(plan.id) : null;
-                const officialReceipt = storedReceipt ? buildOfficialPrReceipt(store, plan, storedReceipt, approval) : null;
-                store.recordPlanPr(plan.id, {
-                  prNumber: existing.number,
-                  headSha: plan.head_sha,
-                  url: existing.url ?? null,
-                  repo: existing.repo ?? repoInfo.repo ?? null,
-                  provider: delivery.provider,
-                  delivery: row.id,
-                  receipt: officialReceipt,
-                  approvedReviewHash: approval?.receiptHash ?? null,
-                  actor,
-                });
+      const providerName = row.data?.provider ?? delivery?.provider ?? null;
+      const trustedRepo = delivery ? resolveTrustedRepo(delivery) : null;
+      const repoArg = row.data?.repo ?? trustedRepo?.repo ?? null;
+      if (providerName && isDeliveryProvider(providerName) && (providerName !== 'github-gh' || repoArg)) {
+        let provider;
+        try { provider = createProvider(providerName, { cwd: project.repo }); } catch { provider = null; }
+        if (provider && typeof provider.findOpenPrByHead === 'function') {
+          try {
+            const existing = await provider.findOpenPrByHead({
+              head: plan.branch,
+              base: plan.base,
+              ...(repoArg ? { repo: repoArg } : {}),
+            });
+            if (existing && Number.isSafeInteger(existing.number) && existing.number > 0) {
+              const existingHead = typeof existing.headSha === 'string' ? existing.headSha.toLowerCase() : '';
+              if (!SHA40.test(existingHead) || existingHead !== plan.head_sha) {
+                store.finishDelivery(row.id, 'failed', { reason: 'discovered PR head mismatches or omits plan head' }, actor);
                 continue;
               }
-            } catch {
-              return { waiting: true, action: 'reconcile-error' };
+              const savedReceipt = row.data?.receipt ?? null;
+              const storedReceipt =
+                savedReceipt && verifyPlanReceiptHead(savedReceipt, plan.head_sha).valid
+                  ? savedReceipt
+                  : store.getPlanReceipt(plan.id);
+              const approval = plan.state === 'plan-review' ? store.getPlanReviewApproval(plan.id) : null;
+              const officialReceipt = storedReceipt
+                ? (storedReceipt.seniorReview?.verdict !== 'pending'
+                    ? storedReceipt
+                    : buildOfficialPrReceipt(store, plan, storedReceipt, approval))
+                : null;
+              store.recordPlanPr(plan.id, {
+                prNumber: existing.number,
+                headSha: plan.head_sha,
+                url: existing.url ?? null,
+                repo: existing.repo ?? repoArg ?? null,
+                provider: providerName,
+                delivery: row.id,
+                receipt: officialReceipt,
+                expectedFromState: row.data?.expectedFromState ?? null,
+                approvedReviewHash: row.data?.approvedReviewHash ?? approval?.receiptHash ?? null,
+                actor,
+              });
+              continue;
             }
+          } catch {
+            return { waiting: true, action: 'reconcile-error' };
           }
         }
       }
@@ -430,23 +504,32 @@ export async function reconcilePlanDeliveries({ store, project, plan, delivery, 
         store.finishDelivery(row.id, 'failed', { reason: 'missing pr_number on merge reconcile' }, actor);
         continue;
       }
-      if (!delivery || !isDeliveryProvider(delivery.provider)) {
+      const providerName = planPr?.provider ?? row.data?.provider ?? delivery?.provider ?? null;
+      const repoArg = planPr?.repo ?? row.data?.repo ?? (delivery ? resolveTrustedRepo(delivery).repo : null);
+      const mergeMode = row.data?.mergeMode ?? delivery?.merge ?? null;
+      if (!providerName || !isDeliveryProvider(providerName)) {
         return { waiting: true, action: 'reconcile-error' };
       }
-      const planPr = store.getPlanPr(plan.id);
-      const repoInfo = resolveTrustedRepo(delivery);
-      const repoArg = planPr?.repo ?? repoInfo.repo ?? null;
       let pr;
       try {
-        const provider = createProvider(delivery.provider, { cwd: project.repo });
+        const provider = createProvider(providerName, { cwd: project.repo });
         pr = await provider.getPr({ number: plan.pr_number, ...(repoArg ? { repo: repoArg } : {}) });
       } catch {
         return { waiting: true, action: 'reconcile-error' };
       }
       if (pr?.state === 'merged') {
+        if (hasUnsettledPlanItems(store, plan.id)) {
+          store.finishDelivery(row.id, 'failed', { reason: 'PR merged externally while fix items were unsettled' }, actor);
+          setDeliveryState(store, plan, {
+            status: 'merged-with-unsettled-items',
+            prNumber: plan.pr_number,
+            at: new Date().toISOString(),
+          }, actor);
+          return { waiting: false, merged: false };
+        }
         const actualHeadSha = pr.headSha ? pr.headSha.toLowerCase() : null;
         if (actualHeadSha && actualHeadSha !== plan.head_sha) {
-          if (delivery.merge === 'owner') {
+          if (mergeMode === 'owner') {
             store.markPlanMerged(plan.id, {
               headSha: plan.head_sha,
               mergedHeadSha: actualHeadSha,
@@ -461,12 +544,12 @@ export async function reconcilePlanDeliveries({ store, project, plan, delivery, 
             expectedHeadSha: plan.head_sha,
             actualHeadSha,
           }, actor);
-          setDeliveryState(store, plan.id, {
+          setDeliveryState(store, plan, {
             status: 'merge-head-mismatch',
             expectedHeadSha: plan.head_sha,
             actualHeadSha,
             at: new Date().toISOString(),
-          });
+          }, actor);
           return { waiting: false, merged: false };
         }
         store.markPlanMerged(plan.id, { headSha: plan.head_sha, prNumber: plan.pr_number, delivery: row.id, actor });
@@ -499,7 +582,7 @@ async function pushAndOpenPr({
   }
   const urlIssue = deliveryUrlProblem(delivery.url);
   if (urlIssue) {
-    setDeliveryState(store, plan.id, { status: 'push-failed', error: urlIssue, at: new Date().toISOString() });
+    setDeliveryState(store, plan, { status: 'push-failed', error: urlIssue, at: new Date().toISOString() }, actor);
     return { ok: false, stage: 'push', action: 'missing-or-invalid-delivery-url', error: urlIssue };
   }
   if (!isDeliveryProvider(delivery.provider)) {
@@ -510,12 +593,12 @@ async function pushAndOpenPr({
     provider = createProvider(delivery.provider, { cwd: project.repo });
   } catch (err) {
     const error = cleanControlText(err?.message || err, 300);
-    setDeliveryState(store, plan.id, { status: 'pr-open-failed', error, at: new Date().toISOString() });
+    setDeliveryState(store, plan, { status: 'pr-open-failed', error, at: new Date().toISOString() }, actor);
     return { ok: false, stage: 'pr', action: 'pr-open-failed', error };
   }
   const repoInfo = resolveTrustedRepo(delivery, provider);
   if (!repoInfo.ok) {
-    setDeliveryState(store, plan.id, { status: 'pr-open-failed', error: repoInfo.error, at: new Date().toISOString() });
+    setDeliveryState(store, plan, { status: 'pr-open-failed', error: repoInfo.error, at: new Date().toISOString() }, actor);
     return { ok: false, stage: 'pr', action: 'invalid-delivery-url-repo', error: repoInfo.error };
   }
   if (typeof pushBranch !== 'function') {
@@ -545,24 +628,33 @@ async function pushAndOpenPr({
   if (!pushRes?.ok) {
     const reason = cleanControlText(pushRes?.reason || 'push failed', 300);
     store.finishDelivery(pushRow.id, 'failed', { reason }, actor);
-    setDeliveryState(store, plan.id, { status: 'push-failed', error: reason, at: new Date().toISOString() });
+    setDeliveryState(store, plan, { status: 'push-failed', error: reason, at: new Date().toISOString() }, actor);
     return { ok: false, stage: 'push', action: 'push-failed', error: reason };
   }
   store.finishDelivery(pushRow.id, 'done', { branch: plan.branch, headSha: plan.head_sha }, actor);
+
+  let resolvedRepo = repoInfo.repo;
+  if (!resolvedRepo && repoInfo.providerFallback) {
+    try { resolvedRepo = await provider.resolveRepo(null); } catch { resolvedRepo = null; }
+  }
 
   const prRow = store.beginDelivery({
     plan: plan.id,
     kind: 'pr',
     beforeSha: plan.base_sha,
     targetSha: plan.head_sha,
-    data: { action: 'open', provider: delivery.provider, branch: plan.branch, base: plan.base },
+    data: {
+      action: 'open',
+      provider: delivery.provider,
+      repo: resolvedRepo,
+      branch: plan.branch,
+      base: plan.base,
+      receipt,
+      expectedFromState,
+      approvedReviewHash,
+    },
     actor,
   });
-
-  let resolvedRepo = repoInfo.repo;
-  if (!resolvedRepo && repoInfo.providerFallback) {
-    try { resolvedRepo = await provider.resolveRepo(null); } catch { resolvedRepo = null; }
-  }
 
   // Rediscover an already-open PR before creating a duplicate.
   let created = null;
@@ -573,12 +665,35 @@ async function pushAndOpenPr({
         base: plan.base,
         ...(resolvedRepo ? { repo: resolvedRepo } : {}),
       });
-    } catch {
-      created = null;
+    } catch (err) {
+      const reason = cleanControlText(err?.message || err, 300);
+      store.finishDelivery(prRow.id, 'failed', { reason: `PR lookup failed: ${reason}` }, actor);
+      setDeliveryState(store, plan, { status: 'pr-open-failed', error: reason, at: new Date().toISOString() }, actor);
+      return { ok: false, stage: 'pr', action: 'pr-lookup-failed', transient: true, error: reason };
     }
   }
 
   if (!created) {
+    const freshPlan = store.getPlan(plan.id);
+    const staleState =
+      !freshPlan ||
+      freshPlan.state !== expectedFromState ||
+      freshPlan.head_sha !== plan.head_sha ||
+      hasUnsettledPlanItems(store, plan.id);
+    const staleApproval =
+      expectedFromState === 'plan-review' &&
+      (() => {
+        const a = store.getPlanReviewApproval(plan.id);
+        return !a || a.headSha !== plan.head_sha || (approvedReviewHash && a.receiptHash !== approvedReviewHash);
+      })();
+    const rejectedNow =
+      expectedFromState === 'integrating' &&
+      store.getPlanReviewRejection(plan.id)?.headSha === plan.head_sha;
+    if (staleState || staleApproval || rejectedNow) {
+      store.finishDelivery(prRow.id, 'abandoned', { reason: 'plan state or approval changed before PR creation' }, actor);
+      return { ok: false, stage: 'pr', action: 'stale-plan-state' };
+    }
+
     const cleanGoal = cleanControlText(receipt.goal, 100) || plan.id;
     const title = cleanControlText(`Plan ${plan.id}: ${cleanGoal}`, 120);
     const body = formatPrBody(receipt, {
@@ -596,19 +711,20 @@ async function pushAndOpenPr({
     } catch (err) {
       const reason = cleanControlText(err?.message || err, 300);
       store.finishDelivery(prRow.id, 'failed', { reason }, actor);
-      setDeliveryState(store, plan.id, { status: 'pr-open-failed', error: reason, at: new Date().toISOString() });
+      setDeliveryState(store, plan, { status: 'pr-open-failed', error: reason, at: new Date().toISOString() }, actor);
       return { ok: false, stage: 'pr', action: 'pr-open-failed', error: reason };
     }
   }
 
   if (!Number.isSafeInteger(created?.number) || created.number <= 0) {
     store.finishDelivery(prRow.id, 'failed', { reason: 'provider.createPr returned no valid PR number' }, actor);
-    setDeliveryState(store, plan.id, { status: 'pr-open-failed', error: 'missing PR number', at: new Date().toISOString() });
+    setDeliveryState(store, plan, { status: 'pr-open-failed', error: 'missing PR number', at: new Date().toISOString() }, actor);
     return { ok: false, stage: 'pr', action: 'pr-open-failed', error: 'missing PR number' };
   }
-  if (created.headSha && created.headSha.toLowerCase() !== plan.head_sha) {
-    store.finishDelivery(prRow.id, 'failed', { reason: `PR head ${created.headSha} does not match ${plan.head_sha}` }, actor);
-    setDeliveryState(store, plan.id, { status: 'pr-open-failed', error: 'PR head SHA mismatch', at: new Date().toISOString() });
+  const createdHeadSha = typeof created.headSha === 'string' ? created.headSha.toLowerCase() : '';
+  if (!SHA40.test(createdHeadSha) || createdHeadSha !== plan.head_sha) {
+    store.finishDelivery(prRow.id, 'failed', { reason: `PR head ${created.headSha || 'missing'} does not match ${plan.head_sha}` }, actor);
+    setDeliveryState(store, plan, { status: 'pr-open-failed', error: 'PR head SHA mismatch', at: new Date().toISOString() }, actor);
     return { ok: false, stage: 'pr', action: 'head-mismatch', error: 'PR head SHA mismatch' };
   }
 
@@ -672,13 +788,13 @@ export async function deliverPlanStep({
     if (!planChecks.ok) {
       const failedList = planChecks.results.filter((r) => !r.ok).map((r) => r.command || r.id || 'check');
       const at = new Date(now()).toISOString();
-      setDeliveryState(store, plan.id, {
+      setDeliveryState(store, plan, {
         status: 'ci-failed',
         stage: 'plan-checks',
         headSha: plan.head_sha,
         failed: failedList,
         at,
-      });
+      }, actor);
       emitDedupedCiEvent(store, plan.id, 'integration-ci-failed', { stage: 'plan-checks', headSha: plan.head_sha, failed: failedList }, actor, {
         plan: plan.id,
         project: plan.project,
@@ -687,6 +803,12 @@ export async function deliverPlanStep({
       });
     } else {
       clearDeliveryStateIfStatus(store, plan.id, ['ci-failed']);
+    }
+
+    // Re-verify readiness after the async plan-checks await in case a fix item was added (CodeRabbit #38).
+    const postCheckPlan = store.getPlan(plan.id);
+    if (!postCheckPlan || postCheckPlan.head_sha !== plan.head_sha || !isPlanReadyForDelivery(store, plan.id)) {
+      return { ok: true, stage: 'integrating', action: 'not-ready' };
     }
 
     const goalText = goalTextForPlan(store, plan);
@@ -794,13 +916,21 @@ export async function deliverPlanStep({
     const provider = createProvider(delivery.provider, { cwd: project.repo });
     const repoInfo = resolveTrustedRepo(delivery, provider);
     if (!repoInfo.ok) {
-      setDeliveryState(store, plan.id, { status: 'pr-open-failed', error: repoInfo.error, at: new Date(now()).toISOString() });
+      setDeliveryState(store, plan, { status: 'pr-open-failed', error: repoInfo.error, at: new Date(now()).toISOString() }, actor);
       return { ok: false, stage: 'pr-open', action: 'invalid-delivery-url-repo', error: repoInfo.error };
     }
     const repoArg = planPr?.repo ?? repoInfo.repo ?? null;
     const pr = await provider.getPr({ number: plan.pr_number, ...(repoArg ? { repo: repoArg } : {}) });
 
     if (pr.state === 'merged') {
+      if (hasUnsettledPlanItems(store, plan.id)) {
+        setDeliveryState(store, plan, {
+          status: 'merged-with-unsettled-items',
+          prNumber: plan.pr_number,
+          at: new Date(now()).toISOString(),
+        }, actor);
+        return { ok: false, stage: 'pr-open', action: 'merged-with-unsettled-items' };
+      }
       const actualHeadSha = pr.headSha ? pr.headSha.toLowerCase() : null;
       if (actualHeadSha && actualHeadSha !== plan.head_sha) {
         if (delivery.merge === 'owner') {
@@ -812,34 +942,53 @@ export async function deliverPlanStep({
           });
           return { ok: true, stage: 'merged', action: 'merged-externally' };
         }
-        setDeliveryState(store, plan.id, {
+        setDeliveryState(store, plan, {
           status: 'merge-head-mismatch',
           expectedHeadSha: plan.head_sha,
           actualHeadSha,
           at: new Date(now()).toISOString(),
-        });
+        }, actor);
         return { ok: false, stage: 'pr-open', action: 'merged-head-mismatch' };
       }
       store.markPlanMerged(plan.id, { headSha: plan.head_sha, prNumber: plan.pr_number, actor });
       return { ok: true, stage: 'merged', action: 'merged-externally' };
     }
     if (pr.state === 'closed') {
-      setDeliveryState(store, plan.id, { status: 'pr-closed', prNumber: plan.pr_number, at: new Date(now()).toISOString() });
+      setDeliveryState(store, plan, { status: 'pr-closed', prNumber: plan.pr_number, at: new Date(now()).toISOString() }, actor);
       return { ok: false, stage: 'pr-open', action: 'pr-closed' };
     }
     if (pr.base && pr.base !== plan.base) {
-      setDeliveryState(store, plan.id, {
+      setDeliveryState(store, plan, {
         status: 'base-mismatch',
         expectedBase: plan.base,
         actualBase: pr.base,
         at: new Date(now()).toISOString(),
-      });
+      }, actor);
       return { ok: false, stage: 'pr-open', action: 'base-mismatch' };
     }
     if (pr.headSha && pr.headSha.toLowerCase() !== plan.head_sha) {
       const remoteHead = pr.headSha.toLowerCase();
       if (hasUnsettledPlanItems(store, plan.id)) {
         return { ok: true, stage: 'pr-open', action: 'waiting-fix-items' };
+      }
+      const urlRepo = parseRepoFromDeliveryUrl(delivery.url);
+      if (planPr?.repo && urlRepo && urlRepo.toLowerCase() !== planPr.repo.toLowerCase()) {
+        setDeliveryState(store, plan, {
+          status: 'repo-mismatch',
+          expectedRepo: planPr.repo,
+          configuredRepo: urlRepo,
+          at: new Date(now()).toISOString(),
+        }, actor);
+        return {
+          ok: false,
+          stage: 'pr-open',
+          action: 'repo-mismatch',
+          error: `configured delivery repo ${urlRepo} does not match recorded PR repo ${planPr.repo}`,
+        };
+      }
+      const rejectedUpdate = store.getPlanReviewRejection(plan.id);
+      if (rejectedUpdate?.headSha === plan.head_sha) {
+        return { ok: true, stage: 'pr-open', action: 'review-rejected-waiting' };
       }
       if (typeof pushBranch === 'function' && deliveryUrlProblem(delivery.url) === null && isAncestorSafe(project.repo, remoteHead, plan.head_sha)) {
         const checkRes = await runOrLoadPlanChecks({ store, plan, project, settings, runPlanChecks, actor, now });
@@ -849,21 +998,111 @@ export async function deliverPlanStep({
         const planChecks = { ok: checkRes.ok === true, results: checkRes.results ?? [] };
         if (!planChecks.ok) {
           const failedList = planChecks.results.filter((r) => !r.ok).map((r) => r.command || r.id || 'check');
-          setDeliveryState(store, plan.id, {
+          setDeliveryState(store, plan, {
             status: 'ci-failed',
             stage: 'plan-checks',
             headSha: plan.head_sha,
             failed: failedList,
             at: new Date(now()).toISOString(),
-          });
+          }, actor);
           return { ok: false, stage: 'plan-checks', action: 'ci-failed' };
         }
+        const refreshed = store.getPlan(plan.id);
+        if (!refreshed || refreshed.head_sha !== plan.head_sha || hasUnsettledPlanItems(store, plan.id)) {
+          return { ok: true, stage: 'pr-open', action: 'waiting-fix-items' };
+        }
+        const { diffFileCount, reviewItems, receiptItems, planAcceptance } =
+          collectReceiptAndReviewInputs(store, plan, project, settings, planChecks);
+        const sr = evaluateSeniorReview({
+          mode: delivery.seniorReviewMode ?? 'auto',
+          seniorReviewFiles: delivery.seniorReviewFiles ?? 20,
+          items: reviewItems,
+          planAcceptance,
+          diffFileCount,
+        });
+        const storedReceipt = store.getPlanReceipt(plan.id);
+        const approval = store.getPlanReviewApproval(plan.id);
+        let renewed;
+        if (sr.required) {
+          const approvedForHead =
+            storedReceipt?.headSha === plan.head_sha &&
+            storedReceipt?.seniorReview?.verdict === 'pending' &&
+            approval?.headSha === plan.head_sha &&
+            approval?.receiptHash === storedReceipt.receiptHash;
+          if (!approvedForHead) {
+            if (storedReceipt?.headSha !== plan.head_sha || storedReceipt?.seniorReview?.verdict !== 'pending') {
+              const pendingCore = {
+                planId: plan.id,
+                goal: goalTextForPlan(store, plan),
+                planHash: plan.sha256,
+                headSha: plan.head_sha,
+                items: receiptItems,
+                planChecks,
+                seniorReview: {
+                  required: true,
+                  verdict: 'pending',
+                  triggers: sr.triggered,
+                  reasons: sr.reasons,
+                  reason: sr.summary,
+                  diffFileCount: sr.diffFileCount,
+                  threshold: sr.threshold,
+                },
+                createdAt: new Date(now()).toISOString(),
+              };
+              const pendingReceipt = { ...pendingCore, receiptHash: sha256Hex(canonicalJson(pendingCore)) };
+              store.tx(() => {
+                writeJsonKv(store, `plan-receipt:${plan.id}`, pendingReceipt);
+                store.kvDelete(`plan-review-approval:${plan.id}`);
+                store.kvDelete(`plan-review-rejected:${plan.id}`);
+                setDeliveryState(store, plan, {
+                  status: 'plan-review-required',
+                  headSha: plan.head_sha,
+                  receiptHash: pendingReceipt.receiptHash,
+                  at: new Date(now()).toISOString(),
+                }, actor);
+                store.event('plan-review', {
+                  actor,
+                  data: {
+                    plan: plan.id,
+                    project: plan.project,
+                    head_sha: plan.head_sha,
+                    receipt_hash: pendingReceipt.receiptHash,
+                    triggers: sr.triggered,
+                  },
+                });
+              });
+              return { ok: true, stage: 'pr-open', action: 'awaiting-plan-review', triggers: sr.triggered };
+            }
+            return { ok: true, stage: 'pr-open', action: 'waiting-approval' };
+          }
+          renewed = buildOfficialPrReceipt(store, plan, storedReceipt, approval);
+        } else {
+          renewed = buildPlanReceipt({
+            planId: plan.id,
+            goal: goalTextForPlan(store, plan),
+            planHash: plan.sha256,
+            headSha: plan.head_sha,
+            items: receiptItems,
+            planChecks,
+            seniorReview: { required: false, verdict: 'not-required', reason: sr.summary },
+            createdAt: new Date(now()).toISOString(),
+          });
+        }
+
         const pushRow = store.beginDelivery({
           plan: plan.id,
           kind: 'push',
           beforeSha: remoteHead,
           targetSha: plan.head_sha,
-          data: { branch: plan.branch, remote: delivery.remote },
+          data: {
+            action: 'update-pr',
+            prNumber: plan.pr_number,
+            provider: delivery.provider,
+            repo: repoArg,
+            branch: plan.branch,
+            remote: delivery.remote,
+            receipt: renewed,
+          },
           actor,
         });
         const pushRes = await pushBranch({
@@ -876,51 +1115,24 @@ export async function deliverPlanStep({
         if (!pushRes?.ok) {
           const reason = cleanControlText(pushRes?.reason || 'push failed', 300);
           store.finishDelivery(pushRow.id, 'failed', { reason }, actor);
-          setDeliveryState(store, plan.id, { status: 'push-failed', error: reason, at: new Date(now()).toISOString() });
+          setDeliveryState(store, plan, { status: 'push-failed', error: reason, at: new Date(now()).toISOString() }, actor);
           return { ok: false, stage: 'pr-open', action: 'push-failed', error: reason };
         }
-        store.finishDelivery(pushRow.id, 'done', { branch: plan.branch, headSha: plan.head_sha }, actor);
-        const oldReceipt = store.getPlanReceipt(plan.id);
-        const { reviewItems, receiptItems, planAcceptance } =
-          collectReceiptAndReviewInputs(store, plan, project, settings, planChecks);
-        const sr = evaluateSeniorReview({
-          mode: delivery.seniorReviewMode ?? 'auto',
-          seniorReviewFiles: delivery.seniorReviewFiles ?? 20,
-          items: reviewItems,
-          planAcceptance,
-          diffFileCount: 0,
+        store.tx(() => {
+          store.finishDelivery(pushRow.id, 'done', { branch: plan.branch, headSha: plan.head_sha }, actor);
+          writeJsonKv(store, `plan-receipt:${plan.id}`, renewed);
+          if (planPr) writeJsonKv(store, `plan-pr:${plan.id}`, { ...planPr, headSha: plan.head_sha });
+          clearDeliveryStateIfStatus(store, plan.id, ['push-failed', 'ci-failed', 'pr-feedback-limit', 'merge-blocked', 'plan-review-required']);
+          store.event('plan-receipt-renewed', { actor, data: { plan: plan.id, head_sha: plan.head_sha, receipt_hash: renewed.receiptHash } });
         });
-        const priorApproval = oldReceipt?.seniorReview?.verdict === 'approved' ? oldReceipt.seniorReview : null;
-        const renewed = buildPlanReceipt({
-          planId: plan.id,
-          goal: goalTextForPlan(store, plan),
-          planHash: plan.sha256,
-          headSha: plan.head_sha,
-          items: receiptItems,
-          planChecks,
-          seniorReview: sr.required
-            ? {
-                required: true,
-                verdict: 'approved',
-                reason: priorApproval?.reason || sr.summary,
-                reviewer: priorApproval?.reviewer || actor,
-                reviewedAt: priorApproval?.reviewedAt || new Date(now()).toISOString(),
-              }
-            : { required: false, verdict: 'not-required', reason: sr.summary },
-          createdAt: new Date(now()).toISOString(),
-        });
-        writeJsonKv(store, `plan-receipt:${plan.id}`, renewed);
-        if (planPr) writeJsonKv(store, `plan-pr:${plan.id}`, { ...planPr, headSha: plan.head_sha });
-        clearDeliveryStateIfStatus(store, plan.id, ['push-failed', 'ci-failed', 'pr-feedback-limit', 'merge-blocked']);
-        store.event('plan-receipt-renewed', { actor, data: { plan: plan.id, head_sha: plan.head_sha, receipt_hash: renewed.receiptHash } });
         return { ok: true, stage: 'pr-open', action: 'pushed-update', headSha: plan.head_sha };
       }
-      setDeliveryState(store, plan.id, {
+      setDeliveryState(store, plan, {
         status: 'remote-head-diverged',
         localHeadSha: plan.head_sha,
         remoteHeadSha: remoteHead,
         at: new Date(now()).toISOString(),
-      });
+      }, actor);
       return { ok: false, stage: 'pr-open', action: 'remote-head-diverged' };
     }
     if (pr.queued === true) {
@@ -935,13 +1147,13 @@ export async function deliverPlanStep({
     const summary = extractCheckSummary(checks, delivery.reviewAgents);
     if (summary.failedRequired.length > 0) {
       const failedNames = summary.failedRequired.map((c) => c.name || 'check');
-      setDeliveryState(store, plan.id, {
+      setDeliveryState(store, plan, {
         status: 'ci-failed',
         stage: 'pr-ci',
         headSha: plan.head_sha,
         failed: failedNames,
         at: new Date(now()).toISOString(),
-      });
+      }, actor);
       emitDedupedCiEvent(store, plan.id, 'ci-failed', { stage: 'pr-ci', headSha: plan.head_sha, failed: failedNames }, actor, {
         plan: plan.id,
         project: plan.project,
@@ -958,11 +1170,11 @@ export async function deliverPlanStep({
         head_sha: plan.head_sha,
       });
     } else if (delivery.merge === 'auto' && summary.requiredCount === 0 && !checks.allRequiredGreen) {
-      setDeliveryState(store, plan.id, {
+      setDeliveryState(store, plan, {
         status: 'no-required-checks',
         headSha: plan.head_sha,
         at: new Date(now()).toISOString(),
-      });
+      }, actor);
     }
 
     const feedbackState = store.getPlanFeedback(plan.id) ?? {
@@ -1005,13 +1217,13 @@ export async function deliverPlanStep({
       const limit = checkFeedbackRoundLimit(alreadyCountedThisHead ? Math.max(0, round - 1) : round, delivery.prFeedbackRounds ?? 3);
       if (!limit.allowed) {
         const at = new Date(now()).toISOString();
-        setDeliveryState(store, plan.id, {
+        setDeliveryState(store, plan, {
           status: 'pr-feedback-limit',
           headSha: plan.head_sha,
           round,
           limit: limit.maxRounds,
           at,
-        });
+        }, actor);
         writeJsonKv(store, `plan-pr-feedback:${plan.id}`, {
           ...feedbackState,
           round,
@@ -1027,23 +1239,51 @@ export async function deliverPlanStep({
         return { ok: false, stage: 'pr-open', action: 'pr-feedback-limit' };
       }
 
+      const priorPending =
+        feedbackState.pendingBlocking === true &&
+        feedbackState.lastHeadSha === plan.head_sha &&
+        Array.isArray(feedbackState.pendingItems)
+          ? feedbackState.pendingItems
+          : [];
+      const combinedMap = new Map();
+      for (const item of [...priorPending, ...actionable]) {
+        const key = JSON.stringify([item.kind, String(item.id)]);
+        if (!combinedMap.has(key)) combinedMap.set(key, item);
+      }
+      const combined = [...combinedMap.values()];
+
       const nonce = crypto.randomBytes(12).toString('hex');
-      const fenced = fencePrFeedback(actionable, {
+      const fenced = fencePrFeedback(combined, {
         nonce,
         prNumber: plan.pr_number,
         headSha: plan.head_sha,
       });
+      const included = combined.slice(0, fenced.includedCount);
+      const omitted = combined.slice(fenced.includedCount);
+      const omittedKeys = new Set(omitted.map((item) => JSON.stringify([item.kind, String(item.id)])));
+      const persistedSeenKeys = currentSeenKeys.filter((k) => !omittedKeys.has(k));
+
       const nextRound = alreadyCountedThisHead ? Math.max(1, round) : round + 1;
       pendingBlocking = true;
       writeJsonKv(store, `plan-pr-feedback:${plan.id}`, {
         round: nextRound,
-        seenIds: currentSeenKeys,
+        seenIds: persistedSeenKeys,
         loggedIgnoredKeys: [...loggedIgnoredSet].slice(-500),
         lastHeadSha: plan.head_sha,
         lastCountedHeadSha: plan.head_sha,
         pendingBlocking: true,
+        truncated: fenced.truncated,
         fenced,
-        items: actionable.map((item) => ({
+        pendingItems: included.map((item) => ({
+          id: item.id,
+          kind: item.kind,
+          author: item.author ?? null,
+          body: typeof item.body === 'string' ? item.body : '',
+          path: item.path ?? null,
+          line: item.line ?? null,
+          state: item.state ?? null,
+        })),
+        items: included.map((item) => ({
           id: item.id,
           kind: item.kind,
           author: item.author,
@@ -1053,9 +1293,9 @@ export async function deliverPlanStep({
       });
       store.event('pr-feedback-received', {
         actor,
-        data: { plan: plan.id, project: plan.project, pr_number: plan.pr_number, count: actionable.length, round: nextRound },
+        data: { plan: plan.id, project: plan.project, pr_number: plan.pr_number, count: included.length, round: nextRound },
       });
-      return { ok: true, stage: 'pr-open', action: 'feedback-queued', count: actionable.length, round: nextRound };
+      return { ok: true, stage: 'pr-open', action: 'feedback-queued', count: included.length, round: nextRound };
     }
 
     if (seenChanged || loggedIgnoredChanged) {
@@ -1074,9 +1314,13 @@ export async function deliverPlanStep({
       return { ok: true, stage: 'pr-open', action: 'wait-owner', checksGreen: checks.allRequiredGreen === true };
     }
 
+    if (hasUnsettledPlanItems(store, plan.id)) {
+      return { ok: true, stage: 'pr-open', action: 'waiting-fix-items' };
+    }
+
     const receipt = store.getPlanReceipt(plan.id);
     if (!receipt || !verifyPlanReceiptHead(receipt, plan.head_sha).valid) {
-      setDeliveryState(store, plan.id, { status: 'stale-receipt', headSha: plan.head_sha, at: new Date(now()).toISOString() });
+      setDeliveryState(store, plan, { status: 'stale-receipt', headSha: plan.head_sha, at: new Date(now()).toISOString() }, actor);
       return { ok: false, stage: 'pr-open', action: 'stale-or-missing-receipt' };
     }
     if (pendingBlocking) {
@@ -1128,18 +1372,26 @@ export async function deliverPlanStep({
           return checked.accepted.some(isActionableFeedback) || pendingBlocking;
         },
         checkpoint: async ({ number, headSha, receiptHash }) => {
-          const row = store.beginDelivery({
-            plan: plan.id,
-            kind: 'pr',
-            beforeSha: headSha,
-            targetSha: headSha,
-            data: { action: 'merge', prNumber: number, receiptHash, base: plan.base },
-            actor,
+          store.tx(() => {
+            if (hasUnsettledPlanItems(store, plan.id)) {
+              throw Object.assign(new Error('plan has unsettled fix items'), { code: 'foreman-unsettled-items' });
+            }
+            const row = store.beginDelivery({
+              plan: plan.id,
+              kind: 'pr',
+              beforeSha: headSha,
+              targetSha: headSha,
+              data: { action: 'merge', prNumber: number, receiptHash, base: plan.base, mergeMode: delivery.merge },
+              actor,
+            });
+            mergeDeliveryId = row.id;
           });
-          mergeDeliveryId = row.id;
         },
       });
     } catch (err) {
+      if (/** @type {any} */ (err)?.code === 'foreman-unsettled-items') {
+        return { ok: true, stage: 'pr-open', action: 'waiting-fix-items' };
+      }
       const error = cleanControlText(err?.message || err, 300);
       if (mergeDeliveryId !== null) {
         store.finishDelivery(mergeDeliveryId, 'failed', { reason: error }, actor);
@@ -1147,7 +1399,7 @@ export async function deliverPlanStep({
       const nextCount = attempts?.headSha === plan.head_sha ? Number(attempts.count || 0) + 1 : 1;
       const blocked = nextCount >= 3;
       writeJsonKv(store, `merge-attempts:${plan.id}`, { headSha: plan.head_sha, count: nextCount, blocked, reason: error });
-      setDeliveryState(store, plan.id, { status: 'merge-blocked', action: 'merge-error', reason: error, at: new Date(now()).toISOString() });
+      setDeliveryState(store, plan, { status: 'merge-blocked', action: 'merge-error', reason: error, at: new Date(now()).toISOString() }, actor);
       return { ok: false, stage: 'pr-open', action: 'merge-blocked', reason: error };
     }
 
@@ -1164,17 +1416,20 @@ export async function deliverPlanStep({
     if (mergeRes.action === 'queued') {
       return { ok: true, stage: 'pr-open', action: 'merge-queued' };
     }
-    if (mergeDeliveryId !== null) {
-      store.finishDelivery(mergeDeliveryId, 'failed', { reason: mergeRes.reason || mergeRes.action }, actor);
+    if (mergeDeliveryId === null) {
+      return { ok: false, stage: 'pr-open', action: mergeRes.action, reason: mergeRes.reason ?? null };
     }
+    store.finishDelivery(mergeDeliveryId, 'failed', { reason: mergeRes.reason || mergeRes.action }, actor);
     const reason = cleanControlText(mergeRes.reason || mergeRes.action, 300);
-    writeJsonKv(store, `merge-attempts:${plan.id}`, { headSha: plan.head_sha, count: 1, blocked: true, reason });
-    setDeliveryState(store, plan.id, {
+    const nextCount = attempts?.headSha === plan.head_sha ? Number(attempts.count || 0) + 1 : 1;
+    const blocked = nextCount >= 3;
+    writeJsonKv(store, `merge-attempts:${plan.id}`, { headSha: plan.head_sha, count: nextCount, blocked, reason });
+    setDeliveryState(store, plan, {
       status: 'merge-blocked',
       action: mergeRes.action,
       reason: mergeRes.reason ?? null,
       at: new Date(now()).toISOString(),
-    });
+    }, actor);
     return { ok: false, stage: 'pr-open', action: mergeRes.action, reason: mergeRes.reason ?? null };
   }
 

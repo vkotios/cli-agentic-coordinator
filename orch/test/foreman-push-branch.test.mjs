@@ -121,6 +121,16 @@ test('pushBranch rejects non-fast-forward remote divergence cleanly and redacts 
     assert.doesNotMatch(leaked.reason, /[\x1b\u202e]/);
     assert.match(leaked.reason, /\[redacted\]@/);
   }
+
+  const secretUrl = 'https://example.invalid/delivery.git?token=querySecret#fragSecret';
+  const urlLeaked = await makePushBranch({
+    run: async () => ({ status: 1, stdout: '', stderr: `fatal: remote ${secretUrl} denied`, error: null, timedOut: false }),
+  })({ repo, remote: 'origin', url: secretUrl, branch, headSha });
+  assert.equal(urlLeaked.ok, false);
+  if (urlLeaked.ok === false) {
+    assert.doesNotMatch(urlLeaked.reason, /querySecret|fragSecret/);
+    assert.match(urlLeaked.reason, /https:\/\/example\.invalid\/delivery\.git/);
+  }
 });
 
 test('pushBranch real git binary enforces protocol allowlist without test overrides', async (t) => {

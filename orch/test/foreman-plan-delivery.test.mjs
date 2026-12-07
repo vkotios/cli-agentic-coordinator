@@ -452,8 +452,15 @@ test('C4 PR rediscovery on createPr crash + B7 outside update-branch / owner mer
   assert.equal(blockedRes.action, 'merge-blocked');
   assert.equal(store.getPlanDeliveryState(planId).status, 'merge-blocked');
 
-  // B7: outside push on GitHub changes prHead to an unknown commit -> remote-head-diverged (does not throw!),
+  // B7: outside change to PR base branch triggers base-mismatch, then outside push triggers remote-head-diverged,
   // then owner merges externally in owner mode -> markPlanMerged records mergedHeadSha
+  prBase = 'develop';
+  const baseMismatch = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
+  assert.equal(baseMismatch.ok, false);
+  assert.equal(baseMismatch.action, 'base-mismatch');
+  assert.equal(store.getPlanDeliveryState(planId).status, 'base-mismatch');
+  prBase = 'main';
+
   prHead = 'e'.repeat(40);
   const diverged = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
   assert.equal(diverged.ok, false);
@@ -543,43 +550,57 @@ test('Dispatcher.tick C1/C3 non-starvation & throw isolation + T2 real runPlanTi
   assert.equal(tipRes.infraError, false);
   assert.equal(store.kvGet(`seam-scratch:plan-checks-${p1.planId}`), null);
 
-  // Move p1 to pr-open via prov1, then switch settings to prov2 for p2, and watch p1 hit pr-closed WITHOUT starving p2!
+  // Move p1 to pr-open via sharedProv, then make p1's getPr THROW on tick 1 (C3 throw isolation)
+  // so p1 records delivery-error and defers; on tick 2 p2 still opens PR #202 (C1 non-starvation).
+  let p1Throw = false;
+  let p1State = 'open';
+  const sharedProv = `fake-shared-${crypto.randomBytes(3).toString('hex')}`;
+  registerPrProvider(sharedProv, () => ({
+    async findOpenPrByHead() { return null; },
+    async createPr({ head }) {
+      if (head === p1.branch) return { number: 201, url: 'https://github.com/org/repo/pull/201', state: 'open', headSha: p1.tipSha, base: 'main', queued: false };
+      return { number: 202, url: 'https://github.com/org/repo/pull/202', state: 'open', headSha: p2.tipSha, base: 'main', queued: false };
+    },
+    async getPr({ number }) {
+      if (number === 201) {
+        if (p1Throw) throw new Error('simulated provider outage for p1');
+        return { number: 201, state: p1State, headSha: p1.tipSha, base: 'main', queued: false };
+      }
+      return { number: 202, state: p2PrState, headSha: p2.tipSha, base: 'main', queued: false };
+    },
+    async listFeedback() { return []; },
+    async getChecks({ number }) {
+      if (number === 202) {
+        return { headSha: p2.tipSha, requiredCount: 1, allRequiredGreen: false, checks: [{ name: 'ci', bucket: 'pending', required: true }] };
+      }
+      return greenChecks(number, p1.tipSha);
+    },
+    async mergePr() { p2Merged = true; p2PrState = 'merged'; return { number: 202, expectedHeadSha: p2.tipSha, merged: true }; },
+  }));
+
   const p1Open = await deliverPlanStep({
     store,
     project: store.getProject('alpha'),
     plan: store.getPlan(p1.planId),
-    delivery: { ...disp.settings.delivery, provider: prov1 },
+    delivery: { ...disp.settings.delivery, provider: sharedProv },
     actor: 'foreman',
     runPlanChecks: async () => ({ ok: true, results: [] }),
     pushBranch: async ({ branch, headSha }) => ({ ok: true, branch, headSha }),
   });
   assert.equal(p1Open.action, 'pr-opened');
 
-  // Force p1's stored pr provider to prov1 (throws nothing, returns closed -> stalled), while p2 uses prov2
-  const p1Pr = store.getPlanPr(p1.planId);
-  store.kvSet(`plan-pr:${p1.planId}`, JSON.stringify({ ...p1Pr, provider: prov1 }));
-  saveSettings(store, { delivery: { provider: prov2 } }, 'test');
-
-  // Put p2 into integrating with prov2 and run Dispatcher.tick(): even though p1 is oldest and closed, p2 STILL opens PR #202!
-  // Wait: both read delivery.provider from settings; make prov1 getPr throw/stall via closed state using single provider switch
-  // Instead, have one provider return closed for PR 201 and open for PR 202!
-  const sharedProv = `fake-shared-${crypto.randomBytes(3).toString('hex')}`;
-  registerPrProvider(sharedProv, () => ({
-    async findOpenPrByHead() { return null; },
-    async createPr() { return { number: 202, url: 'https://github.com/org/repo/pull/202', state: 'open', headSha: p2.tipSha, base: 'main', queued: false }; },
-    async getPr({ number }) {
-      if (number === 201) return { number: 201, state: 'closed', headSha: p1.tipSha, base: 'main', queued: false };
-      return { number: 202, state: p2PrState, headSha: p2.tipSha, base: 'main', queued: false };
-    },
-    async listFeedback() { return []; },
-    async getChecks({ number }) { return greenChecks(number, number === 201 ? p1.tipSha : p2.tipSha); },
-    async mergePr() { p2Merged = true; p2PrState = 'merged'; return { number: 202, expectedHeadSha: p2.tipSha, merged: true }; },
-  }));
   saveSettings(store, { delivery: { provider: sharedProv, merge: 'auto' } }, 'test');
+  p1Throw = true;
+  await disp.tick();
+  const errEvents = store.events({ limit: 500 }).filter((e) => e.kind === 'delivery-error');
+  assert.ok(errEvents.some((e) => e.data?.plan === p1.planId), 'tick must record delivery-error when p1 throws');
 
+  p1Throw = false;
+  p1State = 'closed';
+  await disp.tick();
+  assert.equal(store.getPlan(p2.planId).state, 'pr-open', 'deferred/stalled p1 must not starve p2');
   await disp.tick();
   assert.equal(store.getPlanDeliveryState(p1.planId).status, 'pr-closed');
-  assert.equal(store.getPlan(p2.planId).state, 'pr-open', 'stalled p1 must not starve p2');
   assert.equal(p2Merged, false);
 
   // Paused reconcile still resolves preparing merge when remote merged while paused
@@ -588,4 +609,239 @@ test('Dispatcher.tick C1/C3 non-starvation & throw isolation + T2 real runPlanTi
   saveSettings(store, { paused: true }, 'test');
   await disp.tick();
   assert.equal(store.getPlan(p2.planId).state, 'merged');
+});
+
+test('Rework requiring senior review gates on fresh approval, plus lookup/preflight/fix/disabled-reconcile/feedback guards', async (t) => {
+  const { store, repo, A } = setupEnv(t, 'guards-suite');
+  const { planId, branch, tipSha } = makeIntegratedPlan(store, repo, A, { itemRisk: 'critical' });
+
+  let lookupShouldThrow = true;
+  let createCalls = 0;
+  let prState = 'open';
+  let prHead = tipSha;
+  let mergeBlocking = true;
+  let feedbackBatch = 1;
+  const provName = `fake-guards-${crypto.randomBytes(3).toString('hex')}`;
+  registerPrProvider(provName, () => ({
+    async findOpenPrByHead() {
+      if (lookupShouldThrow) throw new Error('transient github outage');
+      return null;
+    },
+    async createPr() {
+      createCalls += 1;
+      return { number: 301, url: 'https://github.com/org/repo/pull/301', state: 'open', headSha: tipSha, base: 'main', queued: false };
+    },
+    async getPr() { return { number: 301, state: prState, headSha: prHead, base: 'main', queued: false }; },
+    async listFeedback() {
+      if (feedbackBatch === 1) {
+        return [{ id: 'c1', kind: 'issue-comment', author: 'coderabbitai[bot]', body: 'First comment', createdAt: '2026-12-01T10:00:00Z' }];
+      }
+      if (feedbackBatch === 2) {
+        return [
+          { id: 'c1', kind: 'issue-comment', author: 'coderabbitai[bot]', body: 'First comment', createdAt: '2026-12-01T10:00:00Z' },
+          { id: 'c2', kind: 'issue-comment', author: 'coderabbitai[bot]', body: 'Second comment', createdAt: '2026-12-01T10:01:00Z' },
+        ];
+      }
+      return [];
+    },
+    async getChecks() { return greenChecks(301, prHead); },
+    async mergePr() { return { number: 301, expectedHeadSha: prHead, merged: true }; },
+  }));
+
+  const delivery = {
+    remote: 'origin',
+    url: GITHUB_URL,
+    draft: false,
+    reviewAgents: ['coderabbitai[bot]'],
+    ownerLogins: [],
+    prFeedbackRounds: 3,
+    seniorReviewFiles: 20,
+    seniorReviewMode: 'always',
+    provider: provName,
+    merge: 'auto',
+  };
+  const project = store.getProject('alpha');
+
+  // Enters plan-review and owner approves H1
+  const s1 = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman', runPlanChecks: async () => ({ ok: true, results: [] }) });
+  assert.equal(s1.action, 'awaiting-plan-review');
+  const r1 = showPlan(store, planId).receipt;
+  reviewPlan(store, planId, { decision: 'approve', headSha: tipSha, receiptHash: r1.receiptHash, reason: 'ok' }, 'owner');
+
+  // Cubic #4: findOpenPrByHead error must NOT call createPr
+  const lookupErr = await deliverPlanStep({
+    store,
+    project,
+    plan: store.getPlan(planId),
+    delivery,
+    actor: 'foreman',
+    runPlanChecks: async () => ({ ok: true, results: [] }),
+    pushBranch: async () => ({ ok: true, branch, headSha: tipSha }),
+  });
+  assert.equal(lookupErr.action, 'pr-lookup-failed');
+  assert.equal(createCalls, 0);
+
+  // Now allow lookup to succeed -> PR opens
+  lookupShouldThrow = false;
+  const opened = await deliverPlanStep({
+    store,
+    project,
+    plan: store.getPlan(planId),
+    delivery,
+    actor: 'foreman',
+    runPlanChecks: async () => ({ ok: true, results: [] }),
+    pushBranch: async () => ({ ok: true, branch, headSha: tipSha }),
+  });
+  assert.equal(opened.action, 'pr-opened');
+
+  // Feedback batch 1 -> batch 2 preserves batch 1 item c1 in fenced prompt (CodeRabbit #35)
+  const fb1 = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
+  assert.equal(fb1.action, 'feedback-queued');
+  feedbackBatch = 2;
+  const fb2 = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
+  assert.equal(fb2.action, 'feedback-queued');
+  assert.equal(fb2.count, 2);
+  assert.match(store.getPlanFeedback(planId).fenced.prompt, /First comment/);
+  assert.match(store.getPlanFeedback(planId).fenced.prompt, /Second comment/);
+
+  // Rework adds fix item and advances head to H2 -> P0: must pause for fresh senior review!
+  feedbackBatch = 0;
+  const fix = addPlanFixItem(store, planId, {
+    title: 'Fix comment',
+    handoff: 'Fix',
+    allowlist: ['src/fix.mjs'],
+    acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
+    task: fixtureTask(),
+  }, 'foreman');
+  g(repo, 'checkout', '-q', branch);
+  fs.writeFileSync(path.join(repo, 'src/fix.mjs'), 'export const f = 1;\n');
+  const tip2 = commitAll(repo, 'fix commit');
+  g(repo, 'checkout', '-q', 'main');
+
+  // Unsettled fix item blocks update push (CodeRabbit #30)
+  const blockedPush = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman', pushBranch: async () => ({ ok: true, branch, headSha: tip2 }) });
+  assert.equal(blockedPush.action, 'waiting-fix-items');
+
+  store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(fix.item.id);
+  const dInt2 = store.beginDelivery({ plan: planId, item: fix.item.id, kind: 'integrate', beforeSha: tipSha, targetSha: tip2, actor: 'foreman' });
+  store.completeIntegration({ plan: planId, item: fix.item.id, delivery: dInt2.id, fromSha: tipSha, toSha: tip2, actor: 'foreman' });
+
+  // Advance requires new senior review (seniorReviewMode: always) -> awaiting-plan-review, NOT pushed yet!
+  let pushCalls = 0;
+  const needReview = await deliverPlanStep({
+    store,
+    project,
+    plan: store.getPlan(planId),
+    delivery,
+    actor: 'foreman',
+    runPlanChecks: async () => ({ ok: true, results: [] }),
+    pushBranch: async () => { pushCalls += 1; return { ok: true, branch, headSha: tip2 }; },
+  });
+  assert.equal(needReview.action, 'awaiting-plan-review');
+  assert.equal(pushCalls, 0);
+  const r2 = showPlan(store, planId).receipt;
+  assert.equal(r2.seniorReview.verdict, 'pending');
+
+  // Approving r2 on pr-open allows push to H2 with owner approval attribution
+  reviewPlan(store, planId, { decision: 'approve', headSha: tip2, receiptHash: r2.receiptHash, reason: 'lgtm2' }, 'owner');
+  const pushed2 = await deliverPlanStep({
+    store,
+    project,
+    plan: store.getPlan(planId),
+    delivery,
+    actor: 'foreman',
+    runPlanChecks: async () => ({ ok: true, results: [] }),
+    pushBranch: async () => { pushCalls += 1; prHead = tip2; return { ok: true, branch, headSha: tip2 }; },
+  });
+  assert.equal(pushed2.action, 'pushed-update');
+  assert.equal(pushCalls, 1);
+  assert.equal(showPlan(store, planId).receipt.seniorReview.reviewer, 'owner');
+
+  // CodeRabbit #37: preflight blocked BEFORE mergePr checkpoint must NOT burn merge retries
+  store.kvSet(`plan-pr-feedback:${planId}`, JSON.stringify({ round: 1, seenIds: [], lastHeadSha: tip2, pendingBlocking: false }));
+  // Initial poll returns empty so preflight sees mergeBlocking
+  feedbackBatch = 0;
+  let listCount = 0;
+  const raceProv = `fake-race-${crypto.randomBytes(3).toString('hex')}`;
+  registerPrProvider(raceProv, () => ({
+    async findOpenPrByHead() { return null; },
+    async createPr() { throw new Error('unexpected createPr'); },
+    async getPr() { return { number: 301, state: prState, headSha: prHead, base: 'main', queued: false }; },
+    async listFeedback() {
+      listCount += 1;
+      if (mergeBlocking && listCount % 2 === 0) {
+        return [{ id: 'race1', kind: 'issue-comment', author: 'coderabbitai[bot]', body: 'race block', createdAt: '2026-12-01T10:02:00Z' }];
+      }
+      return [];
+    },
+    async getChecks() { return greenChecks(301, prHead); },
+    async mergePr() { return { number: 301, expectedHeadSha: prHead, merged: true }; },
+  }));
+
+  const preflightStop = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery: { ...delivery, provider: raceProv }, actor: 'foreman' });
+  assert.equal(preflightStop.action, 'blocked');
+  assert.equal(store.getPlanDeliveryState(planId), null, 'preflight stop must not permanently set merge-blocked');
+
+  // Reconcile completes in-flight merge even when delivery=null (disabled) (CodeRabbit #23)
+  store.beginDelivery({ plan: planId, kind: 'pr', beforeSha: tip2, targetSha: tip2, data: { action: 'merge', prNumber: 301, provider: provName, repo: 'org/repo' }, actor: 'foreman' });
+  prState = 'merged';
+  const disp = new Dispatcher({
+    store,
+    stateRoot: store.file ? path.dirname(path.dirname(store.file)) : '',
+    call: async () => ({ ok: false, text: 'unused' }),
+  });
+  saveSettings(store, { paused: true, integratePlanItems: false, delivery: { enabled: false } }, 'owner');
+  await disp.deliveryTick(disp.settings);
+  assert.equal(store.getPlan(planId).state, 'merged');
+});
+
+test('runPlanTipChecks refuses leftover scratch record and dirty post-setup worktree', async (t) => {
+  const { base, store, repo, A } = setupEnv(t, 'tip-guards');
+  const { planId, tipSha } = makeIntegratedPlan(store, repo, A);
+  store.q('UPDATE projects SET setup_json = ? WHERE id = ?').run(JSON.stringify({ argv: ['node', '-e', "require('fs').writeFileSync('README.md','dirty')"], timeout_s: 30 }), 'alpha');
+
+  const scratchKey = `seam-scratch:plan-checks-${planId}`;
+  store.kvSet(scratchKey, JSON.stringify({ state: 'worktree', wp: `plan-checks-${planId}`, claimToken: 'old-tok', worktreeId: 'wt-old' }));
+
+  let calls = 0;
+  const disp = new Dispatcher({
+    store,
+    stateRoot: base,
+    call: async (argv) => {
+      calls += 1;
+      if (argv[0] === 'claim') return { ok: true, out: { token: 'new-tok' } };
+      if (argv[0] === 'worktree' && argv[1] === 'create') {
+        const wtDir = path.join(base, `wt-dirty-${Date.now()}`);
+        g(repo, 'worktree', 'add', '--detach', wtDir, tipSha);
+        return { ok: true, out: { id: wtDir, path: wtDir } };
+      }
+      if (argv[0] === 'worktree' && argv[1] === 'remove') {
+        g(repo, 'worktree', 'remove', '--force', argv[2]);
+        return { ok: true };
+      }
+      return { ok: false, text: 'unexpected' };
+    },
+  });
+
+  // Leftover scratch record must be preserved and refused
+  const refused = await disp.runPlanTipChecks({
+    plan: store.getPlan(planId),
+    project: store.getProject('alpha'),
+    items: store.integratedItemsOfPlan(planId),
+    settings: disp.settings,
+  });
+  assert.equal(refused.infraError, true);
+  assert.equal(calls, 0);
+  assert.ok(store.kvGet(scratchKey)?.includes('wt-old'));
+
+  // Clear leftover -> setup that modifies tracked README.md fails clean-tree check
+  store.kvDelete(scratchKey);
+  const dirty = await disp.runPlanTipChecks({
+    plan: store.getPlan(planId),
+    project: store.getProject('alpha'),
+    items: store.integratedItemsOfPlan(planId),
+    settings: disp.settings,
+  });
+  assert.equal(dirty.infraError, true);
+  assert.match(dirty.error, /modified tracked/);
 });

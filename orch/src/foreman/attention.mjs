@@ -131,14 +131,10 @@ function latestItemEventAt(store, itemId, kinds, fallbackAt) {
 
 function latestPlanEventAt(store, planId, kinds, fallbackAt) {
   const placeholders = kinds.map(() => '?').join(',');
-  const rows = store
-    .q(`SELECT at, data_json FROM events WHERE kind IN (${placeholders}) ORDER BY seq DESC LIMIT 50`)
-    .all(...kinds);
-  for (const row of rows) {
-    const data = parseJsonSafe(row.data_json);
-    if (data?.plan === planId) return validTimestamp(row.at ?? fallbackAt);
-  }
-  return validTimestamp(fallbackAt);
+  const row = store
+    .q(`SELECT at FROM events WHERE kind IN (${placeholders}) AND json_extract(data_json, '$.plan') = ? ORDER BY seq DESC LIMIT 1`)
+    .get(...kinds, planId);
+  return validTimestamp(row?.at ?? fallbackAt);
 }
 
 function parseDeferralInfo(store, review) {
@@ -443,7 +439,7 @@ export async function deriveAttention(store, options = {}) {
   const blockedStatuses = new Set([
     'push-failed', 'pr-open-failed', 'pr-closed', 'base-mismatch',
     'remote-head-diverged', 'merge-head-mismatch', 'merge-blocked',
-    'no-required-checks', 'stale-receipt',
+    'no-required-checks', 'stale-receipt', 'repo-mismatch', 'merged-with-unsettled-items',
   ]);
   for (const plan of store.listPlans()) {
     const planTitle = `Plan ${plan.id}: ${plan.goal}`;
@@ -465,8 +461,11 @@ export async function deriveAttention(store, options = {}) {
       continue;
     }
     if (plan.state === 'integrating' || plan.state === 'pr-open') {
-      const rejection = plan.state === 'integrating' ? parseJsonSafe(store.kvGet(`plan-review-rejected:${plan.id}`)) : null;
+      const rejection = parseJsonSafe(store.kvGet(`plan-review-rejected:${plan.id}`));
       const deliveryState = parseJsonSafe(store.kvGet(`plan-delivery-state:${plan.id}`));
+      const deliveryStateMatchesHead = Boolean(
+        deliveryState && (!deliveryState.headSha || deliveryState.headSha === plan.head_sha),
+      );
       const feedbackState = plan.state === 'pr-open' ? parseJsonSafe(store.kvGet(`plan-pr-feedback:${plan.id}`)) : null;
       if (rejection?.headSha && rejection.headSha === plan.head_sha) {
         pushUnique(
@@ -483,7 +482,21 @@ export async function deriveAttention(store, options = {}) {
           }),
         );
       }
-      if (deliveryState?.status === 'ci-failed') {
+      if (plan.state === 'pr-open' && deliveryStateMatchesHead && deliveryState.status === 'plan-review-required') {
+        pushUnique(
+          makeEntry({
+            id: `plan:${plan.id}:plan-review`,
+            project: plan.project,
+            item: null,
+            title: planTitle,
+            reason: 'plan-review',
+            action: 'review-plan',
+            since: validTimestamp(deliveryState.since ?? deliveryState.at ?? planFallback),
+            guiBaseUrl,
+            extra: { plan: plan.id },
+          }),
+        );
+      } else if (deliveryStateMatchesHead && deliveryState.status === 'ci-failed') {
         pushUnique(
           makeEntry({
             id: `plan:${plan.id}:ci-failed`,
@@ -492,12 +505,12 @@ export async function deriveAttention(store, options = {}) {
             title: planTitle,
             reason: 'integration-ci-failed',
             action: 'resolve-ci-failure',
-            since: latestPlanEventAt(store, plan.id, ['integration-ci-failed', 'ci-failed'], deliveryState.at || planFallback),
+            since: latestPlanEventAt(store, plan.id, ['integration-ci-failed', 'ci-failed'], deliveryState.since ?? deliveryState.at ?? planFallback),
             guiBaseUrl,
             extra: { plan: plan.id },
           }),
         );
-      } else if (deliveryState?.status === 'pr-feedback-limit') {
+      } else if (deliveryStateMatchesHead && deliveryState.status === 'pr-feedback-limit') {
         pushUnique(
           makeEntry({
             id: `plan:${plan.id}:pr-feedback-limit`,
@@ -506,12 +519,12 @@ export async function deriveAttention(store, options = {}) {
             title: planTitle,
             reason: 'pr-feedback-limit',
             action: 'resolve-pr-feedback',
-            since: latestPlanEventAt(store, plan.id, ['pr-feedback-limit'], deliveryState.at || planFallback),
+            since: latestPlanEventAt(store, plan.id, ['pr-feedback-limit'], deliveryState.since ?? deliveryState.at ?? planFallback),
             guiBaseUrl,
             extra: { plan: plan.id },
           }),
         );
-      } else if (deliveryState?.status && blockedStatuses.has(deliveryState.status)) {
+      } else if (deliveryStateMatchesHead && deliveryState.status && blockedStatuses.has(deliveryState.status)) {
         pushUnique(
           makeEntry({
             id: `plan:${plan.id}:blocked`,
@@ -520,7 +533,7 @@ export async function deriveAttention(store, options = {}) {
             title: planTitle,
             reason: 'delivery-blocked',
             action: 'resolve-delivery',
-            since: latestPlanEventAt(store, plan.id, ['delivery-tick', 'delivery-error'], deliveryState.at || planFallback),
+            since: validTimestamp(deliveryState.since ?? deliveryState.at ?? planFallback),
             guiBaseUrl,
             extra: { plan: plan.id },
           }),
