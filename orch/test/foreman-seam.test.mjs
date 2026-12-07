@@ -789,6 +789,31 @@ test('worktree create does not run an attribute-selected filter from the reposit
   assert.equal(fs.existsSync(path.join(wtPath, '.gitattributes')), true, 'the attributes file itself is checked out');
 });
 
+test('worktree create clears baseline filters even when refs/replace points to a tree without them', async (t) => {
+  const fx = setup(t, 'replace-ref-filter');
+  const cfg = loadConfig(fx.base);
+  fs.writeFileSync(path.join(fx.repo, '.gitattributes'), '*.txt filter=evil\n', 'utf8');
+  const baseline = commitAll(fx.repo, 'attributes');
+  g(fx.repo, 'checkout', '--detach', '-q', baseline);
+  fs.writeFileSync(path.join(fx.repo, '.gitattributes'), '*.txt -filter\n', 'utf8');
+  const replacement = commitAll(fx.repo, 'replacement without filter');
+  g(fx.repo, 'checkout', '-q', '-');
+  g(fx.repo, 'update-ref', `refs/replace/${baseline}`, replacement);
+
+  const flags = checkoutFilterFlags(fx.repo, baseline, () => null);
+  assert.ok(Array.isArray(flags) && flags.includes('filter.evil.smudge='), 'enumeration reads literal baseline, not replace ref');
+
+  const marker = path.join(fx.base, 'evil-replace-ran.txt');
+  g(fx.repo, 'config', 'filter.evil.smudge', `node -e "require('fs').appendFileSync(${JSON.stringify(marker)},'ran\\n')"`);
+  g(fx.repo, 'config', 'filter.evil.clean', `node -e "require('fs').appendFileSync(${JSON.stringify(marker)},'ran\\n')"`);
+  const claimed = await cmdClaim(cfg, { _: ['alpha-9992'], by: 'foreman' }, { log() {} });
+  assert.equal(claimed.exitCode, 0, 'the claim is taken');
+  if (!('token' in claimed)) throw new Error('the claim was refused');
+  const created = await cmdWorktree(cfg, { _: ['create'], repo: fx.repo, wp: 'alpha-9992', slice: 'replace', base: baseline, by: 'foreman', json: true }, { log() {} }, { expectedClaimToken: claimed.token });
+  assert.equal(created.exitCode, 0, JSON.stringify(created));
+  assert.equal(fs.existsSync(marker), false, 'the hostile filter never ran despite refs/replace');
+});
+
 test('recoverSeamScratch leaves a record whose release fails and reports it', async (t) => {
   const fx = setup(t, 'recover-fails');
   const wp = 'alpha-9998';

@@ -87,6 +87,8 @@ export const hardening = () => ['-c', 'core.fsmonitor=false', '-c', `core.hooksP
  * at add time, so there is no check-then-run window here. `ls-tree`, `check-attr` and
  * `config --get` only read; none of them executes an attribute-selected program.
  * `--source` first shipped in Git 2.40; the project already requires 2.40+ (merge-tree).
+ * Enumeration runs with `hardening()` (`core.useReplaceRefs=false`) so it inspects the
+ * literal baseline commit/tree matching `worktree add`.
  * @param {string} repo the project's main checkout
  * @param {string} baseline a commit id
  * @param {(key: string) => string|null} [readConfig] a `git config --get` reader, injectable for tests
@@ -101,11 +103,12 @@ export function checkoutFilterFlags(
 ) {
   const flags = [];
   try {
-    const ls = spawnSync('git', ['ls-tree', '-r', '-z', '--name-only', baseline], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 * 1024, env: safeEnv() });
+    const baseFlags = hardening();
+    const ls = spawnSync('git', [...baseFlags, 'ls-tree', '-r', '-z', '--name-only', baseline], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 * 1024, env: safeEnv() });
     if (ls.status !== 0) return null;
     const paths = (ls.stdout || '').split('\0').filter(Boolean);
     if (!paths.length) return flags;
-    const attr = spawnSync('git', ['check-attr', '--stdin', '-z', '--source', baseline, 'filter'], { cwd: repo, input: `${paths.join('\0')}\0`, encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 * 1024, env: safeEnv() });
+    const attr = spawnSync('git', [...baseFlags, 'check-attr', '--stdin', '-z', '--source', baseline, 'filter'], { cwd: repo, input: `${paths.join('\0')}\0`, encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 * 1024, env: safeEnv() });
     if (attr.status !== 0 || !attr.stdout) return null;
     const names = new Set();
     const parts = attr.stdout.split('\0');
@@ -138,11 +141,11 @@ export function checkoutFilterFlags(
 
 /**
  * The command-line prefix for a git call that must not run any program the
- * worker-writable repository config selects: the hardening flags, `core.autocrlf=false`
- * (so verification/managed checkouts and their status inspections stay byte-identical
- * to the commit on Windows without overriding `gitSafe()`), plus the filter
+ * worker-writable repository config selects: the hardening flags plus the filter
  * clearing/pinning for a checkout of `baseline`. One helper for the worktree create
  * checkout and for every `git status` in the removal path, so the two cannot diverge.
+ * `worktreeCreate` adds `core.autocrlf=false` on the checkout itself; status inspection
+ * leaves line-ending config alone so CRLF review worktrees remain clean.
  * Returns null when the filter enumeration fails: the caller must refuse rather than
  * run an unhardened call.
  * @param {string} repo the project's main checkout
@@ -153,7 +156,7 @@ export function checkoutFilterFlags(
 export function hardenedGitPrefix(repo, baseline, readConfig) {
   const filterFlags = checkoutFilterFlags(repo, baseline, readConfig);
   if (filterFlags === null) return null;
-  return [...hardening(), '-c', 'core.autocrlf=false', ...filterFlags];
+  return [...hardening(), ...filterFlags];
 }
 
 /** The reduced environment for a hardened git call: no daemon credentials, no prompts. */

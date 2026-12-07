@@ -27,7 +27,11 @@ async function lockFile(t, file, env, base) {
     assert.ok(realGit, 'git executable required by test');
     const once = path.join(base, 'fail-worktree-remove-once');
     fs.writeFileSync(once, '1');
-    fs.writeFileSync(path.join(bin, 'git'), '#!/bin/sh\nif [ "$1" = "-c" ] && [ "$2" = "core.quotepath=off" ]; then shift 2; fi\nif [ "$1" = "worktree" ] && [ "$2" = "remove" ] && [ -f "$ORCH_TEST_GIT_REMOVE_FAIL_ONCE" ]; then rm -f "$ORCH_TEST_GIT_REMOVE_FAIL_ONCE"; printf "%s\\n" "simulated transient worktree removal failure" >&2; exit 1; fi\nexec "$ORCH_TEST_REAL_GIT" "$@"\n');
+    const shQuote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+    fs.writeFileSync(
+      path.join(bin, 'git'),
+      `#!/bin/sh\nREAL_GIT=\${ORCH_TEST_REAL_GIT:-${shQuote(realGit)}}\nFAIL_ONCE=\${ORCH_TEST_GIT_REMOVE_FAIL_ONCE:-${shQuote(once)}}\nif [ "$1" = "-c" ] && [ "$2" = "core.quotepath=off" ]; then shift 2; fi\nif [ "$1" = "worktree" ] && [ "$2" = "remove" ] && [ -f "$FAIL_ONCE" ]; then rm -f "$FAIL_ONCE"; printf "%s\\n" "simulated transient worktree removal failure" >&2; exit 1; fi\nexec "$REAL_GIT" "$@"\n`
+    );
     fs.chmodSync(path.join(bin, 'git'), 0o755);
     env.PATH = `${bin}${path.delimiter}${env.PATH}`;
     env.ORCH_TEST_REAL_GIT = realGit;

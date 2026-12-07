@@ -116,7 +116,7 @@ async function worktreeCreate(cfg, args, io, opts = {}) {
     // intact content, except canonical git-lfs whose approved commands are pinned so
     // LFS files check out as real content. The environment is the reduced safe env,
     // not the daemon's.
-    await gitOk([...prefix, 'worktree', 'add', '-b', branch, wtPath, baseline], { cwd: top, timeoutMs: 120000, env: hardenedGitEnv() });
+    await gitOk([...prefix, '-c', 'core.autocrlf=false', 'worktree', 'add', '-b', branch, wtPath, baseline], { cwd: top, timeoutMs: 120000, env: hardenedGitEnv() });
     await confirmResource(cfg, resource);
   });
   let real = wtPath;
