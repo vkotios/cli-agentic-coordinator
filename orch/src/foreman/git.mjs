@@ -57,8 +57,150 @@ function privateDir(prefix) {
 // The per-command overrides; built on first use so importing this module creates nothing.
 // `core.useReplaceRefs=false` makes every object read literal: a `refs/replace/` entry can
 // never make a commit look like a different one (the parent check must see the commit that
-// `update-ref` actually writes).
+// `update-ref` actually writes). `core.autocrlf` is intentionally NOT overridden here:
+// `gitSafe()` copies the user's global line-ending settings so worker CRLF checkouts are
+// not falsely flagged as modified. Managed checkouts pin `core.autocrlf=false` via
+// `hardenedGitPrefix()` instead.
 export const hardening = () => ['-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NO_HOOKS}`, '-c', 'core.pager=cat', '-c', 'diff.external=', '-c', 'core.untrackedCache=false', '-c', 'submodule.recurse=false', '-c', `core.attributesFile=${empty()}`, '-c', 'core.useReplaceRefs=false'];
+
+/**
+ * The filters a checkout of `baseline` would run, as command-line config that clears
+ * each one. A worktree add checks out files, and an attribute-selected filter runs the
+ * program the repository config names for it -- a worker-writable config can point that
+ * at anything. The hardening flags cannot neutralise it (they only replace the
+ * info/attributes file; the tracked .gitattributes still selects the filter), so the
+ * worktree add clears every filter the baseline tree names. Clearing a filter leaves the
+ * raw bytes in place (git treats an undefined, non-required filter as a no-op on
+ * checkout), so the checkout succeeds with intact content. The one exception is
+ * canonical git-lfs: when filter.lfs is the standard `git-lfs` program (the smudge/clean
+ * pair, or the long-running process filter), the approved commands are PINNED on the
+ * command line, so the checkout runs exactly those and nothing the mutable config names
+ * in the meantime; LFS files then check out as real content instead of pointers.
+ * The attributes are resolved from the baseline commit's tree (`--source`), never from
+ * the current checkout: a worker's uncommitted .gitattributes change must not decide
+ * what the checkout of an older commit runs. Returns null when a filter name cannot be
+ * expressed as a command-line config key, or when the enumeration itself fails (fail
+ * closed: the worktree add is refused rather than running a filter that cannot be
+ * cleared or that was never listed); returns [] only when the baseline tree is empty
+ * or names no filters. The names come from the immutable baseline tree, and
+ * command-line config overrides whatever program the (mutable) repository config names
+ * at add time, so there is no check-then-run window here. `ls-tree`, `check-attr` and
+ * `config --get` only read; none of them executes an attribute-selected program.
+ * `--source` first shipped in Git 2.40; the project already requires 2.40+ (merge-tree).
+ * Enumeration runs with `hardening()` (`core.useReplaceRefs=false`) so it inspects the
+ * literal baseline commit/tree matching `worktree add`.
+ * @param {string} repo the project's main checkout
+ * @param {string} baseline a commit id
+ * @param {(key: string) => string|null} [readConfig] a `git config --get` reader, injectable for tests
+ * @param {() => boolean} [hasCustomLfs] checks whether custom/standalone LFS transfer agents are set, injectable for tests
+ * @returns {string[]|null}
+ */
+export function checkoutFilterFlags(
+  repo,
+  baseline,
+  readConfig = (key) => readGitConfig(repo, key),
+  hasCustomLfs = () => hasCustomLfsTransfer(repo)
+) {
+  const flags = [];
+  try {
+    const baseFlags = hardening();
+    const ls = spawnSync('git', [...baseFlags, 'ls-tree', '-r', '-z', '--name-only', baseline], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 * 1024, env: safeEnv() });
+    if (ls.status !== 0) return null;
+    const paths = (ls.stdout || '').split('\0').filter(Boolean);
+    if (!paths.length) return flags;
+    const attr = spawnSync('git', [...baseFlags, 'check-attr', '--stdin', '-z', '--source', baseline, 'filter'], { cwd: repo, input: `${paths.join('\0')}\0`, encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 64 * 1024 * 1024, env: safeEnv() });
+    if (attr.status !== 0 || !attr.stdout) return null;
+    const names = new Set();
+    const parts = attr.stdout.split('\0');
+    for (let i = 0; i + 2 < parts.length; i += 3) {
+      const value = parts[i + 2];
+      if (value && value !== 'unspecified' && value !== 'unset') names.add(value);
+    }
+    for (const name of names) {
+      if (!/^[A-Za-z0-9._-]+$/.test(name)) return null; // cannot be cleared by -c: refuse
+    }
+    if (names.has('lfs')) {
+      const lfs = canonicalLfsConfig(readConfig);
+      if (lfs) {
+        if (hasCustomLfs()) return null; // refuse rather than run a worker-chosen LFS transfer agent
+        // Pin the approved commands and clear the other form, so the checkout runs
+        // exactly the standard git-lfs program even if the config changes first. A
+        // process filter takes precedence over smudge/clean, so the smudge/clean form
+        // must clear it, and the process form must clear smudge/clean.
+        if (lfs.kind === 'process') flags.push('-c', 'filter.lfs.process=git-lfs filter-process', '-c', 'filter.lfs.smudge=', '-c', 'filter.lfs.clean=', '-c', 'lfs.standalonetransferagent=');
+        else flags.push('-c', 'filter.lfs.smudge=git-lfs smudge -- %f', '-c', 'filter.lfs.clean=git-lfs clean -- %f', '-c', 'filter.lfs.process=', '-c', 'lfs.standalonetransferagent=');
+        names.delete('lfs');
+      }
+    }
+    for (const name of [...names].sort()) {
+      flags.push('-c', `filter.${name}.smudge=`, '-c', `filter.${name}.clean=`, '-c', `filter.${name}.process=`, '-c', `filter.${name}.required=false`);
+    }
+  } catch { return null; /* enumeration failed: refuse rather than guess */ }
+  return flags;
+}
+
+/**
+ * The command-line prefix for a git call that must not run any program the
+ * worker-writable repository config selects: the hardening flags plus the filter
+ * clearing/pinning for a checkout of `baseline`. One helper for the worktree create
+ * checkout and for every `git status` in the removal path, so the two cannot diverge.
+ * `worktreeCreate` adds `core.autocrlf=false` on the checkout itself; status inspection
+ * leaves line-ending config alone so CRLF review worktrees remain clean.
+ * Returns null when the filter enumeration fails: the caller must refuse rather than
+ * run an unhardened call.
+ * @param {string} repo the project's main checkout
+ * @param {string} baseline a commit id the call checks out or inspects
+ * @param {(key: string) => string|null} [readConfig]
+ * @returns {string[]|null}
+ */
+export function hardenedGitPrefix(repo, baseline, readConfig) {
+  const filterFlags = checkoutFilterFlags(repo, baseline, readConfig);
+  if (filterFlags === null) return null;
+  return [...hardening(), ...filterFlags];
+}
+
+/** The reduced environment for a hardened git call: no daemon credentials, no prompts. */
+export function hardenedGitEnv() {
+  return { ...safeEnv(), GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true' };
+}
+
+/** One `git config --get` read, or null when the key is unset or unreadable. */
+function readGitConfig(repo, key) {
+  try {
+    const r = spawnSync('git', ['config', '--get', key], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 10000, env: safeEnv() });
+    return r.status === 0 ? r.stdout.trim() : null;
+  } catch { return null; }
+}
+
+/**
+ * True when any `lfs.standalonetransferagent` or `lfs.customtransfer.*` setting is present,
+ * or when checking config fails (fail closed: status 1 is the only "none set" answer).
+ */
+function hasCustomLfsTransfer(repo) {
+  try {
+    const r = spawnSync('git', ['config', '--get-regexp', '^lfs\\.(standalonetransferagent|customtransfer\\.)'], { cwd: repo, encoding: 'utf8', windowsHide: true, timeout: 10000, env: safeEnv() });
+    return r.status !== 1;
+  } catch { return true; }
+}
+
+/**
+ * The canonical git-lfs setup, if filter.lfs is the standard git-lfs program and not a
+ * worker-chosen script: either the long-running process filter (`git-lfs
+ * filter-process`, the modern standard, which takes precedence over smudge/clean) or
+ * the smudge/clean pair with no process filter. Anything else is not canonical, so the
+ * caller clears all three and the files check out as pointers rather than running a
+ * program Foreman did not approve.
+ * @param {(key: string) => string|null} readConfig
+ * @returns {{kind: 'process'|'smudge-clean'}|null}
+ */
+export function canonicalLfsConfig(readConfig) {
+  const smudge = readConfig('filter.lfs.smudge');
+  const clean = readConfig('filter.lfs.clean');
+  const process = readConfig('filter.lfs.process');
+  if (process === 'git-lfs filter-process') return { kind: 'process' };
+  if (smudge === 'git-lfs smudge -- %f' && clean === 'git-lfs clean -- %f' && process === null) return { kind: 'smudge-clean' };
+  return null;
+}
 
 function readSmall(file, max = SMALL) {
   const st = fs.statSync(file);
@@ -515,7 +657,7 @@ const ZERO_SHA = '0000000000000000000000000000000000000000';
  * reports unknown, never absence, for a name it could not see in the packed file. Other
  * readers keep their behaviour: they see the loose refs and miss the packed ones.
  * @param {string} repo the project's main checkout
- * @param {(run: (args: string[], options?: {timeout?: number, maxBuffer?: number, env?: Record<string, string>}) => import('node:child_process').SpawnSyncReturns<string>) => any} fn
+ * @param {(run: (args: string[], options?: {timeout?: number, maxBuffer?: number, env?: Record<string, string>}) => import('node:child_process').SpawnSyncReturns<string>, packed?: {packed: string|null, packedPath: string}) => any} fn
  * @param {{write?: boolean, packedRefsRequired?: boolean}} [options]
  */
 function withRealRefs(repo, fn, { write = false, packedRefsRequired = false } = {}) {
@@ -530,9 +672,10 @@ function withRealRefs(repo, fn, { write = false, packedRefsRequired = false } = 
     fs.rmSync(refs, { recursive: true });
     fs.symlinkSync(path.join(inspection.common, 'refs'), refs, process.platform === 'win32' ? 'junction' : 'dir');
     const packedPath = path.join(inspection.common, 'packed-refs');
+    let packed = null;
     let packedCopied = false;
     try {
-      const packed = readSmall(packedPath, PACKED_REFS_MAX);
+      packed = readSmall(packedPath, PACKED_REFS_MAX);
       fs.writeFileSync(path.join(inspection.root, 'git', 'packed-refs'), packed);
       packedCopied = true;
     } catch { /* handled below: missing, or present but not a regular file of a sensible size */ }
@@ -542,7 +685,10 @@ function withRealRefs(repo, fn, { write = false, packedRefsRequired = false } = 
     if (packedRefsRequired && !packedCopied && fs.existsSync(packedPath)) {
       return fn(failedRun('refused: packed-refs exists but could not be copied into the inspection, so packed refs are invisible'));
     }
-    return fn(inspection.run);
+    // The exact packed-refs bytes the inspection saw (null when the file is missing), so a
+    // ref-writing call can hash them before and after its update and notice a concurrent
+    // pack. Other callers ignore the second argument.
+    return fn(inspection.run, { packed: packedCopied ? packed : null, packedPath });
   } finally {
     inspection.close();
   }
@@ -653,6 +799,17 @@ export function createRef(repo, ref, sha) {
 }
 
 /**
+ * Hash the real packed-refs bytes an inspection saw (a private helper next to advanceRef).
+ * A missing file hashes as a fixed marker, so a file that appears or disappears mid-update
+ * still compares unequal to a present one.
+ * @param {string|null|undefined} packed the exact bytes copied into the inspection, or null
+ * @returns {string} the sha256 hex digest
+ */
+function hashPackedRefs(packed) {
+  return crypto.createHash('sha256').update(packed === null || packed === undefined ? 'missing:packed-refs' : `present:${packed}`, 'utf8').digest('hex');
+}
+
+/**
  * Advance `ref` from `oldSha` to `newSha` as one compare-and-swap, and touch nothing else.
  * `ref` must be the one plan-branch shape (exactly as `createRef` validates it) and both ids
  * must be 40-hex in either case, lower-cased internally, and not all zeros: this function
@@ -663,13 +820,28 @@ export function createRef(repo, ref, sha) {
  * never be moved through it. git itself refuses the update when the ref is not at `oldSha`
  * (including a missing ref); every refusal is a normal return, never a throw. The worktree
  * and the index are never touched.
+ *
+ * Packed-refs race guard: `packed-refs` is copied once when the inspection opens, and its
+ * real bytes are hashed then and again immediately after `update-ref` returns; when the two
+ * differ (another git process packed refs between the copy and the update) the result is
+ * `{ok: false, unknown: true}` and the caller must treat the outcome as unknown. This
+ * narrows the stale-view window but does not close it. What stays undetected: a torn read
+ * (the file is replaced while it is read), a file that appears and disappears again between
+ * the two hashes (both read as missing), a file grown past the size cap (its failed read maps
+ * to the missing marker), and a concurrent loose write the copy already saw.
+ * The Foreman is assumed to be the only writer of its plan refs.
+ *
+ * The optional `options.afterUpdate` is a test-only hook: when a function, it runs after
+ * `update-ref` returns and before the second hash, so a test can mutate the real
+ * packed-refs file mid-update. It is not for production use.
  * @param {string} repo the project's main checkout
  * @param {string} ref
  * @param {string} newSha
  * @param {string} oldSha
- * @returns {{ok: boolean, error?: string}}
+ * @param {{afterUpdate?: () => void}} [options] test-only hook, run after update-ref
+ * @returns {{ok: boolean, error?: string, unknown?: true}}
  */
-export function advanceRef(repo, ref, newSha, oldSha) {
+export function advanceRef(repo, ref, newSha, oldSha, options = {}) {
   if (typeof ref !== 'string' || !PLAN_REF.test(ref) || ref.includes('..') || ref.endsWith('.lock') || ref.endsWith('.')) {
     return { ok: false, error: `refused: "${String(ref)}" is not a plan branch ref (refs/heads/orch/plan/<plan id>)` };
   }
@@ -683,7 +855,11 @@ export function advanceRef(repo, ref, newSha, oldSha) {
   if (target === ZERO_SHA || expected === ZERO_SHA) {
     return { ok: false, error: 'refused: the all-zero id never creates, moves or deletes a ref' };
   }
-  return withRealRefs(repo, (run) => {
+  const afterUpdate = options ? options.afterUpdate : undefined;
+  if (afterUpdate !== undefined && typeof afterUpdate !== 'function') {
+    return { ok: false, error: 'refused: afterUpdate must be a function' };
+  }
+  return withRealRefs(repo, (run, packedInfo = null) => {
     const type = run(['cat-file', '-t', target]);
     if (type.status === -1) return { ok: false, error: (type.stderr || 'the worktree could not be set up for inspection').split(/\r?\n/)[0] };
     if (type.status !== 0 || type.stdout.trim() !== 'commit') {
@@ -711,7 +887,21 @@ export function advanceRef(repo, ref, newSha, oldSha) {
     if (sym.status !== 1) {
       return { ok: false, error: (sym.stderr?.trim() || `git symbolic-ref failed for ${ref} (exit ${sym.status})`).split(/\r?\n/)[0] };
     }
+    const before = hashPackedRefs(packedInfo ? packedInfo.packed : null);
     const r = run(['update-ref', '--no-deref', ref, target, expected]);
+    if (typeof afterUpdate === 'function') {
+      try { afterUpdate(); } catch { /* a test-only hook failure must not mask the update result */ }
+    }
+    // The real packed-refs file is hashed again immediately after the update returns: a
+    // concurrent pack between the copy and the update may have made the compare-and-swap
+    // run against a stale packed view, so a change means the outcome is unknown.
+    let after = null;
+    try {
+      if (packedInfo) after = readSmall(packedInfo.packedPath, PACKED_REFS_MAX);
+    } catch { after = null; }
+    if (hashPackedRefs(after) !== before) {
+      return { ok: false, unknown: true, error: 'packed-refs changed during the ref update; the result is unknown' };
+    }
     if (r.status !== 0) return { ok: false, error: (r.stderr?.trim() || `git update-ref refused ${ref} (exit ${r.status})`).split(/\r?\n/)[0] };
     return { ok: true };
   }, { write: true });

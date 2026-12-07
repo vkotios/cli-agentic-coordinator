@@ -12,6 +12,7 @@ import { Store } from '../src/foreman/store.mjs';
 import { startGui } from '../src/gui/server.mjs';
 import { setPassword, hasPassword } from '../src/gui/auth.mjs';
 import { addProject } from '../src/foreman/api.mjs';
+import { readSettings, saveSettings } from '../src/foreman/settings.mjs';
 import { enqueueLegacyFixture, fixtureTask } from './foreman-fixtures.mjs';
 import { parkIntent } from '../src/foreman/progress.mjs';
 import { callTool } from '../src/mcp.mjs';
@@ -149,6 +150,51 @@ test('review settings writes refuse passwordless sessions and accept authenticat
   await b.login();
   const settings = (await b.get('/api/foreman/review-settings')).json;
   assert.equal((await b.post('/api/foreman/review-settings', settings)).status, 200);
+});
+
+test('integration settings: auth required, version checked, boolean enforced, audited, userinfo stripped', async (t) => {
+  const open = await withGui(t, 'integration-open', { password: false });
+  const { token, session } = open.gui.sessions.create('127.0.0.1');
+  const shown = await (await fetch(`${open.base}/api/foreman/integration`, { headers: { cookie: `orch_session=${token}` } })).json();
+  assert.equal(shown.integratePlanItems, false, 'off by default');
+  assert.equal(shown.delivery.enabled, false);
+  const refused = await fetch(`${open.base}/api/foreman/integration`, { method: 'POST',
+    headers: { cookie: `orch_session=${token}`, 'x-csrf-token': session.csrf, 'content-type': 'application/json' },
+    body: JSON.stringify({ version: shown.version, integratePlanItems: true }) });
+  assert.equal(refused.status, 409);
+  assert.equal((await refused.json()).code, 'foreman-operator-required');
+
+  const authed = await withGui(t, 'integration-authed', { password: true, setup: async root => {
+    const store = Store.open(root);
+    try {
+      saveSettings(store, { delivery: { enabled: true, remote: 'origin', url: 'https://user@example.invalid/x.git', projects: { alpha: {} } } }, 'test');
+    } finally { store.close(); }
+  } });
+  const b = browser(authed.base);
+  await b.login();
+  const got = (await b.get('/api/foreman/integration')).json;
+  assert.equal(got.integratePlanItems, false);
+  assert.equal(got.delivery.enabled, true);
+  assert.equal(got.delivery.remote, 'origin');
+  assert.equal(got.delivery.url, 'https://example.invalid/x.git', 'userinfo is stripped from the shown url');
+  assert.equal((await b.post('/api/foreman/integration', { version: got.version + 1, integratePlanItems: true })).status, 409, 'stale version');
+  const bad = await b.post('/api/foreman/integration', { version: got.version, integratePlanItems: 'yes' });
+  assert.equal(bad.status, 400);
+  assert.match(bad.json.error, /integratePlanItems must be true or false/);
+  const ok = await b.post('/api/foreman/integration', { version: got.version, integratePlanItems: true });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.integratePlanItems, true);
+  const store = Store.open(authed.root);
+  try {
+    assert.equal(readSettings(store).integratePlanItems, true, 'the save persisted');
+    const actions = store.events().filter((e) => e.kind === 'gui-action' && e.data?.action === 'integration-setting');
+    assert.equal(actions.length, 1, 'one audit entry');
+    assert.match(actions[0].actor, /^gui:/);
+    // An scp-like url loses its user part too.
+    saveSettings(store, { delivery: { enabled: true, remote: 'origin', url: 'git@example.invalid:org/repo.git', projects: { alpha: {} } } }, 'test');
+  } finally { store.close(); }
+  const again = (await b.get('/api/foreman/integration')).json;
+  assert.equal(again.delivery.url, 'example.invalid:org/repo.git', 'scp-like userinfo is stripped');
 });
 
 test('gui: a LAN address is never served without a password, loopback may be', async (t) => {

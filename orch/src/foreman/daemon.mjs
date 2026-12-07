@@ -10,6 +10,7 @@ import { readSettings } from './settings.mjs';
 import { notifyTick, DEFAULT_NOTIFY_TICK_BUDGET_MS } from './notify.mjs';
 import { Progress } from './progress.mjs';
 import { IgmClient } from './igm.mjs';
+import { makeFetchBase } from './fetch-base.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -27,7 +28,7 @@ export async function runForeman({ stateRoot = null, once = false, tickSeconds =
     const progress = progressFactory
       ? progressFactory(store, cfg.stateRoot)
       : new Progress({ store, stateRoot: cfg.stateRoot, call, igm: settings.igmUrl ? new IgmClient({ baseUrl: settings.igmUrl, keyEnv: settings.igmKeyEnv }) : null, thresholds: settings.progress });
-    const dispatcher = new Dispatcher({ store, stateRoot: cfg.stateRoot, call, progress });
+    const dispatcher = new Dispatcher({ store, stateRoot: cfg.stateRoot, call, progress, fetchBase: makeFetchBase() });
     store.event('foreman-started', { actor: 'foreman', data: { pid: process.pid } });
     log(`foreman started (pid ${process.pid})`);
     for (;;) {

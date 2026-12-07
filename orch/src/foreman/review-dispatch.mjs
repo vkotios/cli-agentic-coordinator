@@ -18,6 +18,7 @@ import { readClaim } from '../claims.mjs';
 import { effectiveTask } from './task-routing.mjs';
 import { validateRoutingPolicy, validateTask } from '../routing.mjs';
 import { setting } from '../config.mjs';
+import { integrationEnabledFor } from './settings.mjs';
 
 export const REVIEW_CANCEL_MAX_FAILURES = 5;
 
@@ -439,7 +440,7 @@ export async function reconcileReviews(d, settings) {
   await cancelAbandonedReviews(d, settings);
   // Finish the release after a crash between the committed decision and release.
   const completed = d.store.q(`SELECT r.* FROM reviews r JOIN items i ON i.id = r.item
-    WHERE r.state IN ('finished','abandoned') AND i.state IN ('needs-review','parked')
+    WHERE r.state IN ('finished','abandoned') AND i.state IN ('needs-review','parked','integration-pending')
       AND r.id = (SELECT id FROM reviews WHERE item = r.item ORDER BY round DESC LIMIT 1)`).all();
   for (const row of completed) {
     // Pending requests still need the claim to finish. Give-up and changed
@@ -712,7 +713,9 @@ export async function reconcileReviews(d, settings) {
       if (correction) result = { ...result, outcome: 'send-back' };
     }
     let applied;
-    const finishSettings = { autoReview: true, maxFailedAttempts: settings.review.maxFailedAttempts, escalationCorrections: settings.review.escalationCorrections, improvementRounds: settings.review.improvementRounds, improvementFollowUps: settings.review.improvementFollowUps };
+    // L3e-4 routing: the store reads `settings.integratePlanItems`; it is on only when both
+    // switches hold for the item's project (the global switch AND delivery enabled for it).
+    const finishSettings = { autoReview: true, maxFailedAttempts: settings.review.maxFailedAttempts, escalationCorrections: settings.review.escalationCorrections, improvementRounds: settings.review.improvementRounds, improvementFollowUps: settings.review.improvementFollowUps, integratePlanItems: integrationEnabledFor(settings, item.project) };
     try {
       const commit = () => d.store.finishReview(item.id, row, recovery.reviewId, result, provenance, { ...finishSettings, correction, adviceRoute, restored }, settings.actor);
       applied = restored ? await withWpOperation(d.cfg, item.wp || item.id, () => {

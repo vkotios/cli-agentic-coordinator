@@ -16,18 +16,20 @@ import { getAdapter } from '../adapters/index.mjs';
 import { canonicalId } from '../models.mjs';
 import { laneOccupancy } from '../commands.mjs';
 import { foremanDir } from './store.mjs';
-import { readSettings, deliveryFor } from './settings.mjs';
+import { readSettings, deliveryFor, integrationEnabledFor } from './settings.mjs';
 import { runAcceptance, runCheck, tailOf, ignoredOutsideAllowlist, purgeIgnored, snapshotIgnored } from './acceptance.mjs';
 import { setupEnv } from './env.mjs';
 import { gitSafe, reviewTree, carryReviewTree } from './git.mjs';
-import { needsReview } from './schema.mjs';
+import { needsReview, isLivePlanState } from './schema.mjs';
 import { readRun, TERMINAL } from '../store.mjs';
 import { recordRun } from '../ledger.mjs';
 import { parkIntent } from './progress.mjs';
-import { worktreeRecordForDir } from '../worktrees.mjs';
-import { readResource, withWpOperation } from '../resources.mjs';
+import { worktreeRecordForDir, listWorktreeRecords } from '../worktrees.mjs';
+import { readResource, withWpOperation, listResources } from '../resources.mjs';
 import { readClaim, cmdRelease } from '../claims.mjs';
 import { reconcileReviews, launchReview, reviewRepoBusy } from './review-dispatch.mjs';
+import { makeSeam, recoverSeamScratch } from './seam.mjs';
+import { integratePlanItems, reconcileIntegrations } from './integrate.mjs';
 import { isProjectQualified } from './canary.mjs';
 import { parseCorrectionResponses } from './review-contract.mjs';
 import { decideAttempt } from './review-attempt.mjs';
@@ -89,9 +91,9 @@ export function workerHandoffText(item, correction, learnings) {
 
 export class Dispatcher {
   /**
-   * @param {{store: any, stateRoot: string, call: (argv: string[], options?: any) => Promise<any>, progress?: any, now?: () => number, occupancy?: (cfg: any, lane: string) => Promise<any>, reviewQualified?: (project: string, review: any) => boolean, reviewRouteFacts?: (input: any) => any, resolveCorrection?: (input: any) => any, resolveAdvice?: (input: any) => any, fetchBase?: import('./plan-branch.mjs').FetchBase|null}} o
+   * @param {{store: any, stateRoot: string, call: (argv: string[], options?: any) => Promise<any>, progress?: any, now?: () => number, occupancy?: (cfg: any, lane: string) => Promise<any>, reviewQualified?: (project: string, review: any) => boolean, reviewRouteFacts?: (input: any) => any, resolveCorrection?: (input: any) => any, resolveAdvice?: (input: any) => any, fetchBase?: import('./plan-branch.mjs').FetchBase|null, integrationSeam?: (input: any) => any}} o
    */
-  constructor({ store, stateRoot, call, progress = null, now = () => Date.now(), occupancy = laneOccupancy, reviewQualified = (project, review) => isProjectQualified(store, project, review), reviewRouteFacts = () => null, resolveCorrection = null, resolveAdvice = () => null, fetchBase = null }) {
+  constructor({ store, stateRoot, call, progress = null, now = () => Date.now(), occupancy = laneOccupancy, reviewQualified = (project, review) => isProjectQualified(store, project, review), reviewRouteFacts = () => null, resolveCorrection = null, resolveAdvice = () => null, fetchBase = null, integrationSeam = null }) {
     this.store = store;
     this.stateRoot = stateRoot;
     this.call = call;
@@ -121,6 +123,16 @@ export class Dispatcher {
     });
     this.resolveAdvice = resolveAdvice;
     this.fetchBase = fetchBase;
+    // Test-only: when set, integrateTick uses this seam instead of building the real one,
+    // so tests never create worktrees or take claims.
+    this.integrationSeam = integrationSeam;
+    this._integrationSeam = null;
+    // Consecutive `seam-unavailable` outcomes per plan, for deferring a stuck plan behind
+    // fresh ones inside integrateTick. In-memory only: a restart forgets it harmlessly.
+    this._seamUnavailableStreak = new Map();
+    // When each plan last had a seam attempt, for trying the deferred plans least
+    // recently attempted first instead of in fixed candidate order. Same lifetime.
+    this._seamLastAttempt = new Map();
     this.cfg = loadConfig(stateRoot);
     this.dir = foremanDir(this.cfg.stateRoot);
   }
@@ -134,11 +146,193 @@ export class Dispatcher {
     const settings = this.settings;
     await this.reconcile(settings);
     await reconcileReviews(this, settings);
-    if (!settings.paused) {
-      await launchReview(this, settings);
-      await this.launchNext(settings);
+    // L3e-4: the plan-integration driver. An error here never fails the tick.
+    try {
+      await this.integrateTick(settings);
+    } catch (error) {
+      this.store.event('integrate-error', { actor: settings.actor, data: { error: String(error && error.message ? error.message : error) } });
+    }
+    // The launch gate reads the settings FRESH, not the tick snapshot: integrateTick
+    // awaits (a seam can take minutes), and a pause issued during it must stop new
+    // work from starting. Recovery and reconciliation above already ran either way.
+    const fresh = this.settings;
+    if (!fresh.paused) {
+      await launchReview(this, fresh);
+      await this.launchNext(fresh);
     }
     return { counts: this.store.counts() };
+  }
+
+  // ---- plan integration (L3e-4) ---------------------------------------------------------
+
+  /**
+   * The plan-integration driver, one bounded step per tick. Always (even when paused or the
+   * switch is off): recover leftover seam scratch records, then reconcile every plan's
+   * `preparing` integrate delivery rows against the actual refs (neither starts a seam).
+   * Only when unpaused and `integratePlanItems` is on: at most ONE seam per tick across ALL
+   * plans -- plans with integration-pending items, oldest first, each project passing
+   * `integrationEnabledFor`. The switch is re-read from the store before the gate (the
+   * tick snapshot may predate an operator switching integration off), and the tick stops
+   * only after a seam actually ran for a plan. A plan whose seam repeatedly comes back
+   * `seam-unavailable` is deferred behind plans that have not just failed that way, so one
+   * stuck plan cannot consume every tick's single seam attempt. Never throws for an
+   * expected failure; tick() contains the rest.
+   */
+  async integrateTick(settings) {
+    const actor = settings.actor;
+    // a. Recover leftover seam scratch records after a crash or a failed cleanup.
+    const recovery = await recoverSeamScratch({
+      store: this.store,
+      call: this.call,
+      releaseBound: (input) => this.releaseBound(input),
+      locateWorktree: (input) => this.locateWorktree(input),
+    });
+    if (recovery.recovered.length || recovery.failed.length || recovery.skipped.length) {
+      this.store.event('seam-recovery', { actor, data: { recovered: recovery.recovered, failed: recovery.failed, skipped: recovery.skipped } });
+    }
+    // b. Reconcile every plan that has a `preparing` integrate delivery row. Never starts a seam.
+    const preparingPlans = this.store.q("SELECT DISTINCT plan_id FROM deliveries WHERE state = 'preparing' AND kind = 'integrate'").all().map((r) => r.plan_id);
+    for (const planId of preparingPlans) {
+      const plan = this.store.getPlan(planId);
+      const project = plan && this.store.getProject(plan.project);
+      if (!plan || !project) continue;
+      const result = reconcileIntegrations({ store: this.store, repo: project.repo, plan: planId, actor });
+      if (!result.ok || result.results.length) {
+        this.store.event('integration-reconcile', {
+          actor,
+          data: {
+            plan: planId,
+            ok: result.ok === true,
+            results: result.ok === true ? result.results : [],
+            reason: result.ok === true ? null : (result.reason ?? null),
+            error: result.ok === true ? null : (result.error ?? null),
+          },
+        });
+      }
+    }
+    // c. One seam budget per tick across all plans, only when unpaused and the switch is on.
+    // The settings are re-read here, not taken from the tick snapshot: recovery and
+    // reconciliation above await, and an operator may have switched integration off in the
+    // meantime. A stale snapshot must never admit a seam after a disable.
+    const live = this.settings;
+    if (live.paused || live.integratePlanItems !== true) return;
+    const pendingPlans = new Set(this.store.q("SELECT DISTINCT plan_id FROM items WHERE state = 'integration-pending' AND plan_id IS NOT NULL").all().map((r) => r.plan_id));
+    if (!pendingPlans.size) return;
+    const seam = this.integrationSeam ?? this.buildIntegrationSeam();
+    // Candidates oldest first. A plan whose seam repeatedly comes back `seam-unavailable`
+    // is deferred behind plans that have not just failed that way, so one stuck plan cannot
+    // consume every tick's single seam attempt; it is retried once no fresh plan can run a
+    // seam. The streak only reorders attempts within a tick - it never drops a plan.
+    // Within the deferred group, plans are tried least recently attempted first, so a
+    // tick with only stuck plans still rotates through them instead of retrying the
+    // first one every time. The fresh group keeps candidate order.
+    const candidates = this.store.listPlans().filter((plan) =>
+      pendingPlans.has(plan.id) && isLivePlanState(plan.state) && integrationEnabledFor(live, plan.project));
+    const fresh = candidates.filter((plan) => (this._seamUnavailableStreak.get(plan.id) ?? 0) === 0);
+    const stale = candidates.filter((plan) => (this._seamUnavailableStreak.get(plan.id) ?? 0) > 0)
+      .sort((a, b) => (this._seamLastAttempt.get(a.id) ?? 0) - (this._seamLastAttempt.get(b.id) ?? 0));
+    for (const plan of [...fresh, ...stale]) {
+      const project = this.store.getProject(plan.project);
+      if (!project) continue;
+      // The settings are re-read before EACH plan, not just once before the loop:
+      // a seam takes real time (git work happens), and an operator may have paused
+      // or switched integration off, or removed the project from delivery, in the
+      // meantime. A stale snapshot must never admit a plan after a disable.
+      const current = this.settings;
+      if (current.paused || current.integratePlanItems !== true) return;
+      if (!integrationEnabledFor(current, plan.project)) continue;
+      // The tick stops only when a seam actually ran for this plan: pre-seam failures (a
+      // plan that is not ready, an item that is no longer pending) must not consume the
+      // budget, and result counts must not be used to guess whether a seam ran.
+      let seamRan = false;
+      const seamForPlan = (/** @type {{plan: string, item: string, commit: string, tree: string, parent: string, mode: string}} */ input) => {
+        seamRan = true;
+        this._seamLastAttempt.set(plan.id, this.now());
+        return seam(input);
+      };
+      const result = await integratePlanItems({ store: this.store, repo: project.repo, plan: plan.id, seam: seamForPlan, actor, limit: 1 });
+      // One event per call: plan, outcome counts and reason only -- never argv or output.
+      this.store.event('integration-tick', {
+        actor,
+        data: {
+          plan: plan.id,
+          ok: result.ok === true,
+          integrated: result.integrated?.length ?? 0,
+          parked: result.parked?.length ?? 0,
+          more: result.ok === true ? result.more : null,
+          reason: result.ok === true ? null : (result.reason ?? null),
+        },
+      });
+      if (result.ok !== true && result.reason === 'seam-unavailable') {
+        this._seamUnavailableStreak.set(plan.id, (this._seamUnavailableStreak.get(plan.id) ?? 0) + 1);
+      } else if (seamRan) {
+        this._seamUnavailableStreak.delete(plan.id);
+      }
+      if (seamRan) break;
+    }
+  }
+
+  /** The real integration seam, built once, lazily. Tests inject `integrationSeam` instead. */
+  buildIntegrationSeam() {
+    if (!this._integrationSeam) {
+      this._integrationSeam = makeSeam({
+        store: this.store,
+        call: this.call,
+        runSetup: (item, project, run, worktree, s) => this.runSetup(item, project, run, worktree, s),
+        runCheck,
+        settings: () => this.settings,
+        dir: this.dir,
+        releaseBound: (input) => this.releaseBound(input),
+        locateWorktree: (input) => this.locateWorktree(input),
+      });
+    }
+    return this._integrationSeam;
+  }
+
+  /**
+   * The bound claim release the seam needs (L3e-4 adapter around `releaseBoundClaim`): under
+   * the package lock, release only the claim that still carries `token` and belongs to
+   * `actor`. Returns true when the claim is now not held by that token -- released, already
+   * absent, or held by another actor or another token (never touched in those cases); false
+   * when the release failed or threw, or the claim is unreadable (never touched either).
+   * @param {{wp: string, actor: string, token: string|null}} input
+   * @returns {Promise<boolean>}
+   */
+  async releaseBound({ wp, actor, token }) {
+    try {
+      return await withWpOperation(this.cfg, wp, async () => {
+        const claim = readClaim(this.cfg, wp);
+        if (claim.state === 'absent') return true;
+        if (claim.state !== 'ok') return false;
+        if (claim.value.by !== actor || claim.value.token !== token) return true;
+        const result = await cmdRelease(this.cfg, { _: [wp], by: actor }, { log() {} });
+        return result.exitCode === 0 || result.release === 'not-claimed';
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The worktree locator the seam needs (L3e-4): the first not-removed worktree record whose
+   * wp and slice match (orch lowercases slices, see `sliceKey`), else the first not-removed
+   * `implementation` resource with the same wp and slice, else null. Throws when the state
+   * directory is unreadable (the seam treats a throw as "cannot decide").
+   * @param {{wp: string, slice: string}} input
+   * @returns {Promise<{id: string}|null>}
+   */
+  async locateWorktree({ wp, slice }) {
+    const wtDir = path.join(this.cfg.stateRoot, 'worktrees');
+    try { fs.readdirSync(wtDir); } catch (error) { if (error && error.code !== 'ENOENT') throw error; }
+    const wpLow = String(wp ?? '').toLowerCase();
+    const sliceLow = String(slice ?? '').toLowerCase();
+    const record = listWorktreeRecords(this.cfg).find((r) => !r.removed_at &&
+      String(r.wp ?? '').toLowerCase() === wpLow && String(r.slice ?? '').toLowerCase() === sliceLow);
+    if (record && record.id) return { id: record.id };
+    const resource = listResources(this.cfg).find((r) => r && r.kind === 'implementation' && r.state !== 'removed' &&
+      String(r.wp ?? '').toLowerCase() === wpLow && String(r.slice ?? '').toLowerCase() === sliceLow);
+    if (resource && resource.id) return { id: resource.id };
+    return null;
   }
 
   // ---- watching ------------------------------------------------------------------------
@@ -836,14 +1030,28 @@ export class Dispatcher {
     if (correction) assertCorrection();
     // L2: a new launch of a plan item of a delivery-enabled project starts from the plan
     // branch tip, so the branch is ensured before the claim is taken. When the base cannot
-    // be brought up to date the run is abandoned and the item parks `base-stale`; when the
-    // plan left its live states in between (a replacement plan or a goal change submitted
-    // from another process) the run is abandoned and the item goes back to `ready`. No
-    // claim was taken, no worktree is created and there is nothing to release.
+    // be brought up to date the run is abandoned; transient fetch failures and a plan that
+    // left its live states return the item to `ready` (the fifth consecutive transient
+    // failure parks it), while a confirmed stale base parks it.
+    // No claim was taken, no worktree is created and there is nothing to release.
     const deliveryCfg = deliveryFor(settings, project.id);
     let planBase = null;
     if (!correction && item.plan_id && deliveryCfg) {
       const ensured = await ensurePlanBranch({ store: this.store, planId: item.plan_id, project, delivery: deliveryCfg, fetchBase: this.fetchBase, actor });
+      // L3e-1: a transient fetch failure is bounded. Consecutive transient ensure results are
+      // counted per item in kv; the fifth one parks the item base-stale instead of retrying
+      // forever. Any non-transient outcome (ok, stale, notLive) deletes the counter, so a
+      // later fetch starts from a clean slate.
+      const transientKey = `fetch-transient:${item.id}`;
+      if (ensured.ok || ensured.notLive) this.store.kvDelete(transientKey);
+      if (!ensured.ok && (this.store.getItem(item.id)?.state !== 'running' || this.store.currentRun(item.id)?.id !== run.id)) {
+        // The item left `running` or a newer run took over while the fetch was awaited: this
+        // stale result must not count toward the retry bound or move the newer run's item.
+        this.store.tx(() => {
+          this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { plan_base: 'item-no-longer-running' } });
+        });
+        return;
+      }
       if (!ensured.ok) {
         if (ensured.notLive) {
           this.store.tx(() => {
@@ -852,6 +1060,25 @@ export class Dispatcher {
           });
           return;
         }
+        if (ensured.transient) {
+          const tries = Number(this.store.kvGet(transientKey) || 0) + 1;
+          if (tries >= 5) {
+            const reason = `fetch unavailable after 5 tries: ${ensured.reason}`;
+            this.store.kvDelete(transientKey);
+            this.store.tx(() => {
+              this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { plan_base: 'stale', reason } });
+              if (this.store.getItem(item.id).state === 'running') this.store.transition(item.id, 'parked', { actor, parkTag: 'base-stale', reason });
+            });
+            return;
+          }
+          this.store.kvSet(transientKey, String(tries));
+          this.store.tx(() => {
+            this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { plan_base: 'fetch-unavailable', reason: ensured.reason } });
+            if (this.store.getItem(item.id).state === 'running') this.store.transition(item.id, 'ready', { actor, reason: ensured.reason });
+          });
+          return;
+        }
+        this.store.kvDelete(transientKey);
         this.store.tx(() => {
           this.store.updateRun(run.id, { state: 'abandoned', ended_at: new Date(this.now()).toISOString(), result: { plan_base: 'stale', reason: ensured.reason } });
           if (this.store.getItem(item.id).state === 'running') this.store.transition(item.id, 'parked', { actor, parkTag: 'base-stale', reason: ensured.reason });

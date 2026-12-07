@@ -45,6 +45,19 @@ class HttpError extends Error {
 
 const isLoopback = (host) => ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host);
 
+/** Strip any userinfo (`user@` or `user:pass@`) from a delivery URL before showing it. */
+const stripUrlUserinfo = (url) => {
+  if (typeof url !== 'string' || !url) return null;
+  let out = url.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]+@/g, '$1');
+  // A scheme counts only at the start: a valid scp-like path can contain '://' later,
+  // and that must not make the scp fallback skip stripping the user@ portion.
+  if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(out)) {
+    const at = out.indexOf('@');
+    if (at > 0 && out.indexOf(':', at) !== -1) out = out.slice(at + 1);
+  }
+  return out;
+};
+
 /**
  * @param {{stateRoot?: string|null, host?: string, port?: number, allowedHosts?: string[], igm?: any, log?: (s: string) => void, now?: () => number, inProcessForeman?: boolean, call?: any}} options
  * @returns {Promise<{server: http.Server, port: number, host: string, close: () => Promise<void>, sessions: Sessions}>}
@@ -159,6 +172,26 @@ export async function startGui(options = {}) {
     }
     audit(session, 'review-settings', {}, true);
     return { review: readSettings(store).review, version: store.getSetting('foreman').version };
+  }));
+  route('GET', '/api/foreman/integration', async () => {
+    const settings = settingsNow();
+    return {
+      integratePlanItems: settings.integratePlanItems === true,
+      delivery: {
+        enabled: settings.delivery?.enabled === true,
+        remote: settings.delivery?.remote ?? null,
+        url: stripUrlUserinfo(settings.delivery?.url ?? null),
+      },
+      version: store.getSetting('foreman').version,
+    };
+  });
+  route('POST', '/api/foreman/integration', async ({ body, session }) => store.tx(() => {
+    if (!passwordSet) throw new OrchError('integration settings require an authenticated operator session', 'foreman-operator-required');
+    need(Number.isInteger(body.version) && body.version === store.getSetting('foreman').version, 'settings changed; reload before saving', 409);
+    need(typeof body.integratePlanItems === 'boolean', 'integratePlanItems must be true or false', 400);
+    saveSettings(store, { integratePlanItems: body.integratePlanItems }, `gui:${session.id}`);
+    audit(session, 'integration-setting', { integratePlanItems: body.integratePlanItems }, true);
+    return { integratePlanItems: readSettings(store).integratePlanItems === true, version: store.getSetting('foreman').version };
   }));
   route('GET', '/api/items/([a-z0-9-]+-\\d{4,})/review', async ({ params }) => fm.showOperatorReview(store, params[0]));
   route('GET', '/api/items/([a-z0-9-]+-\\d{4,})/superseded', async ({ params }) => fm.listSupersededAttempts(store, params[0], cfg.stateRoot));

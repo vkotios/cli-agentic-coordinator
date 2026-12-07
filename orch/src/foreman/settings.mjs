@@ -32,7 +32,9 @@ export const DEFAULT_SETTINGS = {
   /** Owner attention notifications (P2B-S2): opt-in toast/command channels, quiet hours, daily digest time, GUI base URL. */
   attention: { notify: { toast: false, command: null }, quietHours: null, digestTime: null, guiUrl: null },
   /** Plan delivery (L1): off until `enabled` is true and `projects` names the project. */
-  delivery: { enabled: false, remote: 'origin', draft: false, reviewAgents: ['coderabbitai[bot]', 'cubic-dev-ai[bot]'], prFeedbackRounds: 3, seniorReviewFiles: 20, merge: 'owner', projects: {} },
+  delivery: { enabled: false, remote: 'origin', url: null, draft: false, reviewAgents: ['coderabbitai[bot]', 'cubic-dev-ai[bot]'], prFeedbackRounds: 3, seniorReviewFiles: 20, merge: 'owner', projects: {} },
+  /** Plan integration (L3e-4): off by default; with delivery enabled for the project, reviewed plan items integrate onto the plan branch. */
+  integratePlanItems: false,
   review: DEFAULT_REVIEW_SETTINGS,
 };
 
@@ -128,9 +130,54 @@ export function validateAttentionSettings(attention) {
   return attention;
 }
 
-const DELIVERY_KEYS = new Set(['enabled', 'remote', 'draft', 'reviewAgents', 'prFeedbackRounds', 'seniorReviewFiles', 'merge', 'projects']);
+const DELIVERY_KEYS = new Set(['enabled', 'remote', 'url', 'draft', 'reviewAgents', 'prFeedbackRounds', 'seniorReviewFiles', 'merge', 'projects']);
 const DELIVERY_REMOTE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const DELIVERY_AGENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,38}(\[bot\])?$/;
+const DELIVERY_URL_MAX = 300;
+const DELIVERY_URL_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/\S+$/;
+const DELIVERY_URL_SCP = /^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*:\S+$/;
+
+/**
+ * The problem with a candidate `delivery.url`, or null when it is acceptable. The URL is the
+ * TRUSTED source of the remote location (the fetch never reads the repository config), so
+ * only the three owner-facing forms are accepted: `https://host/path`, `ssh://[user@]host[:port]/path`
+ * and the scp-like `user@host:path`. A password component (`user:pass@`) is refused in every
+ * form, and so are a leading `-`, a hostname starting with `-`, a non-lowercase scheme spelling
+ * (`HTTPS://` parses but git receives the original string), whitespace, control characters,
+ * lengths over 300 and every other transport (`file:`, `ext::`, `fd::`, `git:`, `http:`, a bare
+ * local path, ...): the fetch itself allows only https and ssh.
+ * @param {unknown} url
+ * @returns {string|null}
+ */
+function deliveryUrlProblem(url) {
+  if (typeof url !== 'string' || url.length === 0 || url.length > DELIVERY_URL_MAX) {
+    return 'delivery.url must be a string of 1 to 300 characters';
+  }
+  if (url.startsWith('-')) return 'delivery.url must not start with "-"';
+  if (/[\s\x00-\x1f\x7f]/.test(url)) return 'delivery.url must not contain whitespace or control characters';
+  if (DELIVERY_URL_SCHEME.test(url)) {
+    let parsed = null;
+    try { parsed = new URL(url); } catch { parsed = null; }
+    if (!parsed || (parsed.protocol !== 'https:' && parsed.protocol !== 'ssh:')) {
+      return 'delivery.url must be an https:// or ssh:// URL, an scp-like user@host:path, or null';
+    }
+    // new URL() lowercases the scheme, so HTTPS:// would pass while git receives the
+    // original string: require the scheme exactly as written to be lowercase https/ssh.
+    const scheme = url.slice(0, url.indexOf(':'));
+    if (scheme !== 'https' && scheme !== 'ssh') {
+      return 'delivery.url scheme must be lowercase https or ssh';
+    }
+    if (!parsed.hostname) return 'delivery.url must name a host';
+    // The whole-URL '-' guard above cannot see a hostname starting with '-', which the
+    // scp-like form already rejects by construction; reject it here for every scheme form.
+    if (parsed.hostname.startsWith('-')) return 'delivery.url host must not start with "-"';
+    if (parsed.password) return 'delivery.url must not carry a password (user:pass@ is refused)';
+    return null;
+  }
+  // The scp-like form: the user part cannot contain ':', so no password can hide in it.
+  if (DELIVERY_URL_SCP.test(url)) return null;
+  return 'delivery.url must be an https:// or ssh:// URL, an scp-like user@host:path, or null';
+}
 
 /**
  * Strictly validate a `delivery` settings patch (L1). Only keys present in the patch are
@@ -152,6 +199,13 @@ export function validateDeliverySettings(delivery) {
     const remote = delivery.remote;
     if (typeof remote !== 'string' || !DELIVERY_REMOTE.test(remote)) {
       throw new Error('delivery.remote must be a remote name of 1 to 64 letters, digits, dots, underscores or hyphens, starting with a letter or digit');
+    }
+  }
+  if (Object.hasOwn(delivery, 'url')) {
+    const url = delivery.url;
+    if (url !== null) {
+      const problem = deliveryUrlProblem(url);
+      if (problem) throw new Error(problem);
     }
   }
   if (Object.hasOwn(delivery, 'reviewAgents')) {
@@ -233,12 +287,32 @@ export function deliveryFor(settings, projectId) {
   const project = isPlainObject(projects[projectId]) ? projects[projectId] : {};
   return {
     remote: delivery.remote,
+    url: typeof delivery.url === 'string' && delivery.url ? delivery.url : null,
     draft: delivery.draft,
     reviewAgents: [...(Array.isArray(delivery.reviewAgents) ? delivery.reviewAgents : [])],
     prFeedbackRounds: delivery.prFeedbackRounds,
     seniorReviewFiles: delivery.seniorReviewFiles,
     merge: project.merge ?? delivery.merge,
   };
+}
+
+/**
+ * True only when BOTH switches hold for the project (L3e-4): the global
+ * `integratePlanItems` switch is on AND delivery is enabled for the project
+ * (`deliveryFor` is non-null, so `delivery.enabled` is true and `delivery.projects`
+ * lists the project). Pure: reads only the settings object it is given.
+ * No `delivery.url` is required here, by design: integration itself only moves local
+ * refs, and the step that does need the URL -- creating the plan branch -- refuses
+ * without one (plan-branch.mjs), so a project without a URL can integrate onto a
+ * branch that already exists but cannot create one. Requiring the URL here would
+ * disable that legitimate configuration (see the canary tests, which deliver without
+ * one).
+ * @param {any} settings
+ * @param {string} projectId
+ * @returns {boolean}
+ */
+export function integrationEnabledFor(settings, projectId) {
+  return settings?.integratePlanItems === true && deliveryFor(settings, projectId) !== null;
 }
 
 // The seam is supplied by trusted application code, never by the settings patch.
@@ -280,6 +354,9 @@ export function saveSettings(store, patch, actor, trusted = {}) {
   if (Object.hasOwn(patch, 'purgeIgnored') &&
       (!Array.isArray(patch.purgeIgnored) || !patch.purgeIgnored.every((pattern) => typeof pattern === 'string'))) {
     throw new Error('purgeIgnored must be a JSON array of strings');
+  }
+  if (Object.hasOwn(patch, 'integratePlanItems') && typeof patch.integratePlanItems !== 'boolean') {
+    throw new Error('integratePlanItems must be true or false');
   }
   if (Object.hasOwn(patch, 'attention')) validateAttentionSettings(patch.attention);
   if (Object.hasOwn(patch, 'delivery')) validateDeliverySettings(patch.delivery);

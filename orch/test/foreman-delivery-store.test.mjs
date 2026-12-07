@@ -10,7 +10,7 @@ import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { TEST_ROOT } from './helpers.mjs';
 import { Store, SCHEMA_VERSION } from '../src/foreman/store.mjs';
-import { TRANSITIONS, STATES, LIVE_PLAN_STATES, isLivePlanState, DELIVERING_PLAN_STATES, isDeliveringPlanState, DELIVERY_EVENT_KINDS, validatePlan, planSha256 } from '../src/foreman/schema.mjs';
+import { TRANSITIONS, STATES, LIVE_PLAN_STATES, isLivePlanState, DELIVERING_PLAN_STATES, isDeliveringPlanState, DELIVERY_EVENT_KINDS, validatePlan, planSha256, pathsOverlap } from '../src/foreman/schema.mjs';
 import { addProject, submitPlan, approvePlan, abandonPlan } from '../src/foreman/api.mjs';
 import { enqueueLegacyFixture, fixtureTask } from './foreman-fixtures.mjs';
 import { DEFAULT_SETTINGS, readSettings, saveSettings, validateDeliverySettings, deliveryFor, isDeliveryRemote } from '../src/foreman/settings.mjs';
@@ -376,6 +376,8 @@ test('deliveries: begin, list and finish write rows and events, and every refusa
   const { store, done } = fresh('delivery-rows');
   try {
     const res = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, res.plan.id, res.sha256, 'test');
     const sha = 'a'.repeat(40);
     // An integrate delivery may only begin for an integration-pending item.
     store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(res.mapping.a);
@@ -473,6 +475,8 @@ test('deliveries: an integrate delivery with a wrong attempt is refused inside t
   const { store, done } = fresh('delivery-attempt');
   try {
     const res = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, res.plan.id, res.sha256, 'test');
     store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(res.mapping.a);
     const attempt = store.getItem(res.mapping.a).attempt;
     // A wrong attempt is refused with foreman-bad-transition before any write.
@@ -492,10 +496,40 @@ test('deliveries: an integrate delivery for a ready item that never was integrat
   const { store, done } = fresh('delivery-strict-guard');
   try {
     const res = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, res.plan.id, res.sha256, 'test');
     assert.equal(store.getItem(res.mapping.a).state, 'ready');
     assert.throws(() => store.beginDelivery({ plan: res.plan.id, item: res.mapping.a, kind: 'integrate', actor: 'test' }), code('foreman-bad-transition'));
     assert.equal(store.q('SELECT COUNT(*) AS n FROM deliveries').get().n, 0, 'no row was written');
     assert.equal(store.events().filter((e) => e.kind === 'delivery-started').length, 0, 'no event was written');
+  } finally { done(); }
+});
+
+test('deliveries: an integrate delivery on a non-live plan is refused with foreman-plan-state and writes no row; other kinds are unaffected', () => {
+  const { store, done } = fresh('delivery-plan-state');
+  try {
+    const res = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, res.plan.id, res.sha256, 'test');
+    store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(res.mapping.a);
+    const sha = 'a'.repeat(40);
+    const row = store.beginDelivery({ plan: res.plan.id, item: res.mapping.a, kind: 'integrate', beforeSha: sha, targetSha: 'b'.repeat(40), actor: 'test' });
+    assert.equal(row.state, 'preparing', 'a live plan takes the row');
+    store.finishDelivery(row.id, 'failed', { error: 'resolved' }, 'test');
+    abandonPlan(store, res.plan.id, 'test', 'superseded');
+    assert.equal(store.getPlan(res.plan.id).state, 'failed', 'the plan is no longer live');
+    assert.throws(
+      () => store.beginDelivery({ plan: res.plan.id, item: res.mapping.a, kind: 'integrate', beforeSha: sha, targetSha: 'b'.repeat(40), actor: 'test' }),
+      (e) => {
+        const err = /** @type {any} */ (e);
+        return err.code === 'foreman-plan-state' && String(err.message).includes(res.plan.id) && String(err.message).includes('failed');
+      },
+      'the refusal names the plan and its state',
+    );
+    assert.equal(store.q('SELECT COUNT(*) AS n FROM deliveries').get().n, 1, 'no row was written');
+    assert.equal(store.events().filter((e) => e.kind === 'delivery-started').length, 1, 'no event was written');
+    const push = store.beginDelivery({ plan: res.plan.id, kind: 'push', actor: 'test' });
+    assert.equal(push.state, 'preparing', 'other delivery kinds are unchanged on a non-live plan');
   } finally { done(); }
 });
 
@@ -712,6 +746,83 @@ test('delivery settings: isDeliveryRemote accepts exactly what the remote settin
     assert.equal(isDeliveryRemote(/** @type {any} */ (remote)), false, JSON.stringify(remote));
     assert.throws(() => validateDeliverySettings({ remote: /** @type {any} */ (remote) }), /delivery\.remote/, 'the setting validator refuses it too');
   }
+});
+
+test('delivery settings: delivery.url accepts exactly the three owner-facing forms', () => {
+  const accepted = [
+    'https://host.example/path/repo.git',
+    'https://host.example',
+    'https://user@host.example/path',
+    'ssh://host.example/path',
+    'ssh://user@host.example:29418/path',
+    'git@github.com:org/repo.git',
+    `https://example.invalid/${'a'.repeat(276)}`,
+  ];
+  for (const url of accepted) {
+    assert.equal(validateDeliverySettings({ url }).url, url, url);
+  }
+  // null unsets the URL.
+  assert.equal(validateDeliverySettings({ url: null }).url, null);
+  const refused = [
+    'https://u:p@host.example/x',
+    'ssh://u:p@host.example/x',
+    'user:pass@host.example:path',
+    'http://host.example/x',
+    'git://host.example/x',
+    'file:///tmp/repo',
+    '/tmp/repo',
+    'C:\\tmp\\repo',
+    'ext::git wrapper',
+    'fd::17',
+    '-https://host.example/x',
+    'HTTPS://host.example/x',
+    'Https://host.example/x',
+    'SSH://host.example/x',
+    'ssh://-host.example/x',
+    'https://-host.example/x',
+    'https://host.example/x y',
+    'https://host.example/x\n',
+    'https://',
+    'host:path',
+    '',
+    'a'.repeat(301),
+    7,
+    {},
+    ['https://host.example/x'],
+  ];
+  for (const url of refused) {
+    assert.throws(() => validateDeliverySettings({ url: /** @type {any} */ (url) }), /delivery\.url/, JSON.stringify(url));
+  }
+  // A password is refused with a message that says so; a wrong transport names the accepted forms.
+  assert.throws(() => validateDeliverySettings({ url: 'https://u:p@host.example/x' }), /password/);
+  assert.throws(() => validateDeliverySettings({ url: 'file:///tmp/repo' }), /https:\/\/ or ssh:\/\//);
+  // The scheme must be lowercase as written (new URL() would normalize HTTPS:// away,
+  // but git receives the original string), and a hostname must not start with '-'.
+  assert.throws(() => validateDeliverySettings({ url: 'HTTPS://host.example/x' }), /lowercase/);
+  assert.throws(() => validateDeliverySettings({ url: 'ssh://-host.example/x' }), /must not start with "-"/);
+  // The URL flows through deliveryFor, and a partial patch never wipes it.
+  assert.equal(deliveryFor({ delivery: { enabled: true, remote: 'origin', url: 'https://host.example/p', projects: { alpha: {} } } }, 'alpha').url, 'https://host.example/p');
+  const { store, done } = fresh('delivery-settings-url');
+  try {
+    assert.equal(readSettings(store).delivery.url, null, 'the default is null');
+    saveSettings(store, { delivery: { url: 'ssh://git@example.invalid:29418/repo.git' } }, 'test');
+    assert.equal(readSettings(store).delivery.url, 'ssh://git@example.invalid:29418/repo.git');
+    saveSettings(store, { delivery: { remote: 'upstream' } }, 'test');
+    assert.equal(readSettings(store).delivery.url, 'ssh://git@example.invalid:29418/repo.git', 'the earlier url survives a partial patch');
+    saveSettings(store, { delivery: { url: null } }, 'test');
+    assert.equal(readSettings(store).delivery.url, null, 'null unsets it');
+    assert.throws(() => saveSettings(store, { delivery: { url: 'https://u:p@host.example/x' } }, 'test'), /password/);
+  } finally { done(); }
+});
+
+test('pathsOverlap treats canonically equivalent Unicode spellings as the same path', () => {
+  // 'café' in NFC (single code point é) vs NFD (e + combining acute): the same file on
+  // disk, so a scope check and a seam overlap check must agree about it.
+  assert.equal(pathsOverlap('caf\u00e9/x', 'cafe\u0301/x'), true, 'NFC vs NFD overlap');
+  assert.equal(pathsOverlap('caf\u00e9', 'cafe\u0301'), true, 'NFC vs NFD, no trailing slash');
+  assert.equal(pathsOverlap('caf\u00e9/x', 'caf\u00e9/y'), false, 'different files still differ');
+  assert.equal(pathsOverlap('src', 'src/file.js'), true, 'directory prefix still overlaps');
+  assert.equal(pathsOverlap('src', 'src-other/file.js'), false, 'a shared prefix is not a directory');
 });
 
 test('delivery plans: DELIVERING_PLAN_STATES is exact and isDeliveringPlanState agrees', () => {

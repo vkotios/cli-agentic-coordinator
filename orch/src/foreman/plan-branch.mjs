@@ -3,8 +3,10 @@
 // of the plan launches from the plan branch tip. A plan whose base cannot be brought up to
 // date parks its items with the `base-stale` tag (dispatcher.mjs).
 //
-// The fetch itself is an injected function (`fetchBase`): no real network fetch exists in
-// this slice, and with none configured a delivery-enabled plan cannot get a branch. All git
+// The fetch is a real fetch (fetch-base.mjs): it fetches the owner setting `delivery.url`
+// through a Foreman-owned private git dir, never reading the repository config, and lands
+// the fetched objects in the real repository. It is injected as `fetchBase` so tests can
+// substitute it; with none configured a delivery-enabled plan cannot get a branch. All git
 // access goes through the hardened inspection in git.mjs; the owner's branches (the default
 // branch, `origin/*`, every other ref) are never touched: only the one new plan branch ref
 // is ever created.
@@ -36,9 +38,23 @@ function fullRef(branch) {
 }
 
 /**
- * The contract of the injected fetch: after a fetch, the remote's `branch` points to `sha`
- * and its objects are already present in `repo`.
- * @typedef {(input: {repo: string, remote: string, branch: string}) => Promise<{ok: boolean, sha?: string, reason?: string}>} FetchBase
+ * Redact credentials from a fetch failure reason: a URL `scheme://user:pass@` becomes
+ * `scheme://[redacted]@`, newlines and NULs become spaces, and the result is capped at
+ * 300 characters.
+ * @param {unknown} value
+ * @returns {string}
+ */
+function redactReason(value) {
+  return String(value)
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, '$1[redacted]@')
+    .replace(/[\r\n\0]+/g, ' ')
+    .slice(0, 300);
+}
+
+/**
+ * The contract of the injected fetch: after a fetch of the owner-configured `url`, the
+ * remote's `branch` points to `sha` and its objects are already present in `repo`.
+ * @typedef {(input: {repo: string, remote: string, url: string, branch: string}) => Promise<{ok: boolean, sha?: string, reason?: string, transient?: boolean}>} FetchBase
  */
 
 /**
@@ -97,7 +113,7 @@ function nullReason(git, repo, fallback) {
  *   5. the ref is created through hardened git, read back, and only then recorded (a failed
  *      read-back or a transient recording failure leaves the row `preparing`).
  * @param {{store: any, planId: string, project: {repo: string, default_branch: string}, delivery: any, fetchBase: FetchBase|null, actor: string, git?: PlanBranchGit}} param0
- * @returns {Promise<{ok: boolean, sha?: string, created?: boolean, reason?: string, notLive?: boolean}>}
+ * @returns {Promise<{ok: boolean, sha?: string, created?: boolean, reason?: string, notLive?: boolean, transient?: boolean}>}
  */
 export async function ensurePlanBranch({ store, planId, project, delivery, fetchBase, actor, git = { resolveCommit, isAncestor, createRef, checkRepo, refAbsent } }) {
   const repo = project.repo;
@@ -188,14 +204,15 @@ export async function ensurePlanBranch({ store, planId, project, delivery, fetch
 
   // 4. The start point: the fetched remote tip, only when the local default branch is contained in it.
   if (!isDeliveryRemote(delivery?.remote)) return { ok: false, reason: `invalid delivery remote: ${JSON.stringify(delivery?.remote ?? null)}` };
+  if (typeof delivery?.url !== 'string' || !delivery.url) return { ok: false, reason: 'delivery.url is not configured' };
   if (typeof fetchBase !== 'function') return { ok: false, reason: 'no fetch configured' };
   let fetched;
   try {
-    fetched = await fetchBase({ repo, remote: delivery.remote, branch: project.default_branch });
+    fetched = await fetchBase({ repo, remote: delivery.remote, url: delivery.url, branch: project.default_branch });
   } catch (error) {
-    return { ok: false, reason: `fetch failed: ${String(error && error.message ? error.message : error)}` };
+    return { ok: false, transient: true, reason: redactReason(`fetch failed: ${String(error && error.message ? error.message : error)}`) };
   }
-  if (!fetched || fetched.ok !== true) return { ok: false, reason: String(fetched?.reason ?? 'fetch failed') };
+  if (!fetched || fetched.ok !== true) return { ok: false, ...(fetched?.transient === true ? { transient: true } : {}), reason: String(fetched?.reason ?? 'fetch failed') };
   const sha = typeof fetched.sha === 'string' ? fetched.sha.toLowerCase() : '';
   if (!SHA40.test(sha)) return { ok: false, reason: `fetch returned an invalid sha: ${JSON.stringify(fetched.sha ?? null)}` };
   if (git.resolveCommit(repo, sha) !== sha) return { ok: false, reason: nullReason(git, repo, `the fetched commit ${sha} is not present in the repository`) };

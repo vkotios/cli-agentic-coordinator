@@ -292,19 +292,33 @@ export function needsReview(item) {
 const LOCAL_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/;
 
 const normalizeAllowlistPath = (p) => {
+  // Unicode-normalize first: canonically equivalent spellings (NFC vs NFD) must compare
+  // equal, or a scope check and a seam overlap check can disagree about the same file.
   const trailingSlash = /[/\\]$/.test(String(p));
-  const parts = String(p).replace(/\\/g, '/').split('/').filter((seg) => seg && seg !== '.');
+  const parts = String(p).normalize('NFC').replace(/\\/g, '/').split('/').filter((seg) => seg && seg !== '.');
   return parts.join('/') + (trailingSlash && parts.length ? '/' : '');
 };
 
 /** Do two allowlist paths touch the same file or directory? */
-function pathsOverlap(a, b) {
+/**
+ * Whether two allowlist paths overlap (same path, or one contains the other). A path
+ * that fails to normalise overlaps everything: failing closed is safer than silently
+ * skipping a predecessor's checks. `caseInsensitive` is the repository's verified
+ * case mode (`core.ignorecase`): on a case-insensitive filesystem the same file can
+ * be named two ways, and those must count as the same path.
+ * @param {string} a
+ * @param {string} b
+ * @param {boolean} [caseInsensitive]
+ */
+export function pathsOverlap(a, b, caseInsensitive = false) {
   const pa = normalizeAllowlistPath(a);
   const pb = normalizeAllowlistPath(b);
   if (!pa || !pb) return true;
-  const na = pa.endsWith('/') ? pa : `${pa}/`;
-  const nb = pb.endsWith('/') ? pb : `${pb}/`;
-  return pa === pb || na.startsWith(nb) || nb.startsWith(na);
+  const ca = caseInsensitive ? pa.toLowerCase() : pa;
+  const cb = caseInsensitive ? pb.toLowerCase() : pb;
+  const na = ca.endsWith('/') ? ca : `${ca}/`;
+  const nb = cb.endsWith('/') ? cb : `${cb}/`;
+  return ca === cb || na.startsWith(nb) || nb.startsWith(na);
 }
 
 /**
