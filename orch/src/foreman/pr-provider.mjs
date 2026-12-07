@@ -743,6 +743,7 @@ export function createPrProvider(name = DEFAULT_PR_PROVIDER, options = {}) {
  *   provider: { mergePr: Function, getPr: Function, resolveRepo?: (repo?: string | null) => Promise<string | null>, sameRepo?: (a: string, b: string) => boolean },
  *   mergeMode: 'owner' | 'auto',
  *   number: number,
+ *   expectedBase?: string | null,
  *   repo?: string | null,
  *   receipt: { headSha: string, receiptHash: string, seniorReview?: { required: boolean, verdict: string } },
  *   checks: { allRequiredGreen: boolean, headSha?: string | null, number?: number, repo?: string | null },
@@ -865,7 +866,20 @@ export async function executeSafeMerge(options) {
       : null;
   const isQueued = readback?.state === 'open' && (readback.queued === true || mergeRes?.queued === true);
 
+  const readbackBase = typeof readback?.base === 'string' && readback.base ? readback.base : null;
+
   if (readback?.state === 'merged') {
+    if (options.expectedBase && readbackBase && readbackBase !== options.expectedBase) {
+      return {
+        action: 'base-mismatch',
+        merged: false,
+        queued: false,
+        state: 'merged',
+        expectedBase: options.expectedBase,
+        actualBase: readbackBase,
+        reason: `PR merged into unexpected base ${readbackBase}`,
+      };
+    }
     if (readbackSha !== null && readbackSha !== headSha) {
       return {
         action: 'head-mismatch',
@@ -881,9 +895,21 @@ export async function executeSafeMerge(options) {
       merged: true,
       number,
       headSha,
+      ...(options.expectedBase ? { base: readbackBase } : {}),
     };
   }
   if (isQueued) {
+    if (options.expectedBase && readbackBase && readbackBase !== options.expectedBase) {
+      return {
+        action: 'base-mismatch',
+        merged: false,
+        queued: true,
+        state: 'open',
+        expectedBase: options.expectedBase,
+        actualBase: readbackBase,
+        reason: `PR queued on unexpected base ${readbackBase}`,
+      };
+    }
     if (readbackSha !== null && readbackSha !== headSha) {
       return {
         action: 'head-mismatch',
@@ -901,6 +927,7 @@ export async function executeSafeMerge(options) {
       number,
       headSha,
       state: 'open',
+      ...(options.expectedBase ? { base: readbackBase } : {}),
     };
   }
   return {

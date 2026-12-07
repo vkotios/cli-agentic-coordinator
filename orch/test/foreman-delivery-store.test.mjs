@@ -1386,25 +1386,37 @@ test('Store L4-L6 delivery lifecycle: setPlanReview, approvePlanReview, rejectPl
         acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
         task: fixtureTask(),
       }, 'foreman'),
-      /non-live plan/,
+      /belongs to another plan/,
     );
 
-    // Unfinished dependency from a proposed plan in the same project is allowed (13eb9e33)
+    // Unfinished dependency from any other plan (including proposed) is refused; once done it is allowed (round-4 5a1b4398/d06d49d8)
     const proposedPlanRes = submitPlan(store, plan({
       goal: { id: 'g3', text: 'Proposed plan' },
       items: [{ id: 'p1', ...baseItem({ title: 'Proposed plan task', allowlist: ['c.mjs'] }) }],
     }), 'test');
     const proposedDepItem = Object.values(proposedPlanRes.mapping)[0];
-    const proposedFix = addPlanFixItem(store, res.plan.id, {
-      title: 'Fix waiting on proposed dep',
-      handoff: 'Needs p1 first',
+    assert.throws(
+      () => addPlanFixItem(store, res.plan.id, {
+        title: 'Fix waiting on proposed dep',
+        handoff: 'Needs p1 first',
+        allowlist: ['c.mjs'],
+        depends_on: [proposedDepItem],
+        acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
+        task: fixtureTask(),
+      }, 'foreman'),
+      /belongs to another plan/,
+    );
+    store.q("UPDATE items SET state = 'done' WHERE id = ?").run(proposedDepItem);
+    const doneDepFix = addPlanFixItem(store, res.plan.id, {
+      title: 'Fix after done dep in other plan',
+      handoff: 'p1 already done',
       allowlist: ['c.mjs'],
       depends_on: [proposedDepItem],
       acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
       task: fixtureTask(),
     }, 'foreman');
-    assert.equal(proposedFix.item.state, 'blocked');
-    store.q("UPDATE items SET state = 'done' WHERE id IN (?, ?)").run(proposedDepItem, proposedFix.item.id);
+    assert.equal(doneDepFix.item.state, 'ready');
+    store.q("UPDATE items SET state = 'done' WHERE id = ?").run(doneDepFix.item.id);
 
     // addPlanFixItem attaches a fix item to pr-open plan and resolvePlanFeedback clears pendingBlocking (B1)
     store.kvSet(`plan-pr-feedback:${res.plan.id}`, JSON.stringify({ round: 1, seenIds: [], pendingBlocking: true, lastHeadSha: b }));

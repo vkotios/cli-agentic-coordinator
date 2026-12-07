@@ -1078,3 +1078,119 @@ test('owner merge blocks stale PR head missing local commits, and uncertain upda
   assert.equal(store.getPlan(planId).state, 'pr-open');
   assert.equal(store.getPlanDeliveryState(planId).status, 'merge-head-mismatch');
 });
+
+test('round-4 guards: reconcile visible update-pr, pending-receipt approval recovery, limit seenIds, and merge readback base check', async (t) => {
+  const { store, repo, A } = setupEnv(t, 'round4-guards');
+  const { planId, branch, tipSha } = makeIntegratedPlan(store, repo, A);
+  const project = store.getProject('alpha');
+  let prState = 'open';
+  let prHead = tipSha;
+  let readbackBase = 'main';
+  let feedbackItems = [];
+  const provName = `fake-r4-${crypto.randomBytes(3).toString('hex')}`;
+  registerPrProvider(provName, () => ({
+    async findOpenPrByHead() { return null; },
+    async createPr() {
+      return { number: 501, url: 'https://github.com/org/repo/pull/501', state: 'open', headSha: tipSha, base: 'main', queued: false };
+    },
+    async getPr() { return { number: 501, state: prState, headSha: prHead, base: readbackBase, queued: false }; },
+    async listFeedback() { return feedbackItems; },
+    async getChecks() { return greenChecks(501, prHead); },
+    async mergePr() { prState = 'merged'; readbackBase = 'retargeted-base'; return { number: 501, expectedHeadSha: prHead, merged: true }; },
+  }));
+
+  const delivery = {
+    enabled: true,
+    provider: provName,
+    url: 'https://github.com/org/repo',
+    remote: 'origin',
+    merge: 'auto',
+    seniorReviewMode: 'always',
+    seniorReviewFiles: 20,
+    prFeedbackRounds: 1,
+    reviewAgents: ['coderabbitai[bot]'],
+    ownerLogins: [],
+    draft: false,
+  };
+
+  // Open PR at tipSha with owner approval
+  const s1 = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman', runPlanChecks: async () => ({ ok: true, results: [] }) });
+  assert.equal(s1.action, 'awaiting-plan-review');
+  const r1 = showPlan(store, planId).receipt;
+  reviewPlan(store, planId, { decision: 'approve', headSha: tipSha, receiptHash: r1.receiptHash, reason: 'ok1' }, 'owner');
+  const opened = await deliverPlanStep({
+    store,
+    project,
+    plan: store.getPlan(planId),
+    delivery,
+    actor: 'foreman',
+    runPlanChecks: async () => ({ ok: true, results: [] }),
+    pushBranch: async () => ({ ok: true, branch, headSha: tipSha }),
+  });
+  assert.equal(opened.action, 'pr-opened');
+
+  // Round-limit guard (69c801f9): unadmitted comments when limit is hit must stay out of seenIds
+  store.kvSet(`plan-pr-feedback:${planId}`, JSON.stringify({ round: 1, seenIds: [], lastHeadSha: tipSha, lastCountedHeadSha: '0'.repeat(40), pendingBlocking: false }));
+  feedbackItems = [{ id: 'limit-c1', kind: 'issue-comment', author: 'coderabbitai[bot]', body: 'At limit comment', createdAt: '2026-12-01T10:00:00Z' }];
+  const hitLimit = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
+  assert.equal(hitLimit.action, 'pr-feedback-limit');
+  assert.deepEqual(store.getPlanFeedback(planId).seenIds, []);
+  feedbackItems = [];
+
+  // Rework to tip2 -> owner approves -> uncertain update-pr push already visible as tip2 during reconcile (fa482e24)
+  const fix = addPlanFixItem(store, planId, {
+    title: 'Rework 1',
+    handoff: 'Fix',
+    allowlist: ['src/r4.mjs'],
+    acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
+    task: fixtureTask(),
+  }, 'foreman');
+  g(repo, 'checkout', '-q', branch);
+  fs.writeFileSync(path.join(repo, 'src/r4.mjs'), 'export const r4 = 1;\n');
+  const tip2 = commitAll(repo, 'r4 commit');
+  g(repo, 'checkout', '-q', 'main');
+  store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(fix.item.id);
+  const dInt = store.beginDelivery({ plan: planId, item: fix.item.id, kind: 'integrate', beforeSha: tipSha, targetSha: tip2, actor: 'foreman' });
+  store.completeIntegration({ plan: planId, item: fix.item.id, delivery: dInt.id, fromSha: tipSha, toSha: tip2, actor: 'foreman' });
+
+  const revNeeded = await deliverPlanStep({
+    store,
+    project,
+    plan: store.getPlan(planId),
+    delivery,
+    actor: 'foreman',
+    runPlanChecks: async () => ({ ok: true, results: [] }),
+    pushBranch: async () => ({ ok: true, branch, headSha: tip2 }),
+  });
+  assert.equal(revNeeded.action, 'awaiting-plan-review');
+  const r2 = showPlan(store, planId).receipt;
+  reviewPlan(store, planId, { decision: 'approve', headSha: tip2, receiptHash: r2.receiptHash, reason: 'ok2' }, 'owner');
+  const uncertain = await deliverPlanStep({
+    store,
+    project,
+    plan: store.getPlan(planId),
+    delivery,
+    actor: 'foreman',
+    runPlanChecks: async () => ({ ok: true, results: [] }),
+    pushBranch: async () => ({ ok: false, transient: true, reason: 'timeout' }),
+  });
+  assert.equal(uncertain.action, 'push-uncertain');
+  const expectedCheckpointReceipt = store.listDeliveries({ plan: planId, state: 'preparing' }).find((d) => d.data?.action === 'update-pr').data.receipt;
+
+  // Case A: tip2 ALREADY visible before reconcilePlanDeliveries runs -> marks update-pr done with exact checkpointed receipt
+  prHead = tip2;
+  const recVisible = await reconcilePlanDeliveries({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
+  assert.equal(recVisible.waiting, false);
+  assert.equal(store.listDeliveries({ plan: planId, state: 'preparing' }).length, 0);
+  assert.deepEqual(store.getPlanReceipt(planId), expectedCheckpointReceipt);
+  assert.equal(store.getPlanReceipt(planId).seniorReview.reviewer, 'owner');
+
+  // Case B (023186eb): simulate reconcile having failed earlier while receipt stayed pending + owner approved -> deliverPlanStep finalizes pending receipt and hits immediate merge base readback check (12f29dd4)!
+  store.kvSet(`plan-receipt:${planId}`, JSON.stringify(r2));
+  const mergeRes = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman', runPlanChecks: async () => ({ ok: true, results: [] }) });
+  assert.equal(store.getPlanReceipt(planId).seniorReview.verdict, 'approved');
+  assert.equal(store.getPlanReceipt(planId).seniorReview.reviewer, 'owner');
+  assert.equal(mergeRes.action, 'base-mismatch');
+  assert.equal(store.getPlan(planId).state, 'pr-open');
+  assert.equal(store.getPlanDeliveryState(planId).status, 'base-mismatch');
+});

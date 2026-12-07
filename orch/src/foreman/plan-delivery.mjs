@@ -1215,7 +1215,7 @@ export async function deliverPlanStep({
       return { ok: false, stage: 'pr-open', action: 'remote-head-diverged' };
     }
     const currentReceipt = store.getPlanReceipt(plan.id);
-    if (!currentReceipt || currentReceipt.headSha !== plan.head_sha || !verifyPlanReceiptHead(currentReceipt, plan.head_sha).valid) {
+    if (!currentReceipt || currentReceipt.headSha !== plan.head_sha || currentReceipt.seniorReview?.verdict === 'pending' || !verifyPlanReceiptHead(currentReceipt, plan.head_sha).valid) {
       if (hasUnsettledPlanItems(store, plan.id)) {
         return { ok: true, stage: 'pr-open', action: 'waiting-fix-items' };
       }
@@ -1370,6 +1370,8 @@ export async function deliverPlanStep({
         if (!limit.allowed) {
           const at = new Date(now()).toISOString();
           const sameHead = latestFb.lastHeadSha === plan.head_sha;
+          const unadmittedKeys = new Set(actionable.map((item) => JSON.stringify([item.kind, String(item.id)])));
+          const limitSeenKeys = mergedSeenKeys.filter((k) => !unadmittedKeys.has(k));
           setDeliveryState(store, curPlan, {
             status: 'pr-feedback-limit',
             headSha: plan.head_sha,
@@ -1380,7 +1382,7 @@ export async function deliverPlanStep({
           writeJsonKv(store, `plan-pr-feedback:${plan.id}`, {
             ...latestFb,
             round,
-            seenIds: mergedSeenKeys,
+            seenIds: limitSeenKeys,
             loggedIgnoredKeys: [...latestIgnored].slice(-500),
             lastHeadSha: plan.head_sha,
             pendingBlocking: true,
@@ -1517,6 +1519,7 @@ export async function deliverPlanStep({
         provider,
         mergeMode: 'auto',
         number: plan.pr_number,
+        expectedBase: plan.base,
         ...(repoArg ? { repo: repoArg } : {}),
         receipt,
         checks: freshChecks,
@@ -1562,6 +1565,23 @@ export async function deliverPlanStep({
       return { ok: false, stage: 'pr-open', action: 'merge-blocked', reason: error };
     }
 
+    if (mergeRes.action === 'base-mismatch') {
+      const actualBase = mergeRes.actualBase ?? null;
+      if (mergeDeliveryId !== null) {
+        store.finishDelivery(mergeDeliveryId, 'failed', {
+          reason: `PR merged into unexpected base ${actualBase}`,
+          expectedBase: plan.base,
+          actualBase,
+        }, actor);
+      }
+      setDeliveryState(store, plan, {
+        status: 'base-mismatch',
+        expectedBase: plan.base,
+        actualBase,
+        at: new Date(now()).toISOString(),
+      }, actor);
+      return { ok: false, stage: 'pr-open', action: 'base-mismatch' };
+    }
     if (mergeRes.action === 'merged') {
       store.kvDelete(`merge-attempts:${plan.id}`);
       store.markPlanMerged(plan.id, {

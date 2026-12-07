@@ -1439,14 +1439,8 @@ export class Store {
         if (depRow.state === 'archived') {
           throw new OrchError(`depends_on: item ${dep} is archived`, 'foreman-bad-item');
         }
-        if (depRow.state === 'integrated' && depRow.plan_id !== planId) {
-          throw new OrchError(`depends_on: item ${dep} is integrated in another plan`, 'foreman-bad-item');
-        }
-        if (depRow.plan_id && depRow.state !== 'done' && depRow.state !== 'integrated') {
-          const depPlan = this.getPlan(depRow.plan_id);
-          if (depPlan && ['failed', 'superseded', 'merged'].includes(depPlan.state)) {
-            throw new OrchError(`depends_on: item ${dep} belongs to non-live plan ${depRow.plan_id} (${depPlan.state})`, 'foreman-bad-item');
-          }
+        if (depRow.plan_id && depRow.plan_id !== planId && depRow.state !== 'done') {
+          throw new OrchError(`depends_on: item ${dep} belongs to another plan (${depRow.plan_id}) and is not done`, 'foreman-bad-item');
         }
       }
       const baseSeq = Number(this.q('SELECT COALESCE(MAX(seq), 0) AS n FROM items WHERE project = ?').get(plan.project).n);
