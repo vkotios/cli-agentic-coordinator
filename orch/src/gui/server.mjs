@@ -17,7 +17,7 @@ import { laneOccupancy } from '../commands.mjs';
 import { Store } from '../foreman/store.mjs';
 import { makeCall } from '../foreman/engine.mjs';
 import { foremanHolder } from '../foreman/lock.mjs';
-import { readSettings, saveSettings } from '../foreman/settings.mjs';
+import { readSettings, saveSettings, stripUrlUserinfo } from '../foreman/settings.mjs';
 import { IgmClient } from '../foreman/igm.mjs';
 import * as fm from '../foreman/api.mjs';
 import { Sessions, COOKIE, parseCookies, verifyPassword, hasPassword } from './auth.mjs';
@@ -45,17 +45,26 @@ class HttpError extends Error {
 
 const isLoopback = (host) => ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host);
 
-/** Strip any userinfo (`user@` or `user:pass@`) from a delivery URL before showing it. */
-const stripUrlUserinfo = (url) => {
-  if (typeof url !== 'string' || !url) return null;
-  let out = url.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]+@/g, '$1');
-  // A scheme counts only at the start: a valid scp-like path can contain '://' later,
-  // and that must not make the scp fallback skip stripping the user@ portion.
-  if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(out)) {
-    const at = out.indexOf('@');
-    if (at > 0 && out.indexOf(':', at) !== -1) out = out.slice(at + 1);
+const safeDecodeParam = (raw) => {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, 'invalid URL parameter encoding');
   }
-  return out;
+};
+
+const oneLineTextOf = (value, label, required = false) => {
+  if (value === undefined || value === null) {
+    if (!required) return null;
+    throw new HttpError(400, `${label} is required`);
+  }
+  if (typeof value !== 'string' || /[\r\n]/.test(value)) {
+    throw new HttpError(400, `${label} must be a single line`);
+  }
+  const trimmed = value.trim();
+  if (required && trimmed.length === 0) throw new HttpError(400, `${label} is required`);
+  if (trimmed.length > 200) throw new HttpError(400, `${label} must be at most 200 characters`);
+  return trimmed || null;
 };
 
 const sanitizeDeliverySettings = (delivery) => {
@@ -221,14 +230,30 @@ export async function startGui(options = {}) {
     }
     if (body.delivery !== undefined) {
       need(body.delivery && typeof body.delivery === 'object' && !Array.isArray(body.delivery), 'delivery must be an object', 400);
-      if (Object.hasOwn(body.delivery, 'projects')) {
-        const projMap = body.delivery.projects;
-        need(projMap && typeof projMap === 'object' && !Array.isArray(projMap), 'delivery.projects must be an object', 400);
-        for (const pid of Object.keys(projMap)) {
-          need(store.getProject(pid), `unknown project in delivery.projects: ${pid}`, 400);
-        }
+      const currentDelivery = readSettings(store).delivery || {};
+      const dPatch = { ...body.delivery };
+      // Preserve stored credentials/userinfo if client submitted back the redacted URL unedited (M1).
+      if (Object.hasOwn(dPatch, 'url') && typeof dPatch.url === 'string' && dPatch.url === stripUrlUserinfo(currentDelivery.url)) {
+        delete dPatch.url;
       }
-      patch.delivery = body.delivery;
+      if (Object.hasOwn(dPatch, 'projects')) {
+        const projMap = dPatch.projects;
+        need(projMap && typeof projMap === 'object' && !Array.isArray(projMap), 'delivery.projects must be an object', 400);
+        /** @type {Record<string, any>} */
+        const nextProjects = {};
+        for (const [pid, projCfg] of Object.entries(projMap)) {
+          need(store.getProject(pid), `unknown project in delivery.projects: ${pid}`, 400);
+          need(projCfg && typeof projCfg === 'object' && !Array.isArray(projCfg), `delivery.projects.${pid} must be an object`, 400);
+          const cloneCfg = { ...projCfg };
+          const existingUrl = currentDelivery.projects?.[pid]?.url;
+          if (existingUrl && (!Object.hasOwn(cloneCfg, 'url') || cloneCfg.url === stripUrlUserinfo(existingUrl))) {
+            cloneCfg.url = existingUrl;
+          }
+          nextProjects[pid] = cloneCfg;
+        }
+        dPatch.projects = nextProjects;
+      }
+      patch.delivery = dPatch;
     }
     try {
       saveSettings(store, patch, `gui:${session.id}`);
@@ -315,59 +340,63 @@ export async function startGui(options = {}) {
     return p;
   });
   route('POST', '/api/goals/([a-z0-9-]+)/([^/]+)/(approve|retire)', async ({ params, body, session }) => {
-    const goal = store.setGoalStatus(params[0], decodeURIComponent(params[1]), params[2] === 'approve' ? 'approved' : 'retired', `gui:${session.id}`, typeof body.text === 'string' ? body.text.slice(0, 300) : undefined);
+    const goalId = safeDecodeParam(params[1]);
+    const goal = store.setGoalStatus(params[0], goalId, params[2] === 'approve' ? 'approved' : 'retired', `gui:${session.id}`, typeof body.text === 'string' ? body.text.slice(0, 300) : undefined);
     audit(session, `goal:${params[2]}`, { project: params[0], goal: params[1] }, true);
     return goal;
   });
   route('POST', '/api/goals/([a-z0-9-]+)/([^/]+)/close', async ({ params, session }) => {
-    const receipt = fm.closeGoal(store, params[0], decodeURIComponent(params[1]), `gui:${session.id}`);
+    const receipt = fm.closeGoal(store, params[0], safeDecodeParam(params[1]), `gui:${session.id}`);
     audit(session, 'goal:close', { project: params[0], goal: params[1] }, true);
     return receipt;
   });
   route('GET', '/api/plans', async ({ query }) => ({ plans: store.listPlans({ project: query.get('project') || undefined, goal: query.get('goal') || undefined }) }));
   route('GET', '/api/plans/([^/]+)', async ({ params }) => {
-    const view = fm.showPlan(store, decodeURIComponent(params[0]));
+    const view = fm.showPlan(store, safeDecodeParam(params[0]));
     return { ...view, pr: view.pr ? { ...view.pr, url: stripUrlUserinfo(view.pr.url) } : null };
   });
   route('POST', '/api/plans/([^/]+)/approve', async ({ params, body, session }) => {
-    const id = decodeURIComponent(params[0]);
+    const id = safeDecodeParam(params[0]);
     const plan = fm.approvePlan(store, id, typeof body.sha256 === 'string' ? body.sha256 : '', `gui:${session.id}`);
     audit(session, 'plan:approve', { plan: id }, true);
     return plan;
   });
   route('POST', '/api/plans/([^/]+)/review', async ({ params, body, session }) => {
     if (!passwordSet) throw new OrchError('plan review requires an authenticated operator session', 'foreman-operator-required');
-    const id = decodeURIComponent(params[0]);
+    const id = safeDecodeParam(params[0]);
     need(body.decision === 'approve' || body.decision === 'reject', 'decision must be "approve" or "reject"', 400);
     need(typeof body.headSha === 'string' && body.headSha.trim().length > 0, 'headSha is required', 400);
-    if (body.decision === 'reject') reasonOf(body);
+    const cleanReason = oneLineTextOf(body.reason, 'reason', body.decision === 'reject');
     const plan = fm.reviewPlan(store, id, {
       decision: body.decision,
       headSha: body.headSha.trim().toLowerCase(),
       receiptHash: typeof body.receiptHash === 'string' ? body.receiptHash.trim().toLowerCase() : null,
-      reason: body.reason === undefined || body.reason === null ? null : String(body.reason),
+      reason: cleanReason,
     }, `gui:${session.id}`);
     audit(session, 'plan:review', { plan: id, decision: body.decision, headSha: body.headSha }, true);
     return plan;
   });
   route('POST', '/api/plans/([^/]+)/abandon', async ({ params, body, session }) => {
-    const id = decodeURIComponent(params[0]);
-    const reason = body.reason === undefined || body.reason === null ? null : String(body.reason);
+    if (!passwordSet) throw new OrchError('abandoning a plan requires an authenticated operator session', 'foreman-operator-required');
+    const id = safeDecodeParam(params[0]);
+    const reason = oneLineTextOf(body.reason, 'reason', false);
     const plan = fm.abandonPlan(store, id, `gui:${session.id}`, reason, { force: body.force === true });
     audit(session, 'plan:abandon', { plan: id, force: body.force === true }, true, reason ? { reason } : {});
     return plan;
   });
   route('POST', '/api/plans/([^/]+)/fix-item', async ({ params, body, session }) => {
-    const id = decodeURIComponent(params[0]);
+    if (!passwordSet) throw new OrchError('adding a fix item requires an authenticated operator session', 'foreman-operator-required');
+    const id = safeDecodeParam(params[0]);
     need(body.item && typeof body.item === 'object' && !Array.isArray(body.item), 'item must be an object', 400);
     const res = fm.addPlanFixItem(store, id, body.item, `gui:${session.id}`);
     audit(session, 'plan:fix-item', { plan: id, item: res.item.id }, true);
     return res;
   });
   route('POST', '/api/plans/([^/]+)/feedback-resolve', async ({ params, body, session }) => {
-    const id = decodeURIComponent(params[0]);
+    if (!passwordSet) throw new OrchError('resolving PR feedback requires an authenticated operator session', 'foreman-operator-required');
+    const id = safeDecodeParam(params[0]);
     need(typeof body.headSha === 'string' && body.headSha.trim().length > 0, 'headSha is required', 400);
-    const note = body.note === undefined || body.note === null ? null : String(body.note);
+    const note = oneLineTextOf(body.note, 'note', false);
     const plan = fm.resolvePlanFeedback(store, id, { headSha: body.headSha.trim().toLowerCase(), note }, `gui:${session.id}`);
     audit(session, 'plan:feedback-resolve', { plan: id, headSha: body.headSha }, true);
     return plan;
@@ -620,8 +649,10 @@ export async function startGui(options = {}) {
     } catch (error) {
       if (error instanceof HttpError) return send(res, error.status, { error: error.message, code: error.code });
       if (error instanceof OrchError) {
-        const refused = error.code === 'foreman-bad-item';
-        return send(res, refused ? 422 : 409, { error: error.message, code: error.code, details: /** @type {any} */ (error).details ?? null });
+        const status = error.code === 'foreman-bad-item' ? 422
+          : (error.code === 'foreman-no-plan' || error.code === 'foreman-no-item') ? 404
+            : 409;
+        return send(res, status, { error: error.message, code: error.code, details: /** @type {any} */ (error).details ?? null });
       }
       log(`unexpected error on ${req.method} ${url.pathname}: ${error && error.stack ? error.stack : error}`);
       return send(res, 500, { error: 'unexpected error (see the server log)' });

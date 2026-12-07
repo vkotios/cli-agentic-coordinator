@@ -164,6 +164,22 @@ test('integration settings: auth required, version checked, boolean enforced, au
   assert.equal(refused.status, 409);
   assert.equal((await refused.json()).code, 'foreman-operator-required');
 
+  // M2: plan delivery mutations are also refused when no GUI password is configured
+  for (const [routePath, payload] of [
+    ['/api/plans/alpha-plan-0001/review', { decision: 'approve', headSha: 'a'.repeat(40), receiptHash: 'b'.repeat(64) }],
+    ['/api/plans/alpha-plan-0001/feedback-resolve', { headSha: 'a'.repeat(40), note: 'ok' }],
+    ['/api/plans/alpha-plan-0001/abandon', { reason: 'nope' }],
+    ['/api/plans/alpha-plan-0001/fix-item', { item: { title: 'x' } }],
+  ]) {
+    const r = await fetch(`${open.base}${routePath}`, {
+      method: 'POST',
+      headers: { cookie: `orch_session=${token}`, 'x-csrf-token': session.csrf, 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(r.status, 409, String(routePath));
+    assert.equal((await r.json()).code, 'foreman-operator-required', String(routePath));
+  }
+
   const authed = await withGui(t, 'integration-authed', { password: true, setup: async root => {
     const store = Store.open(root);
     try {
@@ -190,11 +206,33 @@ test('integration settings: auth required, version checked, boolean enforced, au
     const actions = store.events().filter((e) => e.kind === 'gui-action' && e.data?.action === 'integration-setting');
     assert.equal(actions.length, 1, 'one audit entry');
     assert.match(actions[0].actor, /^gui:/);
-    // An scp-like url loses its user part too.
-    saveSettings(store, { delivery: { enabled: true, remote: 'origin', url: 'git@example.invalid:org/repo.git', projects: { alpha: {} } } }, 'test');
+    // An scp-like url loses its user part too (global & per-project).
+    saveSettings(store, {
+      delivery: {
+        enabled: true,
+        remote: 'origin',
+        url: 'git@example.invalid:org/repo.git',
+        projects: { alpha: { url: 'deploy@example.invalid:org/alpha.git' } },
+      },
+    }, 'test');
   } finally { store.close(); }
   const again = (await b.get('/api/foreman/integration')).json;
   assert.equal(again.delivery.url, 'example.invalid:org/repo.git', 'scp-like userinfo is stripped');
+  assert.equal(again.delivery.projects.alpha.url, 'example.invalid:org/alpha.git');
+
+  // M1: Posting back the redacted scp URL on an unrelated toggle save succeeds and preserves original git@ URLs
+  const roundTrip = await b.post('/api/foreman/integration', {
+    version: again.version,
+    integratePlanItems: false,
+    delivery: again.delivery,
+  });
+  assert.equal(roundTrip.status, 200, roundTrip.text);
+  const storeAfter = Store.open(authed.root);
+  try {
+    const dAfter = readSettings(storeAfter).delivery;
+    assert.equal(dAfter.url, 'git@example.invalid:org/repo.git');
+    assert.equal(dAfter.projects.alpha.url, 'deploy@example.invalid:org/alpha.git');
+  } finally { storeAfter.close(); }
 });
 
 test('gui: a LAN address is never served without a password, loopback may be', async (t) => {
@@ -567,6 +605,28 @@ test('gui plan delivery routes and integration delivery settings (L7-3, D5)', as
   const shown = await b.get(`/api/plans/${encodeURIComponent(planId)}`);
   assert.equal(shown.status, 200);
   assert.equal(shown.json.plan.state, 'plan-review');
+
+  const missingPlan = await b.get('/api/plans/alpha-plan-9999');
+  assert.equal(missingPlan.status, 404);
+  const badParam = await b.get('/api/plans/%E0');
+  assert.equal(badParam.status, 400);
+
+  const tooLongReason = await b.post(`/api/plans/${encodeURIComponent(planId)}/review`, { decision: 'reject', headSha: B, reason: 'x'.repeat(201) });
+  assert.equal(tooLongReason.status, 400);
+  const multilineNote = await b.post(`/api/plans/${encodeURIComponent(planId)}/feedback-resolve`, { headSha: B, note: 'a\nb' });
+  assert.equal(multilineNote.status, 400);
+
+  const rejectedPlan = await b.post(`/api/plans/${encodeURIComponent(planId)}/review`, { decision: 'reject', headSha: B, reason: 'rework needed' });
+  assert.equal(rejectedPlan.status, 200, rejectedPlan.text);
+  assert.equal(rejectedPlan.json.state, 'integrating');
+  const sRe = Store.open(root);
+  try {
+    sRe.setPlanReview(planId, {
+      headSha: B,
+      receipt: { planId, headSha: B, receiptHash, seniorReview: { required: true, verdict: 'pending', triggers: ['risk-path'] } },
+      actor: 'foreman',
+    });
+  } finally { sRe.close(); }
 
   const approved = await b.post(`/api/plans/${encodeURIComponent(planId)}/review`, { decision: 'approve', headSha: B, receiptHash });
   assert.equal(approved.status, 200, approved.text);

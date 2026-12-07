@@ -45,7 +45,7 @@ test('CLI foreman settings supports --delivery (with L7-3 project check) and --i
     '--integrate-plan-items', 'true',
     '--delivery', JSON.stringify({
       enabled: true,
-      url: 'https://github.com/org/repo.git',
+      url: 'https://ghp_SECRET@github.com/org/repo.git',
       seniorReviewMode: 'always',
       merge: 'auto',
       reviewAgents: ['coderabbitai[bot]'],
@@ -61,16 +61,32 @@ test('CLI foreman settings supports --delivery (with L7-3 project check) and --i
   assert.equal(parsed.delivery.enabled, true);
   assert.equal(parsed.delivery.seniorReviewMode, 'always');
   assert.equal(parsed.delivery.merge, 'auto');
+  assert.equal(parsed.delivery.url, 'https://github.com/org/repo.git', 'CLI settings output redacts URL userinfo (m8)');
 
   const verifyStore = Store.open(root);
   try {
     const s = readSettings(verifyStore);
     assert.equal(s.integratePlanItems, true);
-    assert.equal(s.delivery.url, 'https://github.com/org/repo.git');
+    assert.equal(s.delivery.url, 'https://ghp_SECRET@github.com/org/repo.git');
     assert.deepEqual(s.delivery.ownerLogins, ['vkotios']);
   } finally {
     verifyStore.close();
   }
+
+  // m10: settings supports @file and surfaces invalid JSON/arg details cleanly
+  const deliveryFile = path.join(root, 'delivery.json');
+  fs.writeFileSync(deliveryFile, JSON.stringify({ draft: true }));
+  const fromFile = await orch(['foreman', 'settings', '--state-root', root, '--delivery', `@${deliveryFile}`, '--json']);
+  assert.equal(fromFile.code, 0, fromFile.stderr);
+  assert.equal(JSON.parse(fromFile.stdout).delivery.draft, true);
+
+  const badDeliveryJson = await orch(['foreman', 'settings', '--state-root', root, '--delivery', '{bad', '--json']);
+  assert.notEqual(badDeliveryJson.code, 0);
+  assert.match(badDeliveryJson.stderr + badDeliveryJson.stdout, /--delivery must be valid JSON \(/);
+
+  const badIntegrateFlag = await orch(['foreman', 'settings', '--state-root', root, '--integrate-plan-items', 'maybe', '--json']);
+  assert.notEqual(badIntegrateFlag.code, 0);
+  assert.match(badIntegrateFlag.stderr + badIntegrateFlag.stdout, /--integrate-plan-items must be true or false/);
 });
 
 test('CLI foreman plan show, review (approve/reject), fix-item, feedback-resolve, and abandon', async (t) => {
@@ -144,7 +160,7 @@ test('CLI foreman plan show, review (approve/reject), fix-item, feedback-resolve
   s3.recordPlanPr(sub.plan.id, {
     prNumber: 77,
     headSha: B,
-    url: 'https://github.com/org/repo/pull/77',
+    url: 'https://tok_SECRET@github.com/org/repo/pull/77',
     repo: 'org/repo',
     provider: 'github-gh',
     delivery: dPr.id,
@@ -152,13 +168,55 @@ test('CLI foreman plan show, review (approve/reject), fix-item, feedback-resolve
     approvedReviewHash: receiptHash,
     actor: 'foreman',
   });
-  s3.kvSet(`plan-pr-feedback:${sub.plan.id}`, JSON.stringify({ round: 1, seenIds: ['comment:1'], lastHeadSha: B, pendingBlocking: true }));
+  s3.kvSet(`plan-pr-feedback:${sub.plan.id}`, JSON.stringify({
+    round: 1,
+    seenIds: ['comment:1'],
+    lastHeadSha: B,
+    pendingBlocking: true,
+    pendingItems: [{ id: 'c1', kind: 'issue-comment', author: 'bot', body: 'INJECT_RAW_SECRET_BODY' }],
+    items: [{ id: 'c1', kind: 'issue-comment', author: 'bot', path: 'src/a.mjs', line: 1 }],
+    fenced: { prompt: '<fenced c1>' },
+  }));
   s3.close();
 
+  // M3 & m8: plan show omits raw pendingItems.body and redacts pr.url userinfo
+  const shownOpen = await orch(['foreman', 'plan', 'show', sub.plan.id, '--state-root', root, '--json']);
+  assert.equal(shownOpen.code, 0, shownOpen.stderr);
+  const openObj = JSON.parse(shownOpen.stdout);
+  assert.equal(openObj.pr.url, 'https://github.com/org/repo/pull/77');
+  assert.equal(openObj.feedback.pendingItems, undefined);
+  assert.equal(openObj.feedback.seenIds, undefined);
+  assert.equal(JSON.stringify(openObj.feedback).includes('INJECT_RAW_SECRET_BODY'), false);
+
+  // m12: feedback-resolve normalizes uppercase --head
   const resolvedFb = await orch([
-    'foreman', 'plan', 'feedback-resolve', sub.plan.id, '--head', B, '--note', 'handled in followup', '--by', 'owner', '--state-root', root, '--json',
+    'foreman', 'plan', 'feedback-resolve', sub.plan.id, '--head', B.toUpperCase(), '--note', 'handled in followup', '--by', 'owner', '--state-root', root,
   ]);
   assert.equal(resolvedFb.code, 0, resolvedFb.stderr);
+  assert.match(resolvedFb.stdout, new RegExp(B));
+
+  // plan review error cases
+  assert.notEqual((await orch(['foreman', 'plan', 'review', sub.plan.id, '--approve', '--reject', '--head', B, '--state-root', root])).code, 0);
+  assert.notEqual((await orch(['foreman', 'plan', 'review', sub.plan.id, '--head', B, '--state-root', root])).code, 0);
+  assert.notEqual((await orch(['foreman', 'plan', 'review', sub.plan.id, '--approve', '--state-root', root])).code, 0);
+
+  // m9: fix-item --item refuses local file paths as invalid JSON, while --file reads them
+  const fixFile = path.join(root, 'fix.json');
+  const fixPayload = {
+    title: 'Fix typo from file',
+    handoff: 'Fix typo',
+    allowlist: ['src/fix-file.mjs'],
+    acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
+    task: fixtureTask(),
+  };
+  fs.writeFileSync(fixFile, JSON.stringify(fixPayload));
+  const fixPathRejected = await orch(['foreman', 'plan', 'fix-item', sub.plan.id, '--item', fixFile, '--state-root', root]);
+  assert.notEqual(fixPathRejected.code, 0);
+  assert.match(fixPathRejected.stderr + fixPathRejected.stdout, /not valid JSON/);
+
+  const fixFromFile = await orch(['foreman', 'plan', 'fix-item', sub.plan.id, '--file', fixFile, '--by', 'foreman', '--state-root', root, '--json']);
+  assert.equal(fixFromFile.code, 0, fixFromFile.stderr);
+  assert.equal(JSON.parse(fixFromFile.stdout).item.plan_id, sub.plan.id);
 
   const fixAdded = await orch([
     'foreman', 'plan', 'fix-item', sub.plan.id,
@@ -197,10 +255,10 @@ test('MCP L7 plan tools map to CLI argvs and foreman_items covers all states (L7
     'foreman_plan_review',
     'foreman_plan_abandon',
     'foreman_plan_fix_item',
-    'foreman_plan_feedback_resolve',
   ]) {
     assert.ok(Object.hasOwn(TOOLS, name), `missing MCP tool ${name}`);
   }
+  assert.equal(Object.hasOwn(TOOLS, 'foreman_plan_feedback_resolve'), false, 'feedback_resolve must stay owner-only');
 
   assert.deepEqual(toArgv('foreman_plan_list', { project: 'alpha' }), ['plan', 'list', '--project', 'alpha']);
   assert.deepEqual(toArgv('foreman_plan_show', { plan: 'alpha-plan-0001' }), ['plan', 'show', 'alpha-plan-0001']);
@@ -211,10 +269,6 @@ test('MCP L7 plan tools map to CLI argvs and foreman_items covers all states (L7
   assert.deepEqual(
     toArgv('foreman_plan_abandon', { plan: 'alpha-plan-0001', reason: 'superseded', force: true, by: 'owner' }),
     ['plan', 'abandon', 'alpha-plan-0001', '--reason', 'superseded', '--force', '--by', 'owner'],
-  );
-  assert.deepEqual(
-    toArgv('foreman_plan_feedback_resolve', { plan: 'alpha-plan-0001', head: 'a'.repeat(40), note: 'done', by: 'owner' }),
-    ['plan', 'feedback-resolve', 'alpha-plan-0001', '--head', 'a'.repeat(40), '--note', 'done', '--by', 'owner'],
   );
 
   const errMissingHead = await callTool('foreman_plan_review', { plan: 'alpha-plan-0001', approve: true });

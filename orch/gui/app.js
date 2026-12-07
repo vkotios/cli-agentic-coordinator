@@ -9,16 +9,33 @@ let epoch = 0;          // bumps on sign-in/out so a late response never repopul
 let timer = null;
 let busy = false;       // a refresh is in flight (polls never overlap)
 let lastHtml = '';      // the rendered screen; an unchanged poll leaves the DOM alone
-const ui = { expanded: new Set(), expandedPlans: new Set(), project: '', state: '', runDetail: null, stream: 'stdout', job: null, preview: null };
+let authHasPassword = false;
+let deliveryFormDirty = false;
+const ui = { expanded: new Set(), expandedPlans: new Set(), focusPlan: null, project: '', state: '', runDetail: null, stream: 'stdout', job: null, preview: null };
 
 function applyHashRoute() {
   const raw = (window.location.hash || '').replace(/^#/, '');
-  if (raw.startsWith('item=')) {
-    const id = decodeURIComponent(raw.slice(5));
-    if (id) { screen = 'queue'; ui.expanded.add(id); screenChanged = true; }
-  } else if (raw.startsWith('plan=')) {
-    const id = decodeURIComponent(raw.slice(5));
-    if (id) { screen = 'overview'; ui.expandedPlans.add(id); screenChanged = true; }
+  try {
+    if (raw.startsWith('item=')) {
+      const id = decodeURIComponent(raw.slice(5));
+      if (id) {
+        screen = 'queue';
+        ui.project = '';
+        ui.state = '';
+        ui.expanded.add(id);
+        screenChanged = true;
+      }
+    } else if (raw.startsWith('plan=')) {
+      const id = decodeURIComponent(raw.slice(5));
+      if (id) {
+        screen = 'overview';
+        ui.expandedPlans.add(id);
+        ui.focusPlan = id;
+        screenChanged = true;
+      }
+    }
+  } catch {
+    // Ignore malformed percent-encoding in hash fragments (m3).
   }
 }
 window.addEventListener('hashchange', () => { applyHashRoute(); if (!$('app').hidden) refresh(true); });
@@ -63,6 +80,7 @@ async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
   if (!response.ok) {
     if (response.status === 401) signedOut('Session expired. Sign in again.');
     const error = new Error(data.error || `HTTP ${response.status}`);
+    error.code = data.code || null;
     error.details = data.details || null;
     throw error;
   }
@@ -72,13 +90,14 @@ async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
 // ---- dialog ----------------------------------------------------------------------------------
 
 let resolveDialog = null;
-function ask({ title, text, action = 'Continue', detail = null, reason = false }) {
+function ask({ title, text, action = 'Continue', detail = null, reason = false, maxLength = 500 }) {
   if (resolveDialog) return Promise.resolve(null);
   $('confirm-title').textContent = title;
   $('confirm-text').textContent = text;
   $('confirm-detail').hidden = !detail;
   $('confirm-detail').textContent = detail || '';
   $('confirm-reason-field').hidden = !reason;
+  $('confirm-reason').maxLength = maxLength;
   $('confirm-reason').value = '';
   $('confirm-accept').textContent = action;
   $('confirm-accept').disabled = reason;
@@ -102,7 +121,13 @@ async function act(label, fn) {
     if (my === epoch) { notice(typeof label === 'function' ? label(result) : label); await refresh(true); }
     return result;
   } catch (error) {
-    if (my === epoch) notice(error.details?.length ? `${error.message}` : error.message);
+    if (my === epoch) {
+      if (error.code === 'foreman-plan-delivering') {
+        notice(`Cannot modify while a plan for this goal is delivering; abandon the plan first or wait for it to merge. (${error.message})`);
+      } else {
+        notice(error.details?.length ? `${error.message}` : error.message);
+      }
+    }
     return null;
   }
 }
@@ -142,7 +167,7 @@ $('login-form').addEventListener('submit', async (event) => {
 $('signout').onclick = async () => { try { await api('/api/auth/logout', {}); } catch { /* signing out anyway */ } signedOut('Signed out.'); };
 
 let screenChanged = true;
-for (const tab of document.querySelectorAll('.tab')) tab.addEventListener('click', () => { screen = tab.dataset.screen; ui.runDetail = null; screenChanged = true; refresh(true); });
+for (const tab of document.querySelectorAll('.tab')) tab.addEventListener('click', () => { screen = tab.dataset.screen; ui.runDetail = null; deliveryFormDirty = false; screenChanged = true; refresh(true); });
 
 // ---- screens ---------------------------------------------------------------------------------
 
@@ -152,12 +177,24 @@ async function refresh(force) {
   const my = epoch;
   try {
     for (const tab of document.querySelectorAll('.tab')) tab.setAttribute('aria-current', String(tab.dataset.screen === screen));
-    // A form the person is typing in is never rebuilt under them.
-    if (!force && document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName) && $('screen').contains(document.activeElement)) return;
+    // A form the person is typing in or a dirty delivery form is never rebuilt under them.
+    if (!force && ((screen === 'overview' && deliveryFormDirty) || (document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName) && $('screen').contains(document.activeElement)))) return;
     const view = await ({ overview, queue, claims, runs, worktrees }[screen])();
     // Replace the DOM only when something changed: a button must not be swapped between the pointer
     // going down and coming up, and a poll should not flicker.
     if (my === epoch && (force && screenChanged || view.outerHTML !== lastHtml)) { $('screen').replaceChildren(view); lastHtml = view.outerHTML; }
+    if (my === epoch && screen === 'overview' && ui.focusPlan) {
+      const focusId = ui.focusPlan;
+      ui.focusPlan = null;
+      const target = document.getElementById(`plan-${focusId}`);
+      if (target) {
+        target.classList.add('highlight');
+        target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      } else {
+        ui.expandedPlans.delete(focusId);
+        notice(`Plan ${focusId} not found.`);
+      }
+    }
     screenChanged = false;
     $('connection').textContent = 'CONNECTED'; $('connection').className = 'badge';
   } catch (error) {
@@ -216,18 +253,34 @@ async function overview() {
   const planDetails = new Map(await Promise.all(plans.filter((p) => ui.expandedPlans.has(p.id)).map(async (p) => [p.id, await api(`/api/plans/${encodeURIComponent(p.id)}`).catch(() => null)])));
   const delivery = integration.delivery || {};
   const registeredProjectIds = integration.registeredProjects || o.projects.map((p) => p.id);
+  const initialDeliveryUrl = delivery.url || '';
+  const markDeliveryDirty = () => { deliveryFormDirty = true; };
+  const bindDirty = (node, eventName = 'input') => { node.addEventListener(eventName, markDeliveryDirty); return node; };
+  integrate.control.addEventListener('change', markDeliveryDirty);
   const deliveryEnabled = switchField('Enable delivery', delivery.enabled === true);
+  deliveryEnabled.control.addEventListener('change', markDeliveryDirty);
   const deliveryDraft = switchField('Create PRs as drafts', delivery.draft === true);
-  const deliveryRemote = el('input', { value: delivery.remote || 'origin', 'aria-label': 'Delivery remote' });
-  const deliveryUrl = el('input', { value: delivery.url || '', placeholder: 'https://github.com/org/repo.git', 'aria-label': 'Delivery URL' });
-  const deliveryProvider = el('input', { value: delivery.provider || 'github-gh', 'aria-label': 'Delivery provider' });
-  const deliveryMerge = el('select', { 'aria-label': 'Merge policy' }, ['owner', 'auto'].map((m) => el('option', { value: m, text: m, selected: m === (delivery.merge || 'owner') })));
-  const deliveryReviewMode = el('select', { 'aria-label': 'Senior review mode' }, ['auto', 'always'].map((m) => el('option', { value: m, text: m, selected: m === (delivery.seniorReviewMode || 'auto') })));
-  const deliveryReviewFiles = el('input', { type: 'number', min: '1', max: '500', value: String(delivery.seniorReviewFiles ?? 20), 'aria-label': 'Senior review file threshold' });
-  const deliveryFeedbackRounds = el('input', { type: 'number', min: '1', max: '10', value: String(delivery.prFeedbackRounds ?? 3), 'aria-label': 'PR feedback rounds' });
-  const deliveryAgents = el('input', { value: (delivery.reviewAgents || []).join(', '), placeholder: 'coderabbitai[bot], ...', 'aria-label': 'Review agents' });
-  const deliveryOwners = el('input', { value: (delivery.ownerLogins || []).join(', '), placeholder: 'owner login(s)', 'aria-label': 'Owner logins' });
-  const deliveryProjects = registeredProjectIds.map((pid) => ({ id: pid, ...switchField(pid, Boolean(delivery.projects && Object.hasOwn(delivery.projects, pid))) }));
+  deliveryDraft.control.addEventListener('change', markDeliveryDirty);
+  const deliveryRemote = bindDirty(el('input', { value: delivery.remote || 'origin', 'aria-label': 'Delivery remote' }));
+  const deliveryUrl = bindDirty(el('input', { value: initialDeliveryUrl, placeholder: 'https://github.com/org/repo.git', 'aria-label': 'Delivery URL' }));
+  const deliveryProvider = bindDirty(el('input', { value: delivery.provider || 'github-gh', 'aria-label': 'Delivery provider' }));
+  const deliveryMerge = bindDirty(el('select', { 'aria-label': 'Merge policy' }, ['owner', 'auto'].map((m) => el('option', { value: m, text: m, selected: m === (delivery.merge || 'owner') }))), 'change');
+  const deliveryReviewMode = bindDirty(el('select', { 'aria-label': 'Senior review mode' }, ['auto', 'always'].map((m) => el('option', { value: m, text: m, selected: m === (delivery.seniorReviewMode || 'auto') }))), 'change');
+  const deliveryReviewFiles = bindDirty(el('input', { type: 'number', min: '1', max: '500', value: String(delivery.seniorReviewFiles ?? 20), 'aria-label': 'Senior review file threshold' }));
+  const deliveryFeedbackRounds = bindDirty(el('input', { type: 'number', min: '1', max: '10', value: String(delivery.prFeedbackRounds ?? 3), 'aria-label': 'PR feedback rounds' }));
+  const deliveryAgents = bindDirty(el('input', { value: (delivery.reviewAgents || []).join(', '), placeholder: 'coderabbitai[bot], ...', 'aria-label': 'Review agents' }));
+  const deliveryOwners = bindDirty(el('input', { value: (delivery.ownerLogins || []).join(', '), placeholder: 'owner login(s)', 'aria-label': 'Owner logins' }));
+  const deliveryProjects = registeredProjectIds.map((pid) => {
+    const sw = switchField(pid, Boolean(delivery.projects && Object.hasOwn(delivery.projects, pid)));
+    sw.control.addEventListener('change', markDeliveryDirty);
+    const existingMerge = delivery.projects?.[pid]?.merge || 'inherit';
+    const mergeSel = bindDirty(el('select', { 'aria-label': `Merge policy for ${pid}` }, ['inherit', 'owner', 'auto'].map((m) => el('option', { value: m, text: m === 'inherit' ? 'inherit default' : m, selected: m === existingMerge }))), 'change');
+    return { id: pid, ...sw, mergeSel, row: el('div', { class: 'row' }, sw.view, mergeSel) };
+  });
+  const withBusyButton = (btn, fn) => async () => {
+    btn.disabled = true;
+    try { await fn(); } finally { if (btn.isConnected) btn.disabled = false; }
+  };
   const planRows = plans.map((p) => {
     const open = ui.expandedPlans.has(p.id);
     const detail = planDetails.get(p.id);
@@ -238,38 +291,55 @@ async function overview() {
     if (open && detail) {
       const prHref = safeExternalHref(detail.pr?.url);
       const awaitingReview = p.state === 'plan-review' || (p.state === 'pr-open' && detail.deliveryState?.status === 'plan-review-required');
-      const livePlan = ['proposed', 'approved', 'integrating', 'plan-review', 'pr-open'].includes(p.state);
+      const livePlan = ['approved', 'integrating', 'plan-review', 'pr-open'].includes(p.state);
       const actionBtns = [];
-      if (awaitingReview && detail.receipt?.receiptHash && p.head_sha) {
-        actionBtns.push(el('button', { class: 'small', onclick: async () => {
+      if (authHasPassword && awaitingReview && detail.receipt?.receiptHash && p.head_sha) {
+        const approveBtn = el('button', { class: 'small' }, 'Approve review');
+        approveBtn.onclick = withBusyButton(approveBtn, async () => {
           const answer = await ask({ title: `Approve senior review for ${p.id}?`, text: `Type the receipt sha256 (${detail.receipt.receiptHash}) to approve head ${p.head_sha.slice(0, 8)}.`, action: 'Approve review', detail: JSON.stringify(detail.receipt, null, 2), reason: true });
           if (answer) await act(`Senior review approved for ${p.id}.`, () => api(`/api/plans/${encodeURIComponent(p.id)}/review`, { decision: 'approve', headSha: p.head_sha, receiptHash: answer.reason }));
-        } }, 'Approve review'));
-        actionBtns.push(el('button', { class: 'danger small', onclick: async () => {
-          const answer = await ask({ title: `Reject senior review for ${p.id}?`, text: 'Record why this plan revision needs rework.', action: 'Reject review', reason: true });
+        });
+        const rejectBtn = el('button', { class: 'danger small' }, 'Reject review…');
+        rejectBtn.onclick = withBusyButton(rejectBtn, async () => {
+          const answer = await ask({ title: `Reject senior review for ${p.id}?`, text: 'Record why this plan revision needs rework.', action: 'Reject review', reason: true, maxLength: 200 });
           if (answer) await act(`Senior review rejected for ${p.id}.`, () => api(`/api/plans/${encodeURIComponent(p.id)}/review`, { decision: 'reject', headSha: p.head_sha, reason: answer.reason }));
-        } }, 'Reject review…'));
+        });
+        actionBtns.push(approveBtn, rejectBtn);
       }
-      if (detail.feedback?.pendingBlocking && p.head_sha) {
-        actionBtns.push(el('button', { class: 'secondary small', onclick: async () => {
-          const answer = await ask({ title: `Resolve PR feedback for ${p.id}?`, text: `Mark feedback resolved on head ${p.head_sha.slice(0, 8)}.`, action: 'Resolve feedback', reason: true });
+      if (authHasPassword && detail.feedback?.pendingBlocking && p.head_sha) {
+        const resolveBtn = el('button', { class: 'secondary small' }, 'Resolve feedback…');
+        resolveBtn.onclick = withBusyButton(resolveBtn, async () => {
+          const answer = await ask({ title: `Resolve PR feedback for ${p.id}?`, text: `Mark feedback resolved on head ${p.head_sha.slice(0, 8)}.`, action: 'Resolve feedback', reason: true, maxLength: 200 });
           if (answer) await act(`Feedback resolved for ${p.id}.`, () => api(`/api/plans/${encodeURIComponent(p.id)}/feedback-resolve`, { headSha: p.head_sha, note: answer.reason }));
-        } }, 'Resolve feedback…'));
+        });
+        actionBtns.push(resolveBtn);
       }
-      if (livePlan) {
-        actionBtns.push(el('button', { class: 'danger small', onclick: async () => {
-          const answer = await ask({ title: `Abandon plan ${p.id}?`, text: 'The plan becomes failed and stops dispatching.', action: 'Abandon plan', reason: true });
+      if (authHasPassword && livePlan) {
+        const abandonBtn = el('button', { class: 'danger small' }, 'Abandon…');
+        abandonBtn.onclick = withBusyButton(abandonBtn, async () => {
+          const answer = await ask({ title: `Abandon plan ${p.id}?`, text: 'The plan becomes failed and stops dispatching.', action: 'Abandon plan', reason: true, maxLength: 200 });
           if (answer) await act(`Plan ${p.id} abandoned.`, () => api(`/api/plans/${encodeURIComponent(p.id)}/abandon`, { reason: answer.reason }));
-        } }, 'Abandon…'));
+        });
+        actionBtns.push(abandonBtn);
       }
+      const intShaByItem = new Map();
+      for (const d of detail.deliveries || []) {
+        if (d.kind === 'integrate' && d.state === 'done' && d.item && (d.to_sha || d.target_sha)) {
+          intShaByItem.set(d.item, d.to_sha || d.target_sha);
+        }
+      }
+      const failedChecks = Array.isArray(detail.planChecks?.results)
+        ? detail.planChecks.results.filter((r) => !r.ok).map((r) => r.command || r.id).filter(Boolean)
+        : [];
       row.append(el('div', { class: 'detail' },
         el('div', { class: 'small', text: `branch ${p.branch || 'none'} · base ${p.base || 'none'} · head ${p.head_sha || 'none'}` }),
         prHref ? el('div', { class: 'small' }, 'PR: ', el('a', { href: prHref, target: '_blank', rel: 'noopener noreferrer', text: detail.pr.url })) : null,
         detail.deliveryState ? el('p', { class: 'error', text: `Delivery state (${detail.deliveryState.status}): ${detail.deliveryState.error || detail.deliveryState.reason || ''}` }) : null,
+        detail.planChecks ? el('div', { class: 'small', text: `Plan checks: ${detail.planChecks.ok ? 'passed' : 'failed'}${failedChecks.length ? ` (${failedChecks.join(', ')})` : ''}` }) : null,
         detail.receipt ? el('div', { class: 'small', text: `Receipt ${detail.receipt.receiptHash?.slice(0, 12) || '?'} · seniorReview: ${detail.receipt.seniorReview?.verdict || 'unknown'}${(detail.receipt.seniorReview?.triggers || []).length ? ` (${detail.receipt.seniorReview.triggers.join(', ')})` : ''}` }) : null,
-        detail.feedback?.pendingBlocking ? el('div', { class: 'small', text: `Pending PR feedback round ${detail.feedback.round} (${(detail.feedback.items || []).length} item(s))` }) : null,
-        el('div', { class: 'small', text: `Items (${detail.items.length}): ${detail.items.map((i) => `${i.id}:${i.state}`).join(', ') || 'none'}` }),
-        actionBtns.length ? el('div', { class: 'actions' }, actionBtns) : null));
+        detail.feedback?.pendingBlocking ? el('div', { class: 'small', text: `Pending PR feedback round ${detail.feedback.round}/${delivery.prFeedbackRounds ?? 3} (${(detail.feedback.items || []).length} item(s))` }) : null,
+        el('div', { class: 'small', text: `Items (${detail.items.length}): ${detail.items.map((i) => { const s = intShaByItem.get(i.id); return `${i.id}:${i.state}${s ? '@' + s.slice(0, 8) : ''}`; }).join(', ') || 'none'}` }),
+        actionBtns.length ? el('div', { class: 'actions' }, actionBtns) : (!authHasPassword && livePlan ? el('p', { class: 'small', text: 'Set a GUI password to run plan delivery actions.' }) : null)));
     }
     return row;
   });
@@ -337,33 +407,46 @@ async function overview() {
       el('label', {}, 'PR feedback rounds limit', deliveryFeedbackRounds),
       el('label', {}, 'Review agents (comma-separated)', deliveryAgents),
       el('label', {}, 'Owner logins (comma-separated)', deliveryOwners),
-      el('div', {}, el('span', { class: 'small', text: 'Delivery-enabled registered projects:' }), deliveryProjects.map((p) => p.view)),
+      el('div', {}, el('span', { class: 'small', text: 'Delivery-enabled registered projects (and per-project merge override):' }), deliveryProjects.map((p) => p.row)),
       el('button', { onclick: async () => {
         const prevProjects = delivery.projects || {};
         /** @type {Record<string, any>} */
         const nextProjects = {};
         for (const p of deliveryProjects) {
-          if (p.control.checked) nextProjects[p.id] = prevProjects[p.id] || {};
+          if (p.control.checked) {
+            const { url: _omittedRedactedUrl, ...restPrev } = prevProjects[p.id] || {};
+            if (p.mergeSel.value === 'inherit') delete restPrev.merge;
+            else restPrev.merge = p.mergeSel.value;
+            nextProjects[p.id] = restPrev;
+          }
         }
         const parseList = (raw) => raw.split(',').map((s) => s.trim()).filter(Boolean);
-        await act('Integration & delivery settings saved.', () => api('/api/foreman/integration', {
-          version: integration.version,
-          integratePlanItems: integrate.control.checked,
-          delivery: {
-            enabled: deliveryEnabled.control.checked,
-            draft: deliveryDraft.control.checked,
-            remote: deliveryRemote.value.trim() || 'origin',
-            url: deliveryUrl.value.trim() || null,
-            provider: deliveryProvider.value.trim() || 'github-gh',
-            merge: deliveryMerge.value,
-            seniorReviewMode: deliveryReviewMode.value,
-            seniorReviewFiles: Number(deliveryReviewFiles.value),
-            prFeedbackRounds: Number(deliveryFeedbackRounds.value),
-            reviewAgents: parseList(deliveryAgents.value),
-            ownerLogins: parseList(deliveryOwners.value),
-            projects: nextProjects,
-          },
-        }));
+        /** @type {Record<string, any>} */
+        const deliveryPatch = {
+          enabled: deliveryEnabled.control.checked,
+          draft: deliveryDraft.control.checked,
+          remote: deliveryRemote.value.trim() || 'origin',
+          provider: deliveryProvider.value.trim() || 'github-gh',
+          merge: deliveryMerge.value,
+          seniorReviewMode: deliveryReviewMode.value,
+          seniorReviewFiles: Number(deliveryReviewFiles.value),
+          prFeedbackRounds: Number(deliveryFeedbackRounds.value),
+          reviewAgents: parseList(deliveryAgents.value),
+          ownerLogins: parseList(deliveryOwners.value),
+          projects: nextProjects,
+        };
+        if (deliveryUrl.value.trim() !== initialDeliveryUrl) {
+          deliveryPatch.url = deliveryUrl.value.trim() || null;
+        }
+        await act('Integration & delivery settings saved.', async () => {
+          const res = await api('/api/foreman/integration', {
+            version: integration.version,
+            integratePlanItems: integrate.control.checked,
+            delivery: deliveryPatch,
+          });
+          deliveryFormDirty = false;
+          return res;
+        });
       } }, 'Save delivery settings')),
     card('Local lane', el('div', { class: 'big', text: `${lane.used}/${lane.total} permits used` }),
       el('p', { class: 'small', text: lane.permits.map((p) => `#${p.permit} ${p.state === 'free' ? 'free' : p.holder_run || p.state}`).join(' · ') })),
@@ -623,8 +706,15 @@ function previewView(p, by) {
 
 (async () => {
   try {
-    const response = await fetch('/api/auth/session', { credentials: 'same-origin' });
-    if (response.ok) await signedIn(await response.json());
+    const [cfgResp, sesResp] = await Promise.all([
+      fetch('/api/auth/config', { credentials: 'same-origin' }).catch(() => null),
+      fetch('/api/auth/session', { credentials: 'same-origin' }),
+    ]);
+    if (cfgResp && cfgResp.ok) {
+      const cfg = await cfgResp.json().catch(() => null);
+      authHasPassword = Boolean(cfg?.password);
+    }
+    if (sesResp.ok) await signedIn(await sesResp.json());
     else signedOut('');
   } catch { signedOut('The server is not reachable.'); }
 })();

@@ -26,7 +26,7 @@ const TOOL_NAMES = [
   'setup_repository_smoke','setup_repository_start','setup_repository_run','setup_repository_qualify','setup_repository_qualification','setup_repository_close',
   'setup_task_smoke','setup_task_start','setup_task_step','setup_task_qualify','setup_task_qualification','setup_task_close',
   'enqueue','foreman_status','foreman_items','foreman_checks','foreman_verdict','foreman_accept','foreman_plan_submit',
-  'foreman_plan_list','foreman_plan_show','foreman_plan_review','foreman_plan_abandon','foreman_plan_fix_item','foreman_plan_feedback_resolve',
+  'foreman_plan_list','foreman_plan_show','foreman_plan_review','foreman_plan_abandon','foreman_plan_fix_item',
   'foreman_review_show',
   'foreman_review_start','foreman_review_validate','foreman_review_skip_advice','foreman_review_diff',
   'foreman_review_override_pass','foreman_review_override_changes','foreman_superseded_list','foreman_superseded_cleanup',
@@ -323,8 +323,6 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   assert.equal(planRevErr.isError, true);
   const planFixErr = await srv.call('foreman_plan_fix_item', { plan: planId, item: '{}' });
   assert.equal(planFixErr.structuredContent.exit_code, 2);
-  const planFbErr = await srv.call('foreman_plan_feedback_resolve', { plan: planId, head: 'a'.repeat(40) });
-  assert.equal(planFbErr.isError, true);
   await cliJson(['foreman', 'goal', 'approve', 'g-plan', '--project', 'alpha'], c.env);
   await cliJson(['foreman', 'plan', 'approve', planId, '--sha', planSha], c.env);
   const planAbd = await srv.call('foreman_plan_abandon', { plan: planId, reason: 'mcp test cleanup', by: 'claude-code' });

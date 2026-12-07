@@ -563,7 +563,16 @@ test('deriveAttention surfaces plan-level plan-review, ci-failed, pr-feedback-li
     assert.equal(digestWithPlans.plans.planReview, 1);
     assert.equal(digestWithPlans.plans.prOpen, 1);
     assert.equal(digestWithPlans.plans.integrating, 1);
-    assert.match(formatDigestText(digestWithPlans), /Plans:.*integrating 1.*plan-review 1.*pr-open 1|Plans:/);
+    assert.match(formatDigestText(digestWithPlans), /^Plans: integrating 1, plan-review 1, pr-open 1$/m);
+    const emptyRoot = fresh('empty-digest');
+    try {
+      const emptyDigest = await buildDigest(emptyRoot.store, { stateRoot: emptyRoot.root }, { since: '24h' });
+      assert.equal(emptyDigest.plans.total, 0);
+      assert.match(formatDigestText(emptyDigest), /^Plans: none$/m);
+    } finally {
+      emptyRoot.store.close();
+      fs.rmSync(emptyRoot.root, { recursive: true, force: true });
+    }
 
     store.kvSet('plan-delivery-state:alpha-plan-0002', JSON.stringify({ status: 'pr-feedback-limit', at: '2026-12-01T12:00:00.000Z' }));
     const entries2 = await deriveAttention(store, { stateRoot: root, foremanRunning: true });

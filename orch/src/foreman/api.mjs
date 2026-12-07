@@ -154,13 +154,33 @@ export function abandonPlan(store, id, actor, reason = null, options = {}) {
   return store.abandonPlan(id, actor, reason, options);
 }
 
-/** Return a plan with its goal, items, deliveries, receipt, PR metadata, approval/rejection, feedback, checks, and delivery state. */
+/** Return a plan with its goal, items, deliveries, receipt, PR metadata, approval/rejection, redacted feedback, checks, and delivery state. */
 export function showPlan(store, id) {
   const plan = store.getPlan(id);
   if (!plan) throw new OrchError(`no such plan: ${id}`, 'foreman-no-plan');
   const goal = store.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal) ?? null;
   const items = store.listPlanItems(id);
   const deliveries = store.listDeliveries({ plan: id });
+  const rawFeedback = store.getPlanFeedback(id);
+  const feedback = rawFeedback
+    ? {
+      round: Number.isInteger(rawFeedback.round) ? rawFeedback.round : 0,
+      pendingBlocking: rawFeedback.pendingBlocking === true,
+      lastHeadSha: rawFeedback.lastHeadSha ?? null,
+      lastCountedHeadSha: rawFeedback.lastCountedHeadSha ?? null,
+      truncated: rawFeedback.truncated === true,
+      items: Array.isArray(rawFeedback.items)
+        ? rawFeedback.items.map((it) => ({
+          id: it.id,
+          kind: it.kind,
+          author: it.author ?? null,
+          path: it.path ?? null,
+          line: it.line ?? null,
+        }))
+        : [],
+      fenced: rawFeedback.fenced ?? null,
+    }
+    : null;
   return {
     plan,
     goal,
@@ -171,7 +191,7 @@ export function showPlan(store, id) {
     deliveryState: store.getPlanDeliveryState(id),
     approval: store.getPlanReviewApproval(id),
     rejection: store.getPlanReviewRejection(id),
-    feedback: store.getPlanFeedback(id),
+    feedback,
     planChecks: store.getPlanChecks(id),
   };
 }

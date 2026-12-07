@@ -394,14 +394,6 @@ export const TOOLS = {
     opts: { item: S('the fix work item as a JSON object string'), by: S('--by <who is adding it>') },
     required: ['item'],
   },
-  foreman_plan_feedback_resolve: {
-    cmd: 'foreman',
-    sub: ['plan', 'feedback-resolve'],
-    description: 'Mark pending PR feedback resolved on the current head SHA so delivery can proceed.',
-    pos: [{ key: 'plan', desc: 'the plan id', required: true }],
-    opts: { head: S('--head <sha>'), note: S('--note <one-line note>'), by: S('--by <who is resolving>') },
-    required: ['head'],
-  },
   foreman_checks: {
     cmd: 'foreman',
     sub: ['checks'],
