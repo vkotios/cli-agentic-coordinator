@@ -140,6 +140,9 @@ export class Dispatcher {
     // When each plan last had a seam attempt, for trying the deferred plans least
     // recently attempted first instead of in fixed candidate order. Same lifetime.
     this._seamLastAttempt = new Map();
+    // Same deferral/fairness tracking for deliveryTick (C1): one stuck plan never starves others.
+    this._deliveryDeferredStreak = new Map();
+    this._deliveryLastAttempt = new Map();
     this.cfg = loadConfig(stateRoot);
     this.dir = foremanDir(this.cfg.stateRoot);
   }
@@ -298,7 +301,11 @@ export class Dispatcher {
       const project = plan && this.store.getProject(plan.project);
       if (!plan || !project) continue;
       const deliv = deliveryFor(settings, plan.project);
-      await reconcilePlanDeliveries({ store: this.store, project, plan, delivery: deliv, actor, createProvider: providerFactory });
+      try {
+        await reconcilePlanDeliveries({ store: this.store, project, plan, delivery: deliv, actor, createProvider: providerFactory });
+      } catch (error) {
+        this.store.event('delivery-error', { actor, data: { plan: planId, error: String(error && error.message ? error.message : error).slice(0, 300) } });
+      }
     }
 
     const live = this.settings;
@@ -308,62 +315,114 @@ export class Dispatcher {
     const runPlanChecks = this.planChecksRunner ?? ((input) => this.runPlanTipChecks(input));
     const candidates = this.store.listPlans().filter((plan) =>
       ['integrating', 'plan-review', 'pr-open'].includes(plan.state) && integrationEnabledFor(live, plan.project));
-    const passiveActions = new Set(['not-ready', 'waiting-approval', 'review-rejected-waiting', 'wait-owner', 'waiting-checks', 'merge-queued', 'noop']);
+    const fresh = candidates.filter((plan) => (this._deliveryDeferredStreak.get(plan.id) ?? 0) === 0);
+    const deferred = candidates
+      .filter((plan) => (this._deliveryDeferredStreak.get(plan.id) ?? 0) > 0)
+      .sort((a, b) => (this._deliveryLastAttempt.get(a.id) ?? 0) - (this._deliveryLastAttempt.get(b.id) ?? 0));
 
-    for (const candidate of candidates) {
+    const passiveActions = new Set([
+      'not-ready', 'waiting-approval', 'review-rejected-waiting', 'wait-owner',
+      'waiting-checks', 'waiting-review-agents', 'waiting-fix-items', 'merge-queued', 'noop',
+    ]);
+    const progressActions = new Set([
+      'awaiting-plan-review', 'pr-opened', 'pushed-update', 'feedback-queued',
+      'merged', 'merged-externally', 'reconcile-merged',
+    ]);
+
+    for (const candidate of [...fresh, ...deferred]) {
       const current = this.settings;
       if (current.paused || current.integratePlanItems !== true) return;
       const deliv = deliveryFor(current, candidate.project);
       if (!deliv) continue;
       const project = this.store.getProject(candidate.project);
       if (!project) continue;
-      const result = await deliverPlanStep({
-        store: this.store,
-        project,
-        plan: candidate,
-        delivery: deliv,
-        settings: current,
-        actor,
-        runPlanChecks,
-        pushBranch,
-        createProvider: providerFactory,
-        now: this.now,
-      });
-      if (!passiveActions.has(result.action)) {
-        this.store.event('delivery-tick', {
+      let result;
+      try {
+        result = await deliverPlanStep({
+          store: this.store,
+          project,
+          plan: candidate,
+          delivery: deliv,
+          settings: current,
           actor,
-          data: {
-            plan: candidate.id,
-            ok: result.ok === true,
-            stage: result.stage,
-            action: result.action,
-            ...(result.prNumber ? { pr_number: result.prNumber } : {}),
-            ...(result.reason ? { reason: result.reason } : {}),
-          },
+          runPlanChecks,
+          pushBranch,
+          createProvider: providerFactory,
+          now: this.now,
+          skipReconcile: true,
         });
+      } catch (error) {
+        this._deliveryLastAttempt.set(candidate.id, this.now());
+        this._deliveryDeferredStreak.set(candidate.id, (this._deliveryDeferredStreak.get(candidate.id) ?? 0) + 1);
+        this.store.event('delivery-error', {
+          actor,
+          data: { plan: candidate.id, error: String(error && error.message ? error.message : error).slice(0, 300) },
+        });
+        continue;
+      }
+
+      if (passiveActions.has(result.action)) continue;
+
+      this.store.event('delivery-tick', {
+        actor,
+        data: {
+          plan: candidate.id,
+          ok: result.ok === true,
+          stage: result.stage,
+          action: result.action,
+          ...(result.prNumber ? { pr_number: result.prNumber } : {}),
+          ...(result.reason ? { reason: result.reason } : {}),
+        },
+      });
+      if (progressActions.has(result.action)) {
+        this._deliveryDeferredStreak.delete(candidate.id);
+        this._deliveryLastAttempt.delete(candidate.id);
         break;
       }
+      this._deliveryLastAttempt.set(candidate.id, this.now());
+      this._deliveryDeferredStreak.set(candidate.id, (this._deliveryDeferredStreak.get(candidate.id) ?? 0) + 1);
     }
   }
 
-  /** Run project setup + item command/validator checks on the plan tip commit in a temp worktree. */
+  /** Run project setup + item command/validator checks on the plan tip commit in a crash-recoverable temp worktree. */
   async runPlanTipChecks({ plan, project, items, settings }) {
     const actor = settings?.actor || 'foreman';
     const wp = `plan-checks-${plan.id}`;
     const slice = `checks-${String(plan.head_sha || '').slice(0, 8)}-${this.now()}`;
-    const claim = await this.call(['claim', wp, '--by', actor]);
-    if (!claim.ok) {
-      return { ok: false, results: [], error: claim.error || 'could not claim plan check slot' };
+    const scratchKey = `seam-scratch:${wp}`;
+    const writeScratch = (state, extra = {}) => {
+      try {
+        this.store.kvSet(scratchKey, JSON.stringify({ state, wp, slice, actor, ...extra }));
+      } catch { /* best-effort */ }
+    };
+    writeScratch('claiming');
+    let claim;
+    try {
+      claim = await this.call(['claim', wp, '--by', actor]);
+    } catch (error) {
+      return { ok: false, infraError: true, results: [], error: String(error?.message || error).slice(0, 300) };
+    }
+    if (!claim?.ok) {
+      if (claim?.exitCode === 3) {
+        try { this.store.kvDelete(scratchKey); } catch { /* ignore */ }
+      }
+      return { ok: false, infraError: true, results: [], error: claim?.error || 'could not claim plan check slot' };
     }
     const token = claim.out?.token ?? readClaim(this.cfg, wp)?.value?.token ?? null;
-    const bound = token ? { expectedClaimToken: token } : undefined;
+    if (!token) {
+      return { ok: false, infraError: true, results: [], error: 'claim succeeded without a claim token' };
+    }
+    writeScratch('claimed', { claimToken: token });
+    const bound = { expectedClaimToken: token };
     let worktreeId = null;
+    let setupDone = false;
     try {
       const wt = await this.call(['worktree', 'create', '--repo', project.repo, '--wp', wp, '--slice', slice, '--by', actor, '--base', plan.head_sha], bound);
       if (!wt.ok || !wt.out?.path) {
-        return { ok: false, results: [], error: wt.error || 'could not create plan check worktree' };
+        return { ok: false, infraError: true, results: [], error: wt.error || 'could not create plan check worktree' };
       }
       worktreeId = wt.out.id ?? worktreeRecordForDir(this.cfg, wt.out.path)?.id ?? null;
+      if (worktreeId) writeScratch('worktree', { claimToken: token, worktreeId });
       if (project.setup?.argv?.length) {
         const setupLog = path.join(this.dir, 'setup', `${plan.id}-tip-${this.now()}.log`);
         const setupRes = await runCheck(
@@ -371,9 +430,15 @@ export class Dispatcher {
           { root: wt.out.path, logFile: setupLog, defaultTimeoutS: project.setup.timeout_s ?? 300, maxLogBytes: settings.maxLogBytes, env: setupEnv() },
         );
         if (setupRes.status !== 'pass') {
-          return { ok: false, results: [{ id: 'setup', command: project.setup.argv.join(' '), ok: false }], error: `setup failed (${setupRes.status})` };
+          return {
+            ok: false,
+            infraError: true,
+            results: [{ id: 'setup', command: project.setup.argv.join(' '), ok: false }],
+            error: `setup failed (${setupRes.status})`,
+          };
         }
       }
+      setupDone = true;
       const seenCmd = new Set();
       const results = [];
       let allOk = true;
@@ -386,18 +451,30 @@ export class Dispatcher {
           seenCmd.add(sig);
           const logFile = path.join(this.dir, 'checks', `${plan.id}-${item.id}-${i}.log`);
           const res = await runCheck(chk, { root: wt.out.path, logFile, defaultTimeoutS: chk.timeout_s ?? settings.acceptanceTimeoutSeconds ?? 600, maxLogBytes: settings.maxLogBytes });
+          if (res.status === 'error') {
+            return { ok: false, infraError: true, results, error: res.error || 'acceptance check could not execute' };
+          }
           const ok = res.status === 'pass';
           results.push({ id: `${item.id}#${i + 1}`, command: chk.argv.join(' '), ok });
           if (!ok) allOk = false;
         }
       }
-      return { ok: allOk, results };
+      return { ok: allOk, infraError: false, results };
+    } catch (error) {
+      return { ok: false, infraError: !setupDone, results: [], error: String(error?.message || error).slice(0, 300) };
     } finally {
+      let removedOk = !worktreeId;
       if (worktreeId) {
-        try { await this.call(['worktree', 'remove', worktreeId, '--force', '--delete-branch', '--by', actor], bound); } catch { /* best-effort cleanup */ }
+        try {
+          const rm = await this.call(['worktree', 'remove', worktreeId, '--force', '--delete-branch', '--by', actor], bound);
+          removedOk = rm?.ok === true || (await this.locateWorktree({ wp, slice })) === null;
+        } catch {
+          removedOk = false;
+        }
       }
-      if (token) {
-        await this.releaseBound({ wp, actor, token });
+      const releasedOk = removedOk ? await this.releaseBound({ wp, actor, token }) : false;
+      if (removedOk && releasedOk) {
+        try { this.store.kvDelete(scratchKey); } catch { /* best-effort */ }
       }
     }
   }

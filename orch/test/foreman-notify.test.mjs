@@ -1136,6 +1136,15 @@ test('notifyTick delivers and deduplicates plan-level plan-review notifications 
     store.event('plan-review', { actor: 'foreman', data: { plan: 'alpha-plan-0001', project: 'alpha' } });
     const r3 = await notifyTick(store, { stateRoot: root }, settings, { foremanRunning: true, runToast: async (p) => { sent.push(p); } });
     assert.equal(r3.sent, 1);
+
+    // delivery-blocked and pr-feedback-pending also notify and deduplicate via their event kinds (D1)
+    store.q("INSERT INTO plans(id, project, goal, sha256, state, actor, at, branch, base, base_sha, head_sha, pr_number) VALUES (?,?,?,?,'pr-open','test',?,?,?,?,?,22)")
+      .run('alpha-plan-0002', 'alpha', 'g1', hash, '2026-12-01T11:00:00.000Z', 'orch/plan/alpha-plan-0002', 'main', 'a'.repeat(40), 'b'.repeat(40));
+    store.kvSet('plan-pr-feedback:alpha-plan-0002', JSON.stringify({ pendingBlocking: true, lastHeadSha: 'b'.repeat(40) }));
+    store.event('pr-feedback-received', { actor: 'foreman', data: { plan: 'alpha-plan-0002', count: 1, round: 1 } });
+    const r4 = await notifyTick(store, { stateRoot: root }, settings, { foremanRunning: true, runToast: async (p) => { sent.push(p); } });
+    assert.equal(r4.sent, 1);
+    assert.equal(sent.at(-1).reason, 'pr-feedback-pending');
   } finally {
     store.close();
     fs.rmSync(root, { recursive: true, force: true });

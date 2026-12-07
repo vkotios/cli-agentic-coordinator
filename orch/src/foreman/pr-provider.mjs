@@ -391,6 +391,27 @@ export function createGitHubGhProvider(options = {}) {
       return formatRepoArg(target);
     },
 
+    /** @param {{ head: string, base?: string | null, repo?: string | null }} input */
+    async findOpenPrByHead(input) {
+      if (!isPlainObject(input)) throw new Error('findOpenPrByHead input must be an object');
+      const head = assertSafeRef(input.head, 'head');
+      const base = input.base !== undefined && input.base !== null ? assertSafeRef(input.base, 'base') : null;
+      const repo = assertSafeRepo(input.repo);
+      const target = repo || defaultHostname ? await resolveApiTarget(repo) : null;
+      const repoArg = target ? formatRepoArg(target) : null;
+
+      const argv = ['pr', 'list', '--state', 'open', '--head', head, '--limit', '1', '--json', 'number'];
+      if (base) argv.push('--base', base);
+      if (repoArg) argv.push('--repo', repoArg);
+
+      const stdout = await runGh(argv);
+      const list = parseJsonOutput(stdout, 'gh pr list');
+      if (!Array.isArray(list) || list.length === 0) return null;
+      const num = list[0]?.number;
+      if (!Number.isSafeInteger(num) || num <= 0) return null;
+      return this.getPr({ number: num, ...(repoArg ? { repo: repoArg } : {}) });
+    },
+
     /** @param {{ head: string, base: string, title: string, body: string, draft?: boolean, repo?: string | null }} input */
     async createPr(input) {
       if (!isPlainObject(input)) throw new Error('createPr input must be an object');

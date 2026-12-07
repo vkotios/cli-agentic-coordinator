@@ -359,6 +359,8 @@ function eventKindsForEntry(entry) {
   if (entry.reason === 'pr-feedback-limit') {
     return ['pr-feedback-limit', 'item-parked', 'item-awaiting-validation', 'item-integration-pending'];
   }
+  if (entry.reason === 'pr-feedback-pending') return ['pr-feedback-received'];
+  if (entry.reason === 'delivery-blocked') return ['plan-review-rejected', 'delivery-tick', 'delivery-error'];
   if (entry.reason.startsWith('review-deferred:')) return ['review-deferred'];
   return [];
 }

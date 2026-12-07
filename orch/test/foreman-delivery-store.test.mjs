@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { TEST_ROOT } from './helpers.mjs';
 import { Store, SCHEMA_VERSION } from '../src/foreman/store.mjs';
 import { TRANSITIONS, STATES, LIVE_PLAN_STATES, isLivePlanState, DELIVERING_PLAN_STATES, isDeliveringPlanState, DELIVERY_EVENT_KINDS, validatePlan, planSha256, pathsOverlap } from '../src/foreman/schema.mjs';
-import { addProject, submitPlan, approvePlan, abandonPlan } from '../src/foreman/api.mjs';
+import { addProject, submitPlan, approvePlan, abandonPlan, addPlanFixItem, resolvePlanFeedback } from '../src/foreman/api.mjs';
 import { enqueueLegacyFixture, fixtureTask } from './foreman-fixtures.mjs';
 import { DEFAULT_SETTINGS, readSettings, saveSettings, validateDeliverySettings, deliveryFor, isDeliveryRemote } from '../src/foreman/settings.mjs';
 
@@ -1286,16 +1286,98 @@ test('Store L4-L6 delivery lifecycle: setPlanReview, approvePlanReview, rejectPl
     store.setPlanReview(res.plan.id, { headSha: b, receipt: pendingReceipt, actor: 'foreman' });
     assert.throws(() => store.approvePlanReview(res.plan.id, { headSha: b, receiptHash: 'd'.repeat(64), actor: 'owner' }), /mismatch/);
     store.approvePlanReview(res.plan.id, { headSha: b, receiptHash, actor: 'owner', reason: 'ship it' });
-    assert.equal(store.getPlanReceipt(res.plan.id).seniorReview.verdict, 'approved');
+    // Pending receipt stays immutable (D3) while signed approval lives in plan-review-approval
+    assert.equal(store.getPlanReceipt(res.plan.id).seniorReview.verdict, 'pending');
+    assert.equal(store.getPlanReceipt(res.plan.id).receiptHash, receiptHash);
+    assert.equal(store.getPlanReviewApproval(res.plan.id).actor, 'owner');
+
+    // recordPlanPr refuses mismatched expectedFromState and enforces required approval (S2)
+    const dBad = store.beginDelivery({ plan: res.plan.id, kind: 'pr', beforeSha: a, targetSha: b, data: { action: 'open' }, actor: 'foreman' });
+    assert.throws(
+      () => store.recordPlanPr(res.plan.id, { prNumber: 42, headSha: b, delivery: dBad.id, expectedFromState: 'integrating', actor: 'foreman' }),
+      /expected integrating/,
+    );
+    store.finishDelivery(dBad.id, 'abandoned', { reason: 'test' }, 'test');
 
     const dPr = store.beginDelivery({ plan: res.plan.id, kind: 'pr', beforeSha: a, targetSha: b, data: { action: 'open' }, actor: 'foreman' });
-    store.recordPlanPr(res.plan.id, { prNumber: 42, headSha: b, url: 'https://github.com/org/repo/pull/42', repo: 'org/repo', provider: 'github-gh', delivery: dPr.id, actor: 'foreman' });
+    store.recordPlanPr(res.plan.id, {
+      prNumber: 42,
+      headSha: b,
+      url: 'https://github.com/org/repo/pull/42',
+      repo: 'org/repo',
+      provider: 'github-gh',
+      delivery: dPr.id,
+      expectedFromState: 'plan-review',
+      approvedReviewHash: receiptHash,
+      actor: 'foreman',
+    });
     assert.equal(store.getPlan(res.plan.id).state, 'pr-open');
     assert.equal(store.getPlan(res.plan.id).pr_number, 42);
+    assert.equal(store.getPlanPr(res.plan.id).approvedReviewHash, receiptHash);
     assert.equal(store.getDelivery(dPr.id).state, 'done');
+
+    // addPlanFixItem attaches a fix item to pr-open plan and resolvePlanFeedback clears pendingBlocking (B1)
+    store.kvSet(`plan-pr-feedback:${res.plan.id}`, JSON.stringify({ round: 1, seenIds: [], pendingBlocking: true, lastHeadSha: b }));
+    resolvePlanFeedback(store, res.plan.id, { headSha: b, note: 'addressed out of band' }, 'owner');
+    assert.equal(store.getPlanFeedback(res.plan.id).pendingBlocking, false);
+
+    const fixAdded = addPlanFixItem(store, res.plan.id, {
+      title: 'Address edge case',
+      handoff: 'Fix edge case',
+      allowlist: ['a.mjs'],
+      acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
+      task: fixtureTask(),
+    }, 'foreman');
+    assert.equal(fixAdded.item.plan_id, res.plan.id);
+    assert.equal(fixAdded.item.state, 'ready');
+    // Move fix item to done so markPlanMerged can finish
+    store.q("UPDATE items SET state = 'done' WHERE id = ?").run(fixAdded.item.id);
 
     store.markPlanMerged(res.plan.id, { headSha: b, prNumber: 42, actor: 'foreman' });
     assert.equal(store.getPlan(res.plan.id).state, 'merged');
     assert.equal(store.getItem(item).state, 'done');
+  } finally { done(); }
+});
+
+test('deliveryFor re-validates corrupted persisted settings on read (B14) and supports ownerLogins (B5)', () => {
+  const { store, done } = fresh('delivery-for-reval');
+  try {
+    saveSettings(store, {
+      delivery: {
+        enabled: true,
+        ownerLogins: ['vkotios'],
+        projects: { alpha: { ownerLogins: ['vkotios', 'maintainer-two'] } },
+      },
+    }, 'test');
+    assert.deepEqual(deliveryFor(readSettings(store), 'alpha').ownerLogins, ['vkotios', 'maintainer-two']);
+
+    store.setSetting('foreman', {
+      delivery: {
+        enabled: true,
+        remote: '-bad',
+        url: 'http://insecure.invalid/repo.git',
+        draft: 'yes',
+        reviewAgents: ['bad login!', 'valid[bot]', 'valid[bot]'],
+        ownerLogins: ['-invalid'],
+        prFeedbackRounds: 99,
+        seniorReviewFiles: -5,
+        seniorReviewMode: 'invalid-mode',
+        provider: '../evil',
+        merge: 'anything',
+        projects: { alpha: { merge: 'magic', seniorReviewMode: 'bogus', provider: 'bad provider' } },
+      },
+    }, 'test');
+
+    const safe = deliveryFor(readSettings(store), 'alpha');
+    assert.equal(safe.remote, 'origin');
+    assert.equal(safe.url, null);
+    assert.equal(safe.draft, false);
+    assert.deepEqual(safe.reviewAgents, ['valid[bot]']);
+    assert.deepEqual(safe.ownerLogins, []);
+    assert.equal(safe.prFeedbackRounds, 3);
+    assert.equal(safe.seniorReviewFiles, 20);
+    assert.equal(safe.seniorReviewMode, 'auto');
+    assert.equal(safe.provider, 'github-gh');
+    assert.equal(safe.merge, 'owner');
   } finally { done(); }
 });

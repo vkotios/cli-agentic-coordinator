@@ -113,11 +113,38 @@ test('pushBranch rejects non-fast-forward remote divergence cleanly and redacts 
   assert.equal(badBranch.ok, false);
   if (badBranch.ok === false) assert.match(badBranch.reason, /invalid plan branch/);
 
-  const leakingRun = async () => ({ status: 1, stdout: '', stderr: 'fatal: unable to access https://tok:secret123@example.invalid/repo.git/', error: null, timedOut: false });
+  const leakingRun = async () => ({ status: 1, stdout: '', stderr: 'fatal: unable to access https://tok:secret123@example.invalid/repo.git/\x1b[31mboom\x1b[0m\u202e', error: null, timedOut: false });
   const leaked = await makePushBranch({ run: leakingRun })({ repo, remote: 'origin', url: OWNER_URL, branch, headSha });
   assert.equal(leaked.ok, false);
   if (leaked.ok === false) {
     assert.doesNotMatch(leaked.reason, /secret123/);
+    assert.doesNotMatch(leaked.reason, /[\x1b\u202e]/);
     assert.match(leaked.reason, /\[redacted\]@/);
+  }
+});
+
+test('pushBranch real git binary enforces protocol allowlist without test overrides', async (t) => {
+  const { bare, repo, headSha } = makeRepos(t);
+  const branch = 'orch/plan/alpha-plan-0003';
+  const res = await makePushBranch()({
+    repo,
+    remote: 'origin',
+    url: `file://${bare.replace(/\\/g, '/')}`,
+    branch,
+    headSha,
+  });
+  assert.equal(res.ok, false);
+
+  // Even if someone passes a real file path through a custom wrapper WITHOUT stripping protocol flags,
+  // git itself refuses file:// under GIT_ALLOW_PROTOCOL=https:ssh
+  const rawRes = await makePushBranch({
+    run: (args, options) => {
+      const cloned = args.map((a) => (a === OWNER_URL ? bare : a));
+      return spawnCapture('git', cloned, options);
+    },
+  })({ repo, remote: 'origin', url: OWNER_URL, branch, headSha });
+  assert.equal(rawRes.ok, false);
+  if (rawRes.ok === false) {
+    assert.match(rawRes.reason, /protocol|transport|not allowed/i);
   }
 });

@@ -53,6 +53,8 @@ export const ATTENTION_REASONS = Object.freeze([
   'integration-ci-failed',
   'plan-review',
   'pr-feedback-limit',
+  'pr-feedback-pending',
+  'delivery-blocked',
 ]);
 
 export const ATTENTION_ACTIONS = Object.freeze([
@@ -70,6 +72,7 @@ export const ATTENTION_ACTIONS = Object.freeze([
   'resolve-ci-failure',
   'review-plan',
   'resolve-pr-feedback',
+  'resolve-delivery',
 ]);
 
 /**
@@ -437,6 +440,11 @@ export async function deriveAttention(store, options = {}) {
     );
   }
 
+  const blockedStatuses = new Set([
+    'push-failed', 'pr-open-failed', 'pr-closed', 'base-mismatch',
+    'remote-head-diverged', 'merge-head-mismatch', 'merge-blocked',
+    'no-required-checks', 'stale-receipt',
+  ]);
   for (const plan of store.listPlans()) {
     const planTitle = `Plan ${plan.id}: ${plan.goal}`;
     const planFallback = plan.updated_at || plan.at;
@@ -457,7 +465,24 @@ export async function deriveAttention(store, options = {}) {
       continue;
     }
     if (plan.state === 'integrating' || plan.state === 'pr-open') {
+      const rejection = plan.state === 'integrating' ? parseJsonSafe(store.kvGet(`plan-review-rejected:${plan.id}`)) : null;
       const deliveryState = parseJsonSafe(store.kvGet(`plan-delivery-state:${plan.id}`));
+      const feedbackState = plan.state === 'pr-open' ? parseJsonSafe(store.kvGet(`plan-pr-feedback:${plan.id}`)) : null;
+      if (rejection?.headSha && rejection.headSha === plan.head_sha) {
+        pushUnique(
+          makeEntry({
+            id: `plan:${plan.id}:rejected`,
+            project: plan.project,
+            item: null,
+            title: planTitle,
+            reason: 'delivery-blocked',
+            action: 'resolve-delivery',
+            since: latestPlanEventAt(store, plan.id, ['plan-review-rejected'], rejection.at || planFallback),
+            guiBaseUrl,
+            extra: { plan: plan.id },
+          }),
+        );
+      }
       if (deliveryState?.status === 'ci-failed') {
         pushUnique(
           makeEntry({
@@ -482,6 +507,34 @@ export async function deriveAttention(store, options = {}) {
             reason: 'pr-feedback-limit',
             action: 'resolve-pr-feedback',
             since: latestPlanEventAt(store, plan.id, ['pr-feedback-limit'], deliveryState.at || planFallback),
+            guiBaseUrl,
+            extra: { plan: plan.id },
+          }),
+        );
+      } else if (deliveryState?.status && blockedStatuses.has(deliveryState.status)) {
+        pushUnique(
+          makeEntry({
+            id: `plan:${plan.id}:blocked`,
+            project: plan.project,
+            item: null,
+            title: planTitle,
+            reason: 'delivery-blocked',
+            action: 'resolve-delivery',
+            since: latestPlanEventAt(store, plan.id, ['delivery-tick', 'delivery-error'], deliveryState.at || planFallback),
+            guiBaseUrl,
+            extra: { plan: plan.id },
+          }),
+        );
+      } else if (feedbackState?.pendingBlocking === true && feedbackState?.lastHeadSha === plan.head_sha) {
+        pushUnique(
+          makeEntry({
+            id: `plan:${plan.id}:pr-feedback-pending`,
+            project: plan.project,
+            item: null,
+            title: planTitle,
+            reason: 'pr-feedback-pending',
+            action: 'resolve-pr-feedback',
+            since: latestPlanEventAt(store, plan.id, ['pr-feedback-received'], planFallback),
             guiBaseUrl,
             extra: { plan: plan.id },
           }),

@@ -23,7 +23,9 @@ function isSafePlanBranch(branch) {
 function cleanReason(value) {
   return String(value || 'git push failed')
     .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, '$1[redacted]@')
-    .replace(/[\r\n\0]+/g, ' ')
+    .replace(/[\p{Cc}\p{Cf}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
     .slice(0, 300);
 }
 

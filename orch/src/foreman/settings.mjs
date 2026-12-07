@@ -32,7 +32,7 @@ export const DEFAULT_SETTINGS = {
   /** Owner attention notifications (P2B-S2): opt-in toast/command channels, quiet hours, daily digest time, GUI base URL. */
   attention: { notify: { toast: false, command: null }, quietHours: null, digestTime: null, guiUrl: null },
   /** Plan delivery (L1): off until `enabled` is true and `projects` names the project. */
-  delivery: { enabled: false, remote: 'origin', url: null, draft: false, reviewAgents: ['coderabbitai[bot]', 'cubic-dev-ai[bot]'], prFeedbackRounds: 3, seniorReviewFiles: 20, seniorReviewMode: 'auto', provider: 'github-gh', merge: 'owner', projects: {} },
+  delivery: { enabled: false, remote: 'origin', url: null, draft: false, reviewAgents: ['coderabbitai[bot]', 'cubic-dev-ai[bot]'], ownerLogins: [], prFeedbackRounds: 3, seniorReviewFiles: 20, seniorReviewMode: 'auto', provider: 'github-gh', merge: 'owner', projects: {} },
   /** Plan integration (L3e-4): off by default; with delivery enabled for the project, reviewed plan items integrate onto the plan branch. */
   integratePlanItems: false,
   review: DEFAULT_REVIEW_SETTINGS,
@@ -130,8 +130,8 @@ export function validateAttentionSettings(attention) {
   return attention;
 }
 
-const DELIVERY_KEYS = new Set(['enabled', 'remote', 'url', 'draft', 'reviewAgents', 'prFeedbackRounds', 'seniorReviewFiles', 'seniorReviewMode', 'provider', 'merge', 'projects']);
-const PROJECT_DELIVERY_KEYS = new Set(['merge', 'seniorReviewMode', 'provider', 'reviewAgents', 'url']);
+const DELIVERY_KEYS = new Set(['enabled', 'remote', 'url', 'draft', 'reviewAgents', 'ownerLogins', 'prFeedbackRounds', 'seniorReviewFiles', 'seniorReviewMode', 'provider', 'merge', 'projects']);
+const PROJECT_DELIVERY_KEYS = new Set(['merge', 'seniorReviewMode', 'provider', 'reviewAgents', 'ownerLogins', 'url']);
 const DELIVERY_REMOTE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const DELIVERY_PROVIDER = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const DELIVERY_AGENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,38}(\[bot\])?$/;
@@ -237,6 +237,9 @@ export function validateDeliverySettings(delivery) {
   if (Object.hasOwn(delivery, 'reviewAgents')) {
     validateReviewAgentsList(delivery.reviewAgents, 'delivery.reviewAgents');
   }
+  if (Object.hasOwn(delivery, 'ownerLogins')) {
+    validateReviewAgentsList(delivery.ownerLogins, 'delivery.ownerLogins');
+  }
   if (Object.hasOwn(delivery, 'prFeedbackRounds')) {
     const rounds = delivery.prFeedbackRounds;
     if (!Number.isInteger(rounds) || rounds < 1 || rounds > 10) {
@@ -279,6 +282,9 @@ export function validateDeliverySettings(delivery) {
       if (Object.hasOwn(value, 'reviewAgents')) {
         validateReviewAgentsList(value.reviewAgents, `delivery.projects.${id}.reviewAgents`);
       }
+      if (Object.hasOwn(value, 'ownerLogins')) {
+        validateReviewAgentsList(value.ownerLogins, `delivery.projects.${id}.ownerLogins`);
+      }
       if (Object.hasOwn(value, 'url') && value.url !== null) {
         const problem = deliveryUrlProblem(value.url);
         if (problem) throw new Error(problem.replace(/^delivery\.url\b/, `delivery.projects.${id}.url`));
@@ -299,11 +305,25 @@ export function isDeliveryRemote(value) {
   return typeof value === 'string' && DELIVERY_REMOTE.test(value);
 }
 
+function normalizeAgentLogins(raw, fallback = []) {
+  const source = Array.isArray(raw) ? raw : fallback;
+  const out = [];
+  const seen = new Set();
+  for (const entry of source) {
+    if (typeof entry !== 'string' || !DELIVERY_AGENT.test(entry)) continue;
+    const key = entry.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(entry);
+  }
+  return out;
+}
+
 /**
  * The delivery configuration for one project, or null when delivery is not enabled for it:
  * `delivery.enabled` must be true and `projects` must carry an own key for the project
  * (so the id `constructor` never matches through the prototype). Pure: reads only the
- * settings object it is given.
+ * settings object it is given and re-validates persisted fields safely (B14).
  * @param {any} settings
  * @param {string} projectId
  */
@@ -313,22 +333,44 @@ export function deliveryFor(settings, projectId) {
   const projects = isPlainObject(delivery.projects) ? delivery.projects : null;
   if (!projects || !Object.hasOwn(projects, projectId)) return null;
   const project = isPlainObject(projects[projectId]) ? projects[projectId] : {};
-  const projectUrl = Object.hasOwn(project, 'url')
-    ? (typeof project.url === 'string' && project.url ? project.url : null)
-    : (typeof delivery.url === 'string' && delivery.url ? delivery.url : null);
-  const projectAgents = Array.isArray(project.reviewAgents)
-    ? [...project.reviewAgents]
-    : [...(Array.isArray(delivery.reviewAgents) ? delivery.reviewAgents : [])];
+
+  const rawUrl = Object.hasOwn(project, 'url') ? project.url : delivery.url;
+  const url = typeof rawUrl === 'string' && rawUrl && deliveryUrlProblem(rawUrl) === null ? rawUrl : null;
+  const remote = isDeliveryRemote(delivery.remote) ? delivery.remote : DEFAULT_SETTINGS.delivery.remote;
+  const reviewAgents = normalizeAgentLogins(
+    Array.isArray(project.reviewAgents) ? project.reviewAgents : delivery.reviewAgents,
+    DEFAULT_SETTINGS.delivery.reviewAgents,
+  );
+  const ownerLogins = normalizeAgentLogins(
+    Array.isArray(project.ownerLogins) ? project.ownerLogins : delivery.ownerLogins,
+    DEFAULT_SETTINGS.delivery.ownerLogins,
+  );
+  const prFeedbackRounds =
+    Number.isInteger(delivery.prFeedbackRounds) && delivery.prFeedbackRounds >= 1 && delivery.prFeedbackRounds <= 10
+      ? delivery.prFeedbackRounds
+      : DEFAULT_SETTINGS.delivery.prFeedbackRounds;
+  const seniorReviewFiles =
+    Number.isInteger(delivery.seniorReviewFiles) && delivery.seniorReviewFiles >= 1 && delivery.seniorReviewFiles <= 500
+      ? delivery.seniorReviewFiles
+      : DEFAULT_SETTINGS.delivery.seniorReviewFiles;
+  const rawMode = Object.hasOwn(project, 'seniorReviewMode') ? project.seniorReviewMode : delivery.seniorReviewMode;
+  const seniorReviewMode = rawMode === 'always' || rawMode === 'auto' ? rawMode : DEFAULT_SETTINGS.delivery.seniorReviewMode;
+  const rawProvider = Object.hasOwn(project, 'provider') ? project.provider : delivery.provider;
+  const provider = isDeliveryProvider(rawProvider) ? rawProvider : DEFAULT_SETTINGS.delivery.provider;
+  const rawMerge = Object.hasOwn(project, 'merge') ? project.merge : delivery.merge;
+  const merge = rawMerge === 'auto' ? 'auto' : 'owner';
+
   return {
-    remote: delivery.remote,
-    url: projectUrl,
-    draft: delivery.draft,
-    reviewAgents: projectAgents,
-    prFeedbackRounds: delivery.prFeedbackRounds,
-    seniorReviewFiles: delivery.seniorReviewFiles,
-    seniorReviewMode: project.seniorReviewMode ?? delivery.seniorReviewMode ?? 'auto',
-    provider: project.provider ?? delivery.provider ?? 'github-gh',
-    merge: project.merge ?? delivery.merge,
+    remote,
+    url,
+    draft: delivery.draft === true,
+    reviewAgents,
+    ownerLogins,
+    prFeedbackRounds,
+    seniorReviewFiles,
+    seniorReviewMode,
+    provider,
+    merge,
   };
 }
 
@@ -423,6 +465,7 @@ export function saveSettings(store, patch, actor, trusted = {}) {
         // reviewAgents replace, so an agent can be removed; a malformed persisted value is
         // normalised to the default instead of being spread.
         reviewAgents: [...(Array.isArray(patch.delivery.reviewAgents) ? patch.delivery.reviewAgents : Array.isArray(currentDelivery.reviewAgents) ? currentDelivery.reviewAgents : DEFAULT_SETTINGS.delivery.reviewAgents)],
+        ownerLogins: [...(Array.isArray(patch.delivery.ownerLogins) ? patch.delivery.ownerLogins : Array.isArray(currentDelivery.ownerLogins) ? currentDelivery.ownerLogins : DEFAULT_SETTINGS.delivery.ownerLogins)],
       };
     }
     if (Object.hasOwn(patch, 'review')) {
