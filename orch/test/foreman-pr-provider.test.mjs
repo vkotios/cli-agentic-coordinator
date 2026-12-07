@@ -803,3 +803,54 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
   });
   assert.deepEqual(failReadback, { action: 'readback-failed', merged: false, queued: false, state: 'open' });
 });
+
+test('createGitHubGhProvider findOpenPrByHead discovers open PR or returns null', async () => {
+  const calls = [];
+  const provider = createGitHubGhProvider({
+    exec: async (_bin, argv) => {
+      calls.push(argv);
+      if (argv[0] === 'pr' && argv[1] === 'list') {
+        if (argv.includes('orch/plan/missing')) {
+          return { code: 0, stdout: '[]', stderr: '' };
+        }
+        return { code: 0, stdout: JSON.stringify([{ number: 77 }]), stderr: '' };
+      }
+      if (argv[0] === 'api' && argv[1] === 'graphql') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: {
+              repository: {
+                pullRequest: {
+                  number: 77,
+                  url: 'https://github.com/org/repo/pull/77',
+                  state: 'OPEN',
+                  headRefOid: HEAD_SHA,
+                  baseRefName: 'main',
+                  isDraft: false,
+                  mergeStateStatus: 'CLEAN',
+                  isInMergeQueue: false,
+                  mergeQueueEntry: null,
+                  autoMergeRequest: null,
+                },
+              },
+            },
+          }),
+          stderr: '',
+        };
+      }
+      throw new Error(`unexpected argv: ${argv.join(' ')}`);
+    },
+  });
+
+  const none = await provider.findOpenPrByHead({ head: 'orch/plan/missing', base: 'main', repo: 'org/repo' });
+  assert.equal(none, null);
+
+  const found = await provider.findOpenPrByHead({ head: 'orch/plan/alpha-plan-0001', base: 'main', repo: 'org/repo' });
+  assert.equal(found?.number, 77);
+  assert.equal(found?.headSha, HEAD_SHA);
+  const listCalls = calls.filter((a) => a[0] === 'pr' && a[1] === 'list');
+  assert.equal(listCalls.length, 2);
+  assert.deepEqual(listCalls[0], ['pr', 'list', '--state', 'open', '--head', 'orch/plan/missing', '--limit', '1', '--json', 'number', '--base', 'main', '--repo', 'org/repo']);
+  assert.deepEqual(listCalls[1], ['pr', 'list', '--state', 'open', '--head', 'orch/plan/alpha-plan-0001', '--limit', '1', '--json', 'number', '--base', 'main', '--repo', 'org/repo']);
+});

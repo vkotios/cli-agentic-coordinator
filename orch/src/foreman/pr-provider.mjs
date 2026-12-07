@@ -391,6 +391,27 @@ export function createGitHubGhProvider(options = {}) {
       return formatRepoArg(target);
     },
 
+    /** @param {{ head: string, base?: string | null, repo?: string | null }} input */
+    async findOpenPrByHead(input) {
+      if (!isPlainObject(input)) throw new Error('findOpenPrByHead input must be an object');
+      const head = assertSafeRef(input.head, 'head');
+      const base = input.base !== undefined && input.base !== null ? assertSafeRef(input.base, 'base') : null;
+      const repo = assertSafeRepo(input.repo);
+      const target = repo || defaultHostname ? await resolveApiTarget(repo) : null;
+      const repoArg = target ? formatRepoArg(target) : null;
+
+      const argv = ['pr', 'list', '--state', 'open', '--head', head, '--limit', '1', '--json', 'number'];
+      if (base) argv.push('--base', base);
+      if (repoArg) argv.push('--repo', repoArg);
+
+      const stdout = await runGh(argv);
+      const list = parseJsonOutput(stdout, 'gh pr list');
+      if (!Array.isArray(list) || list.length === 0) return null;
+      const num = list[0]?.number;
+      if (!Number.isSafeInteger(num) || num <= 0) return null;
+      return this.getPr({ number: num, ...(repoArg ? { repo: repoArg } : {}) });
+    },
+
     /** @param {{ head: string, base: string, title: string, body: string, draft?: boolean, repo?: string | null }} input */
     async createPr(input) {
       if (!isPlainObject(input)) throw new Error('createPr input must be an object');
@@ -722,6 +743,7 @@ export function createPrProvider(name = DEFAULT_PR_PROVIDER, options = {}) {
  *   provider: { mergePr: Function, getPr: Function, resolveRepo?: (repo?: string | null) => Promise<string | null>, sameRepo?: (a: string, b: string) => boolean },
  *   mergeMode: 'owner' | 'auto',
  *   number: number,
+ *   expectedBase?: string | null,
  *   repo?: string | null,
  *   receipt: { headSha: string, receiptHash: string, seniorReview?: { required: boolean, verdict: string } },
  *   checks: { allRequiredGreen: boolean, headSha?: string | null, number?: number, repo?: string | null },
@@ -844,7 +866,20 @@ export async function executeSafeMerge(options) {
       : null;
   const isQueued = readback?.state === 'open' && (readback.queued === true || mergeRes?.queued === true);
 
+  const readbackBase = typeof readback?.base === 'string' && readback.base ? readback.base : null;
+
   if (readback?.state === 'merged') {
+    if (options.expectedBase && readbackBase && readbackBase !== options.expectedBase) {
+      return {
+        action: 'base-mismatch',
+        merged: false,
+        queued: false,
+        state: 'merged',
+        expectedBase: options.expectedBase,
+        actualBase: readbackBase,
+        reason: `PR merged into unexpected base ${readbackBase}`,
+      };
+    }
     if (readbackSha !== null && readbackSha !== headSha) {
       return {
         action: 'head-mismatch',
@@ -860,9 +895,21 @@ export async function executeSafeMerge(options) {
       merged: true,
       number,
       headSha,
+      ...(options.expectedBase ? { base: readbackBase } : {}),
     };
   }
   if (isQueued) {
+    if (options.expectedBase && readbackBase && readbackBase !== options.expectedBase) {
+      return {
+        action: 'base-mismatch',
+        merged: false,
+        queued: true,
+        state: 'open',
+        expectedBase: options.expectedBase,
+        actualBase: readbackBase,
+        reason: `PR queued on unexpected base ${readbackBase}`,
+      };
+    }
     if (readbackSha !== null && readbackSha !== headSha) {
       return {
         action: 'head-mismatch',
@@ -880,6 +927,7 @@ export async function executeSafeMerge(options) {
       number,
       headSha,
       state: 'open',
+      ...(options.expectedBase ? { base: readbackBase } : {}),
     };
   }
   return {

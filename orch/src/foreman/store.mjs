@@ -1046,6 +1046,463 @@ export class Store {
     });
   }
 
+  _readPlanKvJson(key) {
+    const raw = this.kvGet(key);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  getPlanReceipt(planId) {
+    return this._readPlanKvJson(`plan-receipt:${planId}`);
+  }
+
+  getPlanPr(planId) {
+    return this._readPlanKvJson(`plan-pr:${planId}`);
+  }
+
+  getPlanDeliveryState(planId) {
+    return this._readPlanKvJson(`plan-delivery-state:${planId}`);
+  }
+
+  getPlanReviewApproval(planId) {
+    return this._readPlanKvJson(`plan-review-approval:${planId}`);
+  }
+
+  getPlanReviewRejection(planId) {
+    return this._readPlanKvJson(`plan-review-rejected:${planId}`);
+  }
+
+  getPlanFeedback(planId) {
+    return this._readPlanKvJson(`plan-pr-feedback:${planId}`);
+  }
+
+  _hasUnsettledPlanItems(planId) {
+    return Boolean(this.q("SELECT 1 AS one FROM items WHERE plan_id = ? AND state NOT IN ('integrated', 'done', 'archived') LIMIT 1").get(planId));
+  }
+
+  _hasInFlightPrDelivery(planId, actions = null) {
+    const rows = this.q("SELECT data_json FROM deliveries WHERE plan_id = ? AND kind = 'pr' AND state = 'preparing'").all(planId);
+    for (const row of rows) {
+      let action = 'open';
+      if (row?.data_json) {
+        try {
+          const parsed = JSON.parse(row.data_json);
+          if (typeof parsed?.action === 'string') action = parsed.action;
+        } catch { /* treat unknown action as blocking */ }
+      }
+      if (!actions || actions.includes(action)) return true;
+    }
+    return false;
+  }
+
+  _hasInFlightUpdatePush(planId, headSha = null) {
+    const rows = this.q("SELECT target_sha, data_json FROM deliveries WHERE plan_id = ? AND kind = 'push' AND state = 'preparing'").all(planId);
+    for (const row of rows) {
+      let action = null;
+      if (row?.data_json) {
+        try {
+          const parsed = JSON.parse(row.data_json);
+          if (typeof parsed?.action === 'string') action = parsed.action;
+        } catch { /* ignore */ }
+      }
+      if (action === 'update-pr' && (!headSha || row.target_sha === headSha)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Load all items belonging to a plan directly from SQLite, including dependencies (P3 / showPlan).
+   * @param {string} planId
+   */
+  listPlanItems(planId) {
+    const rows = this.q('SELECT * FROM items WHERE plan_id = ? ORDER BY seq, id').all(planId);
+    if (rows.length === 0) return [];
+    const depRows = this.q(
+      'SELECT d.item, d.depends_on FROM deps d JOIN items i ON i.id = d.item WHERE i.plan_id = ? ORDER BY d.item, d.depends_on',
+    ).all(planId);
+    const depsByItem = new Map();
+    for (const d of depRows) {
+      let arr = depsByItem.get(d.item);
+      if (!arr) { arr = []; depsByItem.set(d.item, arr); }
+      arr.push(d.depends_on);
+    }
+    return rows.map((r) => {
+      const item = rowItem(r);
+      item.depends_on = depsByItem.get(r.id) ?? [];
+      return item;
+    });
+  }
+
+  getPlanChecks(planId) {
+    return this._readPlanKvJson(`plan-checks:${planId}`);
+  }
+
+  /**
+   * Transition an `integrating` plan into `plan-review` and persist its plan receipt
+   * for the current `headSha` (L4).
+   * @param {string} planId
+   * @param {{headSha: string, receipt: any, actor: string}} param1
+   */
+  setPlanReview(planId, { headSha, receipt, actor }) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('plan review needs an actor', 'foreman-actor');
+    if (typeof headSha !== 'string' || !/^[0-9a-f]{40}$/.test(headSha)) {
+      throw new OrchError('headSha must be a lower-case 40-hex commit id', 'foreman-bad-delivery');
+    }
+    if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt) ||
+        receipt.headSha !== headSha || typeof receipt.receiptHash !== 'string' || !/^[0-9a-f]{64}$/.test(receipt.receiptHash)) {
+      throw new OrchError('plan review requires a valid receipt matching headSha', 'foreman-bad-delivery');
+    }
+    return this.tx(() => {
+      const plan = this.q('SELECT * FROM plans WHERE id = ?').get(planId);
+      if (!plan) throw new OrchError(`no such plan: ${planId}`, 'foreman-no-plan');
+      if (plan.state !== 'integrating') throw new OrchError(`plan ${planId} is ${plan.state}; only an integrating plan can enter plan-review`, 'foreman-plan-state');
+      if (plan.head_sha !== headSha) throw new OrchError(`plan ${planId} has head_sha ${plan.head_sha}, not ${headSha}`, 'foreman-plan-state');
+      if (this._hasUnsettledPlanItems(planId)) {
+        throw new OrchError(`plan ${planId} has unsettled items; cannot enter plan-review`, 'foreman-plan-state');
+      }
+      if (!this.q("SELECT 1 AS one FROM items WHERE plan_id = ? AND state = 'integrated' LIMIT 1").get(planId)) {
+        throw new OrchError(`plan ${planId} has no integrated items; cannot enter plan-review`, 'foreman-plan-state');
+      }
+      const at = nowIso();
+      const info = this.q("UPDATE plans SET state = 'plan-review', updated_at = ? WHERE id = ? AND state = 'integrating' AND head_sha = ?").run(at, planId, headSha);
+      if (Number(info.changes) !== 1) throw new OrchError(`plan ${planId} changed concurrently`, 'foreman-plan-state');
+      this.kvSet(`plan-receipt:${planId}`, JSON.stringify(receipt));
+      this.kvDelete(`plan-review-approval:${planId}`);
+      this.kvDelete(`plan-review-rejected:${planId}`);
+      this.event('plan-review', {
+        actor,
+        data: {
+          plan: planId,
+          project: plan.project,
+          head_sha: headSha,
+          receipt_hash: receipt.receiptHash,
+          triggers: Array.isArray(receipt.seniorReview?.triggers) ? receipt.seniorReview.triggers : [],
+        },
+      });
+      return this.getPlan(planId);
+    });
+  }
+
+  /**
+   * Owner senior-review approval for a `plan-review` plan, bound to exact `headSha` and `receiptHash` (L4/L7).
+   * @param {string} planId
+   * @param {{headSha: string, receiptHash: string, actor: string, reason?: string|null}} param1
+   */
+  approvePlanReview(planId, { headSha, receiptHash, actor, reason = null }) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('approving a plan review needs an actor', 'foreman-actor');
+    if (typeof headSha !== 'string' || !/^[0-9a-f]{40}$/.test(headSha)) {
+      throw new OrchError('headSha must be a lower-case 40-hex commit id', 'foreman-bad-delivery');
+    }
+    if (typeof receiptHash !== 'string' || !/^[0-9a-f]{64}$/.test(receiptHash)) {
+      throw new OrchError('receiptHash must be a lower-case 64-hex sha256', 'foreman-bad-sha');
+    }
+    let why = null;
+    if (reason !== null && reason !== undefined) {
+      if (typeof reason !== 'string' || reason.length > 200 || /[\r\n]/.test(reason)) {
+        throw new OrchError('the review reason must be one line of at most 200 characters', 'foreman-reason');
+      }
+      why = reason.trim();
+    }
+    return this.tx(() => {
+      const plan = this.q('SELECT * FROM plans WHERE id = ?').get(planId);
+      if (!plan) throw new OrchError(`no such plan: ${planId}`, 'foreman-no-plan');
+      const receipt = this.getPlanReceipt(planId);
+      const pendingPrReview =
+        plan.state === 'pr-open' &&
+        receipt?.headSha === headSha &&
+        receipt?.seniorReview?.required === true &&
+        receipt?.seniorReview?.verdict === 'pending';
+      if (plan.state !== 'plan-review' && !pendingPrReview) {
+        throw new OrchError(`plan ${planId} is ${plan.state}; only a plan awaiting plan-review can be approved`, 'foreman-plan-state');
+      }
+      if (plan.head_sha !== headSha) throw new OrchError(`plan ${planId} has head_sha ${plan.head_sha}, not ${headSha}`, 'foreman-plan-state');
+      if (!receipt || receipt.headSha !== headSha || receipt.receiptHash !== receiptHash) {
+        throw new OrchError(`plan ${planId} receipt hash/head mismatch`, 'foreman-plan-sha-mismatch');
+      }
+      const at = nowIso();
+      // Keep the stored pending receipt immutable so its receiptHash stays consistent with its content (D3).
+      this.kvSet(`plan-review-approval:${planId}`, JSON.stringify({ headSha, receiptHash, actor, reason: why, at }));
+      this.kvDelete(`plan-review-rejected:${planId}`);
+      this.event('plan-review-approved', {
+        actor,
+        data: { plan: planId, project: plan.project, head_sha: headSha, receipt_hash: receiptHash, reason: why },
+      });
+      return this.getPlan(planId);
+    });
+  }
+
+  /**
+   * Owner senior-review rejection: moves `plan-review` back to `integrating` (or fences a `pr-open`
+   * pending review update) so rework can proceed (L4/L7).
+   * @param {string} planId
+   * @param {{headSha: string, actor: string, reason: string}} param1
+   */
+  rejectPlanReview(planId, { headSha, actor, reason }) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('rejecting a plan review needs an actor', 'foreman-actor');
+    if (typeof headSha !== 'string' || !/^[0-9a-f]{40}$/.test(headSha)) {
+      throw new OrchError('headSha must be a lower-case 40-hex commit id', 'foreman-bad-delivery');
+    }
+    if (typeof reason !== 'string' || !reason.trim() || reason.length > 200 || /[\r\n]/.test(reason)) {
+      throw new OrchError('rejecting a plan review needs a one-line reason of at most 200 characters', 'foreman-reason');
+    }
+    const why = reason.trim();
+    return this.tx(() => {
+      const plan = this.q('SELECT * FROM plans WHERE id = ?').get(planId);
+      if (!plan) throw new OrchError(`no such plan: ${planId}`, 'foreman-no-plan');
+      if (this._hasInFlightPrDelivery(planId, ['open', 'merge']) || this._hasInFlightUpdatePush(planId, headSha)) {
+        throw new OrchError(`plan ${planId} has a PR delivery in flight; wait for reconciliation before rejecting`, 'foreman-delivery-in-flight');
+      }
+      const receipt = this.getPlanReceipt(planId);
+      const pendingPrReview =
+        plan.state === 'pr-open' &&
+        receipt?.headSha === headSha &&
+        receipt?.seniorReview?.required === true &&
+        receipt?.seniorReview?.verdict === 'pending';
+      if (plan.state !== 'plan-review' && !pendingPrReview) {
+        throw new OrchError(`plan ${planId} is ${plan.state}; only a plan awaiting plan-review can be rejected`, 'foreman-plan-state');
+      }
+      if (plan.head_sha !== headSha) throw new OrchError(`plan ${planId} has head_sha ${plan.head_sha}, not ${headSha}`, 'foreman-plan-state');
+      const at = nowIso();
+      const nextState = plan.state === 'plan-review' ? 'integrating' : 'pr-open';
+      const info = this.q('UPDATE plans SET state = ?, updated_at = ? WHERE id = ? AND state = ? AND head_sha = ?').run(nextState, at, planId, plan.state, headSha);
+      if (Number(info.changes) !== 1) throw new OrchError(`plan ${planId} changed concurrently`, 'foreman-plan-state');
+      this.kvDelete(`plan-review-approval:${planId}`);
+      if (plan.state === 'pr-open' && this.getPlanDeliveryState(planId)?.status === 'plan-review-required') {
+        this.kvDelete(`plan-delivery-state:${planId}`);
+      }
+      this.kvSet(`plan-review-rejected:${planId}`, JSON.stringify({ headSha, actor, reason: why, at }));
+      this.event('plan-review-rejected', { actor, data: { plan: planId, project: plan.project, head_sha: headSha, reason: why } });
+      return this.getPlan(planId);
+    });
+  }
+
+  /**
+   * Record an opened PR on the plan, transition to `pr-open`, persist receipt/PR metadata, and finish
+   * any associated `preparing` PR delivery row atomically (L5).
+   * @param {string} planId
+   * @param {{prNumber: number, headSha: string, url?: string|null, repo?: string|null, provider?: string|null, delivery?: number|string|null, receipt?: any, expectedFromState?: string|null, approvedReviewHash?: string|null, actor: string}} param1
+   */
+  recordPlanPr(planId, { prNumber, headSha, url = null, repo = null, provider = null, delivery = null, receipt = null, expectedFromState = null, approvedReviewHash = null, actor }) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('recording a plan PR needs an actor', 'foreman-actor');
+    if (!Number.isSafeInteger(prNumber) || prNumber <= 0) throw new OrchError('prNumber must be a positive integer', 'foreman-bad-delivery');
+    if (typeof headSha !== 'string' || !/^[0-9a-f]{40}$/.test(headSha)) {
+      throw new OrchError('headSha must be a lower-case 40-hex commit id', 'foreman-bad-delivery');
+    }
+    if (expectedFromState !== null && !['integrating', 'plan-review', 'pr-open'].includes(expectedFromState)) {
+      throw new OrchError(`invalid expectedFromState ${String(expectedFromState)}`, 'foreman-plan-state');
+    }
+    return this.tx(() => {
+      const plan = this.q('SELECT * FROM plans WHERE id = ?').get(planId);
+      if (!plan) throw new OrchError(`no such plan: ${planId}`, 'foreman-no-plan');
+      if (!['integrating', 'plan-review', 'pr-open'].includes(plan.state)) {
+        throw new OrchError(`plan ${planId} is ${plan.state}; cannot open PR`, 'foreman-plan-state');
+      }
+      if (expectedFromState !== null && plan.state !== expectedFromState) {
+        throw new OrchError(`plan ${planId} is ${plan.state}, expected ${expectedFromState}`, 'foreman-plan-state');
+      }
+      if (plan.head_sha !== headSha) throw new OrchError(`plan ${planId} has head_sha ${plan.head_sha}, not ${headSha}`, 'foreman-plan-state');
+      if (plan.state === 'plan-review') {
+        const approval = this.getPlanReviewApproval(planId);
+        if (!approval || approval.headSha !== headSha) {
+          throw new OrchError(`plan ${planId} in plan-review requires an owner approval before opening PR`, 'foreman-plan-state');
+        }
+      } else if (plan.state === 'integrating') {
+        const rejection = this.getPlanReviewRejection(planId);
+        if (rejection?.headSha === headSha) {
+          throw new OrchError(`plan ${planId} senior review was rejected for ${headSha}`, 'foreman-plan-state');
+        }
+        if (receipt?.seniorReview?.required === true && receipt?.seniorReview?.verdict !== 'approved') {
+          throw new OrchError(`plan ${planId} requires senior review approval before opening PR`, 'foreman-plan-state');
+        }
+      }
+      if (delivery !== null && delivery !== undefined) {
+        const dRow = this.q('SELECT * FROM deliveries WHERE id = ?').get(delivery);
+        if (!dRow || dRow.plan_id !== planId || dRow.kind !== 'pr' || dRow.state !== 'preparing') {
+          throw new OrchError(`delivery ${delivery} is not a preparing pr delivery of plan ${planId}`, 'foreman-bad-delivery');
+        }
+      }
+      const at = nowIso();
+      const info = this.q("UPDATE plans SET state = 'pr-open', pr_number = ?, updated_at = ? WHERE id = ? AND state = ? AND head_sha = ?").run(prNumber, at, planId, plan.state, headSha);
+      if (Number(info.changes) !== 1) throw new OrchError(`plan ${planId} changed concurrently`, 'foreman-plan-state');
+      this.kvSet(`plan-pr:${planId}`, JSON.stringify({
+        number: prNumber,
+        url: typeof url === 'string' ? url : null,
+        repo: typeof repo === 'string' ? repo : null,
+        provider: typeof provider === 'string' ? provider : null,
+        headSha,
+        base: plan.base,
+        branch: plan.branch,
+        approvedReviewHash: typeof approvedReviewHash === 'string' ? approvedReviewHash : null,
+        openedAt: at,
+      }));
+      if (receipt && typeof receipt === 'object' && !Array.isArray(receipt)) {
+        this.kvSet(`plan-receipt:${planId}`, JSON.stringify(receipt));
+      }
+      if (delivery !== null && delivery !== undefined) {
+        this.finishDelivery(delivery, 'done', { prNumber, url: url ?? null, headSha }, actor);
+      }
+      this.event('plan-pr-opened', {
+        actor,
+        data: { plan: planId, project: plan.project, pr_number: prNumber, head_sha: headSha, url: url ?? null, provider: provider ?? null },
+      });
+      return this.getPlan(planId);
+    });
+  }
+
+  /**
+   * Mark a `pr-open` plan as `merged`, promote its `integrated` items to `done`, and emit `plan-merged` (L6).
+   * @param {string} planId
+   * @param {{headSha: string, mergedHeadSha?: string|null, prNumber?: number|null, delivery?: number|string|null, actor: string}} param1
+   */
+  markPlanMerged(planId, { headSha, mergedHeadSha = null, prNumber = null, delivery = null, actor }) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('marking a plan merged needs an actor', 'foreman-actor');
+    if (typeof headSha !== 'string' || !/^[0-9a-f]{40}$/.test(headSha)) {
+      throw new OrchError('headSha must be a lower-case 40-hex commit id', 'foreman-bad-delivery');
+    }
+    if (mergedHeadSha !== null && mergedHeadSha !== undefined && (typeof mergedHeadSha !== 'string' || !/^[0-9a-f]{40}$/.test(mergedHeadSha))) {
+      throw new OrchError('mergedHeadSha must be null or a lower-case 40-hex commit id', 'foreman-bad-delivery');
+    }
+    return this.tx(() => {
+      const plan = this.q('SELECT * FROM plans WHERE id = ?').get(planId);
+      if (!plan) throw new OrchError(`no such plan: ${planId}`, 'foreman-no-plan');
+      if (plan.state !== 'pr-open') throw new OrchError(`plan ${planId} is ${plan.state}; only a pr-open plan can be marked merged`, 'foreman-plan-state');
+      if (plan.head_sha !== headSha) throw new OrchError(`plan ${planId} has head_sha ${plan.head_sha}, not ${headSha}`, 'foreman-plan-state');
+      if (prNumber !== null && prNumber !== undefined && plan.pr_number !== prNumber) {
+        throw new OrchError(`plan ${planId} PR is ${plan.pr_number}, not ${prNumber}`, 'foreman-bad-delivery');
+      }
+      if (this._hasUnsettledPlanItems(planId)) {
+        throw new OrchError(`plan ${planId} still has unsettled items; cannot mark merged`, 'foreman-plan-state');
+      }
+      if (delivery !== null && delivery !== undefined) {
+        const dRow = this.q('SELECT * FROM deliveries WHERE id = ?').get(delivery);
+        if (!dRow || dRow.plan_id !== planId || dRow.kind !== 'pr' || dRow.state !== 'preparing') {
+          throw new OrchError(`delivery ${delivery} is not a preparing pr delivery of plan ${planId}`, 'foreman-bad-delivery');
+        }
+      }
+      const at = nowIso();
+      const info = this.q("UPDATE plans SET state = 'merged', updated_at = ? WHERE id = ? AND state = 'pr-open' AND head_sha = ?").run(at, planId, headSha);
+      if (Number(info.changes) !== 1) throw new OrchError(`plan ${planId} changed concurrently`, 'foreman-plan-state');
+      const integratedItems = this.q("SELECT id FROM items WHERE plan_id = ? AND state = 'integrated' ORDER BY seq, id").all(planId);
+      for (const item of integratedItems) {
+        this.transition(item.id, 'done', {
+          actor,
+          reason: 'plan merged',
+          data: { plan: planId, pr_number: plan.pr_number, head_sha: headSha },
+        });
+      }
+      if (delivery !== null && delivery !== undefined) {
+        this.finishDelivery(delivery, 'done', { prNumber: plan.pr_number, headSha, merged: true, ...(mergedHeadSha ? { mergedHeadSha } : {}) }, actor);
+      }
+      this.kvDelete(`plan-delivery-state:${planId}`);
+      this.event('plan-merged', {
+        actor,
+        data: { plan: planId, project: plan.project, goal: plan.goal, pr_number: plan.pr_number, head_sha: headSha, ...(mergedHeadSha ? { merged_head_sha: mergedHeadSha } : {}) },
+      });
+      return this.getPlan(planId);
+    });
+  }
+
+  /**
+   * Add a validated fix item onto a live delivering plan (`integrating`, `plan-review`, or `pr-open`) so
+   * rework can be implemented, reviewed, integrated onto the plan branch, and delivered (B1).
+   * @param {string} planId
+   * @param {any} item
+   * @param {string} actor
+   */
+  addPlanFixItem(planId, item, actor) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('adding a fix item needs an actor', 'foreman-actor');
+    return this.tx(() => {
+      const plan = this.q('SELECT * FROM plans WHERE id = ?').get(planId);
+      if (!plan) throw new OrchError(`no such plan: ${planId}`, 'foreman-no-plan');
+      if (!['integrating', 'plan-review', 'pr-open'].includes(plan.state)) {
+        throw new OrchError(`plan ${planId} is ${plan.state}; only a delivering plan can accept a fix item`, 'foreman-plan-state');
+      }
+      if (item.project !== plan.project) {
+        throw new OrchError(`fix item project ${item.project} does not match plan project ${plan.project}`, 'foreman-bad-plan');
+      }
+      if (this._hasInFlightPrDelivery(planId, ['merge'])) {
+        throw new OrchError(`plan ${planId} has a merge in progress or queued; wait for it to settle before adding a fix item`, 'foreman-delivery-in-flight');
+      }
+      for (const dep of item.depends_on || []) {
+        const depRow = this.q('SELECT id, project, state, plan_id FROM items WHERE id = ?').get(dep);
+        if (!depRow) {
+          throw new OrchError(`depends_on: unknown item ${dep}`, 'foreman-bad-item');
+        }
+        if (depRow.project !== plan.project) {
+          throw new OrchError(`depends_on: item ${dep} belongs to project ${depRow.project}, not ${plan.project}`, 'foreman-bad-item');
+        }
+        if (depRow.state === 'archived') {
+          throw new OrchError(`depends_on: item ${dep} is archived`, 'foreman-bad-item');
+        }
+        if (depRow.plan_id && depRow.plan_id !== planId && depRow.state !== 'done') {
+          throw new OrchError(`depends_on: item ${dep} belongs to another plan (${depRow.plan_id}) and is not done`, 'foreman-bad-item');
+        }
+      }
+      const baseSeq = Number(this.q('SELECT COALESCE(MAX(seq), 0) AS n FROM items WHERE project = ?').get(plan.project).n);
+      const nextSeq = baseSeq + 1;
+      const id = `${plan.project}-${String(nextSeq).padStart(4, '0')}`;
+      const boundItem = { ...item, goal_ref: plan.goal };
+      this._insertItemRow(boundItem, id, nextSeq, planId, actor);
+      for (const dep of boundItem.depends_on) {
+        this.q('INSERT INTO deps(item, depends_on) VALUES (?,?)').run(id, dep);
+      }
+      if (plan.state === 'plan-review') {
+        this.q("UPDATE plans SET state = 'integrating', updated_at = ? WHERE id = ?").run(nowIso(), planId);
+        this.kvDelete(`plan-review-approval:${planId}`);
+      }
+      this.kvDelete(`plan-review-rejected:${planId}`);
+      this.kvDelete(`plan-delivery-state:${planId}`);
+      this.event('plan-fix-item-added', { actor, item: id, data: { plan: planId, item: id, project: plan.project, from: plan.state } });
+      return { plan: this.getPlan(planId), item: this.getItem(id) };
+    });
+  }
+
+  /**
+   * Explicitly resolve pending PR feedback on the current head SHA (B1 / owner or operator action).
+   * @param {string} planId
+   * @param {{headSha: string, note?: string|null, actor: string}} param1
+   */
+  resolvePlanFeedback(planId, { headSha, note = null, actor }) {
+    if (typeof actor !== 'string' || !actor.trim()) throw new OrchError('resolving plan feedback needs an actor', 'foreman-actor');
+    if (typeof headSha !== 'string' || !/^[0-9a-f]{40}$/.test(headSha)) {
+      throw new OrchError('headSha must be a lower-case 40-hex commit id', 'foreman-bad-delivery');
+    }
+    let cleanNote = null;
+    if (note !== null && note !== undefined) {
+      if (typeof note !== 'string' || note.length > 200 || /[\r\n]/.test(note)) {
+        throw new OrchError('resolution note must be one line of at most 200 characters', 'foreman-reason');
+      }
+      cleanNote = note.trim();
+    }
+    return this.tx(() => {
+      const plan = this.q('SELECT * FROM plans WHERE id = ?').get(planId);
+      if (!plan) throw new OrchError(`no such plan: ${planId}`, 'foreman-no-plan');
+      if (plan.state !== 'pr-open') throw new OrchError(`plan ${planId} is ${plan.state}; only a pr-open plan has PR feedback`, 'foreman-plan-state');
+      if (plan.head_sha !== headSha) throw new OrchError(`plan ${planId} has head_sha ${plan.head_sha}, not ${headSha}`, 'foreman-plan-state');
+      const prev = this.getPlanFeedback(planId) ?? { round: 0, seenIds: [] };
+      const at = nowIso();
+      this.kvSet(`plan-pr-feedback:${planId}`, JSON.stringify({
+        ...prev,
+        pendingBlocking: false,
+        pendingItems: [],
+        resolvedAt: at,
+        resolvedBy: actor,
+        resolutionNote: cleanNote,
+      }));
+      const delivState = this.getPlanDeliveryState(planId);
+      if (delivState?.status === 'pr-feedback-limit') {
+        this.kvDelete(`plan-delivery-state:${planId}`);
+      }
+      this.event('pr-feedback-resolved', { actor, data: { plan: planId, head_sha: headSha, note: cleanNote } });
+      return this.getPlan(planId);
+    });
+  }
+
   getItem(id) {
     const item = rowItem(this.q('SELECT * FROM items WHERE id = ?').get(id));
     if (!item) return null;

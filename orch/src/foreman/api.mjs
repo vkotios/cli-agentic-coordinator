@@ -154,6 +154,64 @@ export function abandonPlan(store, id, actor, reason = null, options = {}) {
   return store.abandonPlan(id, actor, reason, options);
 }
 
+/** Return a plan with its goal, items, deliveries, receipt, PR metadata, approval/rejection, feedback, checks, and delivery state. */
+export function showPlan(store, id) {
+  const plan = store.getPlan(id);
+  if (!plan) throw new OrchError(`no such plan: ${id}`, 'foreman-no-plan');
+  const goal = store.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal) ?? null;
+  const items = store.listPlanItems(id);
+  const deliveries = store.listDeliveries({ plan: id });
+  return {
+    plan,
+    goal,
+    items,
+    deliveries,
+    receipt: store.getPlanReceipt(id),
+    pr: store.getPlanPr(id),
+    deliveryState: store.getPlanDeliveryState(id),
+    approval: store.getPlanReviewApproval(id),
+    rejection: store.getPlanReviewRejection(id),
+    feedback: store.getPlanFeedback(id),
+    planChecks: store.getPlanChecks(id),
+  };
+}
+
+/** Add a fix item onto a live delivering plan (integrating, plan-review, or pr-open) so rework can advance the plan branch. */
+export function addPlanFixItem(store, planId, rawItem, actor) {
+  const plan = store.getPlan(planId);
+  if (!plan) throw new OrchError(`no such plan: ${planId}`, 'foreman-no-plan');
+  const checked = validateItem({
+    ...(rawItem && typeof rawItem === 'object' && !Array.isArray(rawItem) ? rawItem : {}),
+    project: plan.project,
+    goal_ref: plan.goal,
+  });
+  const errors = [...checked.errors];
+  if (checked.ok && !checked.item.task) errors.push('task: a structured routing task is required for new items');
+  if (checked.ok && !checked.item.acceptance.some((a) => a.kind === 'command')) {
+    errors.push('acceptance: fix item requires at least one command acceptance check');
+  }
+  if (!checked.ok || errors.length > 0) {
+    throw Object.assign(new OrchError(`fix item refused:\n  - ${errors.join('\n  - ')}`, 'foreman-bad-item'), { details: errors });
+  }
+  return store.addPlanFixItem(planId, checked.item, actor);
+}
+
+/** Mark pending PR feedback resolved on the current head SHA so owner/auto delivery can continue. */
+export function resolvePlanFeedback(store, planId, { headSha, note = null }, actor) {
+  return store.resolvePlanFeedback(planId, { headSha, note, actor });
+}
+
+/** Approve or reject a plan awaiting senior plan review (`plan-review`). */
+export function reviewPlan(store, id, { decision, headSha, receiptHash = null, reason = null }, actor) {
+  if (decision === 'approve') {
+    return store.approvePlanReview(id, { headSha, receiptHash, actor, reason });
+  }
+  if (decision === 'reject') {
+    return store.rejectPlanReview(id, { headSha, actor, reason });
+  }
+  throw new OrchError(`plan review decision must be "approve" or "reject", not ${String(decision)}`, 'foreman-bad-plan');
+}
+
 /** Close a goal as 'met' once every one of its items is done, archived or integrated; otherwise refuse with the open items. */
 export function closeGoal(store, project, id, actor) {
   return store.closeGoal(project, id, actor);

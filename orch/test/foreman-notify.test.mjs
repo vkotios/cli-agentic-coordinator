@@ -1108,3 +1108,65 @@ test('NOTIFY_ENV_ALWAYS_DELETE matches WORKER_ENV_ALWAYS_DELETE in keeper.mjs', 
   assert.ok(keeperList.length > 0, 'WORKER_ENV_ALWAYS_DELETE must not be empty');
   assert.deepEqual([...NOTIFY_ENV_ALWAYS_DELETE], keeperList);
 });
+
+test('notifyTick delivers and deduplicates plan-level plan-review notifications (L4-1)', async () => {
+  const { root, store } = fresh('plan-review-notify');
+  try {
+    const sent = [];
+    const hash = 'c'.repeat(64);
+    store.q("INSERT INTO plans(id, project, goal, sha256, state, actor, at, branch, base, base_sha, head_sha) VALUES (?,?,?,?,'plan-review','test',?,?,?,?,?)")
+      .run('alpha-plan-0001', 'alpha', 'g1', hash, '2026-12-01T10:00:00.000Z', 'orch/plan/alpha-plan-0001', 'main', 'a'.repeat(40), 'b'.repeat(40));
+    store.event('plan-review', { actor: 'foreman', data: { plan: 'alpha-plan-0001', project: 'alpha' } });
+
+    const settings = {
+      ...readSettings(store),
+      attention: { notify: { toast: true, command: null }, quietHours: null, digestTime: null, guiUrl: null },
+    };
+    const r1 = await notifyTick(store, { stateRoot: root }, settings, { foremanRunning: true, runToast: async (p) => { sent.push(p); } });
+    assert.equal(r1.sent, 1);
+    assert.equal(sent[0].plan, 'alpha-plan-0001');
+    assert.equal(sent[0].reason, 'plan-review');
+    assert.equal(sent[0].action, 'review-plan');
+
+    // Steady-state tick deduplicates
+    const r2 = await notifyTick(store, { stateRoot: root }, settings, { foremanRunning: true, runToast: async (p) => { sent.push(p); } });
+    assert.equal(r2.sent, 0);
+
+    // Fresh plan-review event for the same plan fires again via event seq
+    store.event('plan-review', { actor: 'foreman', data: { plan: 'alpha-plan-0001', project: 'alpha' } });
+    const r3 = await notifyTick(store, { stateRoot: root }, settings, { foremanRunning: true, runToast: async (p) => { sent.push(p); } });
+    assert.equal(r3.sent, 1);
+
+    // pr-feedback-pending notifies and deduplicates
+    store.q("INSERT INTO plans(id, project, goal, sha256, state, actor, at, branch, base, base_sha, head_sha, pr_number) VALUES (?,?,?,?,'pr-open','test',?,?,?,?,?,22)")
+      .run('alpha-plan-0002', 'alpha', 'g1', hash, '2026-12-01T11:00:00.000Z', 'orch/plan/alpha-plan-0002', 'main', 'a'.repeat(40), 'b'.repeat(40));
+    store.kvSet('plan-pr-feedback:alpha-plan-0002', JSON.stringify({ pendingBlocking: true, lastHeadSha: 'b'.repeat(40) }));
+    store.event('pr-feedback-received', { actor: 'foreman', data: { plan: 'alpha-plan-0002', count: 1, round: 1 } });
+    const r4 = await notifyTick(store, { stateRoot: root }, settings, { foremanRunning: true, runToast: async (p) => { sent.push(p); } });
+    assert.equal(r4.sent, 1);
+    assert.equal(sent.at(-1).reason, 'pr-feedback-pending');
+
+    // delivery-blocked notifies on transition and stays suppressed across repeated delivery-tick retries
+    store.q("INSERT INTO plans(id, project, goal, sha256, state, actor, at, branch, base, base_sha, head_sha, pr_number) VALUES (?,?,?,?,'pr-open','test',?,?,?,?,?,23)")
+      .run('alpha-plan-0003', 'alpha', 'g1', hash, '2026-12-01T11:30:00.000Z', 'orch/plan/alpha-plan-0003', 'main', 'a'.repeat(40), 'b'.repeat(40));
+    store.kvSet('plan-delivery-state:alpha-plan-0003', JSON.stringify({
+      status: 'pr-closed',
+      headSha: 'b'.repeat(40),
+      at: '2026-12-01T11:31:00.000Z',
+      since: '2026-12-01T11:31:00.000Z',
+    }));
+    store.event('delivery-blocked', { actor: 'foreman', data: { plan: 'alpha-plan-0003', project: 'alpha', status: 'pr-closed', head_sha: 'b'.repeat(40) } });
+    const r5 = await notifyTick(store, { stateRoot: root }, settings, { foremanRunning: true, runToast: async (p) => { sent.push(p); } });
+    assert.equal(r5.sent, 1);
+    assert.equal(sent.at(-1).plan, 'alpha-plan-0003');
+    assert.equal(sent.at(-1).reason, 'delivery-blocked');
+    assert.equal(sent.at(-1).action, 'resolve-delivery');
+
+    store.event('delivery-tick', { actor: 'foreman', data: { plan: 'alpha-plan-0003', ok: false, stage: 'pr-open', action: 'pr-closed' } });
+    const r6 = await notifyTick(store, { stateRoot: root }, settings, { foremanRunning: true, runToast: async (p) => { sent.push(p); } });
+    assert.equal(r6.sent, 0);
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

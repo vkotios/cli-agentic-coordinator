@@ -528,3 +528,67 @@ test('buildDigest uses null-prototype maps for dynamic ledger keys like __proto_
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('deriveAttention surfaces plan-level plan-review, ci-failed, pr-feedback-limit, pr-feedback-pending, and delivery-blocked entries (L4-1, D1)', async () => {
+  const { root, store } = fresh('plan-level');
+  try {
+    const a = 'a'.repeat(40);
+    const b = 'b'.repeat(40);
+    const receiptHash = 'c'.repeat(64);
+    store.q("INSERT INTO plans(id, project, goal, sha256, state, actor, at, branch, base, base_sha, head_sha) VALUES (?,?,?,?,'plan-review','test',?,?,?,?,?)")
+      .run('alpha-plan-0001', 'alpha', 'g1', receiptHash, '2026-12-01T10:00:00.000Z', 'orch/plan/alpha-plan-0001', 'main', a, b);
+    store.q("INSERT INTO plans(id, project, goal, sha256, state, actor, at, branch, base, base_sha, head_sha, pr_number) VALUES (?,?,?,?,'pr-open','test',?,?,?,?,?,15)")
+      .run('alpha-plan-0002', 'alpha', 'g1', receiptHash, '2026-12-01T11:00:00.000Z', 'orch/plan/alpha-plan-0002', 'main', a, b);
+    store.q("INSERT INTO plans(id, project, goal, sha256, state, actor, at, branch, base, base_sha, head_sha) VALUES (?,?,?,?,'integrating','test',?,?,?,?,?)")
+      .run('alpha-plan-0003', 'alpha', 'g1', receiptHash, '2026-12-01T11:15:00.000Z', 'orch/plan/alpha-plan-0003', 'main', a, b);
+    store.event('plan-review', { actor: 'foreman', data: { plan: 'alpha-plan-0001', project: 'alpha' } });
+    store.kvSet('plan-delivery-state:alpha-plan-0002', JSON.stringify({ status: 'ci-failed', at: '2026-12-01T11:30:00.000Z' }));
+    store.kvSet('plan-review-rejected:alpha-plan-0003', JSON.stringify({ headSha: b, actor: 'owner', reason: 'needs rework', at: '2026-12-01T11:20:00.000Z' }));
+
+    const entries = await deriveAttention(store, { stateRoot: root, foremanRunning: true });
+    const p1 = entries.find((e) => e.plan === 'alpha-plan-0001');
+    const p2 = entries.find((e) => e.plan === 'alpha-plan-0002');
+    const p3 = entries.find((e) => e.plan === 'alpha-plan-0003');
+    assert.equal(p1.reason, 'plan-review');
+    assert.equal(p1.action, 'review-plan');
+    assert.equal(p1.item, null);
+    assert.equal(p2.reason, 'integration-ci-failed');
+    assert.equal(p2.action, 'resolve-ci-failure');
+    assert.equal(p3.reason, 'delivery-blocked');
+    assert.equal(p3.action, 'resolve-delivery');
+
+    store.kvSet('plan-delivery-state:alpha-plan-0002', JSON.stringify({ status: 'pr-feedback-limit', at: '2026-12-01T12:00:00.000Z' }));
+    const entries2 = await deriveAttention(store, { stateRoot: root, foremanRunning: true });
+    const p2Limit = entries2.find((e) => e.plan === 'alpha-plan-0002');
+    assert.equal(p2Limit.reason, 'pr-feedback-limit');
+    assert.equal(p2Limit.action, 'resolve-pr-feedback');
+
+    store.kvDelete('plan-delivery-state:alpha-plan-0002');
+    store.kvSet('plan-pr-feedback:alpha-plan-0002', JSON.stringify({ pendingBlocking: true, lastHeadSha: b }));
+    const entries3 = await deriveAttention(store, { stateRoot: root, foremanRunning: true });
+    const p2Pending = entries3.find((e) => e.plan === 'alpha-plan-0002');
+    assert.equal(p2Pending.reason, 'pr-feedback-pending');
+    assert.equal(p2Pending.action, 'resolve-pr-feedback');
+
+    store.kvSet('plan-delivery-state:alpha-plan-0002', JSON.stringify({ status: 'pr-closed', headSha: b, at: '2026-12-01T12:30:00.000Z', since: '2026-12-01T12:30:00.000Z' }));
+    const entries4 = await deriveAttention(store, { stateRoot: root, foremanRunning: true });
+    const p2Closed = entries4.find((e) => e.plan === 'alpha-plan-0002');
+    assert.equal(p2Closed.reason, 'delivery-blocked');
+    assert.equal(p2Closed.action, 'resolve-delivery');
+
+    // Head-SHA fencing: stale failure on an older head disappears once plan.head_sha advances
+    store.q('UPDATE plans SET head_sha = ? WHERE id = ?').run('d'.repeat(40), 'alpha-plan-0002');
+    const entries5 = await deriveAttention(store, { stateRoot: root, foremanRunning: true });
+    assert.equal(entries5.some((e) => e.plan === 'alpha-plan-0002'), false);
+
+    // Rejected pr-open plan-review-required must not keep emitting review-plan for the rejected head (4828808106)
+    const d40 = 'd'.repeat(40);
+    store.kvSet('plan-delivery-state:alpha-plan-0002', JSON.stringify({ status: 'plan-review-required', headSha: d40, at: '2026-12-01T13:00:00.000Z' }));
+    store.kvSet('plan-review-rejected:alpha-plan-0002', JSON.stringify({ headSha: d40, actor: 'owner', reason: 'needs fix', at: '2026-12-01T13:01:00.000Z' }));
+    const entries6 = await deriveAttention(store, { stateRoot: root, foremanRunning: true });
+    assert.equal(entries6.some((e) => e.plan === 'alpha-plan-0002' && e.action === 'review-plan'), false);
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -53,6 +53,8 @@ export const ATTENTION_REASONS = Object.freeze([
   'integration-ci-failed',
   'plan-review',
   'pr-feedback-limit',
+  'pr-feedback-pending',
+  'delivery-blocked',
 ]);
 
 export const ATTENTION_ACTIONS = Object.freeze([
@@ -70,6 +72,7 @@ export const ATTENTION_ACTIONS = Object.freeze([
   'resolve-ci-failure',
   'review-plan',
   'resolve-pr-feedback',
+  'resolve-delivery',
 ]);
 
 /**
@@ -123,6 +126,14 @@ function latestItemEventAt(store, itemId, kinds, fallbackAt) {
   const row = store
     .q(`SELECT at FROM events WHERE item = ? AND kind IN (${placeholders}) ORDER BY seq DESC LIMIT 1`)
     .get(itemId, ...kinds);
+  return validTimestamp(row?.at ?? fallbackAt);
+}
+
+function latestPlanEventAt(store, planId, kinds, fallbackAt) {
+  const placeholders = kinds.map(() => '?').join(',');
+  const row = store
+    .q(`SELECT at FROM events WHERE kind IN (${placeholders}) AND json_extract(data_json, '$.plan') = ? ORDER BY seq DESC LIMIT 1`)
+    .get(...kinds, planId);
   return validTimestamp(row?.at ?? fallbackAt);
 }
 
@@ -235,7 +246,7 @@ function sortKeyTime(since) {
  * Derive the current owner attention set strictly on read from SQLite and the Foreman lock.
  * @param {any} store
  * @param {{stateRoot?: string|null, holder?: any, foremanRunning?: boolean, guiUrl?: string|null}} [options]
- * @returns {Promise<Array<{id: string, project: string|null, item: string|null, title: string, reason: string, action: string, since: string, guiUrl?: string, checkId?: number, reviewId?: number}>>}
+ * @returns {Promise<Array<{id: string, project: string|null, item: string|null, plan?: string, title: string, reason: string, action: string, since: string, guiUrl?: string, checkId?: number, reviewId?: number}>>}
  */
 export async function deriveAttention(store, options = {}) {
   const stateRoot =
@@ -423,6 +434,127 @@ export async function deriveAttention(store, options = {}) {
         extra: { reviewId: review.id },
       }),
     );
+  }
+
+  const blockedStatuses = new Set([
+    'push-failed', 'pr-open-failed', 'pr-closed', 'base-mismatch',
+    'remote-head-diverged', 'merge-head-mismatch', 'merge-blocked',
+    'no-required-checks', 'stale-receipt', 'repo-mismatch', 'merged-with-unsettled-items',
+  ]);
+  for (const plan of store.listPlans()) {
+    const planTitle = `Plan ${plan.id}: ${plan.goal}`;
+    const planFallback = plan.updated_at || plan.at;
+    if (plan.state === 'plan-review') {
+      pushUnique(
+        makeEntry({
+          id: `plan:${plan.id}`,
+          project: plan.project,
+          item: null,
+          title: planTitle,
+          reason: 'plan-review',
+          action: 'review-plan',
+          since: latestPlanEventAt(store, plan.id, ['plan-review'], planFallback),
+          guiBaseUrl,
+          extra: { plan: plan.id },
+        }),
+      );
+      continue;
+    }
+    if (plan.state === 'integrating' || plan.state === 'pr-open') {
+      const rejection = parseJsonSafe(store.kvGet(`plan-review-rejected:${plan.id}`));
+      const deliveryState = parseJsonSafe(store.kvGet(`plan-delivery-state:${plan.id}`));
+      const deliveryStateMatchesHead = Boolean(
+        deliveryState && (!deliveryState.headSha || deliveryState.headSha === plan.head_sha),
+      );
+      const feedbackState = plan.state === 'pr-open' ? parseJsonSafe(store.kvGet(`plan-pr-feedback:${plan.id}`)) : null;
+      const rejectedThisHead = Boolean(rejection?.headSha && rejection.headSha === plan.head_sha);
+      if (rejectedThisHead) {
+        pushUnique(
+          makeEntry({
+            id: `plan:${plan.id}:rejected`,
+            project: plan.project,
+            item: null,
+            title: planTitle,
+            reason: 'delivery-blocked',
+            action: 'resolve-delivery',
+            since: latestPlanEventAt(store, plan.id, ['plan-review-rejected'], rejection.at || planFallback),
+            guiBaseUrl,
+            extra: { plan: plan.id },
+          }),
+        );
+      }
+      if (plan.state === 'pr-open' && deliveryStateMatchesHead && deliveryState.status === 'plan-review-required' && !rejectedThisHead) {
+        pushUnique(
+          makeEntry({
+            id: `plan:${plan.id}:plan-review`,
+            project: plan.project,
+            item: null,
+            title: planTitle,
+            reason: 'plan-review',
+            action: 'review-plan',
+            since: validTimestamp(deliveryState.since ?? deliveryState.at ?? planFallback),
+            guiBaseUrl,
+            extra: { plan: plan.id },
+          }),
+        );
+      } else if (deliveryStateMatchesHead && deliveryState.status === 'ci-failed') {
+        pushUnique(
+          makeEntry({
+            id: `plan:${plan.id}:ci-failed`,
+            project: plan.project,
+            item: null,
+            title: planTitle,
+            reason: 'integration-ci-failed',
+            action: 'resolve-ci-failure',
+            since: latestPlanEventAt(store, plan.id, ['integration-ci-failed', 'ci-failed'], deliveryState.since ?? deliveryState.at ?? planFallback),
+            guiBaseUrl,
+            extra: { plan: plan.id },
+          }),
+        );
+      } else if (deliveryStateMatchesHead && deliveryState.status === 'pr-feedback-limit') {
+        pushUnique(
+          makeEntry({
+            id: `plan:${plan.id}:pr-feedback-limit`,
+            project: plan.project,
+            item: null,
+            title: planTitle,
+            reason: 'pr-feedback-limit',
+            action: 'resolve-pr-feedback',
+            since: latestPlanEventAt(store, plan.id, ['pr-feedback-limit'], deliveryState.since ?? deliveryState.at ?? planFallback),
+            guiBaseUrl,
+            extra: { plan: plan.id },
+          }),
+        );
+      } else if (deliveryStateMatchesHead && deliveryState.status && blockedStatuses.has(deliveryState.status)) {
+        pushUnique(
+          makeEntry({
+            id: `plan:${plan.id}:blocked`,
+            project: plan.project,
+            item: null,
+            title: planTitle,
+            reason: 'delivery-blocked',
+            action: 'resolve-delivery',
+            since: validTimestamp(deliveryState.since ?? deliveryState.at ?? planFallback),
+            guiBaseUrl,
+            extra: { plan: plan.id },
+          }),
+        );
+      } else if (feedbackState?.pendingBlocking === true && feedbackState?.lastHeadSha === plan.head_sha) {
+        pushUnique(
+          makeEntry({
+            id: `plan:${plan.id}:pr-feedback-pending`,
+            project: plan.project,
+            item: null,
+            title: planTitle,
+            reason: 'pr-feedback-pending',
+            action: 'resolve-pr-feedback',
+            since: latestPlanEventAt(store, plan.id, ['pr-feedback-received'], planFallback),
+            guiBaseUrl,
+            extra: { plan: plan.id },
+          }),
+        );
+      }
+    }
   }
 
   const lastStart = store.q("SELECT seq, at FROM events WHERE kind = 'foreman-started' ORDER BY seq DESC LIMIT 1").get();
