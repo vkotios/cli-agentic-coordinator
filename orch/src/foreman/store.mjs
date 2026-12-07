@@ -1100,6 +1100,21 @@ export class Store {
     return false;
   }
 
+  _hasInFlightUpdatePush(planId, headSha = null) {
+    const rows = this.q("SELECT target_sha, data_json FROM deliveries WHERE plan_id = ? AND kind = 'push' AND state = 'preparing'").all(planId);
+    for (const row of rows) {
+      let action = null;
+      if (row?.data_json) {
+        try {
+          const parsed = JSON.parse(row.data_json);
+          if (typeof parsed?.action === 'string') action = parsed.action;
+        } catch { /* ignore */ }
+      }
+      if (action === 'update-pr' && (!headSha || row.target_sha === headSha)) return true;
+    }
+    return false;
+  }
+
   /**
    * Load all items belonging to a plan directly from SQLite, including dependencies (P3 / showPlan).
    * @param {string} planId
@@ -1239,7 +1254,7 @@ export class Store {
     return this.tx(() => {
       const plan = this.q('SELECT * FROM plans WHERE id = ?').get(planId);
       if (!plan) throw new OrchError(`no such plan: ${planId}`, 'foreman-no-plan');
-      if (this._hasInFlightPrDelivery(planId, ['open', 'merge'])) {
+      if (this._hasInFlightPrDelivery(planId, ['open', 'merge']) || this._hasInFlightUpdatePush(planId, headSha)) {
         throw new OrchError(`plan ${planId} has a PR delivery in flight; wait for reconciliation before rejecting`, 'foreman-delivery-in-flight');
       }
       const receipt = this.getPlanReceipt(planId);
@@ -1257,6 +1272,9 @@ export class Store {
       const info = this.q('UPDATE plans SET state = ?, updated_at = ? WHERE id = ? AND state = ? AND head_sha = ?').run(nextState, at, planId, plan.state, headSha);
       if (Number(info.changes) !== 1) throw new OrchError(`plan ${planId} changed concurrently`, 'foreman-plan-state');
       this.kvDelete(`plan-review-approval:${planId}`);
+      if (plan.state === 'pr-open' && this.getPlanDeliveryState(planId)?.status === 'plan-review-required') {
+        this.kvDelete(`plan-delivery-state:${planId}`);
+      }
       this.kvSet(`plan-review-rejected:${planId}`, JSON.stringify({ headSha, actor, reason: why, at }));
       this.event('plan-review-rejected', { actor, data: { plan: planId, project: plan.project, head_sha: headSha, reason: why } });
       return this.getPlan(planId);
@@ -1423,6 +1441,12 @@ export class Store {
         }
         if (depRow.state === 'integrated' && depRow.plan_id !== planId) {
           throw new OrchError(`depends_on: item ${dep} is integrated in another plan`, 'foreman-bad-item');
+        }
+        if (depRow.plan_id && depRow.state !== 'done' && depRow.state !== 'integrated') {
+          const depPlan = this.getPlan(depRow.plan_id);
+          if (depPlan && !isLivePlanState(depPlan.state)) {
+            throw new OrchError(`depends_on: item ${dep} belongs to non-live plan ${depRow.plan_id} (${depPlan.state})`, 'foreman-bad-item');
+          }
         }
       }
       const baseSeq = Number(this.q('SELECT COALESCE(MAX(seq), 0) AS n FROM items WHERE project = ?').get(plan.project).n);

@@ -580,6 +580,13 @@ test('deriveAttention surfaces plan-level plan-review, ci-failed, pr-feedback-li
     store.q('UPDATE plans SET head_sha = ? WHERE id = ?').run('d'.repeat(40), 'alpha-plan-0002');
     const entries5 = await deriveAttention(store, { stateRoot: root, foremanRunning: true });
     assert.equal(entries5.some((e) => e.plan === 'alpha-plan-0002'), false);
+
+    // Rejected pr-open plan-review-required must not keep emitting review-plan for the rejected head (4828808106)
+    const d40 = 'd'.repeat(40);
+    store.kvSet('plan-delivery-state:alpha-plan-0002', JSON.stringify({ status: 'plan-review-required', headSha: d40, at: '2026-12-01T13:00:00.000Z' }));
+    store.kvSet('plan-review-rejected:alpha-plan-0002', JSON.stringify({ headSha: d40, actor: 'owner', reason: 'needs fix', at: '2026-12-01T13:01:00.000Z' }));
+    const entries6 = await deriveAttention(store, { stateRoot: root, foremanRunning: true });
+    assert.equal(entries6.some((e) => e.plan === 'alpha-plan-0002' && e.action === 'review-plan'), false);
   } finally {
     store.close();
     fs.rmSync(root, { recursive: true, force: true });

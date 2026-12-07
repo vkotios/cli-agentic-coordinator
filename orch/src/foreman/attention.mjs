@@ -467,7 +467,8 @@ export async function deriveAttention(store, options = {}) {
         deliveryState && (!deliveryState.headSha || deliveryState.headSha === plan.head_sha),
       );
       const feedbackState = plan.state === 'pr-open' ? parseJsonSafe(store.kvGet(`plan-pr-feedback:${plan.id}`)) : null;
-      if (rejection?.headSha && rejection.headSha === plan.head_sha) {
+      const rejectedThisHead = Boolean(rejection?.headSha && rejection.headSha === plan.head_sha);
+      if (rejectedThisHead) {
         pushUnique(
           makeEntry({
             id: `plan:${plan.id}:rejected`,
@@ -482,7 +483,7 @@ export async function deriveAttention(store, options = {}) {
           }),
         );
       }
-      if (plan.state === 'pr-open' && deliveryStateMatchesHead && deliveryState.status === 'plan-review-required') {
+      if (plan.state === 'pr-open' && deliveryStateMatchesHead && deliveryState.status === 'plan-review-required' && !rejectedThisHead) {
         pushUnique(
           makeEntry({
             id: `plan:${plan.id}:plan-review`,

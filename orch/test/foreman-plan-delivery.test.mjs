@@ -10,7 +10,7 @@ import { addProject, submitPlan, approvePlan, showPlan, reviewPlan, addPlanFixIt
 import { saveSettings } from '../src/foreman/settings.mjs';
 import { fixtureTask } from './foreman-fixtures.mjs';
 import { planBranchName, planBranchRef } from '../src/foreman/plan-branch.mjs';
-import { deliverPlanStep, parseRepoFromDeliveryUrl } from '../src/foreman/plan-delivery.mjs';
+import { deliverPlanStep, reconcilePlanDeliveries, parseRepoFromDeliveryUrl } from '../src/foreman/plan-delivery.mjs';
 import { registerPrProvider } from '../src/foreman/pr-provider.mjs';
 import { Dispatcher } from '../src/foreman/dispatcher.mjs';
 
@@ -637,10 +637,19 @@ test('Rework requiring senior review gates on fresh approval, plus lookup/prefli
         return [{ id: 'c1', kind: 'issue-comment', author: 'coderabbitai[bot]', body: 'First comment', createdAt: '2026-12-01T10:00:00Z' }];
       }
       if (feedbackBatch === 2) {
-        return [
-          { id: 'c1', kind: 'issue-comment', author: 'coderabbitai[bot]', body: 'First comment', createdAt: '2026-12-01T10:00:00Z' },
-          { id: 'c2', kind: 'issue-comment', author: 'coderabbitai[bot]', body: 'Second comment', createdAt: '2026-12-01T10:01:00Z' },
-        ];
+        return [{ id: 'c2', kind: 'issue-comment', author: 'coderabbitai[bot]', body: 'Second comment', createdAt: '2026-12-01T10:01:00Z' }];
+      }
+      if (feedbackBatch === 3) {
+        return Array.from({ length: 48 }, (_, i) => ({
+          id: `p${i + 1}`,
+          kind: 'issue-comment',
+          author: 'coderabbitai[bot]',
+          body: `Pad comment ${i + 1}`,
+          createdAt: '2026-12-01T10:01:10Z',
+        }));
+      }
+      if (feedbackBatch === 4) {
+        return [{ id: 'p49', kind: 'issue-comment', author: 'coderabbitai[bot]', body: 'Overflow comment', createdAt: '2026-12-01T10:01:20Z' }];
       }
       return [];
     },
@@ -704,8 +713,17 @@ test('Rework requiring senior review gates on fresh approval, plus lookup/prefli
   assert.match(store.getPlanFeedback(planId).fenced.prompt, /First comment/);
   assert.match(store.getPlanFeedback(planId).fenced.prompt, /Second comment/);
 
-  // Rework adds fix item and advances head to H2 -> P0: must pause for fresh senior review!
+  // Fill capacity (50) then receive overflow item -> returns passive waiting-feedback-resolution without burning round (4828808212)
+  feedbackBatch = 3;
+  const fb3 = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
+  assert.equal(fb3.action, 'feedback-queued');
+  assert.equal(fb3.count, 50);
+  feedbackBatch = 4;
+  const fbWait = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
+  assert.equal(fbWait.action, 'waiting-feedback-resolution');
   feedbackBatch = 0;
+
+  // Rework adds fix item and advances head to H2 -> P0: must pause for fresh senior review!
   const fix = addPlanFixItem(store, planId, {
     title: 'Fix comment',
     handoff: 'Fix',
@@ -762,6 +780,7 @@ test('Rework requiring senior review gates on fresh approval, plus lookup/prefli
   // Initial poll returns empty so preflight sees mergeBlocking
   feedbackBatch = 0;
   let listCount = 0;
+  let mergePrCalls = 0;
   const raceProv = `fake-race-${crypto.randomBytes(3).toString('hex')}`;
   registerPrProvider(raceProv, () => ({
     async findOpenPrByHead() { return null; },
@@ -775,11 +794,22 @@ test('Rework requiring senior review gates on fresh approval, plus lookup/prefli
       return [];
     },
     async getChecks() { return greenChecks(301, prHead); },
-    async mergePr() { return { number: 301, expectedHeadSha: prHead, merged: true }; },
+    async mergePr() {
+      mergePrCalls += 1;
+      return { number: 301, expectedHeadSha: prHead, merged: true };
+    },
   }));
 
+  const mergeRowsBefore = store.listDeliveries({ plan: planId }).filter((d) => d.kind === 'pr' && d.data?.action === 'merge').length;
   const preflightStop = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery: { ...delivery, provider: raceProv }, actor: 'foreman' });
   assert.equal(preflightStop.action, 'blocked');
+  assert.equal(preflightStop.reason, 'open-blocking-comments');
+  assert.equal(mergePrCalls, 0);
+  assert.equal(store.kvGet(`merge-attempts:${planId}`), null);
+  assert.equal(
+    store.listDeliveries({ plan: planId }).filter((d) => d.kind === 'pr' && d.data?.action === 'merge').length,
+    mergeRowsBefore,
+  );
   assert.equal(store.getPlanDeliveryState(planId), null, 'preflight stop must not permanently set merge-blocked');
 
   // Reconcile completes in-flight merge even when delivery=null (disabled) (CodeRabbit #23)
@@ -844,4 +874,148 @@ test('runPlanTipChecks refuses leftover scratch record and dirty post-setup work
   });
   assert.equal(dirty.infraError, true);
   assert.match(dirty.error, /modified tracked/);
+
+  // Setup moving HEAD away from plan.head_sha must also fail cleanly (4828808139)
+  store.q('UPDATE projects SET setup_json = ? WHERE id = ?').run(
+    JSON.stringify({ argv: ['git', 'checkout', '--detach', A], timeout_s: 30 }),
+    'alpha',
+  );
+  const movedHead = await disp.runPlanTipChecks({
+    plan: store.getPlan(planId),
+    project: store.getProject('alpha'),
+    items: store.integratedItemsOfPlan(planId),
+    settings: disp.settings,
+  });
+  assert.equal(movedHead.infraError, true);
+  assert.match(movedHead.error, /moved worktree HEAD/);
+
+  // Claim lock refusal cleans up the 'claiming' scratch record written for this attempt (4828808113)
+  let lockPhase = 0;
+  const lockDisp = new Dispatcher({
+    store,
+    stateRoot: base,
+    call: async (argv) => {
+      lockPhase += 1;
+      if (argv[0] === 'claim') return { ok: false, code: 'resource-locked', error: 'busy' };
+      return { ok: false, text: 'unexpected' };
+    },
+  });
+  const locked = await lockDisp.runPlanTipChecks({
+    plan: store.getPlan(planId),
+    project: store.getProject('alpha'),
+    items: store.integratedItemsOfPlan(planId),
+    settings: lockDisp.settings,
+  });
+  assert.equal(locked.infraError, true);
+  assert.equal(lockPhase, 1);
+  assert.equal(store.kvGet(scratchKey), null);
+});
+
+test('owner merge blocks stale PR head missing local commits, and uncertain update push reconciles (4828808160, 4828808184)', async (t) => {
+  const { store, repo, A } = setupEnv(t, 'owner-stale-push');
+  const { planId, branch, tipSha } = makeIntegratedPlan(store, repo, A);
+  const project = store.getProject('alpha');
+  let prState = 'open';
+  let prHead = tipSha;
+  const provName = `fake-stale-${crypto.randomBytes(3).toString('hex')}`;
+  registerPrProvider(provName, () => ({
+    async findOpenPrByHead() { return null; },
+    async createPr() {
+      return { number: 401, url: 'https://github.com/org/repo/pull/401', state: 'open', headSha: tipSha, base: 'main', queued: false };
+    },
+    async getPr() { return { number: 401, state: prState, headSha: prHead, base: 'main', queued: false }; },
+    async listFeedback() { return []; },
+    async getChecks() { return greenChecks(401, prHead); },
+    async mergePr() { return { number: 401, expectedHeadSha: prHead, merged: true }; },
+  }));
+
+  const delivery = {
+    enabled: true,
+    provider: provName,
+    url: 'https://github.com/org/repo',
+    remote: 'origin',
+    merge: 'owner',
+    seniorReviewMode: 'auto',
+    seniorReviewFiles: 20,
+    prFeedbackRounds: 3,
+    reviewAgents: [],
+    ownerLogins: [],
+    draft: false,
+  };
+  const opened = await deliverPlanStep({
+    store,
+    project,
+    plan: store.getPlan(planId),
+    delivery,
+    actor: 'foreman',
+    runPlanChecks: async () => ({ ok: true, results: [] }),
+    pushBranch: async () => ({ ok: true, branch, headSha: tipSha }),
+  });
+  assert.equal(opened.action, 'pr-opened');
+
+  // Local fix item integrated onto plan branch -> tip2
+  const fix = addPlanFixItem(store, planId, {
+    title: 'Local rework',
+    handoff: 'Add fix',
+    allowlist: ['src/fix.mjs'],
+    acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
+    task: fixtureTask(),
+  }, 'foreman');
+  g(repo, 'checkout', '-q', branch);
+  fs.writeFileSync(path.join(repo, 'src/fix.mjs'), 'export const fix = 1;\n');
+  const tip2 = commitAll(repo, 'local fix');
+  g(repo, 'checkout', '-q', 'main');
+  store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(fix.item.id);
+  const dInt = store.beginDelivery({ plan: planId, item: fix.item.id, kind: 'integrate', beforeSha: tipSha, targetSha: tip2, actor: 'foreman' });
+  store.completeIntegration({ plan: planId, item: fix.item.id, delivery: dInt.id, fromSha: tipSha, toSha: tip2, actor: 'foreman' });
+
+  // Uncertain update-pr push leaves delivery preparing instead of failing immediately
+  const uncertainPush = await deliverPlanStep({
+    store,
+    project,
+    plan: store.getPlan(planId),
+    delivery,
+    actor: 'foreman',
+    runPlanChecks: async () => ({ ok: true, results: [] }),
+    pushBranch: async () => ({ ok: false, transient: true, reason: 'network timeout' }),
+  });
+  assert.equal(uncertainPush.action, 'push-uncertain');
+  const prepUpdates = store.listDeliveries({ plan: planId, state: 'preparing' }).filter((d) => d.data?.action === 'update-pr');
+  assert.equal(prepUpdates.length, 1);
+
+  // Remote PR saw tip2 despite client timeout -> reconcile marks update-pr done and renews receipt
+  prHead = tip2;
+  const rec = await reconcilePlanDeliveries({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
+  assert.equal(rec.waiting, false);
+  assert.equal(store.listDeliveries({ plan: planId, state: 'preparing' }).length, 0);
+  assert.equal(store.getPlanReceipt(planId).headSha, tip2);
+
+  // Now simulate external squash/older head merge while local tip3 wasn't pushed: owner mode MUST block!
+  const fix2 = addPlanFixItem(store, planId, {
+    title: 'Second rework',
+    handoff: 'Add fix 2',
+    allowlist: ['src/fix2.mjs'],
+    acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
+    task: fixtureTask(),
+  }, 'foreman');
+  g(repo, 'checkout', '-q', branch);
+  fs.writeFileSync(path.join(repo, 'src/fix2.mjs'), 'export const fix2 = 1;\n');
+  const tip3 = commitAll(repo, 'local fix 2');
+  g(repo, 'checkout', '-q', 'main');
+  store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(fix2.item.id);
+  const dInt2 = store.beginDelivery({ plan: planId, item: fix2.item.id, kind: 'integrate', beforeSha: tip2, targetSha: tip3, actor: 'foreman' });
+  store.completeIntegration({ plan: planId, item: fix2.item.id, delivery: dInt2.id, fromSha: tip2, toSha: tip3, actor: 'foreman' });
+
+  prState = 'merged';
+  prHead = tip2;
+  const staleOwnerMerge = await deliverPlanStep({
+    store,
+    project,
+    plan: store.getPlan(planId),
+    delivery,
+    actor: 'foreman',
+  });
+  assert.equal(staleOwnerMerge.action, 'merged-head-mismatch');
+  assert.equal(store.getPlan(planId).state, 'pr-open');
+  assert.equal(store.getPlanDeliveryState(planId).status, 'merge-head-mismatch');
 });

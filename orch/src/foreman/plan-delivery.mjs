@@ -265,6 +265,13 @@ function hasUnsettledPlanItems(store, planId) {
   return Boolean(rows);
 }
 
+function mergedHeadMissesLocalCommits(repo, plan, planPr, actualHeadSha) {
+  if (!actualHeadSha || actualHeadSha === plan.head_sha) return false;
+  if (isAncestorSafe(repo, plan.head_sha, actualHeadSha)) return false;
+  if (planPr?.headSha && planPr.headSha.toLowerCase() !== plan.head_sha) return true;
+  return isAncestorSafe(repo, actualHeadSha, plan.head_sha);
+}
+
 /**
  * True when an `integrating` plan has a valid branch/head, zero `preparing` deliveries,
  * all items settled (`integrated` / `done` / `archived`), and at least one `integrated` item.
@@ -529,7 +536,7 @@ export async function reconcilePlanDeliveries({ store, project, plan, delivery =
         }
         const actualHeadSha = pr.headSha ? pr.headSha.toLowerCase() : null;
         if (actualHeadSha && actualHeadSha !== plan.head_sha) {
-          if (mergeMode === 'owner') {
+          if (mergeMode === 'owner' && !mergedHeadMissesLocalCommits(project.repo, plan, planPr, actualHeadSha)) {
             store.markPlanMerged(plan.id, {
               headSha: plan.head_sha,
               mergedHeadSha: actualHeadSha,
@@ -933,7 +940,7 @@ export async function deliverPlanStep({
       }
       const actualHeadSha = pr.headSha ? pr.headSha.toLowerCase() : null;
       if (actualHeadSha && actualHeadSha !== plan.head_sha) {
-        if (delivery.merge === 'owner') {
+        if (delivery.merge === 'owner' && !mergedHeadMissesLocalCommits(project.repo, plan, planPr, actualHeadSha)) {
           store.markPlanMerged(plan.id, {
             headSha: plan.head_sha,
             mergedHeadSha: actualHeadSha,
@@ -1008,7 +1015,10 @@ export async function deliverPlanStep({
           return { ok: false, stage: 'plan-checks', action: 'ci-failed' };
         }
         const refreshed = store.getPlan(plan.id);
-        if (!refreshed || refreshed.head_sha !== plan.head_sha || hasUnsettledPlanItems(store, plan.id)) {
+        if (!refreshed || refreshed.state !== 'pr-open' || refreshed.head_sha !== plan.head_sha) {
+          return { ok: false, stage: 'pr-open', action: 'stale-plan-state' };
+        }
+        if (hasUnsettledPlanItems(store, plan.id)) {
           return { ok: true, stage: 'pr-open', action: 'waiting-fix-items' };
         }
         const { diffFileCount, reviewItems, receiptItems, planAcceptance } =
@@ -1089,34 +1099,70 @@ export async function deliverPlanStep({
           });
         }
 
-        const pushRow = store.beginDelivery({
-          plan: plan.id,
-          kind: 'push',
-          beforeSha: remoteHead,
-          targetSha: plan.head_sha,
-          data: {
-            action: 'update-pr',
-            prNumber: plan.pr_number,
-            provider: delivery.provider,
-            repo: repoArg,
-            branch: plan.branch,
+        let pushReserveAbort = null;
+        const pushRow = store.tx(() => {
+          const curPlan = store.getPlan(plan.id);
+          if (!curPlan || curPlan.state !== 'pr-open' || curPlan.head_sha !== plan.head_sha) {
+            pushReserveAbort = { ok: false, stage: 'pr-open', action: 'stale-plan-state' };
+            return null;
+          }
+          if (hasUnsettledPlanItems(store, plan.id)) {
+            pushReserveAbort = { ok: true, stage: 'pr-open', action: 'waiting-fix-items' };
+            return null;
+          }
+          if (store.getPlanReviewRejection(plan.id)?.headSha === plan.head_sha) {
+            pushReserveAbort = { ok: true, stage: 'pr-open', action: 'review-rejected-waiting' };
+            return null;
+          }
+          if (sr.required) {
+            const curApproval = store.getPlanReviewApproval(plan.id);
+            if (!curApproval || curApproval.headSha !== plan.head_sha || curApproval.receiptHash !== storedReceipt.receiptHash) {
+              pushReserveAbort = { ok: true, stage: 'pr-open', action: 'waiting-approval' };
+              return null;
+            }
+          }
+          return store.beginDelivery({
+            plan: plan.id,
+            kind: 'push',
+            beforeSha: remoteHead,
+            targetSha: plan.head_sha,
+            data: {
+              action: 'update-pr',
+              prNumber: plan.pr_number,
+              provider: delivery.provider,
+              repo: repoArg,
+              branch: plan.branch,
+              remote: delivery.remote,
+              receipt: renewed,
+            },
+            actor,
+          });
+        });
+        if (!pushRow) return pushReserveAbort;
+
+        let pushRes;
+        try {
+          pushRes = await pushBranch({
+            repo: project.repo,
             remote: delivery.remote,
-            receipt: renewed,
-          },
-          actor,
-        });
-        const pushRes = await pushBranch({
-          repo: project.repo,
-          remote: delivery.remote,
-          url: delivery.url,
-          branch: plan.branch,
-          headSha: plan.head_sha,
-        });
+            url: delivery.url,
+            branch: plan.branch,
+            headSha: plan.head_sha,
+          });
+        } catch (err) {
+          pushRes = { ok: false, reason: cleanControlText(err?.message || err, 300), transient: true };
+        }
         if (!pushRes?.ok) {
           const reason = cleanControlText(pushRes?.reason || 'push failed', 300);
-          store.finishDelivery(pushRow.id, 'failed', { reason }, actor);
+          const definitiveReject = pushRes?.rejected === true || pushRes?.transient === false;
+          if (definitiveReject) {
+            store.finishDelivery(pushRow.id, 'failed', { reason }, actor);
+            setDeliveryState(store, plan, { status: 'push-failed', error: reason, at: new Date(now()).toISOString() }, actor);
+            return { ok: false, stage: 'pr-open', action: 'push-failed', error: reason };
+          }
+          // Leave pushRow in 'preparing' on timeout/uncertain push so reconcilePlanDeliveries verifies PR head on next tick (4828808184).
           setDeliveryState(store, plan, { status: 'push-failed', error: reason, at: new Date(now()).toISOString() }, actor);
-          return { ok: false, stage: 'pr-open', action: 'push-failed', error: reason };
+          return { ok: false, stage: 'pr-open', action: 'push-uncertain', transient: true, error: reason };
         }
         store.tx(() => {
           store.finishDelivery(pushRow.id, 'done', { branch: plan.branch, headSha: plan.head_sha }, actor);
@@ -1212,97 +1258,130 @@ export async function deliverPlanStep({
     let pendingBlocking = Boolean(feedbackState.pendingBlocking && feedbackState.lastHeadSha === plan.head_sha);
 
     if (actionable.length > 0) {
-      const round = Number.isInteger(feedbackState.round) ? feedbackState.round : 0;
-      const alreadyCountedThisHead = feedbackState.lastCountedHeadSha === plan.head_sha;
-      const limit = checkFeedbackRoundLimit(alreadyCountedThisHead ? Math.max(0, round - 1) : round, delivery.prFeedbackRounds ?? 3);
-      if (!limit.allowed) {
-        const at = new Date(now()).toISOString();
-        setDeliveryState(store, plan, {
-          status: 'pr-feedback-limit',
+      return store.tx(() => {
+        const curPlan = store.getPlan(plan.id);
+        if (!curPlan || curPlan.state !== 'pr-open' || curPlan.head_sha !== plan.head_sha) {
+          return { ok: false, stage: 'pr-open', action: 'stale-plan-state' };
+        }
+        const latestFb = store.getPlanFeedback(plan.id) ?? {
+          round: 0,
+          seenIds: [],
+          loggedIgnoredKeys: [],
+          lastHeadSha: null,
+          lastCountedHeadSha: null,
+          pendingBlocking: false,
+        };
+        const round = Number.isInteger(latestFb.round) ? latestFb.round : 0;
+        const alreadyCountedThisHead = latestFb.lastCountedHeadSha === plan.head_sha;
+        const latestSeen = Array.isArray(latestFb.seenIds) ? latestFb.seenIds : [];
+        const latestIgnored = new Set([
+          ...(Array.isArray(latestFb.loggedIgnoredKeys) ? latestFb.loggedIgnoredKeys : []),
+          ...loggedIgnoredSet,
+        ]);
+        const priorPending =
+          latestFb.pendingBlocking === true &&
+          latestFb.lastHeadSha === plan.head_sha &&
+          Array.isArray(latestFb.pendingItems)
+            ? latestFb.pendingItems
+            : [];
+        const priorPendingKeys = new Set(priorPending.map((item) => JSON.stringify([item.kind, String(item.id)])));
+        const combinedMap = new Map();
+        for (const item of [...priorPending, ...actionable]) {
+          const key = JSON.stringify([item.kind, String(item.id)]);
+          if (!combinedMap.has(key)) combinedMap.set(key, item);
+        }
+        const combined = [...combinedMap.values()];
+        const mergedSeenKeys = [...new Set([...latestSeen, ...currentSeenKeys])];
+
+        const limit = checkFeedbackRoundLimit(alreadyCountedThisHead ? Math.max(0, round - 1) : round, delivery.prFeedbackRounds ?? 3);
+        if (!limit.allowed) {
+          const at = new Date(now()).toISOString();
+          setDeliveryState(store, curPlan, {
+            status: 'pr-feedback-limit',
+            headSha: plan.head_sha,
+            round,
+            limit: limit.maxRounds,
+            at,
+          }, actor);
+          writeJsonKv(store, `plan-pr-feedback:${plan.id}`, {
+            ...latestFb,
+            round,
+            seenIds: mergedSeenKeys,
+            loggedIgnoredKeys: [...latestIgnored].slice(-500),
+            lastHeadSha: plan.head_sha,
+            pendingBlocking: true,
+          });
+          store.event('pr-feedback-limit', {
+            actor,
+            data: { plan: plan.id, project: plan.project, pr_number: plan.pr_number, round, max_rounds: limit.maxRounds },
+          });
+          return { ok: false, stage: 'pr-open', action: 'pr-feedback-limit' };
+        }
+
+        const nonce = crypto.randomBytes(12).toString('hex');
+        const fenced = fencePrFeedback(combined, {
+          nonce,
+          prNumber: plan.pr_number,
           headSha: plan.head_sha,
-          round,
-          limit: limit.maxRounds,
-          at,
-        }, actor);
+        });
+        const included = combined.slice(0, fenced.includedCount);
+        const newlyAdmitted = included.filter((item) => !priorPendingKeys.has(JSON.stringify([item.kind, String(item.id)])));
+        if (priorPending.length > 0 && newlyAdmitted.length === 0) {
+          return { ok: true, stage: 'pr-open', action: 'waiting-feedback-resolution', count: priorPending.length, round };
+        }
+
+        const omitted = combined.slice(fenced.includedCount);
+        const omittedKeys = new Set(omitted.map((item) => JSON.stringify([item.kind, String(item.id)])));
+        const persistedSeenKeys = mergedSeenKeys.filter((k) => !omittedKeys.has(k));
+
+        const nextRound = alreadyCountedThisHead ? Math.max(1, round) : round + 1;
         writeJsonKv(store, `plan-pr-feedback:${plan.id}`, {
-          ...feedbackState,
-          round,
-          seenIds: currentSeenKeys,
-          loggedIgnoredKeys: [...loggedIgnoredSet].slice(-500),
+          round: nextRound,
+          seenIds: persistedSeenKeys,
+          loggedIgnoredKeys: [...latestIgnored].slice(-500),
           lastHeadSha: plan.head_sha,
+          lastCountedHeadSha: plan.head_sha,
           pendingBlocking: true,
+          truncated: fenced.truncated,
+          fenced,
+          pendingItems: included.map((item) => ({
+            id: item.id,
+            kind: item.kind,
+            author: item.author ?? null,
+            body: typeof item.body === 'string' ? item.body : '',
+            path: item.path ?? null,
+            line: item.line ?? null,
+            state: item.state ?? null,
+          })),
+          items: included.map((item) => ({
+            id: item.id,
+            kind: item.kind,
+            author: item.author,
+            path: item.path ?? null,
+            line: item.line ?? null,
+          })),
         });
-        store.event('pr-feedback-limit', {
+        store.event('pr-feedback-received', {
           actor,
-          data: { plan: plan.id, project: plan.project, pr_number: plan.pr_number, round, max_rounds: limit.maxRounds },
+          data: { plan: plan.id, project: plan.project, pr_number: plan.pr_number, count: included.length, round: nextRound },
         });
-        return { ok: false, stage: 'pr-open', action: 'pr-feedback-limit' };
-      }
-
-      const priorPending =
-        feedbackState.pendingBlocking === true &&
-        feedbackState.lastHeadSha === plan.head_sha &&
-        Array.isArray(feedbackState.pendingItems)
-          ? feedbackState.pendingItems
-          : [];
-      const combinedMap = new Map();
-      for (const item of [...priorPending, ...actionable]) {
-        const key = JSON.stringify([item.kind, String(item.id)]);
-        if (!combinedMap.has(key)) combinedMap.set(key, item);
-      }
-      const combined = [...combinedMap.values()];
-
-      const nonce = crypto.randomBytes(12).toString('hex');
-      const fenced = fencePrFeedback(combined, {
-        nonce,
-        prNumber: plan.pr_number,
-        headSha: plan.head_sha,
+        return { ok: true, stage: 'pr-open', action: 'feedback-queued', count: included.length, round: nextRound };
       });
-      const included = combined.slice(0, fenced.includedCount);
-      const omitted = combined.slice(fenced.includedCount);
-      const omittedKeys = new Set(omitted.map((item) => JSON.stringify([item.kind, String(item.id)])));
-      const persistedSeenKeys = currentSeenKeys.filter((k) => !omittedKeys.has(k));
-
-      const nextRound = alreadyCountedThisHead ? Math.max(1, round) : round + 1;
-      pendingBlocking = true;
-      writeJsonKv(store, `plan-pr-feedback:${plan.id}`, {
-        round: nextRound,
-        seenIds: persistedSeenKeys,
-        loggedIgnoredKeys: [...loggedIgnoredSet].slice(-500),
-        lastHeadSha: plan.head_sha,
-        lastCountedHeadSha: plan.head_sha,
-        pendingBlocking: true,
-        truncated: fenced.truncated,
-        fenced,
-        pendingItems: included.map((item) => ({
-          id: item.id,
-          kind: item.kind,
-          author: item.author ?? null,
-          body: typeof item.body === 'string' ? item.body : '',
-          path: item.path ?? null,
-          line: item.line ?? null,
-          state: item.state ?? null,
-        })),
-        items: included.map((item) => ({
-          id: item.id,
-          kind: item.kind,
-          author: item.author,
-          path: item.path ?? null,
-          line: item.line ?? null,
-        })),
-      });
-      store.event('pr-feedback-received', {
-        actor,
-        data: { plan: plan.id, project: plan.project, pr_number: plan.pr_number, count: included.length, round: nextRound },
-      });
-      return { ok: true, stage: 'pr-open', action: 'feedback-queued', count: included.length, round: nextRound };
     }
 
     if (seenChanged || loggedIgnoredChanged) {
-      writeJsonKv(store, `plan-pr-feedback:${plan.id}`, {
-        ...feedbackState,
-        seenIds: currentSeenKeys,
-        loggedIgnoredKeys: [...loggedIgnoredSet].slice(-500),
+      store.tx(() => {
+        const latestFb = store.getPlanFeedback(plan.id) ?? feedbackState;
+        const latestSeen = Array.isArray(latestFb.seenIds) ? latestFb.seenIds : [];
+        const latestIgnored = new Set([
+          ...(Array.isArray(latestFb.loggedIgnoredKeys) ? latestFb.loggedIgnoredKeys : []),
+          ...loggedIgnoredSet,
+        ]);
+        writeJsonKv(store, `plan-pr-feedback:${plan.id}`, {
+          ...latestFb,
+          seenIds: [...new Set([...latestSeen, ...currentSeenKeys])],
+          loggedIgnoredKeys: [...latestIgnored].slice(-500),
+        });
       });
     }
 
@@ -1373,6 +1452,10 @@ export async function deliverPlanStep({
         },
         checkpoint: async ({ number, headSha, receiptHash }) => {
           store.tx(() => {
+            const curPlan = store.getPlan(plan.id);
+            if (!curPlan || curPlan.state !== 'pr-open' || curPlan.head_sha !== plan.head_sha || curPlan.pr_number !== plan.pr_number) {
+              throw Object.assign(new Error('plan state changed before merge'), { code: 'foreman-stale-plan' });
+            }
             if (hasUnsettledPlanItems(store, plan.id)) {
               throw Object.assign(new Error('plan has unsettled fix items'), { code: 'foreman-unsettled-items' });
             }
@@ -1392,10 +1475,11 @@ export async function deliverPlanStep({
       if (/** @type {any} */ (err)?.code === 'foreman-unsettled-items') {
         return { ok: true, stage: 'pr-open', action: 'waiting-fix-items' };
       }
-      const error = cleanControlText(err?.message || err, 300);
-      if (mergeDeliveryId !== null) {
-        store.finishDelivery(mergeDeliveryId, 'failed', { reason: error }, actor);
+      if (/** @type {any} */ (err)?.code === 'foreman-stale-plan') {
+        return { ok: false, stage: 'pr-open', action: 'stale-plan-state' };
       }
+      const error = cleanControlText(err?.message || err, 300);
+      // Leave mergeDeliveryId in 'preparing' if checkpoint succeeded before error so reconcilePlanDeliveries verifies remote status (Architecture #11).
       const nextCount = attempts?.headSha === plan.head_sha ? Number(attempts.count || 0) + 1 : 1;
       const blocked = nextCount >= 3;
       writeJsonKv(store, `merge-attempts:${plan.id}`, { headSha: plan.head_sha, count: nextCount, blocked, reason: error });
@@ -1419,7 +1503,9 @@ export async function deliverPlanStep({
     if (mergeDeliveryId === null) {
       return { ok: false, stage: 'pr-open', action: mergeRes.action, reason: mergeRes.reason ?? null };
     }
-    store.finishDelivery(mergeDeliveryId, 'failed', { reason: mergeRes.reason || mergeRes.action }, actor);
+    if (mergeRes.action !== 'readback-failed') {
+      store.finishDelivery(mergeDeliveryId, 'failed', { reason: mergeRes.reason || mergeRes.action }, actor);
+    }
     const reason = cleanControlText(mergeRes.reason || mergeRes.action, 300);
     const nextCount = attempts?.headSha === plan.head_sha ? Number(attempts.count || 0) + 1 : 1;
     const blocked = nextCount >= 3;

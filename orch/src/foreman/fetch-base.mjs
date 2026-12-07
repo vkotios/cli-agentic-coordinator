@@ -72,10 +72,10 @@ export function cleanGitReason(value, fallback = 'git command failed', secretUrl
   let text = String(value || fallback);
   if (typeof secretUrl === 'string' && secretUrl) {
     const safeUrl = stripUrlSecrets(secretUrl) || '[redacted-url]';
-    text = text.replaceAll(secretUrl, safeUrl);
+    text = text.replaceAll(secretUrl, () => safeUrl);
     const trimmedUrl = secretUrl.replace(/\/+$/, '');
     if (trimmedUrl && trimmedUrl !== secretUrl) {
-      text = text.replaceAll(trimmedUrl, safeUrl);
+      text = text.replaceAll(trimmedUrl, () => safeUrl);
     }
   }
   return text

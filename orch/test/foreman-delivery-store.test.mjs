@@ -1332,7 +1332,7 @@ test('Store L4-L6 delivery lifecycle: setPlanReview, approvePlanReview, rejectPl
     assert.equal(store.getPlanPr(res.plan.id).approvedReviewHash, receiptHash);
     assert.equal(store.getDelivery(dPr.id).state, 'done');
 
-    // addPlanFixItem rejects invalid/self dependencies and refuses while a merge is preparing (CodeRabbit #39, #40)
+    // addPlanFixItem rejects invalid/self dependencies, non-live plan deps, and refuses while a merge is preparing (CodeRabbit #39, #40, 4828808240)
     const dMergePrep = store.beginDelivery({ plan: res.plan.id, kind: 'pr', beforeSha: b, targetSha: b, data: { action: 'merge', prNumber: 42 }, actor: 'foreman' });
     assert.throws(
       () => addPlanFixItem(store, res.plan.id, {
@@ -1346,6 +1346,17 @@ test('Store L4-L6 delivery lifecycle: setPlanReview, approvePlanReview, rejectPl
     );
     store.finishDelivery(dMergePrep.id, 'abandoned', { reason: 'test' }, 'test');
 
+    // rejectPlanReview refuses while an update-pr push is preparing on headSha, and clears plan-review-required once settled (4828808231, 4828808106)
+    store.kvSet(`plan-delivery-state:${res.plan.id}`, JSON.stringify({ status: 'plan-review-required', headSha: b, at: '2026-12-01T10:00:00.000Z' }));
+    const dUpdatePush = store.beginDelivery({ plan: res.plan.id, kind: 'push', beforeSha: a, targetSha: b, data: { action: 'update-pr', prNumber: 42 }, actor: 'foreman' });
+    assert.throws(
+      () => store.rejectPlanReview(res.plan.id, { headSha: b, actor: 'owner', reason: 'wait for push' }),
+      /PR delivery in flight/,
+    );
+    store.finishDelivery(dUpdatePush.id, 'abandoned', { reason: 'test' }, 'test');
+    store.rejectPlanReview(res.plan.id, { headSha: b, actor: 'owner', reason: 'cleared review state' });
+    assert.equal(store.getPlanDeliveryState(res.plan.id), null);
+
     const selfDepId = `alpha-${String(Object.keys(res.mapping).length + 1).padStart(4, '0')}`;
     assert.throws(
       () => addPlanFixItem(store, res.plan.id, {
@@ -1357,6 +1368,25 @@ test('Store L4-L6 delivery lifecycle: setPlanReview, approvePlanReview, rejectPl
         task: fixtureTask(),
       }, 'foreman'),
       new RegExp(`depends_on: unknown item ${selfDepId}`),
+    );
+
+    // Dependency on an unfinished item in a failed (non-live) plan is refused (4828808240)
+    const failedPlanRes = submitPlan(store, plan({
+      goal: { id: 'g2', text: 'Failed plan' },
+      items: [{ id: 'f1', ...baseItem({ title: 'Failed plan task', allowlist: ['b.mjs'] }) }],
+    }), 'test');
+    const failedDepItem = Object.values(failedPlanRes.mapping)[0];
+    store.q("UPDATE plans SET state = 'failed' WHERE id = ?").run(failedPlanRes.plan.id);
+    assert.throws(
+      () => addPlanFixItem(store, res.plan.id, {
+        title: 'Bad failed-plan dep',
+        handoff: 'Refused dep',
+        allowlist: ['a.mjs'],
+        depends_on: [failedDepItem],
+        acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
+        task: fixtureTask(),
+      }, 'foreman'),
+      /non-live plan/,
     );
 
     // addPlanFixItem attaches a fix item to pr-open plan and resolvePlanFeedback clears pendingBlocking (B1)

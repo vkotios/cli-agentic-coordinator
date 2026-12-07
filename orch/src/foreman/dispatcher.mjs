@@ -325,7 +325,8 @@ export class Dispatcher {
 
     const passiveActions = new Set([
       'not-ready', 'waiting-approval', 'review-rejected-waiting', 'wait-owner',
-      'waiting-checks', 'waiting-review-agents', 'waiting-fix-items', 'merge-queued', 'noop',
+      'waiting-checks', 'waiting-review-agents', 'waiting-fix-items', 'waiting-feedback-resolution',
+      'merge-queued', 'noop',
     ]);
     const progressActions = new Set([
       'awaiting-plan-review', 'pr-opened', 'pushed-update', 'feedback-queued',
@@ -413,7 +414,7 @@ export class Dispatcher {
       return { ok: false, infraError: true, results: [], error: String(error?.message || error).slice(0, 300) };
     }
     if (!claim?.ok) {
-      if (claim?.exitCode === 3) {
+      if (claim?.exitCode === 3 || claim?.code === 'resource-locked') {
         try {
           if (this.store.kvGet(scratchKey) === lastScratchValue) this.store.kvDelete(scratchKey);
         } catch { /* ignore */ }
@@ -458,6 +459,15 @@ export class Dispatcher {
             infraError: true,
             results: [{ id: 'setup', command: project.setup.argv.join(' '), ok: false }],
             error: status.status !== 0 ? 'could not verify clean worktree after setup' : 'setup modified tracked or untracked non-ignored files',
+          };
+        }
+        const headCheck = gitSafe(wt.out.path, ['rev-parse', 'HEAD']);
+        if (headCheck.status !== 0 || headCheck.stdout.trim().toLowerCase() !== plan.head_sha) {
+          return {
+            ok: false,
+            infraError: true,
+            results: [{ id: 'setup', command: project.setup.argv.join(' '), ok: false }],
+            error: 'setup moved worktree HEAD away from plan tip',
           };
         }
       }
