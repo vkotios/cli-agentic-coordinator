@@ -82,7 +82,11 @@ function formatRepoArg(target) {
 
 function reposMatch(provider, a, b) {
   if (typeof provider?.sameRepo === 'function') {
-    return Boolean(provider.sameRepo(a, b));
+    const same = provider.sameRepo(a, b);
+    if (typeof same !== 'boolean') {
+      throw new Error('provider.sameRepo must return a synchronous boolean');
+    }
+    return same;
   }
   let pa = null;
   let pb = null;
@@ -316,8 +320,8 @@ function normalizeGraphqlCheck(node) {
 /**
  * Create the GitHub `gh` CLI implementation of the `PrProvider` contract.
  * Uses `refUpdateRule.requiredStatusCheckContexts` for required check detection so
- * fine-grained tokens only need `Contents: read`, `Checks: read`, and `Pull requests: read/write`
- * (no `Administration: read` required).
+ * fine-grained tokens only need `Checks: read`, `Statuses: read`, and `Pull requests: read`
+ * for `getChecks` (plus `Contents: write` for `mergePr`; no `Administration: read` required).
  * Accepts an injectable `exec` runner `(bin, argv, opts) => Promise<{ code, stdout, stderr }>`
  * for unit testing without network access.
  * @param {{ exec?: Function, cwd?: string, timeoutMs?: number, hostname?: string | null }} [options]
@@ -715,7 +719,7 @@ export function createPrProvider(name = DEFAULT_PR_PROVIDER, options = {}) {
  *   `provider.mergePr` with `expectedHeadSha`, and reads back `provider.getPr` AFTER merge
  *   (distinguishing `'queued'` from `'readback-failed'`).
  * @param {{
- *   provider: { mergePr: Function, getPr: Function, resolveRepo?: (repo?: string | null) => Promise<string | null> },
+ *   provider: { mergePr: Function, getPr: Function, resolveRepo?: (repo?: string | null) => Promise<string | null>, sameRepo?: (a: string, b: string) => boolean },
  *   mergeMode: 'owner' | 'auto',
  *   number: number,
  *   repo?: string | null,

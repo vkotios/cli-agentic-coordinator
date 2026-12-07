@@ -751,6 +751,42 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
     { action: 'blocked', merged: false, reason: 'checks-repo-mismatch' }
   );
 
+  // provider.sameRepo must return a synchronous boolean (fail closed on Promises / non-booleans)
+  await assert.rejects(
+    () => executeSafeMerge({
+      provider: {
+        sameRepo: /** @type {any} */ (async () => true),
+        mergePr: async () => { throw new Error('should not merge'); },
+        getPr: async () => { throw new Error('should not read back'); },
+      },
+      mergeMode: 'auto',
+      number: 61,
+      repo: 'org/repo-a',
+      receipt: approvedReceipt,
+      checks: { number: 61, repo: 'org/repo-b', allRequiredGreen: true, headSha: HEAD_SHA },
+      hasOpenBlockingComments: noBlockers,
+      checkpoint: async () => { throw new Error('should not checkpoint'); },
+    }),
+    /sameRepo must return a synchronous boolean/
+  );
+  assert.deepEqual(
+    await executeSafeMerge({
+      provider: {
+        sameRepo: () => false,
+        mergePr: async () => { throw new Error('should not merge'); },
+        getPr: async () => { throw new Error('should not read back'); },
+      },
+      mergeMode: 'auto',
+      number: 61,
+      repo: 'org/repo-a',
+      receipt: approvedReceipt,
+      checks: { number: 61, repo: 'org/repo-b', allRequiredGreen: true, headSha: HEAD_SHA },
+      hasOpenBlockingComments: noBlockers,
+      checkpoint: async () => { throw new Error('should not checkpoint'); },
+    }),
+    { action: 'blocked', merged: false, reason: 'checks-repo-mismatch' }
+  );
+
   // Read-back fails closed if PR is neither merged nor queued
   const failProvider = {
     mergePr: async () => ({ number: 56, expectedHeadSha: HEAD_SHA, strategy: 'squash', queued: false }),
