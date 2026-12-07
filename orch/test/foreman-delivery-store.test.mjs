@@ -1389,6 +1389,23 @@ test('Store L4-L6 delivery lifecycle: setPlanReview, approvePlanReview, rejectPl
       /non-live plan/,
     );
 
+    // Unfinished dependency from a proposed plan in the same project is allowed (13eb9e33)
+    const proposedPlanRes = submitPlan(store, plan({
+      goal: { id: 'g3', text: 'Proposed plan' },
+      items: [{ id: 'p1', ...baseItem({ title: 'Proposed plan task', allowlist: ['c.mjs'] }) }],
+    }), 'test');
+    const proposedDepItem = Object.values(proposedPlanRes.mapping)[0];
+    const proposedFix = addPlanFixItem(store, res.plan.id, {
+      title: 'Fix waiting on proposed dep',
+      handoff: 'Needs p1 first',
+      allowlist: ['c.mjs'],
+      depends_on: [proposedDepItem],
+      acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
+      task: fixtureTask(),
+    }, 'foreman');
+    assert.equal(proposedFix.item.state, 'blocked');
+    store.q("UPDATE items SET state = 'done' WHERE id IN (?, ?)").run(proposedDepItem, proposedFix.item.id);
+
     // addPlanFixItem attaches a fix item to pr-open plan and resolvePlanFeedback clears pendingBlocking (B1)
     store.kvSet(`plan-pr-feedback:${res.plan.id}`, JSON.stringify({ round: 1, seenIds: [], pendingBlocking: true, lastHeadSha: b }));
     resolvePlanFeedback(store, res.plan.id, { headSha: b, note: 'addressed out of band' }, 'owner');
@@ -1409,7 +1426,7 @@ test('Store L4-L6 delivery lifecycle: setPlanReview, approvePlanReview, rejectPl
       () => store.markPlanMerged(res.plan.id, { headSha: b, prNumber: 42, actor: 'foreman' }),
       /unsettled items/,
     );
-    assert.equal(store.listPlanItems(res.plan.id).length, Object.keys(res.mapping).length + 1);
+    assert.equal(store.listPlanItems(res.plan.id).length, Object.keys(res.mapping).length + 2);
 
     // Move fix item to done so markPlanMerged can finish
     store.q("UPDATE items SET state = 'done' WHERE id = ?").run(fixAdded.item.id);

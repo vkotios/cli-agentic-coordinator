@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import { TEST_ROOT } from './helpers.mjs';
 import { makeRepo, commitAll, g } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
-import { addProject, submitPlan, approvePlan, showPlan, reviewPlan, addPlanFixItem } from '../src/foreman/api.mjs';
+import { addProject, submitPlan, approvePlan, showPlan, reviewPlan, addPlanFixItem, resolvePlanFeedback } from '../src/foreman/api.mjs';
 import { saveSettings } from '../src/foreman/settings.mjs';
 import { fixtureTask } from './foreman-fixtures.mjs';
 import { planBranchName, planBranchRef } from '../src/foreman/plan-branch.mjs';
@@ -466,7 +466,36 @@ test('C4 PR rediscovery on createPr crash + B7 outside update-branch / owner mer
   assert.equal(diverged.ok, false);
   assert.equal(diverged.action, 'remote-head-diverged');
 
+  // Unverified merged head (not proven descendant of tipSha) must NOT mark plan merged in owner mode (Major 1 / 3fec93a8)
   prState = 'merged';
+  const unverifiedOwnerMerge = await deliverPlanStep({
+    store,
+    project,
+    plan: store.getPlan(planId),
+    delivery: { ...delivery, merge: 'owner' },
+    actor: 'foreman',
+  });
+  assert.equal(unverifiedOwnerMerge.action, 'merged-head-mismatch');
+  assert.equal(store.getPlan(planId).state, 'pr-open');
+
+  // Confirmed descendant commit on wrong base blocks on base-mismatch before completing external merge (Major 3 / c20b093b)
+  g(repo, 'checkout', '-q', branch);
+  fs.writeFileSync(path.join(repo, 'src/owner.mjs'), 'export const owner = 1;\n');
+  const ownerHead = commitAll(repo, 'owner descendant');
+  g(repo, 'checkout', '-q', 'main');
+  prHead = ownerHead;
+  prBase = 'develop';
+  const mergedWrongBase = await deliverPlanStep({
+    store,
+    project,
+    plan: store.getPlan(planId),
+    delivery: { ...delivery, merge: 'owner' },
+    actor: 'foreman',
+  });
+  assert.equal(mergedWrongBase.action, 'base-mismatch');
+  assert.equal(store.getPlan(planId).state, 'pr-open');
+
+  prBase = 'main';
   const ownerMerged = await deliverPlanStep({
     store,
     project,
@@ -721,6 +750,13 @@ test('Rework requiring senior review gates on fresh approval, plus lookup/prefli
   feedbackBatch = 4;
   const fbWait = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
   assert.equal(fbWait.action, 'waiting-feedback-resolution');
+
+  // Resolving batch 1 while keeping p49 visible queues p49 without advancing the same-head round (CodeRabbit nit)
+  resolvePlanFeedback(store, planId, { headSha: tipSha, note: 'resolved batch 1' }, 'owner');
+  const fbNext = await deliverPlanStep({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
+  assert.equal(fbNext.action, 'feedback-queued');
+  assert.equal(fbNext.count, 1);
+  assert.equal(fbNext.round, 1);
   feedbackBatch = 0;
 
   // Rework adds fix item and advances head to H2 -> P0: must pause for fresh senior review!
@@ -917,13 +953,14 @@ test('owner merge blocks stale PR head missing local commits, and uncertain upda
   const project = store.getProject('alpha');
   let prState = 'open';
   let prHead = tipSha;
+  let prBase = 'main';
   const provName = `fake-stale-${crypto.randomBytes(3).toString('hex')}`;
   registerPrProvider(provName, () => ({
     async findOpenPrByHead() { return null; },
     async createPr() {
       return { number: 401, url: 'https://github.com/org/repo/pull/401', state: 'open', headSha: tipSha, base: 'main', queued: false };
     },
-    async getPr() { return { number: 401, state: prState, headSha: prHead, base: 'main', queued: false }; },
+    async getPr() { return { number: 401, state: prState, headSha: prHead, base: prBase, queued: false }; },
     async listFeedback() { return []; },
     async getChecks() { return greenChecks(401, prHead); },
     async mergePr() { return { number: 401, expectedHeadSha: prHead, merged: true }; },
@@ -983,12 +1020,34 @@ test('owner merge blocks stale PR head missing local commits, and uncertain upda
   const prepUpdates = store.listDeliveries({ plan: planId, state: 'preparing' }).filter((d) => d.data?.action === 'update-pr');
   assert.equal(prepUpdates.length, 1);
 
-  // Remote PR saw tip2 despite client timeout -> reconcile marks update-pr done and renews receipt
-  prHead = tip2;
-  const rec = await reconcilePlanDeliveries({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
-  assert.equal(rec.waiting, false);
+  // Remote PR saw tipSha first when reconcile ran (row failed), then tip2 propagated -> deliverPlanStep rebuilds receipt (2abd304b)
+  const recEarly = await reconcilePlanDeliveries({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
+  assert.equal(recEarly.waiting, false);
   assert.equal(store.listDeliveries({ plan: planId, state: 'preparing' }).length, 0);
+  assert.equal(store.getPlanReceipt(planId).headSha, tipSha);
+
+  prHead = tip2;
+  const rebuilt = await deliverPlanStep({
+    store,
+    project,
+    plan: store.getPlan(planId),
+    delivery,
+    actor: 'foreman',
+    runPlanChecks: async () => ({ ok: true, results: [] }),
+  });
+  assert.equal(rebuilt.action, 'wait-owner');
   assert.equal(store.getPlanReceipt(planId).headSha, tip2);
+
+  // Reconcile checks PR base before completing an external merge (c20b093b)
+  store.beginDelivery({ plan: planId, kind: 'pr', beforeSha: tip2, targetSha: tip2, data: { action: 'merge', prNumber: 401, provider: provName, repo: 'org/repo', mergeMode: 'owner' }, actor: 'foreman' });
+  prState = 'merged';
+  prBase = 'develop';
+  const recWrongBase = await reconcilePlanDeliveries({ store, project, plan: store.getPlan(planId), delivery, actor: 'foreman' });
+  assert.equal(recWrongBase.merged, false);
+  assert.equal(store.getPlan(planId).state, 'pr-open');
+  assert.equal(store.getPlanDeliveryState(planId).status, 'base-mismatch');
+  prBase = 'main';
+  prState = 'open';
 
   // Now simulate external squash/older head merge while local tip3 wasn't pushed: owner mode MUST block!
   const fix2 = addPlanFixItem(store, planId, {

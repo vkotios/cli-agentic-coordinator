@@ -1444,7 +1444,7 @@ export class Store {
         }
         if (depRow.plan_id && depRow.state !== 'done' && depRow.state !== 'integrated') {
           const depPlan = this.getPlan(depRow.plan_id);
-          if (depPlan && !isLivePlanState(depPlan.state)) {
+          if (depPlan && ['failed', 'superseded', 'merged'].includes(depPlan.state)) {
             throw new OrchError(`depends_on: item ${dep} belongs to non-live plan ${depRow.plan_id} (${depPlan.state})`, 'foreman-bad-item');
           }
         }
