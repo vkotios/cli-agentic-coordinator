@@ -80,17 +80,24 @@ function formatRepoArg(target) {
   return target.hostname ? `${target.hostname}/${target.ownerRepo}` : target.ownerRepo;
 }
 
-function sameRepoIdentity(a, b) {
-  const pa = parseSafeRepo(a);
-  const pb = parseSafeRepo(b);
-  if (!pa || !pb) return false;
-  if (pa.owner.toLowerCase() !== pb.owner.toLowerCase() || pa.name.toLowerCase() !== pb.name.toLowerCase()) {
-    return false;
+function reposMatch(provider, a, b) {
+  if (typeof provider?.sameRepo === 'function') {
+    return Boolean(provider.sameRepo(a, b));
   }
-  if (pa.hostname && pb.hostname) {
-    return pa.hostname === pb.hostname;
+  let pa = null;
+  let pb = null;
+  try { pa = parseSafeRepo(a); } catch { pa = null; }
+  try { pb = parseSafeRepo(b); } catch { pb = null; }
+  if (pa && pb) {
+    if (pa.owner.toLowerCase() !== pb.owner.toLowerCase() || pa.name.toLowerCase() !== pb.name.toLowerCase()) {
+      return false;
+    }
+    if (pa.hostname && pb.hostname) {
+      return pa.hostname === pb.hostname;
+    }
+    return true;
   }
-  return true;
+  return String(a).trim() === String(b).trim();
 }
 
 function parsePrCreateOutput(stdout) {
@@ -243,9 +250,6 @@ const CHECKS_GRAPHQL_QUERY = `query($owner: String!, $name: String!, $number: In
         refUpdateRule {
           requiredStatusCheckContexts
         }
-        branchProtectionRule {
-          requiredStatusCheckContexts
-        }
       }
       commits(last: 1) {
         nodes {
@@ -311,6 +315,9 @@ function normalizeGraphqlCheck(node) {
 
 /**
  * Create the GitHub `gh` CLI implementation of the `PrProvider` contract.
+ * Uses `refUpdateRule.requiredStatusCheckContexts` for required check detection so
+ * fine-grained tokens only need `Contents: read`, `Checks: read`, and `Pull requests: read/write`
+ * (no `Administration: read` required).
  * Accepts an injectable `exec` runner `(bin, argv, opts) => Promise<{ code, stdout, stderr }>`
  * for unit testing without network access.
  * @param {{ exec?: Function, cwd?: string, timeoutMs?: number, hostname?: string | null }} [options]
@@ -541,9 +548,6 @@ export function createGitHubGhProvider(options = {}) {
           if (!isPlainObject(prNode)) throw new Error('gh api graphql checks: missing pullRequest');
 
           for (const ctx of prNode.baseRef?.refUpdateRule?.requiredStatusCheckContexts ?? []) {
-            if (typeof ctx === 'string' && ctx) expectedRequired.add(ctx);
-          }
-          for (const ctx of prNode.baseRef?.branchProtectionRule?.requiredStatusCheckContexts ?? []) {
             if (typeof ctx === 'string' && ctx) expectedRequired.add(ctx);
           }
 
@@ -788,13 +792,20 @@ export async function executeSafeMerge(options) {
     return { action: 'blocked', merged: false, reason: 'checks-pr-mismatch' };
   }
 
-  const explicitRepo = assertSafeRepo(options.repo);
-  const resolvedRepo =
+  let explicitRepo = null;
+  if (options.repo !== undefined && options.repo !== null) {
+    if (typeof options.repo !== 'string' || !options.repo.trim() || /[\p{Cc}\p{Cf}]/u.test(options.repo)) {
+      throw new Error('options.repo must be a non-empty string without control characters');
+    }
+    explicitRepo = options.repo.trim();
+  }
+  const resolvedFromProvider =
     typeof options.provider.resolveRepo === 'function'
       ? await options.provider.resolveRepo(explicitRepo)
-      : explicitRepo;
-  if (options.checks.repo !== undefined && options.checks.repo !== null && resolvedRepo) {
-    if (!sameRepoIdentity(options.checks.repo, resolvedRepo)) {
+      : null;
+  const resolvedRepo = resolvedFromProvider ?? explicitRepo;
+  if (options.checks.repo !== undefined && options.checks.repo !== null) {
+    if (!resolvedRepo || !reposMatch(options.provider, options.checks.repo, resolvedRepo)) {
       return { action: 'blocked', merged: false, reason: 'checks-repo-mismatch' };
     }
   }

@@ -400,7 +400,7 @@ test('createGitHubGhProvider getChecks resolves GHE host, uses string -f for num
             };
       const baseRef =
         mode === 'missing-required'
-          ? { refUpdateRule: { requiredStatusCheckContexts: ['required-ci', 'missing-required-job'] }, branchProtectionRule: null }
+          ? { refUpdateRule: { requiredStatusCheckContexts: ['required-ci', 'missing-required-job'] } }
           : null;
       return {
         code: 0,
@@ -713,6 +713,43 @@ test('executeSafeMerge respects owner mode, blocks on red checks/open comments, 
     expectedHeadSha: HEAD_SHA,
     actualHeadSha: OTHER_SHA,
   });
+
+  // Non-GitHub nested repo identifiers and null resolveRepo() fallback preserve explicitRepo
+  const nestedCalls = [];
+  const nestedProvider = {
+    resolveRepo: async () => null,
+    mergePr: async (args) => { nestedCalls.push(['merge', args]); return { number: 60, expectedHeadSha: HEAD_SHA }; },
+    getPr: async (args) => { nestedCalls.push(['getPr', args]); return { number: 60, state: 'merged', headSha: HEAD_SHA }; },
+  };
+  const nestedRes = await executeSafeMerge({
+    provider: nestedProvider,
+    mergeMode: 'auto',
+    number: 60,
+    repo: 'group/division/team/project',
+    receipt: approvedReceipt,
+    checks: { number: 60, repo: 'group/division/team/project', allRequiredGreen: true, headSha: HEAD_SHA },
+    hasOpenBlockingComments: noBlockers,
+    checkpoint: async () => {},
+  });
+  assert.deepEqual(nestedRes, { action: 'merged', merged: true, number: 60, headSha: HEAD_SHA });
+  assert.deepEqual(nestedCalls, [
+    ['merge', { number: 60, expectedHeadSha: HEAD_SHA, repo: 'group/division/team/project' }],
+    ['getPr', { number: 60, repo: 'group/division/team/project' }],
+  ]);
+
+  // If resolveRepo returns null and no explicit repo was given, checks.repo blocks as checks-repo-mismatch
+  assert.deepEqual(
+    await executeSafeMerge({
+      provider: nestedProvider,
+      mergeMode: 'auto',
+      number: 60,
+      receipt: approvedReceipt,
+      checks: { number: 60, repo: 'org/repo', allRequiredGreen: true, headSha: HEAD_SHA },
+      hasOpenBlockingComments: noBlockers,
+      checkpoint: async () => { throw new Error('should not checkpoint'); },
+    }),
+    { action: 'blocked', merged: false, reason: 'checks-repo-mismatch' }
+  );
 
   // Read-back fails closed if PR is neither merged nor queued
   const failProvider = {
