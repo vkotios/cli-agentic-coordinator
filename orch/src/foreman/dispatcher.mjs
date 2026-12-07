@@ -37,6 +37,9 @@ import { runFormatRepair } from './format-repair.mjs';
 import { effectiveTask, selectImplementation } from './task-routing.mjs';
 import { IgmClient } from './igm.mjs';
 import { ensurePlanBranch } from './plan-branch.mjs';
+import { makePushBranch } from './push-branch.mjs';
+import { createPrProvider } from './pr-provider.mjs';
+import { deliverPlanStep, reconcilePlanDeliveries } from './plan-delivery.mjs';
 
 const verifying = new WeakMap();
 const capturedTail = (file) => {
@@ -91,9 +94,9 @@ export function workerHandoffText(item, correction, learnings) {
 
 export class Dispatcher {
   /**
-   * @param {{store: any, stateRoot: string, call: (argv: string[], options?: any) => Promise<any>, progress?: any, now?: () => number, occupancy?: (cfg: any, lane: string) => Promise<any>, reviewQualified?: (project: string, review: any) => boolean, reviewRouteFacts?: (input: any) => any, resolveCorrection?: (input: any) => any, resolveAdvice?: (input: any) => any, fetchBase?: import('./plan-branch.mjs').FetchBase|null, integrationSeam?: (input: any) => any}} o
+   * @param {{store: any, stateRoot: string, call: (argv: string[], options?: any) => Promise<any>, progress?: any, now?: () => number, occupancy?: (cfg: any, lane: string) => Promise<any>, reviewQualified?: (project: string, review: any) => boolean, reviewRouteFacts?: (input: any) => any, resolveCorrection?: (input: any) => any, resolveAdvice?: (input: any) => any, fetchBase?: import('./plan-branch.mjs').FetchBase|null, integrationSeam?: (input: any) => any, pushBranch?: any, prProviderFactory?: any, planChecksRunner?: any}} o
    */
-  constructor({ store, stateRoot, call, progress = null, now = () => Date.now(), occupancy = laneOccupancy, reviewQualified = (project, review) => isProjectQualified(store, project, review), reviewRouteFacts = () => null, resolveCorrection = null, resolveAdvice = () => null, fetchBase = null, integrationSeam = null }) {
+  constructor({ store, stateRoot, call, progress = null, now = () => Date.now(), occupancy = laneOccupancy, reviewQualified = (project, review) => isProjectQualified(store, project, review), reviewRouteFacts = () => null, resolveCorrection = null, resolveAdvice = () => null, fetchBase = null, integrationSeam = null, pushBranch = null, prProviderFactory = null, planChecksRunner = null }) {
     this.store = store;
     this.stateRoot = stateRoot;
     this.call = call;
@@ -127,6 +130,10 @@ export class Dispatcher {
     // so tests never create worktrees or take claims.
     this.integrationSeam = integrationSeam;
     this._integrationSeam = null;
+    this.pushBranch = pushBranch;
+    this._pushBranch = null;
+    this.prProviderFactory = prProviderFactory;
+    this.planChecksRunner = planChecksRunner;
     // Consecutive `seam-unavailable` outcomes per plan, for deferring a stuck plan behind
     // fresh ones inside integrateTick. In-memory only: a restart forgets it harmlessly.
     this._seamUnavailableStreak = new Map();
@@ -151,6 +158,12 @@ export class Dispatcher {
       await this.integrateTick(settings);
     } catch (error) {
       this.store.event('integrate-error', { actor: settings.actor, data: { error: String(error && error.message ? error.message : error) } });
+    }
+    // L4-L6: bounded plan delivery step (senior review -> push -> PR -> feedback/merge).
+    try {
+      await this.deliveryTick(settings);
+    } catch (error) {
+      this.store.event('delivery-error', { actor: settings.actor, data: { error: String(error && error.message ? error.message : error) } });
     }
     // The launch gate reads the settings FRESH, not the tick snapshot: integrateTick
     // awaits (a seam can take minutes), and a pause issued during it must stop new
@@ -269,6 +282,123 @@ export class Dispatcher {
         this._seamUnavailableStreak.delete(plan.id);
       }
       if (seamRan) break;
+    }
+  }
+
+  /**
+   * Plan delivery driver (L4-L6): always reconciles leftover `preparing` `push`/`pr` deliveries
+   * even when paused or disabled, then advances active delivering plans when unpaused and enabled.
+   */
+  async deliveryTick(settings) {
+    const actor = settings.actor;
+    const providerFactory = this.prProviderFactory ?? createPrProvider;
+    const preparing = this.store.q("SELECT DISTINCT plan_id FROM deliveries WHERE state = 'preparing' AND kind IN ('push', 'pr')").all().map((r) => r.plan_id);
+    for (const planId of preparing) {
+      const plan = this.store.getPlan(planId);
+      const project = plan && this.store.getProject(plan.project);
+      if (!plan || !project) continue;
+      const deliv = deliveryFor(settings, plan.project);
+      await reconcilePlanDeliveries({ store: this.store, project, plan, delivery: deliv, actor, createProvider: providerFactory });
+    }
+
+    const live = this.settings;
+    if (live.paused || live.integratePlanItems !== true) return;
+
+    const pushBranch = this.pushBranch ?? (this._pushBranch ??= makePushBranch());
+    const runPlanChecks = this.planChecksRunner ?? ((input) => this.runPlanTipChecks(input));
+    const candidates = this.store.listPlans().filter((plan) =>
+      ['integrating', 'plan-review', 'pr-open'].includes(plan.state) && integrationEnabledFor(live, plan.project));
+    const passiveActions = new Set(['not-ready', 'waiting-approval', 'review-rejected-waiting', 'wait-owner', 'waiting-checks', 'merge-queued', 'noop']);
+
+    for (const candidate of candidates) {
+      const current = this.settings;
+      if (current.paused || current.integratePlanItems !== true) return;
+      const deliv = deliveryFor(current, candidate.project);
+      if (!deliv) continue;
+      const project = this.store.getProject(candidate.project);
+      if (!project) continue;
+      const result = await deliverPlanStep({
+        store: this.store,
+        project,
+        plan: candidate,
+        delivery: deliv,
+        settings: current,
+        actor,
+        runPlanChecks,
+        pushBranch,
+        createProvider: providerFactory,
+        now: this.now,
+      });
+      if (!passiveActions.has(result.action)) {
+        this.store.event('delivery-tick', {
+          actor,
+          data: {
+            plan: candidate.id,
+            ok: result.ok === true,
+            stage: result.stage,
+            action: result.action,
+            ...(result.prNumber ? { pr_number: result.prNumber } : {}),
+            ...(result.reason ? { reason: result.reason } : {}),
+          },
+        });
+        break;
+      }
+    }
+  }
+
+  /** Run project setup + item command/validator checks on the plan tip commit in a temp worktree. */
+  async runPlanTipChecks({ plan, project, items, settings }) {
+    const actor = settings?.actor || 'foreman';
+    const wp = `plan-checks-${plan.id}`;
+    const slice = `checks-${String(plan.head_sha || '').slice(0, 8)}-${this.now()}`;
+    const claim = await this.call(['claim', wp, '--by', actor]);
+    if (!claim.ok) {
+      return { ok: false, results: [], error: claim.error || 'could not claim plan check slot' };
+    }
+    const token = claim.out?.token ?? readClaim(this.cfg, wp)?.value?.token ?? null;
+    const bound = token ? { expectedClaimToken: token } : undefined;
+    let worktreeId = null;
+    try {
+      const wt = await this.call(['worktree', 'create', '--repo', project.repo, '--wp', wp, '--slice', slice, '--by', actor, '--base', plan.head_sha], bound);
+      if (!wt.ok || !wt.out?.path) {
+        return { ok: false, results: [], error: wt.error || 'could not create plan check worktree' };
+      }
+      worktreeId = wt.out.id ?? worktreeRecordForDir(this.cfg, wt.out.path)?.id ?? null;
+      if (project.setup?.argv?.length) {
+        const setupLog = path.join(this.dir, 'setup', `${plan.id}-tip-${this.now()}.log`);
+        const setupRes = await runCheck(
+          { kind: 'command', argv: project.setup.argv, timeout_s: project.setup.timeout_s },
+          { root: wt.out.path, logFile: setupLog, defaultTimeoutS: project.setup.timeout_s ?? 300, maxLogBytes: settings.maxLogBytes, env: setupEnv() },
+        );
+        if (setupRes.status !== 'pass') {
+          return { ok: false, results: [{ id: 'setup', command: project.setup.argv.join(' '), ok: false }], error: `setup failed (${setupRes.status})` };
+        }
+      }
+      const seenCmd = new Set();
+      const results = [];
+      let allOk = true;
+      for (const item of items) {
+        const checks = (item?.spec?.acceptance ?? []).filter((c) => c && c.kind !== 'rubric' && Array.isArray(c.argv));
+        for (let i = 0; i < checks.length; i++) {
+          const chk = checks[i];
+          const sig = JSON.stringify([chk.argv, chk.cwd ?? '.']);
+          if (seenCmd.has(sig)) continue;
+          seenCmd.add(sig);
+          const logFile = path.join(this.dir, 'checks', `${plan.id}-${item.id}-${i}.log`);
+          const res = await runCheck(chk, { root: wt.out.path, logFile, defaultTimeoutS: chk.timeout_s ?? settings.acceptanceTimeoutSeconds ?? 600, maxLogBytes: settings.maxLogBytes });
+          const ok = res.status === 'pass';
+          results.push({ id: `${item.id}#${i + 1}`, command: chk.argv.join(' '), ok });
+          if (!ok) allOk = false;
+        }
+      }
+      return { ok: allOk, results };
+    } finally {
+      if (worktreeId) {
+        try { await this.call(['worktree', 'remove', worktreeId, '--force', '--delete-branch', '--by', actor], bound); } catch { /* best-effort cleanup */ }
+      }
+      if (token) {
+        await this.releaseBound({ wp, actor, token });
+      }
     }
   }
 

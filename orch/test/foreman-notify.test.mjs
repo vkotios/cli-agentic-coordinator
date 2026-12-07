@@ -1108,3 +1108,36 @@ test('NOTIFY_ENV_ALWAYS_DELETE matches WORKER_ENV_ALWAYS_DELETE in keeper.mjs', 
   assert.ok(keeperList.length > 0, 'WORKER_ENV_ALWAYS_DELETE must not be empty');
   assert.deepEqual([...NOTIFY_ENV_ALWAYS_DELETE], keeperList);
 });
+
+test('notifyTick delivers and deduplicates plan-level plan-review notifications (L4-1)', async () => {
+  const { root, store } = fresh('plan-review-notify');
+  try {
+    const sent = [];
+    const hash = 'c'.repeat(64);
+    store.q("INSERT INTO plans(id, project, goal, sha256, state, actor, at, branch, base, base_sha, head_sha) VALUES (?,?,?,?,'plan-review','test',?,?,?,?,?)")
+      .run('alpha-plan-0001', 'alpha', 'g1', hash, '2026-12-01T10:00:00.000Z', 'orch/plan/alpha-plan-0001', 'main', 'a'.repeat(40), 'b'.repeat(40));
+    store.event('plan-review', { actor: 'foreman', data: { plan: 'alpha-plan-0001', project: 'alpha' } });
+
+    const settings = {
+      ...readSettings(store),
+      attention: { notify: { toast: true, command: null }, quietHours: null, digestTime: null, guiUrl: null },
+    };
+    const r1 = await notifyTick(store, { stateRoot: root }, settings, { foremanRunning: true, runToast: async (p) => { sent.push(p); } });
+    assert.equal(r1.sent, 1);
+    assert.equal(sent[0].plan, 'alpha-plan-0001');
+    assert.equal(sent[0].reason, 'plan-review');
+    assert.equal(sent[0].action, 'review-plan');
+
+    // Steady-state tick deduplicates
+    const r2 = await notifyTick(store, { stateRoot: root }, settings, { foremanRunning: true, runToast: async (p) => { sent.push(p); } });
+    assert.equal(r2.sent, 0);
+
+    // Fresh plan-review event for the same plan fires again via event seq
+    store.event('plan-review', { actor: 'foreman', data: { plan: 'alpha-plan-0001', project: 'alpha' } });
+    const r3 = await notifyTick(store, { stateRoot: root }, settings, { foremanRunning: true, runToast: async (p) => { sent.push(p); } });
+    assert.equal(r3.sent, 1);
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

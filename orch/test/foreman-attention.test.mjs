@@ -528,3 +528,38 @@ test('buildDigest uses null-prototype maps for dynamic ledger keys like __proto_
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('deriveAttention surfaces plan-level plan-review, ci-failed, and pr-feedback-limit entries (L4-1)', async () => {
+  const { root, store } = fresh('plan-level');
+  try {
+    const a = 'a'.repeat(40);
+    const b = 'b'.repeat(40);
+    const receiptHash = 'c'.repeat(64);
+    const item = makeItem(store, 'Plan item');
+    store.q("INSERT INTO plans(id, project, goal, sha256, state, actor, at, branch, base, base_sha, head_sha) VALUES (?,?,?,?,'plan-review','test',?,?,?,?,?)")
+      .run('alpha-plan-0001', 'alpha', 'g1', receiptHash, '2026-12-01T10:00:00.000Z', 'orch/plan/alpha-plan-0001', 'main', a, b);
+    store.q("INSERT INTO plans(id, project, goal, sha256, state, actor, at, branch, base, base_sha, head_sha, pr_number) VALUES (?,?,?,?,'pr-open','test',?,?,?,?,?,15)")
+      .run('alpha-plan-0002', 'alpha', 'g1', receiptHash, '2026-12-01T11:00:00.000Z', 'orch/plan/alpha-plan-0002', 'main', a, b);
+    store.event('plan-review', { actor: 'foreman', data: { plan: 'alpha-plan-0001', project: 'alpha' } });
+    store.kvSet('plan-delivery-state:alpha-plan-0002', JSON.stringify({ status: 'ci-failed', at: '2026-12-01T11:30:00.000Z' }));
+
+    const entries = await deriveAttention(store, { stateRoot: root, foremanRunning: true });
+    const p1 = entries.find((e) => e.plan === 'alpha-plan-0001');
+    const p2 = entries.find((e) => e.plan === 'alpha-plan-0002');
+    assert.equal(p1.reason, 'plan-review');
+    assert.equal(p1.action, 'review-plan');
+    assert.equal(p1.item, null);
+    assert.equal(p2.reason, 'integration-ci-failed');
+    assert.equal(p2.action, 'resolve-ci-failure');
+
+    store.kvSet('plan-delivery-state:alpha-plan-0002', JSON.stringify({ status: 'pr-feedback-limit', at: '2026-12-01T12:00:00.000Z' }));
+    const entries2 = await deriveAttention(store, { stateRoot: root, foremanRunning: true });
+    const p2Limit = entries2.find((e) => e.plan === 'alpha-plan-0002');
+    assert.equal(p2Limit.reason, 'pr-feedback-limit');
+    assert.equal(p2Limit.action, 'resolve-pr-feedback');
+    assert.ok(item.id);
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

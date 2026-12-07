@@ -154,6 +154,35 @@ export function abandonPlan(store, id, actor, reason = null, options = {}) {
   return store.abandonPlan(id, actor, reason, options);
 }
 
+/** Return a plan with its goal, items, deliveries, receipt, PR metadata, and delivery state. */
+export function showPlan(store, id) {
+  const plan = store.getPlan(id);
+  if (!plan) throw new OrchError(`no such plan: ${id}`, 'foreman-no-plan');
+  const goal = store.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal) ?? null;
+  const items = store.listItems({ project: plan.project, limit: 100000 }).filter((i) => i.plan_id === id);
+  const deliveries = store.listDeliveries({ plan: id });
+  return {
+    plan,
+    goal,
+    items,
+    deliveries,
+    receipt: store.getPlanReceipt(id),
+    pr: store.getPlanPr(id),
+    deliveryState: store.getPlanDeliveryState(id),
+  };
+}
+
+/** Approve or reject a plan awaiting senior plan review (`plan-review`). */
+export function reviewPlan(store, id, { decision, headSha, receiptHash = null, reason = null }, actor) {
+  if (decision === 'approve') {
+    return store.approvePlanReview(id, { headSha, receiptHash, actor, reason });
+  }
+  if (decision === 'reject') {
+    return store.rejectPlanReview(id, { headSha, actor, reason });
+  }
+  throw new OrchError(`plan review decision must be "approve" or "reject", not ${String(decision)}`, 'foreman-bad-plan');
+}
+
 /** Close a goal as 'met' once every one of its items is done, archived or integrated; otherwise refuse with the open items. */
 export function closeGoal(store, project, id, actor) {
   return store.closeGoal(project, id, actor);

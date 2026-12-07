@@ -125,6 +125,7 @@ function toPayload(entry, at) {
     kind: 'attention',
     project: typeof entry.project === 'string' ? entry.project : null,
     item: typeof entry.item === 'string' ? entry.item : null,
+    ...(typeof entry.plan === 'string' ? { plan: entry.plan } : {}),
     title: typeof entry.title === 'string' ? entry.title : '',
     reason: typeof entry.reason === 'string' ? entry.reason : 'unknown',
     action: typeof entry.action === 'string' ? entry.action : 'requeue',
@@ -331,9 +332,23 @@ function latestEventSeq(store, itemId, kinds) {
   return row && Number.isSafeInteger(row.seq) ? row.seq : null;
 }
 
+function latestPlanEventSeq(store, planId, kinds) {
+  if (!planId || !kinds.length) return null;
+  const placeholders = kinds.map(() => '?').join(',');
+  const rows = store
+    .q(`SELECT seq, data_json FROM events WHERE kind IN (${placeholders}) ORDER BY seq DESC LIMIT 50`)
+    .all(...kinds);
+  for (const row of rows) {
+    if (!Number.isSafeInteger(row.seq)) continue;
+    const data = readJsonObject(row.data_json);
+    if (data.plan === planId) return row.seq;
+  }
+  return null;
+}
+
 function eventKindsForEntry(entry) {
   if (entry.reason === 'needs-review') return ['item-needs-review'];
-  if (entry.reason === 'plan-review') return ['item-plan-review', 'item-awaiting-validation'];
+  if (entry.reason === 'plan-review') return ['plan-review', 'item-plan-review', 'item-awaiting-validation'];
   if (entry.reason === 'awaiting-validation' || entry.reason.startsWith('awaiting-validation:')) {
     return ['item-awaiting-validation'];
   }
@@ -360,6 +375,8 @@ function entryOccurrence(store, entry) {
     if (seq === null && entry.reason.startsWith('review-deferred:') && Number.isSafeInteger(entry.reviewId)) {
       seq = entry.reviewId;
     }
+  } else if (entry.plan) {
+    seq = latestPlanEventSeq(store, entry.plan, eventKindsForEntry(entry));
   }
   return { since: entry.since, seq };
 }

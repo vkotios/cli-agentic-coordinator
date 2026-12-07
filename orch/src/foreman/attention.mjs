@@ -126,6 +126,18 @@ function latestItemEventAt(store, itemId, kinds, fallbackAt) {
   return validTimestamp(row?.at ?? fallbackAt);
 }
 
+function latestPlanEventAt(store, planId, kinds, fallbackAt) {
+  const placeholders = kinds.map(() => '?').join(',');
+  const rows = store
+    .q(`SELECT at, data_json FROM events WHERE kind IN (${placeholders}) ORDER BY seq DESC LIMIT 50`)
+    .all(...kinds);
+  for (const row of rows) {
+    const data = parseJsonSafe(row.data_json);
+    if (data?.plan === planId) return validTimestamp(row.at ?? fallbackAt);
+  }
+  return validTimestamp(fallbackAt);
+}
+
 function parseDeferralInfo(store, review) {
   const candidates = [
     store.kvGet(`review-defer-reason:${review.id}`),
@@ -235,7 +247,7 @@ function sortKeyTime(since) {
  * Derive the current owner attention set strictly on read from SQLite and the Foreman lock.
  * @param {any} store
  * @param {{stateRoot?: string|null, holder?: any, foremanRunning?: boolean, guiUrl?: string|null}} [options]
- * @returns {Promise<Array<{id: string, project: string|null, item: string|null, title: string, reason: string, action: string, since: string, guiUrl?: string, checkId?: number, reviewId?: number}>>}
+ * @returns {Promise<Array<{id: string, project: string|null, item: string|null, plan?: string, title: string, reason: string, action: string, since: string, guiUrl?: string, checkId?: number, reviewId?: number}>>}
  */
 export async function deriveAttention(store, options = {}) {
   const stateRoot =
@@ -423,6 +435,59 @@ export async function deriveAttention(store, options = {}) {
         extra: { reviewId: review.id },
       }),
     );
+  }
+
+  for (const plan of store.listPlans()) {
+    const planTitle = `Plan ${plan.id}: ${plan.goal}`;
+    const planFallback = plan.updated_at || plan.at;
+    if (plan.state === 'plan-review') {
+      pushUnique(
+        makeEntry({
+          id: `plan:${plan.id}`,
+          project: plan.project,
+          item: null,
+          title: planTitle,
+          reason: 'plan-review',
+          action: 'review-plan',
+          since: latestPlanEventAt(store, plan.id, ['plan-review'], planFallback),
+          guiBaseUrl,
+          extra: { plan: plan.id },
+        }),
+      );
+      continue;
+    }
+    if (plan.state === 'integrating' || plan.state === 'pr-open') {
+      const deliveryState = parseJsonSafe(store.kvGet(`plan-delivery-state:${plan.id}`));
+      if (deliveryState?.status === 'ci-failed') {
+        pushUnique(
+          makeEntry({
+            id: `plan:${plan.id}:ci-failed`,
+            project: plan.project,
+            item: null,
+            title: planTitle,
+            reason: 'integration-ci-failed',
+            action: 'resolve-ci-failure',
+            since: latestPlanEventAt(store, plan.id, ['integration-ci-failed', 'ci-failed'], deliveryState.at || planFallback),
+            guiBaseUrl,
+            extra: { plan: plan.id },
+          }),
+        );
+      } else if (deliveryState?.status === 'pr-feedback-limit') {
+        pushUnique(
+          makeEntry({
+            id: `plan:${plan.id}:pr-feedback-limit`,
+            project: plan.project,
+            item: null,
+            title: planTitle,
+            reason: 'pr-feedback-limit',
+            action: 'resolve-pr-feedback',
+            since: latestPlanEventAt(store, plan.id, ['pr-feedback-limit'], deliveryState.at || planFallback),
+            guiBaseUrl,
+            extra: { plan: plan.id },
+          }),
+        );
+      }
+    }
   }
 
   const lastStart = store.q("SELECT seq, at FROM events WHERE kind = 'foreman-started' ORDER BY seq DESC LIMIT 1").get();

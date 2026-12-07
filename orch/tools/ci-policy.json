@@ -88,7 +88,9 @@
         "orch/test/foreman-drill.test.mjs",
         "orch/test/foreman-plan-review.test.mjs",
         "orch/test/foreman-pr-feedback.test.mjs",
-        "orch/test/foreman-pr-provider.test.mjs"
+        "orch/test/foreman-pr-provider.test.mjs",
+        "orch/test/foreman-push-branch.test.mjs",
+        "orch/test/foreman-plan-delivery.test.mjs"
       ],
       "inputs": []
     },

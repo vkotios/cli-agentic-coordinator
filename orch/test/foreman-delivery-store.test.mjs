@@ -1221,3 +1221,81 @@ test('abandonPlan: forced abandons every preparing delivery in the same transact
     assert.deepEqual(ev.data, { plan: res2.plan.id, project: 'alpha', goal: 'g2', from: 'approved', branch: null, reason: null });
   } finally { done(); }
 });
+
+test('delivery settings: seniorReviewMode, provider, per-project overrides, and saveSettings prototype guard (L7-4)', () => {
+  const { store, done } = fresh('delivery-l4-settings');
+  try {
+    assert.throws(() => saveSettings(store, JSON.parse('{"constructor":{"polluted":true}}'), 'test'), /unknown Foreman setting/);
+    assert.throws(() => saveSettings(store, { delivery: { seniorReviewMode: 'never' } }, 'test'), /delivery\.seniorReviewMode/);
+    assert.throws(() => saveSettings(store, { delivery: { provider: '-bad' } }, 'test'), /delivery\.provider/);
+    assert.throws(() => saveSettings(store, { delivery: { projects: { alpha: { provider: 'bad provider' } } } }, 'test'), /delivery\.projects\.alpha\.provider/);
+    assert.throws(() => saveSettings(store, { delivery: { projects: { alpha: { seniorReviewMode: 'bad' } } } }, 'test'), /delivery\.projects\.alpha\.seniorReviewMode/);
+    assert.throws(() => saveSettings(store, { delivery: { projects: { alpha: { url: 'http://insecure.invalid/r.git' } } } }, 'test'), /delivery\.projects\.alpha\.url/);
+
+    saveSettings(store, {
+      delivery: {
+        enabled: true,
+        provider: 'github-gh',
+        seniorReviewMode: 'auto',
+        url: 'https://example.invalid/default.git',
+        projects: {
+          alpha: {
+            merge: 'auto',
+            seniorReviewMode: 'always',
+            provider: 'kodus-pr',
+            reviewAgents: ['kodus[bot]'],
+            url: 'https://example.invalid/alpha.git',
+          },
+        },
+      },
+    }, 'test');
+
+    const cfg = deliveryFor(readSettings(store), 'alpha');
+    assert.equal(cfg.merge, 'auto');
+    assert.equal(cfg.seniorReviewMode, 'always');
+    assert.equal(cfg.provider, 'kodus-pr');
+    assert.deepEqual(cfg.reviewAgents, ['kodus[bot]']);
+    assert.equal(cfg.url, 'https://example.invalid/alpha.git');
+  } finally { done(); }
+});
+
+test('Store L4-L6 delivery lifecycle: setPlanReview, approvePlanReview, rejectPlanReview, recordPlanPr, markPlanMerged', () => {
+  const { store, done } = fresh('store-l4-l6');
+  try {
+    const res = submitPlan(store, plan(), 'test');
+    store.setGoalStatus('alpha', 'g1', 'approved', 'test');
+    approvePlan(store, res.plan.id, res.sha256, 'test');
+    const a = 'a'.repeat(40);
+    const b = 'b'.repeat(40);
+    const receiptHash = 'c'.repeat(64);
+    const dBranch = store.beginDelivery({ plan: res.plan.id, kind: 'plan-branch', targetSha: a, actor: 'test' });
+    store.setPlanBranch(res.plan.id, { branch: `orch/plan/${res.plan.id}`, base: 'main', baseSha: a, headSha: a }, 'test');
+    store.finishDelivery(dBranch.id, 'done', null, 'test');
+    const item = Object.values(res.mapping)[0];
+    store.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(item);
+    const dInt = store.beginDelivery({ plan: res.plan.id, item, kind: 'integrate', beforeSha: a, targetSha: b, actor: 'test' });
+    store.completeIntegration({ plan: res.plan.id, item, delivery: dInt.id, fromSha: a, toSha: b, actor: 'test' });
+
+    const pendingReceipt = { planId: res.plan.id, headSha: b, receiptHash, seniorReview: { required: true, verdict: 'pending', triggers: ['risk-path'] } };
+    store.setPlanReview(res.plan.id, { headSha: b, receipt: pendingReceipt, actor: 'foreman' });
+    assert.equal(store.getPlan(res.plan.id).state, 'plan-review');
+
+    store.rejectPlanReview(res.plan.id, { headSha: b, actor: 'owner', reason: 'fix edge case' });
+    assert.equal(store.getPlan(res.plan.id).state, 'integrating');
+
+    store.setPlanReview(res.plan.id, { headSha: b, receipt: pendingReceipt, actor: 'foreman' });
+    assert.throws(() => store.approvePlanReview(res.plan.id, { headSha: b, receiptHash: 'd'.repeat(64), actor: 'owner' }), /mismatch/);
+    store.approvePlanReview(res.plan.id, { headSha: b, receiptHash, actor: 'owner', reason: 'ship it' });
+    assert.equal(store.getPlanReceipt(res.plan.id).seniorReview.verdict, 'approved');
+
+    const dPr = store.beginDelivery({ plan: res.plan.id, kind: 'pr', beforeSha: a, targetSha: b, data: { action: 'open' }, actor: 'foreman' });
+    store.recordPlanPr(res.plan.id, { prNumber: 42, headSha: b, url: 'https://github.com/org/repo/pull/42', repo: 'org/repo', provider: 'github-gh', delivery: dPr.id, actor: 'foreman' });
+    assert.equal(store.getPlan(res.plan.id).state, 'pr-open');
+    assert.equal(store.getPlan(res.plan.id).pr_number, 42);
+    assert.equal(store.getDelivery(dPr.id).state, 'done');
+
+    store.markPlanMerged(res.plan.id, { headSha: b, prNumber: 42, actor: 'foreman' });
+    assert.equal(store.getPlan(res.plan.id).state, 'merged');
+    assert.equal(store.getItem(item).state, 'done');
+  } finally { done(); }
+});
