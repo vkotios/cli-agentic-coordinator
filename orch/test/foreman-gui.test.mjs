@@ -296,9 +296,11 @@ test('integration settings: auth required, version checked, boolean enforced, au
     assert.equal(dRep.projects.alpha.url, 'ssh://example.invalid/org/alpha.git');
   } finally { storeReplaced.close(); }
 
-  // Served /app.js captures draftVersion into deliveryDraft and sends it on save
+  // Served /app.js captures draftVersion into deliveryDraft, reveals Discard edits on dirty, and sends draftVersion on save
   const appJs = await fetch(`${authed.base}/app.js`).then((r) => r.text());
   assert.match(appJs, /const draftVersion = draft \? draft\.version : integration\.version;/);
+  assert.match(appJs, /const discardDeliveryBtn = el\('button',[\s\S]*?hidden: !draft,/);
+  assert.match(appJs, /discardDeliveryBtn\.hidden = false;/);
   assert.match(appJs, /deliveryDraft = \{\s*version: draftVersion,/);
   assert.match(appJs, /version: draftVersion,\s*integratePlanItems: integrate\.control\.checked,/);
 });

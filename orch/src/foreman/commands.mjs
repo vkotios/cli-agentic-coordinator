@@ -173,6 +173,14 @@ export async function cmdForeman(args, io = console, options = {}) {
         if (args.defaultRoute) patch.defaultRoute = JSON.parse(args.defaultRoute);
         if (args.purgeIgnored !== undefined) patch.purgeIgnored = JSON.parse(args.purgeIgnored);
         if (args.review !== undefined) patch.review = JSON.parse(args.review);
+        let replaceDeliveryUrls = false;
+        const replaceRaw = args['replace-delivery-urls'];
+        if (replaceRaw !== undefined) {
+          if (replaceRaw === true || replaceRaw === 'true') replaceDeliveryUrls = true;
+          else if (replaceRaw === false || replaceRaw === 'false') replaceDeliveryUrls = false;
+          else throw new OrchError('--replace-delivery-urls must be true or false', 'foreman-bad-settings');
+        }
+        let pendingDeliveryPatch = null;
         if (args.delivery !== undefined) {
           let rawDelivery = String(args.delivery);
           if (rawDelivery.startsWith('@')) {
@@ -182,31 +190,11 @@ export async function cmdForeman(args, io = console, options = {}) {
             }
             rawDelivery = fs.readFileSync(file, 'utf8');
           }
-          let deliveryPatch;
           try {
-            deliveryPatch = JSON.parse(rawDelivery);
+            pendingDeliveryPatch = JSON.parse(rawDelivery);
           } catch (error) {
             throw new OrchError(`--delivery must be valid JSON (${error.message})`, 'foreman-bad-settings');
           }
-          if (deliveryPatch && typeof deliveryPatch === 'object' && !Array.isArray(deliveryPatch) &&
-              deliveryPatch.projects && typeof deliveryPatch.projects === 'object' && !Array.isArray(deliveryPatch.projects)) {
-            for (const pid of Object.keys(deliveryPatch.projects)) {
-              if (!store.getProject(pid)) {
-                throw new OrchError(`unknown project in delivery.projects: ${pid}`, 'foreman-no-project');
-              }
-            }
-          }
-          let replaceDeliveryUrls = false;
-          const replaceRaw = args['replace-delivery-urls'];
-          if (replaceRaw !== undefined) {
-            if (replaceRaw === true || replaceRaw === 'true') replaceDeliveryUrls = true;
-            else if (replaceRaw === false || replaceRaw === 'false') replaceDeliveryUrls = false;
-            else throw new OrchError('--replace-delivery-urls must be true or false', 'foreman-bad-settings');
-          }
-          patch.delivery = preserveRedactedDeliveryUrls(deliveryPatch, readSettings(store).delivery, {
-            restoreOmittedProjectUrl: false,
-            replaceUrls: replaceDeliveryUrls,
-          });
         }
         const integrateRaw = args['integrate-plan-items'] !== undefined ? args['integrate-plan-items'] : args.integratePlanItems;
         if (integrateRaw !== undefined) {
@@ -285,9 +273,25 @@ export async function cmdForeman(args, io = console, options = {}) {
           }
           patch.attention = attentionPatch;
         }
-        if (Object.keys(patch).length) {
+        if (Object.keys(patch).length || pendingDeliveryPatch !== null) {
           try {
-            saveSettings(store, patch, actor);
+            store.tx(() => {
+              if (pendingDeliveryPatch !== null) {
+                if (pendingDeliveryPatch && typeof pendingDeliveryPatch === 'object' && !Array.isArray(pendingDeliveryPatch) &&
+                    pendingDeliveryPatch.projects && typeof pendingDeliveryPatch.projects === 'object' && !Array.isArray(pendingDeliveryPatch.projects)) {
+                  for (const pid of Object.keys(pendingDeliveryPatch.projects)) {
+                    if (!store.getProject(pid)) {
+                      throw new OrchError(`unknown project in delivery.projects: ${pid}`, 'foreman-no-project');
+                    }
+                  }
+                }
+                patch.delivery = preserveRedactedDeliveryUrls(pendingDeliveryPatch, readSettings(store).delivery, {
+                  restoreOmittedProjectUrl: false,
+                  replaceUrls: replaceDeliveryUrls,
+                });
+              }
+              saveSettings(store, patch, actor);
+            });
           } catch (error) {
             if (error instanceof OrchError) throw error;
             throw new OrchError(error instanceof Error ? error.message : String(error), 'foreman-bad-settings');

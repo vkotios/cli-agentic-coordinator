@@ -149,6 +149,26 @@ test('CLI foreman settings supports --delivery (with L7-3 project check) and --i
   ]);
   assert.equal(setCredProject.code, 0, setCredProject.stderr);
 
+  const badReplaceEq = await orch([
+    'foreman', 'settings', '--state-root', root,
+    '--delivery', JSON.stringify({
+      url: 'https://example.invalid/org/repo.git',
+      projects: { alpha: { url: 'ssh://example.invalid/org/alpha.git' } },
+    }),
+    '--replace-delivery-urls=no',
+    '--json',
+  ]);
+  assert.notEqual(badReplaceEq.code, 0);
+  assert.match(badReplaceEq.stderr + badReplaceEq.stdout, /--replace-delivery-urls must be true or false/);
+
+  const badReplaceStandalone = await orch([
+    'foreman', 'settings', '--state-root', root,
+    '--replace-delivery-urls=no',
+    '--json',
+  ]);
+  assert.notEqual(badReplaceStandalone.code, 0);
+  assert.match(badReplaceStandalone.stderr + badReplaceStandalone.stdout, /--replace-delivery-urls must be true or false/);
+
   const preservedWithFalseFlag = await orch([
     'foreman', 'settings', '--state-root', root,
     '--delivery', JSON.stringify({
@@ -174,7 +194,7 @@ test('CLI foreman settings supports --delivery (with L7-3 project check) and --i
       url: 'https://example.invalid/org/repo.git',
       projects: { alpha: { url: 'ssh://example.invalid/org/alpha.git' } },
     }),
-    '--replace-delivery-urls',
+    '--replace-delivery-urls=true',
     '--json',
   ]);
   assert.equal(replacedCli.code, 0, replacedCli.stderr);

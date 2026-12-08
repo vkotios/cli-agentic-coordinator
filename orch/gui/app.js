@@ -282,8 +282,20 @@ async function overview() {
     const mergeSel = el('select', { 'aria-label': `Merge policy for ${pid}` }, ['inherit', 'owner', 'auto'].map((m) => el('option', { value: m, text: m === 'inherit' ? 'inherit default' : m, selected: m === existingMerge })));
     return { id: pid, ...sw, mergeSel, row: el('div', { class: 'row' }, sw.view, mergeSel) };
   });
+  const discardDeliveryBtn = el('button', {
+    type: 'button',
+    class: 'secondary small',
+    hidden: !draft,
+    onclick: () => {
+      deliveryFormDirty = false;
+      deliveryDraft = null;
+      screenChanged = true;
+      refresh(true);
+    },
+  }, 'Discard edits');
   const syncDeliveryDraft = () => {
     deliveryFormDirty = true;
+    discardDeliveryBtn.hidden = false;
     /** @type {Record<string, { enabled: boolean, merge: string }>} */
     const projDraft = {};
     for (const p of deliveryProjects) {
@@ -496,12 +508,7 @@ async function overview() {
           return res;
         });
       } }, 'Save delivery settings'),
-      draft ? el('button', { type: 'button', class: 'secondary small', onclick: () => {
-        deliveryFormDirty = false;
-        deliveryDraft = null;
-        screenChanged = true;
-        refresh(true);
-      } }, 'Discard edits') : null),
+      discardDeliveryBtn),
     card('Local lane', el('div', { class: 'big', text: `${lane.used}/${lane.total} permits used` }),
       el('p', { class: 'small', text: lane.permits.map((p) => `#${p.permit} ${p.state === 'free' ? 'free' : p.holder_run || p.state}`).join(' · ') })),
     card('Inference gateway', gateway),
