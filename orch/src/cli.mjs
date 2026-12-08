@@ -38,7 +38,7 @@ export const BOOLEANS = new Set([
   // slice 3
   'dry-run', 'update', 'apply', 'refresh', 'advice', 'adopt',
   // foreman / gui
-  'once', 'no-foreman', 'approve', 'reject',
+  'once', 'no-foreman', 'approve', 'reject', 'replace-delivery-urls',
 ]);
 export const REPEATABLE = new Set(['flag', 'allow', 'blind', 'harness', 'instruction-file']);
 

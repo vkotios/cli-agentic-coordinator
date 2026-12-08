@@ -196,7 +196,17 @@ export async function cmdForeman(args, io = console, options = {}) {
               }
             }
           }
-          patch.delivery = preserveRedactedDeliveryUrls(deliveryPatch, readSettings(store).delivery, { restoreOmittedProjectUrl: false });
+          let replaceDeliveryUrls = false;
+          const replaceRaw = args['replace-delivery-urls'];
+          if (replaceRaw !== undefined) {
+            if (replaceRaw === true || replaceRaw === 'true') replaceDeliveryUrls = true;
+            else if (replaceRaw === false || replaceRaw === 'false') replaceDeliveryUrls = false;
+            else throw new OrchError('--replace-delivery-urls must be true or false', 'foreman-bad-settings');
+          }
+          patch.delivery = preserveRedactedDeliveryUrls(deliveryPatch, readSettings(store).delivery, {
+            restoreOmittedProjectUrl: false,
+            replaceUrls: replaceDeliveryUrls,
+          });
         }
         const integrateRaw = args['integrate-plan-items'] !== undefined ? args['integrate-plan-items'] : args.integratePlanItems;
         if (integrateRaw !== undefined) {

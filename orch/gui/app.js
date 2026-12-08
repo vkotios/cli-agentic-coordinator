@@ -219,6 +219,7 @@ async function overview() {
   const switchField = (label, value) => { const control = el('input', { type: 'checkbox', checked: value }); return { control, view: el('label', {}, control, ` ${label}`) }; };
   const enabled = switchField('Enable review', review.enabled);
   const draft = deliveryDraft;
+  const draftVersion = draft ? draft.version : integration.version;
   const integrate = switchField('Integrate reviewed plan items onto plan branches', draft ? draft.integratePlanItems : integration.integratePlanItems);
   const projects = o.projects.map(p => ({ id: p.id, ...switchField(p.id, review.projects.includes(p.id)) }));
   const booleans = ['improvementEscalation', 'acceptanceFailuresSendBack'].map(key => ({ key, ...switchField(key, review[key]) }));
@@ -289,6 +290,7 @@ async function overview() {
       projDraft[p.id] = { enabled: p.control.checked, merge: p.mergeSel.value };
     }
     deliveryDraft = {
+      version: draftVersion,
       integratePlanItems: integrate.control.checked,
       enabled: deliveryEnabled.control.checked,
       draft: deliveryDraftSwitch.control.checked,
@@ -441,7 +443,7 @@ async function overview() {
       } }, 'Save review settings')),
     card('Plans', el('div', { class: 'list' }, planRows.length ? planRows : el('p', { class: 'small', text: 'No plans yet.' }))),
     card('Plan integration & delivery',
-      el('p', { class: 'small', text: `Version ${integration.version}. Integrate items: ${integration.integratePlanItems ? 'on' : 'off'}. Delivery: ${delivery.enabled ? 'enabled' : 'disabled'}${delivery.url ? ` (${delivery.url})` : ''}.` }),
+      el('p', { class: 'small', text: `Version ${draftVersion}${draft && draft.version !== integration.version ? ` (stale — server is at ${integration.version})` : ''}. Integrate items: ${integration.integratePlanItems ? 'on' : 'off'}. Delivery: ${delivery.enabled ? 'enabled' : 'disabled'}${delivery.url ? ` (${delivery.url})` : ''}.` }),
       integrate.view, deliveryEnabled.view, deliveryDraftSwitch.view,
       el('label', {}, 'Remote', deliveryRemote),
       el('label', {}, 'URL', deliveryUrl),
@@ -485,7 +487,7 @@ async function overview() {
         }
         await act('Integration & delivery settings saved.', async () => {
           const res = await api('/api/foreman/integration', {
-            version: integration.version,
+            version: draftVersion,
             integratePlanItems: integrate.control.checked,
             delivery: deliveryPatch,
           });
@@ -493,7 +495,13 @@ async function overview() {
           deliveryDraft = null;
           return res;
         });
-      } }, 'Save delivery settings')),
+      } }, 'Save delivery settings'),
+      draft ? el('button', { type: 'button', class: 'secondary small', onclick: () => {
+        deliveryFormDirty = false;
+        deliveryDraft = null;
+        screenChanged = true;
+        refresh(true);
+      } }, 'Discard edits') : null),
     card('Local lane', el('div', { class: 'big', text: `${lane.used}/${lane.total} permits used` }),
       el('p', { class: 'small', text: lane.permits.map((p) => `#${p.permit} ${p.state === 'free' ? 'free' : p.holder_run || p.state}`).join(' · ') })),
     card('Inference gateway', gateway),

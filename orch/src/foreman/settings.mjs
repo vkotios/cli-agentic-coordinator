@@ -505,14 +505,16 @@ export function stripUrlUserinfo(url) {
  * redacted URLs or omits unedited per-project URL fields.
  * @param {any} patchDelivery
  * @param {any} currentDelivery
- * @param {{ restoreOmittedProjectUrl?: boolean }} [options]
+ * @param {{ restoreOmittedProjectUrl?: boolean, replaceUrls?: boolean }} [options]
  */
 export function preserveRedactedDeliveryUrls(patchDelivery, currentDelivery, options = {}) {
   if (!isPlainObject(patchDelivery)) return patchDelivery;
   const restoreOmittedProjectUrl = options.restoreOmittedProjectUrl === true;
+  const replaceUrls = options.replaceUrls === true;
   const cur = isPlainObject(currentDelivery) ? currentDelivery : {};
   const dPatch = { ...patchDelivery };
   if (
+    !replaceUrls &&
     Object.hasOwn(dPatch, 'url') &&
     typeof dPatch.url === 'string' &&
     typeof cur.url === 'string' &&
@@ -535,6 +537,7 @@ export function preserveRedactedDeliveryUrls(patchDelivery, currentDelivery, opt
         if (restoreOmittedProjectUrl && !Object.hasOwn(cloneCfg, 'url')) {
           cloneCfg.url = curProj.url;
         } else if (
+          !replaceUrls &&
           typeof cloneCfg.url === 'string' &&
           typeof curProj.url === 'string' &&
           cloneCfg.url === stripUrlUserinfo(curProj.url)

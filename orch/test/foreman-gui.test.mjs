@@ -259,7 +259,48 @@ test('integration settings: auth required, version checked, boolean enforced, au
     assert.equal(Object.hasOwn(dNull.projects.alpha, 'url'), true);
     assert.equal(dNull.projects.alpha.url, null);
     assert.equal(dNull.projects.alpha.merge, 'auto');
+
+    // Explicit replaceDeliveryUrls lets operator replace credential-bearing URLs with stripped equivalents
+    saveSettings(storeNull, {
+      delivery: {
+        enabled: true,
+        url: 'https://tok_cred@example.invalid/global.git',
+        projects: { alpha: { url: 'ssh://deploy@example.invalid/org/alpha.git', merge: 'auto' } },
+      },
+    }, 'test');
   } finally { storeNull.close(); }
+
+  const beforeReplace = (await b.get('/api/foreman/integration')).json;
+  const badReplaceType = await b.post('/api/foreman/integration', {
+    version: beforeReplace.version,
+    delivery: { ...beforeReplace.delivery },
+    replaceDeliveryUrls: 'yes',
+  });
+  assert.equal(badReplaceType.status, 400);
+  assert.match(badReplaceType.json.error, /replaceDeliveryUrls must be a boolean/);
+
+  const replacedSave = await b.post('/api/foreman/integration', {
+    version: beforeReplace.version,
+    replaceDeliveryUrls: true,
+    delivery: {
+      ...beforeReplace.delivery,
+      url: 'https://example.invalid/global.git',
+      projects: { alpha: { url: 'ssh://example.invalid/org/alpha.git', merge: 'auto' } },
+    },
+  });
+  assert.equal(replacedSave.status, 200, replacedSave.text);
+  const storeReplaced = Store.open(authed.root);
+  try {
+    const dRep = readSettings(storeReplaced).delivery;
+    assert.equal(dRep.url, 'https://example.invalid/global.git');
+    assert.equal(dRep.projects.alpha.url, 'ssh://example.invalid/org/alpha.git');
+  } finally { storeReplaced.close(); }
+
+  // Served /app.js captures draftVersion into deliveryDraft and sends it on save
+  const appJs = await fetch(`${authed.base}/app.js`).then((r) => r.text());
+  assert.match(appJs, /const draftVersion = draft \? draft\.version : integration\.version;/);
+  assert.match(appJs, /deliveryDraft = \{\s*version: draftVersion,/);
+  assert.match(appJs, /version: draftVersion,\s*integratePlanItems: integrate\.control\.checked,/);
 });
 
 test('gui: a LAN address is never served without a password, loopback may be', async (t) => {

@@ -230,6 +230,7 @@ export async function startGui(options = {}) {
     }
     if (body.delivery !== undefined) {
       need(body.delivery && typeof body.delivery === 'object' && !Array.isArray(body.delivery), 'delivery must be an object', 400);
+      need(body.replaceDeliveryUrls === undefined || typeof body.replaceDeliveryUrls === 'boolean', 'replaceDeliveryUrls must be a boolean', 400);
       if (Object.hasOwn(body.delivery, 'projects')) {
         const projMap = body.delivery.projects;
         need(projMap && typeof projMap === 'object' && !Array.isArray(projMap), 'delivery.projects must be an object', 400);
@@ -238,7 +239,10 @@ export async function startGui(options = {}) {
           need(projCfg && typeof projCfg === 'object' && !Array.isArray(projCfg), `delivery.projects.${pid} must be an object`, 400);
         }
       }
-      patch.delivery = preserveRedactedDeliveryUrls(body.delivery, readSettings(store).delivery, { restoreOmittedProjectUrl: true });
+      patch.delivery = preserveRedactedDeliveryUrls(body.delivery, readSettings(store).delivery, {
+        restoreOmittedProjectUrl: true,
+        replaceUrls: body.replaceDeliveryUrls === true,
+      });
     }
     try {
       saveSettings(store, patch, `gui:${session.id}`);

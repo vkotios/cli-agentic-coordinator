@@ -9,7 +9,7 @@ import { TEST_ROOT, orch } from './helpers.mjs';
 import { makeRepo, commitAll, g } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
 import { addProject, submitPlan, approvePlan } from '../src/foreman/api.mjs';
-import { readSettings, stripUrlUserinfo } from '../src/foreman/settings.mjs';
+import { readSettings, stripUrlUserinfo, preserveRedactedDeliveryUrls } from '../src/foreman/settings.mjs';
 import { fixtureTask } from './foreman-fixtures.mjs';
 import { planBranchName } from '../src/foreman/plan-branch.mjs';
 import { TOOLS, toolList, toArgv, callTool } from '../src/mcp.mjs';
@@ -107,6 +107,85 @@ test('CLI foreman settings supports --delivery (with L7-3 project check) and --i
   const badIntegrateFlag = await orch(['foreman', 'settings', '--state-root', root, '--integrate-plan-items', 'maybe', '--json']);
   assert.notEqual(badIntegrateFlag.code, 0);
   assert.match(badIntegrateFlag.stderr + badIntegrateFlag.stdout, /--integrate-plan-items must be true or false/);
+
+  // Explicit URL replacement mode allows replacing credential-bearing URLs with their stripped counterparts
+  const preservedDefault = preserveRedactedDeliveryUrls(
+    {
+      url: 'https://github.com/org/repo.git',
+      projects: { alpha: { url: 'example.invalid:org/alpha.git' }, beta: { merge: 'auto' } },
+    },
+    {
+      url: 'https://tok_old@github.com/org/repo.git',
+      projects: { alpha: { url: 'deploy@example.invalid:org/alpha.git' }, beta: { url: null } },
+    },
+    { restoreOmittedProjectUrl: true },
+  );
+  assert.equal(Object.hasOwn(preservedDefault, 'url'), false);
+  assert.equal(preservedDefault.projects.alpha.url, 'deploy@example.invalid:org/alpha.git');
+  assert.equal(preservedDefault.projects.beta.url, null);
+
+  const replacedHelper = preserveRedactedDeliveryUrls(
+    {
+      url: 'https://github.com/org/repo.git',
+      projects: { alpha: { url: 'example.invalid:org/alpha.git' }, beta: { merge: 'auto' } },
+    },
+    {
+      url: 'https://tok_old@github.com/org/repo.git',
+      projects: { alpha: { url: 'deploy@example.invalid:org/alpha.git' }, beta: { url: null } },
+    },
+    { restoreOmittedProjectUrl: true, replaceUrls: true },
+  );
+  assert.equal(replacedHelper.url, 'https://github.com/org/repo.git');
+  assert.equal(replacedHelper.projects.alpha.url, 'example.invalid:org/alpha.git');
+  assert.equal(replacedHelper.projects.beta.url, null);
+
+  const setCredProject = await orch([
+    'foreman', 'settings', '--state-root', root,
+    '--delivery', JSON.stringify({
+      url: 'https://tok_global@example.invalid/org/repo.git',
+      projects: { alpha: { url: 'ssh://deploy@example.invalid/org/alpha.git' } },
+    }),
+    '--json',
+  ]);
+  assert.equal(setCredProject.code, 0, setCredProject.stderr);
+
+  const preservedWithFalseFlag = await orch([
+    'foreman', 'settings', '--state-root', root,
+    '--delivery', JSON.stringify({
+      url: 'https://example.invalid/org/repo.git',
+      projects: { alpha: { url: 'ssh://example.invalid/org/alpha.git' } },
+    }),
+    '--replace-delivery-urls=false',
+    '--json',
+  ]);
+  assert.equal(preservedWithFalseFlag.code, 0, preservedWithFalseFlag.stderr);
+  const verifyPreserved = Store.open(root);
+  try {
+    const dPreserved = readSettings(verifyPreserved).delivery;
+    assert.equal(dPreserved.url, 'https://tok_global@example.invalid/org/repo.git');
+    assert.equal(dPreserved.projects.alpha.url, 'ssh://deploy@example.invalid/org/alpha.git');
+  } finally {
+    verifyPreserved.close();
+  }
+
+  const replacedCli = await orch([
+    'foreman', 'settings', '--state-root', root,
+    '--delivery', JSON.stringify({
+      url: 'https://example.invalid/org/repo.git',
+      projects: { alpha: { url: 'ssh://example.invalid/org/alpha.git' } },
+    }),
+    '--replace-delivery-urls',
+    '--json',
+  ]);
+  assert.equal(replacedCli.code, 0, replacedCli.stderr);
+  const verifyStore3 = Store.open(root);
+  try {
+    const d3 = readSettings(verifyStore3).delivery;
+    assert.equal(d3.url, 'https://example.invalid/org/repo.git');
+    assert.equal(d3.projects.alpha.url, 'ssh://example.invalid/org/alpha.git');
+  } finally {
+    verifyStore3.close();
+  }
 });
 
 test('CLI foreman plan show, review (approve/reject), fix-item, feedback-resolve, and abandon', async (t) => {
