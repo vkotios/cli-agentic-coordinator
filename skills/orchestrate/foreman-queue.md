@@ -12,3 +12,11 @@ When `waiting_for` is `acceptance`, use the displayed `{attempt,snapshot}` as th
 validate each displayed reference. An acceptance reference describes the recorded command and
 baseline replay, not a reviewer finding. Refuting early escalation sends the failed command back
 for correction; it does not pass acceptance. Confirmed answers park when no trusted escalation route is available, and inconclusive answers always park.
+
+## Plan senior review and delivery
+
+- List and inspect plans with `foreman_plan_list` and `foreman_plan_show` (CLI: `orch foreman plan list`, `orch foreman plan show <plan> --json`). Read views redact URL userinfo and omit raw PR comment bodies and fenced prompts (`fenced.prompt`).
+- When a plan awaits senior review (`plan-review`), verify the plan checks and diff against the goal, then call `foreman_plan_review` with the exact displayed `head` SHA and `receipt` hash (`decision: "approve"`) or with `decision: "reject"` and a clear `reason`.
+- To send rework onto a live delivering plan (`integrating`, `plan-review`, or `pr-open`), call `foreman_plan_fix_item` with a valid item carrying a structured `task` and at least one `command` acceptance check.
+- To stop a live plan, call `foreman_plan_abandon` (set `force: true` only when intentionally abandoning an in-flight `preparing` delivery).
+- `plan approve`, `plan feedback-resolve`, and `settings` edits (including `integratePlanItems` and `delivery.*`) are owner-only through `orch foreman` CLI or the password-authenticated GUI; direct the owner there rather than attempting them via MCP.

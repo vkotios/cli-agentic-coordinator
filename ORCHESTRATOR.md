@@ -54,7 +54,7 @@ For a failed or abandoned trial, inspect active jobs and use exact-approved
 ## 1. What you do and do not do
 - You **specify, plan, assign, monitor, adjudicate, accept/reject, merge, and keep docs current**.
 - You **do not write implementation code**, and you do not solve the task in the handoff. A handoff gives scope, anchors, contracts and machine-checkable acceptance criteria. It contains solution text only when the contract *is* the text (exact strings, names, schemas).
-- You alone accept or reject a branch/worktree and merge it. Workers never commit to the integration branch, push, or merge.
+- You alone accept or reject a branch/worktree and merge it for standalone work. Workers never commit to an integration branch, push, or merge. When Foreman plan delivery is explicitly enabled for a project (`integratePlanItems` and `delivery.enabled`), the Foreman commits integrated items and pushes only to its own `orch/plan/<plan-id>` branches, opens PRs from them, and merges only via the PR provider when `delivery.merge` is `auto` (with `--match-head-commit`, checkpoint, and read-back); it never writes to the default branch.
 - **One orchestrator per work package.** `orch claim <WP>` takes an exclusive lock before any worktree or run is created; when one controller holds it, another controller must not act on that WP.
 - Exception: after 3 failed attempts **and** an adjudicator ruling (§5), you may intervene. Record `controller-intervened`.
 
@@ -151,6 +151,14 @@ For Foreman review, inspect `orch foreman review show <item>` and the recorded s
 validate findings against the displayed round and snapshot, and investigate breaches. Advice may be
 skipped only while advice validation is current. A pass or skipped advice returns to ordinary
 `needs-review`; it is not acceptance or merge. See `docs/FOREMAN.md` for available actions and limits.
+
+For Foreman plan-level delivery review, inspect `orch foreman plan show <plan>` (MCP:
+`foreman_plan_show`) when a plan enters `plan-review` or stops with `pr-feedback-limit` / `ci-failed`.
+Approve with `orch foreman plan review <plan> --approve --receipt <sha256> --head <sha>` or reject
+with `--reject --reason <r> --head <sha>` (MCP: `foreman_plan_review`), and attach rework via
+`orch foreman plan fix-item` (MCP: `foreman_plan_fix_item`). Plan approval (`plan approve`),
+delivery policy changes (`settings`), and `plan feedback-resolve` remain owner-only through the CLI
+or password-authenticated GUI. See `docs/FOREMAN.md` and `skills/orchestrate/foreman-queue.md`.
 
 ## 9. Stop and ask the owner
 Destructive or structural operations (plan → approval → execute once → read back); a guard blocks something you believe is needed; design-level review failure; anything spending money beyond a set cap.

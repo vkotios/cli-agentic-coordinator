@@ -290,6 +290,15 @@ without WSL or Docker. It verifies the selected account and preserves provider-s
 and unknown values. See [collector setup and coverage](docs/USAGE.md#cursor-copilot-and-muse-subscription-helper)
 for credentials, account fingerprints and qualification prerequisites.
 
+## Foreman
+
+The Foreman is orch's deterministic SQLite dispatcher, control-plane web GUI (`orch gui serve`),
+and opt-in plan-to-PR delivery engine. By default items stop at `needs-review` for manual
+acceptance; when `integratePlanItems` and `delivery.enabled` are enabled for a project, it integrates
+reviewed items onto `orch/plan/<plan-id>`, runs plan checks, enforces optional senior review, opens PRs,
+handles fenced PR review feedback, and optionally auto-merges with `--match-head-commit` — without ever
+writing to the default branch. See [docs/FOREMAN.md](docs/FOREMAN.md).
+
 ## Cleanup and finalization
 
 After recording every run and finishing reviews, preview the owned resources and close the package:
