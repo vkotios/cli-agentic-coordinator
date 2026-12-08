@@ -16,7 +16,7 @@ for correction; it does not pass acceptance. Confirmed answers park when no trus
 ## Plan senior review and delivery
 
 - List and inspect plans with `foreman_plan_list` and `foreman_plan_show` (CLI: `orch foreman plan list`, `orch foreman plan show <plan> --json`). Read views redact URL userinfo and omit raw PR comment bodies and fenced prompts (`fenced.prompt`).
-- When a plan awaits senior review (`plan-review`), verify the plan checks and diff against the goal, then call `foreman_plan_review` with the exact displayed `head` SHA and `receipt` hash (`decision: "approve"`) or with `decision: "reject"` and a clear `reason`.
+- When a plan awaits senior review (`plan-review`, or a `pr-open` plan with delivery status `plan-review-required`), verify the plan checks and diff against the goal, then call `foreman_plan_review` with `approve: true`, `head`, and `receipt` (exact displayed SHA and receipt hash) or with `reject: true`, `head`, and a clear `reason`.
 - To send rework onto a live delivering plan (`integrating`, `plan-review`, or `pr-open`), call `foreman_plan_fix_item` with a valid item carrying a structured `task` and at least one `command` acceptance check.
 - To stop a live plan, call `foreman_plan_abandon` (set `force: true` only when intentionally abandoning an in-flight `preparing` delivery).
 - `plan approve`, `plan feedback-resolve`, and `settings` edits (including `integratePlanItems` and `delivery.*`) are owner-only through `orch foreman` CLI or the password-authenticated GUI; direct the owner there rather than attempting them via MCP.

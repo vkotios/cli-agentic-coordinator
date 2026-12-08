@@ -294,9 +294,10 @@ for credentials, account fingerprints and qualification prerequisites.
 
 The Foreman is orch's deterministic SQLite dispatcher, control-plane web GUI (`orch gui serve`),
 and opt-in plan-to-PR delivery engine. By default items stop at `needs-review` for manual
-acceptance; when `integratePlanItems` and `delivery.enabled` are enabled for a project, it integrates
-reviewed items onto `orch/plan/<plan-id>`, runs plan checks, enforces optional senior review, opens PRs,
-handles fenced PR review feedback, and optionally auto-merges with `--match-head-commit` — without ever
+acceptance; when `integratePlanItems` is enabled, `delivery.enabled` is true, and the project is
+listed in `delivery.projects` (with passing item review), it integrates reviewed items onto
+`orch/plan/<plan-id>`, runs plan checks, enforces optional senior review, opens PRs, handles fenced
+PR review feedback, and optionally auto-merges with `--match-head-commit` — without ever directly
 writing to the default branch. See [docs/FOREMAN.md](docs/FOREMAN.md).
 
 ## Cleanup and finalization
