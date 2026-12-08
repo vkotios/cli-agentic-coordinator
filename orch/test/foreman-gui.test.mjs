@@ -164,6 +164,22 @@ test('integration settings: auth required, version checked, boolean enforced, au
   assert.equal(refused.status, 409);
   assert.equal((await refused.json()).code, 'foreman-operator-required');
 
+  // M2: plan delivery mutations are also refused when no GUI password is configured
+  for (const [routePath, payload] of [
+    ['/api/plans/alpha-plan-0001/review', { decision: 'approve', headSha: 'a'.repeat(40), receiptHash: 'b'.repeat(64) }],
+    ['/api/plans/alpha-plan-0001/feedback-resolve', { headSha: 'a'.repeat(40), note: 'ok' }],
+    ['/api/plans/alpha-plan-0001/abandon', { reason: 'nope' }],
+    ['/api/plans/alpha-plan-0001/fix-item', { item: { title: 'x' } }],
+  ]) {
+    const r = await fetch(`${open.base}${routePath}`, {
+      method: 'POST',
+      headers: { cookie: `orch_session=${token}`, 'x-csrf-token': session.csrf, 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(r.status, 409, String(routePath));
+    assert.equal((await r.json()).code, 'foreman-operator-required', String(routePath));
+  }
+
   const authed = await withGui(t, 'integration-authed', { password: true, setup: async root => {
     const store = Store.open(root);
     try {
@@ -190,11 +206,103 @@ test('integration settings: auth required, version checked, boolean enforced, au
     const actions = store.events().filter((e) => e.kind === 'gui-action' && e.data?.action === 'integration-setting');
     assert.equal(actions.length, 1, 'one audit entry');
     assert.match(actions[0].actor, /^gui:/);
-    // An scp-like url loses its user part too.
-    saveSettings(store, { delivery: { enabled: true, remote: 'origin', url: 'git@example.invalid:org/repo.git', projects: { alpha: {} } } }, 'test');
+    // An scp-like url loses its user part too (global & per-project).
+    saveSettings(store, {
+      delivery: {
+        enabled: true,
+        remote: 'origin',
+        url: 'git@example.invalid:org/repo.git',
+        projects: { alpha: { url: 'deploy@example.invalid:org/alpha.git' } },
+      },
+    }, 'test');
   } finally { store.close(); }
   const again = (await b.get('/api/foreman/integration')).json;
   assert.equal(again.delivery.url, 'example.invalid:org/repo.git', 'scp-like userinfo is stripped');
+  assert.equal(again.delivery.projects.alpha.url, 'example.invalid:org/alpha.git');
+
+  // M1: Posting back the redacted scp URL on an unrelated toggle save succeeds and preserves original git@ URLs
+  const roundTrip = await b.post('/api/foreman/integration', {
+    version: again.version,
+    integratePlanItems: false,
+    delivery: again.delivery,
+  });
+  assert.equal(roundTrip.status, 200, roundTrip.text);
+  const storeAfter = Store.open(authed.root);
+  try {
+    const dAfter = readSettings(storeAfter).delivery;
+    assert.equal(dAfter.url, 'git@example.invalid:org/repo.git');
+    assert.equal(dAfter.projects.alpha.url, 'deploy@example.invalid:org/alpha.git');
+
+    // Explicit null per-project URL override is preserved when GUI omits per-project url
+    saveSettings(storeAfter, {
+      delivery: {
+        enabled: true,
+        url: 'https://example.invalid/global.git',
+        projects: { alpha: { url: null, merge: 'owner' } },
+      },
+    }, 'test');
+  } finally { storeAfter.close(); }
+
+  const beforeNullSave = (await b.get('/api/foreman/integration')).json;
+  const nullOverrideSave = await b.post('/api/foreman/integration', {
+    version: beforeNullSave.version,
+    integratePlanItems: true,
+    delivery: {
+      ...beforeNullSave.delivery,
+      projects: { alpha: { merge: 'auto' } },
+    },
+  });
+  assert.equal(nullOverrideSave.status, 200, nullOverrideSave.text);
+  const storeNull = Store.open(authed.root);
+  try {
+    const dNull = readSettings(storeNull).delivery;
+    assert.equal(Object.hasOwn(dNull.projects.alpha, 'url'), true);
+    assert.equal(dNull.projects.alpha.url, null);
+    assert.equal(dNull.projects.alpha.merge, 'auto');
+
+    // Explicit replaceDeliveryUrls lets operator replace credential-bearing URLs with stripped equivalents
+    saveSettings(storeNull, {
+      delivery: {
+        enabled: true,
+        url: 'https://tok_cred@example.invalid/global.git',
+        projects: { alpha: { url: 'ssh://deploy@example.invalid/org/alpha.git', merge: 'auto' } },
+      },
+    }, 'test');
+  } finally { storeNull.close(); }
+
+  const beforeReplace = (await b.get('/api/foreman/integration')).json;
+  const badReplaceType = await b.post('/api/foreman/integration', {
+    version: beforeReplace.version,
+    delivery: { ...beforeReplace.delivery },
+    replaceDeliveryUrls: 'yes',
+  });
+  assert.equal(badReplaceType.status, 400);
+  assert.match(badReplaceType.json.error, /replaceDeliveryUrls must be a boolean/);
+
+  const replacedSave = await b.post('/api/foreman/integration', {
+    version: beforeReplace.version,
+    replaceDeliveryUrls: true,
+    delivery: {
+      ...beforeReplace.delivery,
+      url: 'https://example.invalid/global.git',
+      projects: { alpha: { url: 'ssh://example.invalid/org/alpha.git', merge: 'auto' } },
+    },
+  });
+  assert.equal(replacedSave.status, 200, replacedSave.text);
+  const storeReplaced = Store.open(authed.root);
+  try {
+    const dRep = readSettings(storeReplaced).delivery;
+    assert.equal(dRep.url, 'https://example.invalid/global.git');
+    assert.equal(dRep.projects.alpha.url, 'ssh://example.invalid/org/alpha.git');
+  } finally { storeReplaced.close(); }
+
+  // Served /app.js captures draftVersion into deliveryDraft, reveals Discard edits on dirty, and sends draftVersion on save
+  const appJs = await fetch(`${authed.base}/app.js`).then((r) => r.text());
+  assert.match(appJs, /const draftVersion = draft \? draft\.version : integration\.version;/);
+  assert.match(appJs, /const discardDeliveryBtn = el\('button',[\s\S]*?hidden: !draft,/);
+  assert.match(appJs, /discardDeliveryBtn\.hidden = false;/);
+  assert.match(appJs, /deliveryDraft = \{\s*version: draftVersion,/);
+  assert.match(appJs, /version: draftVersion,\s*integratePlanItems: integrate\.control\.checked,/);
 });
 
 test('gui: a LAN address is never served without a password, loopback may be', async (t) => {
@@ -481,4 +589,168 @@ Content-Length: 100
   t.after(() => stalled.forEach((s) => s.destroy()));
   await new Promise((r) => setTimeout(r, 300));
   assert.equal((await browser(base).post('/api/auth/login', { password: PASSWORD })).status, 200, 'stalled bodies hold no sign-in slot');
+});
+
+test('gui plan delivery routes and integration delivery settings (L7-3, D5)', async (t) => {
+  const { base, root, repo } = await withGui(t, 'plan-delivery-gui');
+  const b = browser(base);
+  await b.login();
+
+  // Integration delivery settings: reject unknown project (L7-3), persist sanitized delivery config
+  const initInt = await b.get('/api/foreman/integration');
+  assert.equal(initInt.status, 200);
+  assert.deepEqual(initInt.json.registeredProjects, ['alpha']);
+
+  const badProj = await b.post('/api/foreman/integration', {
+    version: initInt.json.version,
+    integratePlanItems: true,
+    delivery: { enabled: true, projects: { nope: {} } },
+  });
+  assert.equal(badProj.status, 400);
+  assert.match(badProj.json.error, /unknown project/i);
+
+  const savedInt = await b.post('/api/foreman/integration', {
+    version: initInt.json.version,
+    integratePlanItems: true,
+    delivery: {
+      enabled: true,
+      url: 'https://github.com/org/repo.git',
+      seniorReviewMode: 'always',
+      merge: 'auto',
+      reviewAgents: ['coderabbitai[bot]'],
+      ownerLogins: ['vkotios'],
+      projects: { alpha: {} },
+    },
+  });
+  assert.equal(savedInt.status, 200, savedInt.text);
+  assert.equal(savedInt.json.delivery.enabled, true);
+  assert.equal(savedInt.json.delivery.seniorReviewMode, 'always');
+
+  // Seed a plan in plan-review and drive review -> approve -> pr-open -> fix-item -> feedback-resolve -> abandon via HTTP
+  const { submitPlan, approvePlan } = await import('../src/foreman/api.mjs');
+  const { planBranchName } = await import('../src/foreman/plan-branch.mjs');
+  const { commitAll, g } = await import('./wf-helpers.mjs');
+  const A = g(repo, 'rev-parse', 'HEAD').trim();
+  const s = Store.open(root);
+  let planId;
+  let B;
+  const receiptHash = 'e'.repeat(64);
+  try {
+    const sub = submitPlan(s, {
+      project: 'alpha',
+      goal: { id: 'g-gui', text: 'Ship via GUI' },
+      items: [{
+        id: 's1',
+        title: 'Task',
+        handoff: 'TASK: x',
+        allowlist: ['src/x.mjs'],
+        acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
+        task: fixtureTask(),
+      }],
+    }, 'test');
+    planId = sub.plan.id;
+    s.setGoalStatus('alpha', 'g-gui', 'approved', 'test');
+    approvePlan(s, planId, sub.sha256, 'test');
+    const branch = planBranchName(planId);
+    const dBr = s.beginDelivery({ plan: planId, kind: 'plan-branch', targetSha: A, actor: 'test' });
+    s.setPlanBranch(planId, { branch, base: 'main', baseSha: A, headSha: A }, 'test');
+    s.finishDelivery(dBr.id, 'done', null, 'test');
+    g(repo, 'checkout', '-q', '-B', branch, A);
+    fs.writeFileSync(path.join(repo, 'x.mjs'), '1\n');
+    B = commitAll(repo, 'gui commit');
+    g(repo, 'checkout', '-q', 'main');
+    const item = sub.mapping.s1;
+    s.q("UPDATE items SET state = 'integration-pending' WHERE id = ?").run(item);
+    const dInt = s.beginDelivery({ plan: planId, item, kind: 'integrate', beforeSha: A, targetSha: B, actor: 'test' });
+    s.completeIntegration({ plan: planId, item, delivery: dInt.id, fromSha: A, toSha: B, actor: 'test' });
+    s.setPlanReview(planId, {
+      headSha: B,
+      receipt: { planId, headSha: B, receiptHash, seniorReview: { required: true, verdict: 'pending', triggers: ['risk-path'] } },
+      actor: 'foreman',
+    });
+  } finally {
+    s.close();
+  }
+
+  const shown = await b.get(`/api/plans/${encodeURIComponent(planId)}`);
+  assert.equal(shown.status, 200);
+  assert.equal(shown.json.plan.state, 'plan-review');
+
+  const missingPlan = await b.get('/api/plans/alpha-plan-9999');
+  assert.equal(missingPlan.status, 404);
+  const badParam = await b.get('/api/plans/%E0');
+  assert.equal(badParam.status, 400);
+
+  const tooLongReason = await b.post(`/api/plans/${encodeURIComponent(planId)}/review`, { decision: 'reject', headSha: B, reason: 'x'.repeat(201) });
+  assert.equal(tooLongReason.status, 400);
+  const multilineNote = await b.post(`/api/plans/${encodeURIComponent(planId)}/feedback-resolve`, { headSha: B, note: 'a\nb' });
+  assert.equal(multilineNote.status, 400);
+
+  const rejectedPlan = await b.post(`/api/plans/${encodeURIComponent(planId)}/review`, { decision: 'reject', headSha: B, reason: 'rework needed' });
+  assert.equal(rejectedPlan.status, 200, rejectedPlan.text);
+  assert.equal(rejectedPlan.json.state, 'integrating');
+  const sRe = Store.open(root);
+  try {
+    sRe.setPlanReview(planId, {
+      headSha: B,
+      receipt: { planId, headSha: B, receiptHash, seniorReview: { required: true, verdict: 'pending', triggers: ['risk-path'] } },
+      actor: 'foreman',
+    });
+  } finally { sRe.close(); }
+
+  const approved = await b.post(`/api/plans/${encodeURIComponent(planId)}/review`, { decision: 'approve', headSha: B, receiptHash });
+  assert.equal(approved.status, 200, approved.text);
+
+  const s2 = Store.open(root);
+  try {
+    const dPr = s2.beginDelivery({ plan: planId, kind: 'pr', beforeSha: A, targetSha: B, data: { action: 'open' }, actor: 'foreman' });
+    s2.recordPlanPr(planId, {
+      prNumber: 99,
+      headSha: B,
+      url: 'https://gui_SECRET@github.com/org/repo/pull/99',
+      repo: 'org/repo',
+      provider: 'github-gh',
+      delivery: dPr.id,
+      expectedFromState: 'plan-review',
+      approvedReviewHash: receiptHash,
+      actor: 'foreman',
+    });
+    s2.kvSet(`plan-pr-feedback:${planId}`, JSON.stringify({
+      round: 1,
+      seenIds: [],
+      lastHeadSha: B,
+      lastCountedHeadSha: B,
+      pendingBlocking: true,
+      fenced: { prompt: 'INJECT_GUI_SECRET' },
+    }));
+  } finally {
+    s2.close();
+  }
+
+  const shownOpenGui = await b.get(`/api/plans/${encodeURIComponent(planId)}`);
+  assert.equal(shownOpenGui.status, 200);
+  assert.equal(shownOpenGui.json.pr.url, 'https://github.com/org/repo/pull/99');
+  assert.equal(shownOpenGui.text.includes('gui_SECRET'), false);
+  assert.equal(shownOpenGui.text.includes('INJECT_GUI_SECRET'), false);
+  assert.equal(shownOpenGui.json.feedback.fenced, undefined);
+  assert.equal(shownOpenGui.json.feedback.lastCountedHeadSha, undefined);
+
+  const fbRes = await b.post(`/api/plans/${encodeURIComponent(planId)}/feedback-resolve`, { headSha: B, note: 'resolved' });
+  assert.equal(fbRes.status, 200, fbRes.text);
+
+  const fixRes = await b.post(`/api/plans/${encodeURIComponent(planId)}/fix-item`, {
+    item: {
+      title: 'GUI fix',
+      handoff: 'Fix',
+      allowlist: ['src/fix.mjs'],
+      acceptance: [{ kind: 'command', argv: ['node', '-e', 'process.exit(0)'] }],
+      task: fixtureTask(),
+    },
+  });
+  assert.equal(fixRes.status, 200, fixRes.text);
+  assert.equal(fixRes.json.item.plan_id, planId);
+
+  const abd = await b.post(`/api/plans/${encodeURIComponent(planId)}/abandon`, { reason: 'done testing gui' });
+  assert.equal(abd.status, 200);
+  assert.equal(abd.json.state, 'failed');
 });

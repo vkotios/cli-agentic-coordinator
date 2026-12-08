@@ -231,7 +231,7 @@ function makeEntry({ id, project, item, title, reason, action, since, guiBaseUrl
   };
   if (guiBaseUrl) {
     const u = new URL(guiBaseUrl);
-    u.hash = entry.item ? `#item=${encodeURIComponent(entry.item)}` : '';
+    u.hash = entry.item ? `#item=${encodeURIComponent(entry.item)}` : entry.plan ? `#plan=${encodeURIComponent(entry.plan)}` : '';
     entry.guiUrl = u.toString();
   }
   return entry;

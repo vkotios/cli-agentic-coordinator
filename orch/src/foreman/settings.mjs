@@ -483,3 +483,99 @@ export function saveSettings(store, patch, actor, trusted = {}) {
     return store.setSetting('foreman', next, actor);
   });
 }
+
+/**
+ * Strip any userinfo (`user@` or `user:pass@`) from a delivery URL before displaying or returning it (L7-4, m8).
+ * @param {unknown} url
+ * @returns {string | null}
+ */
+export function stripUrlUserinfo(url) {
+  if (typeof url !== 'string' || !url) return null;
+  let out = url.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/?#]*@/g, '$1');
+  if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(out)) {
+    const colon = out.indexOf(':');
+    const at = colon > 0 ? out.lastIndexOf('@', colon - 1) : -1;
+    if (at > 0) out = out.slice(at + 1);
+  }
+  return out;
+}
+
+/**
+ * Preserve stored credentials / explicit project URL overrides when a caller submits back
+ * redacted URLs or omits unedited per-project URL fields.
+ * @param {any} patchDelivery
+ * @param {any} currentDelivery
+ * @param {{ restoreOmittedProjectUrl?: boolean, replaceUrls?: boolean }} [options]
+ */
+export function preserveRedactedDeliveryUrls(patchDelivery, currentDelivery, options = {}) {
+  if (!isPlainObject(patchDelivery)) return patchDelivery;
+  const restoreOmittedProjectUrl = options.restoreOmittedProjectUrl === true;
+  const replaceUrls = options.replaceUrls === true;
+  const cur = isPlainObject(currentDelivery) ? currentDelivery : {};
+  const dPatch = { ...patchDelivery };
+  if (
+    !replaceUrls &&
+    Object.hasOwn(dPatch, 'url') &&
+    typeof dPatch.url === 'string' &&
+    typeof cur.url === 'string' &&
+    dPatch.url === stripUrlUserinfo(cur.url)
+  ) {
+    delete dPatch.url;
+  }
+  if (Object.hasOwn(dPatch, 'projects') && isPlainObject(dPatch.projects)) {
+    /** @type {Record<string, any>} */
+    const nextProjects = {};
+    const curProjects = isPlainObject(cur.projects) ? cur.projects : {};
+    for (const [pid, projCfg] of Object.entries(dPatch.projects)) {
+      if (!isPlainObject(projCfg)) {
+        nextProjects[pid] = projCfg;
+        continue;
+      }
+      const cloneCfg = { ...projCfg };
+      const curProj = curProjects[pid];
+      if (isPlainObject(curProj) && Object.hasOwn(curProj, 'url')) {
+        if (restoreOmittedProjectUrl && !Object.hasOwn(cloneCfg, 'url')) {
+          cloneCfg.url = curProj.url;
+        } else if (
+          !replaceUrls &&
+          typeof cloneCfg.url === 'string' &&
+          typeof curProj.url === 'string' &&
+          cloneCfg.url === stripUrlUserinfo(curProj.url)
+        ) {
+          cloneCfg.url = curProj.url;
+        }
+      }
+      nextProjects[pid] = cloneCfg;
+    }
+    dPatch.projects = nextProjects;
+  }
+  return dPatch;
+}
+
+/**
+ * Return a copy of a `delivery` settings object with global and per-project URL userinfo stripped (m8).
+ * @param {any} delivery
+ */
+export function redactDeliverySettings(delivery) {
+  if (!delivery || typeof delivery !== 'object' || Array.isArray(delivery)) return delivery;
+  const rawProjects = delivery.projects && typeof delivery.projects === 'object' && !Array.isArray(delivery.projects)
+    ? delivery.projects
+    : null;
+  /** @type {Record<string, any> | undefined} */
+  let projects;
+  if (rawProjects) {
+    projects = {};
+    for (const [id, entry] of Object.entries(rawProjects)) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      projects[id] = {
+        ...entry,
+        ...(Object.hasOwn(entry, 'url') ? { url: stripUrlUserinfo(entry.url) } : {}),
+      };
+    }
+  }
+  return {
+    ...delivery,
+    ...(Object.hasOwn(delivery, 'url') ? { url: stripUrlUserinfo(delivery.url) } : {}),
+    ...(projects !== undefined ? { projects } : {}),
+  };
+}

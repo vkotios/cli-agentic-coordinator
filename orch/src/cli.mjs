@@ -38,7 +38,7 @@ export const BOOLEANS = new Set([
   // slice 3
   'dry-run', 'update', 'apply', 'refresh', 'advice', 'adopt',
   // foreman / gui
-  'once', 'no-foreman',
+  'once', 'no-foreman', 'approve', 'reject', 'replace-delivery-urls',
 ]);
 export const REPEATABLE = new Set(['flag', 'allow', 'blind', 'harness', 'instruction-file']);
 
@@ -53,7 +53,12 @@ export function parseArgs(argv) {
     const eq = tok.indexOf('=');
     const name = (eq >= 0 ? tok.slice(2, eq) : tok.slice(2)).trim();
     if (BOOLEANS.has(name)) {
-      out[name] = eq >= 0 ? tok.slice(eq + 1) !== 'false' : true;
+      if (eq >= 0) {
+        const raw = tok.slice(eq + 1);
+        out[name] = name === 'replace-delivery-urls' ? (raw === 'true' ? true : raw === 'false' ? false : raw) : raw !== 'false';
+      } else {
+        out[name] = true;
+      }
       continue;
     }
     const value = eq >= 0 ? tok.slice(eq + 1) : argv[++i];

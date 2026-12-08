@@ -351,6 +351,26 @@ export async function buildDigest(store, cfg = null, options = {}) {
     guiUrl: options.guiUrl,
   });
 
+  const planRows = store.q('SELECT state, COUNT(*) AS n FROM plans GROUP BY state ORDER BY state').all();
+  /** @type {Record<string, number>} */
+  const plansByState = Object.create(null);
+  let plansTotal = 0;
+  for (const row of planRows) {
+    const st = typeof row.state === 'string' && row.state ? sanitizeUntrustedText(row.state, 40) : 'unknown';
+    const count = Number(row.n) || 0;
+    plansByState[st] = count;
+    plansTotal += count;
+  }
+  const plans = {
+    total: plansTotal,
+    byState: plansByState,
+    integrating: plansByState.integrating ?? 0,
+    planReview: plansByState['plan-review'] ?? 0,
+    prOpen: plansByState['pr-open'] ?? 0,
+    merged: plansByState.merged ?? 0,
+    failed: plansByState.failed ?? 0,
+  };
+
   return {
     window: {
       since,
@@ -359,6 +379,7 @@ export async function buildDigest(store, cfg = null, options = {}) {
       to: new Date(nowMs).toISOString(),
     },
     countsByState,
+    plans,
     completed: completedItems.size,
     parkedByTag,
     cloudRuns,
@@ -403,9 +424,15 @@ export function formatDigestText(digest) {
   if (poolText) cloudParts.push(`pool: ${poolText}`);
   if (digest.cloudRuns?.caps) cloudParts.push('caps configured');
 
+  const planSummary = Object.entries(digest.plans?.byState || {})
+    .filter(([, count]) => count > 0)
+    .map(([state, count]) => `${state} ${count}`)
+    .join(', ') || 'none';
+
   const lines = [
     `Foreman digest (since ${digest.window.since}: ${digest.window.from} .. ${digest.window.to})`,
     `States: ${nonZeroStates}`,
+    `Plans: ${planSummary}`,
     `Completed: ${digest.completed}`,
     `Parked by tag: ${parkedText}`,
     `Cloud runs: ${cloudParts.join(' | ')}`,
