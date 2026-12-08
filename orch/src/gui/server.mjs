@@ -17,7 +17,7 @@ import { laneOccupancy } from '../commands.mjs';
 import { Store } from '../foreman/store.mjs';
 import { makeCall } from '../foreman/engine.mjs';
 import { foremanHolder } from '../foreman/lock.mjs';
-import { readSettings, saveSettings, stripUrlUserinfo } from '../foreman/settings.mjs';
+import { readSettings, saveSettings, stripUrlUserinfo, preserveRedactedDeliveryUrls } from '../foreman/settings.mjs';
 import { IgmClient } from '../foreman/igm.mjs';
 import * as fm from '../foreman/api.mjs';
 import { Sessions, COOKIE, parseCookies, verifyPassword, hasPassword } from './auth.mjs';
@@ -210,7 +210,7 @@ export async function startGui(options = {}) {
     audit(session, 'review-settings', {}, true);
     return { review: readSettings(store).review, version: store.getSetting('foreman').version };
   }));
-  route('GET', '/api/foreman/integration', async () => {
+  route('GET', '/api/foreman/integration', async () => store.tx(() => {
     const settings = settingsNow();
     return {
       integratePlanItems: settings.integratePlanItems === true,
@@ -218,7 +218,7 @@ export async function startGui(options = {}) {
       registeredProjects: store.listProjects().map((p) => p.id),
       version: store.getSetting('foreman').version,
     };
-  });
+  }));
   route('POST', '/api/foreman/integration', async ({ body, session }) => store.tx(() => {
     if (!passwordSet) throw new OrchError('integration settings require an authenticated operator session', 'foreman-operator-required');
     need(Number.isInteger(body.version) && body.version === store.getSetting('foreman').version, 'settings changed; reload before saving', 409);
@@ -230,30 +230,15 @@ export async function startGui(options = {}) {
     }
     if (body.delivery !== undefined) {
       need(body.delivery && typeof body.delivery === 'object' && !Array.isArray(body.delivery), 'delivery must be an object', 400);
-      const currentDelivery = readSettings(store).delivery || {};
-      const dPatch = { ...body.delivery };
-      // Preserve stored credentials/userinfo if client submitted back the redacted URL unedited (M1).
-      if (Object.hasOwn(dPatch, 'url') && typeof dPatch.url === 'string' && dPatch.url === stripUrlUserinfo(currentDelivery.url)) {
-        delete dPatch.url;
-      }
-      if (Object.hasOwn(dPatch, 'projects')) {
-        const projMap = dPatch.projects;
+      if (Object.hasOwn(body.delivery, 'projects')) {
+        const projMap = body.delivery.projects;
         need(projMap && typeof projMap === 'object' && !Array.isArray(projMap), 'delivery.projects must be an object', 400);
-        /** @type {Record<string, any>} */
-        const nextProjects = {};
         for (const [pid, projCfg] of Object.entries(projMap)) {
           need(store.getProject(pid), `unknown project in delivery.projects: ${pid}`, 400);
           need(projCfg && typeof projCfg === 'object' && !Array.isArray(projCfg), `delivery.projects.${pid} must be an object`, 400);
-          const cloneCfg = { ...projCfg };
-          const existingUrl = currentDelivery.projects?.[pid]?.url;
-          if (existingUrl && (!Object.hasOwn(cloneCfg, 'url') || cloneCfg.url === stripUrlUserinfo(existingUrl))) {
-            cloneCfg.url = existingUrl;
-          }
-          nextProjects[pid] = cloneCfg;
         }
-        dPatch.projects = nextProjects;
       }
-      patch.delivery = dPatch;
+      patch.delivery = preserveRedactedDeliveryUrls(body.delivery, readSettings(store).delivery, { restoreOmittedProjectUrl: true });
     }
     try {
       saveSettings(store, patch, `gui:${session.id}`);
@@ -351,10 +336,7 @@ export async function startGui(options = {}) {
     return receipt;
   });
   route('GET', '/api/plans', async ({ query }) => ({ plans: store.listPlans({ project: query.get('project') || undefined, goal: query.get('goal') || undefined }) }));
-  route('GET', '/api/plans/([^/]+)', async ({ params }) => {
-    const view = fm.showPlan(store, safeDecodeParam(params[0]));
-    return { ...view, pr: view.pr ? { ...view.pr, url: stripUrlUserinfo(view.pr.url) } : null };
-  });
+  route('GET', '/api/plans/([^/]+)', async ({ params }) => fm.showPlan(store, safeDecodeParam(params[0])));
   route('POST', '/api/plans/([^/]+)/approve', async ({ params, body, session }) => {
     const id = safeDecodeParam(params[0]);
     const plan = fm.approvePlan(store, id, typeof body.sha256 === 'string' ? body.sha256 : '', `gui:${session.id}`);

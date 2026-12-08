@@ -11,6 +11,8 @@ let busy = false;       // a refresh is in flight (polls never overlap)
 let lastHtml = '';      // the rendered screen; an unchanged poll leaves the DOM alone
 let authHasPassword = false;
 let deliveryFormDirty = false;
+let deliveryDraft = null;
+let refreshSeq = 0;
 const ui = { expanded: new Set(), expandedPlans: new Set(), focusPlan: null, project: '', state: '', runDetail: null, stream: 'stdout', job: null, preview: null };
 
 function applyHashRoute() {
@@ -136,6 +138,7 @@ async function act(label, fn) {
 
 function signedOut(message = '') {
   epoch += 1; csrf = ''; clearInterval(timer); timer = null;
+  deliveryFormDirty = false; deliveryDraft = null;
   $('login').hidden = false; $('app').hidden = true; $('signout').hidden = true;
   $('connection').textContent = 'DISCONNECTED'; $('connection').className = 'badge';
   $('login-error').textContent = message; $('password').value = '';
@@ -167,7 +170,7 @@ $('login-form').addEventListener('submit', async (event) => {
 $('signout').onclick = async () => { try { await api('/api/auth/logout', {}); } catch { /* signing out anyway */ } signedOut('Signed out.'); };
 
 let screenChanged = true;
-for (const tab of document.querySelectorAll('.tab')) tab.addEventListener('click', () => { screen = tab.dataset.screen; ui.runDetail = null; deliveryFormDirty = false; screenChanged = true; refresh(true); });
+for (const tab of document.querySelectorAll('.tab')) tab.addEventListener('click', () => { screen = tab.dataset.screen; ui.runDetail = null; deliveryFormDirty = false; deliveryDraft = null; screenChanged = true; refresh(true); });
 
 // ---- screens ---------------------------------------------------------------------------------
 
@@ -175,15 +178,18 @@ async function refresh(force) {
   if ($('app').hidden || (busy && !force)) return;
   busy = true;
   const my = epoch;
+  const seq = ++refreshSeq;
+  const targetScreen = screen;
   try {
-    for (const tab of document.querySelectorAll('.tab')) tab.setAttribute('aria-current', String(tab.dataset.screen === screen));
-    // A form the person is typing in or a dirty delivery form is never rebuilt under them.
-    if (!force && ((screen === 'overview' && deliveryFormDirty) || (document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName) && $('screen').contains(document.activeElement)))) return;
-    const view = await ({ overview, queue, claims, runs, worktrees }[screen])();
+    for (const tab of document.querySelectorAll('.tab')) tab.setAttribute('aria-current', String(tab.dataset.screen === targetScreen));
+    // A form the person is typing in or a dirty delivery form is never rebuilt under them on background polls.
+    if (!force && ((targetScreen === 'overview' && deliveryFormDirty) || (document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName) && $('screen').contains(document.activeElement)))) return;
+    const view = await ({ overview, queue, claims, runs, worktrees }[targetScreen])();
+    if (my !== epoch || seq !== refreshSeq || screen !== targetScreen) return;
     // Replace the DOM only when something changed: a button must not be swapped between the pointer
     // going down and coming up, and a poll should not flicker.
-    if (my === epoch && (force && screenChanged || view.outerHTML !== lastHtml)) { $('screen').replaceChildren(view); lastHtml = view.outerHTML; }
-    if (my === epoch && screen === 'overview' && ui.focusPlan) {
+    if (force && screenChanged || view.outerHTML !== lastHtml) { $('screen').replaceChildren(view); lastHtml = view.outerHTML; }
+    if (targetScreen === 'overview' && ui.focusPlan) {
       const focusId = ui.focusPlan;
       ui.focusPlan = null;
       const target = document.getElementById(`plan-${focusId}`);
@@ -198,8 +204,10 @@ async function refresh(force) {
     screenChanged = false;
     $('connection').textContent = 'CONNECTED'; $('connection').className = 'badge';
   } catch (error) {
-    if (my === epoch) { $('connection').textContent = 'UNAVAILABLE'; $('connection').className = 'badge warn'; notice(`${error.message} Retrying.`); }
-  } finally { busy = false; }
+    if (my === epoch && seq === refreshSeq) { $('connection').textContent = 'UNAVAILABLE'; $('connection').className = 'badge warn'; notice(`${error.message} Retrying.`); }
+  } finally {
+    if (seq === refreshSeq) busy = false;
+  }
 }
 
 const stateChip = (state, tag) => el('span', { class: `state ${state}`, text: tag ? `${state}:${tag}` : state });
@@ -210,7 +218,8 @@ async function overview() {
   const review = reviewSettings.review;
   const switchField = (label, value) => { const control = el('input', { type: 'checkbox', checked: value }); return { control, view: el('label', {}, control, ` ${label}`) }; };
   const enabled = switchField('Enable review', review.enabled);
-  const integrate = switchField('Integrate reviewed plan items onto plan branches', integration.integratePlanItems);
+  const draft = deliveryDraft;
+  const integrate = switchField('Integrate reviewed plan items onto plan branches', draft ? draft.integratePlanItems : integration.integratePlanItems);
   const projects = o.projects.map(p => ({ id: p.id, ...switchField(p.id, review.projects.includes(p.id)) }));
   const booleans = ['improvementEscalation', 'acceptanceFailuresSendBack'].map(key => ({ key, ...switchField(key, review[key]) }));
   const numbers = ['maxConcurrent', 'maxFailedAttempts', 'improvementRounds', 'improvementFollowUps', 'escalationCorrections'].map(key => {
@@ -253,30 +262,66 @@ async function overview() {
   const planDetails = new Map(await Promise.all(plans.filter((p) => ui.expandedPlans.has(p.id)).map(async (p) => [p.id, await api(`/api/plans/${encodeURIComponent(p.id)}`).catch(() => null)])));
   const delivery = integration.delivery || {};
   const registeredProjectIds = integration.registeredProjects || o.projects.map((p) => p.id);
-  const initialDeliveryUrl = delivery.url || '';
-  const markDeliveryDirty = () => { deliveryFormDirty = true; };
-  const bindDirty = (node, eventName = 'input') => { node.addEventListener(eventName, markDeliveryDirty); return node; };
-  integrate.control.addEventListener('change', markDeliveryDirty);
-  const deliveryEnabled = switchField('Enable delivery', delivery.enabled === true);
-  deliveryEnabled.control.addEventListener('change', markDeliveryDirty);
-  const deliveryDraft = switchField('Create PRs as drafts', delivery.draft === true);
-  deliveryDraft.control.addEventListener('change', markDeliveryDirty);
-  const deliveryRemote = bindDirty(el('input', { value: delivery.remote || 'origin', 'aria-label': 'Delivery remote' }));
-  const deliveryUrl = bindDirty(el('input', { value: initialDeliveryUrl, placeholder: 'https://github.com/org/repo.git', 'aria-label': 'Delivery URL' }));
-  const deliveryProvider = bindDirty(el('input', { value: delivery.provider || 'github-gh', 'aria-label': 'Delivery provider' }));
-  const deliveryMerge = bindDirty(el('select', { 'aria-label': 'Merge policy' }, ['owner', 'auto'].map((m) => el('option', { value: m, text: m, selected: m === (delivery.merge || 'owner') }))), 'change');
-  const deliveryReviewMode = bindDirty(el('select', { 'aria-label': 'Senior review mode' }, ['auto', 'always'].map((m) => el('option', { value: m, text: m, selected: m === (delivery.seniorReviewMode || 'auto') }))), 'change');
-  const deliveryReviewFiles = bindDirty(el('input', { type: 'number', min: '1', max: '500', value: String(delivery.seniorReviewFiles ?? 20), 'aria-label': 'Senior review file threshold' }));
-  const deliveryFeedbackRounds = bindDirty(el('input', { type: 'number', min: '1', max: '10', value: String(delivery.prFeedbackRounds ?? 3), 'aria-label': 'PR feedback rounds' }));
-  const deliveryAgents = bindDirty(el('input', { value: (delivery.reviewAgents || []).join(', '), placeholder: 'coderabbitai[bot], ...', 'aria-label': 'Review agents' }));
-  const deliveryOwners = bindDirty(el('input', { value: (delivery.ownerLogins || []).join(', '), placeholder: 'owner login(s)', 'aria-label': 'Owner logins' }));
+  const initialDeliveryUrl = draft ? draft.initialUrl : (delivery.url || '');
+  const deliveryEnabled = switchField('Enable delivery', draft ? draft.enabled : delivery.enabled === true);
+  const deliveryDraftSwitch = switchField('Create PRs as drafts', draft ? draft.draft : delivery.draft === true);
+  const deliveryRemote = el('input', { value: draft ? draft.remote : (delivery.remote || 'origin'), 'aria-label': 'Delivery remote' });
+  const deliveryUrl = el('input', { value: draft ? draft.url : initialDeliveryUrl, placeholder: 'https://github.com/org/repo.git', 'aria-label': 'Delivery URL' });
+  const deliveryProvider = el('input', { value: draft ? draft.provider : (delivery.provider || 'github-gh'), 'aria-label': 'Delivery provider' });
+  const deliveryMerge = el('select', { 'aria-label': 'Merge policy' }, ['owner', 'auto'].map((m) => el('option', { value: m, text: m, selected: m === (draft ? draft.merge : (delivery.merge || 'owner')) })));
+  const deliveryReviewMode = el('select', { 'aria-label': 'Senior review mode' }, ['auto', 'always'].map((m) => el('option', { value: m, text: m, selected: m === (draft ? draft.seniorReviewMode : (delivery.seniorReviewMode || 'auto')) })));
+  const deliveryReviewFiles = el('input', { type: 'number', min: '1', max: '500', value: String(draft ? draft.seniorReviewFiles : (delivery.seniorReviewFiles ?? 20)), 'aria-label': 'Senior review file threshold' });
+  const deliveryFeedbackRounds = el('input', { type: 'number', min: '1', max: '10', value: String(draft ? draft.prFeedbackRounds : (delivery.prFeedbackRounds ?? 3)), 'aria-label': 'PR feedback rounds' });
+  const deliveryAgents = el('input', { value: draft ? draft.reviewAgents : (delivery.reviewAgents || []).join(', '), placeholder: 'coderabbitai[bot], ...', 'aria-label': 'Review agents' });
+  const deliveryOwners = el('input', { value: draft ? draft.ownerLogins : (delivery.ownerLogins || []).join(', '), placeholder: 'owner login(s)', 'aria-label': 'Owner logins' });
   const deliveryProjects = registeredProjectIds.map((pid) => {
-    const sw = switchField(pid, Boolean(delivery.projects && Object.hasOwn(delivery.projects, pid)));
-    sw.control.addEventListener('change', markDeliveryDirty);
-    const existingMerge = delivery.projects?.[pid]?.merge || 'inherit';
-    const mergeSel = bindDirty(el('select', { 'aria-label': `Merge policy for ${pid}` }, ['inherit', 'owner', 'auto'].map((m) => el('option', { value: m, text: m === 'inherit' ? 'inherit default' : m, selected: m === existingMerge }))), 'change');
+    const pDraft = draft?.projects?.[pid];
+    const sw = switchField(pid, pDraft ? pDraft.enabled : Boolean(delivery.projects && Object.hasOwn(delivery.projects, pid)));
+    const existingMerge = pDraft ? pDraft.merge : (delivery.projects?.[pid]?.merge || 'inherit');
+    const mergeSel = el('select', { 'aria-label': `Merge policy for ${pid}` }, ['inherit', 'owner', 'auto'].map((m) => el('option', { value: m, text: m === 'inherit' ? 'inherit default' : m, selected: m === existingMerge })));
     return { id: pid, ...sw, mergeSel, row: el('div', { class: 'row' }, sw.view, mergeSel) };
   });
+  const syncDeliveryDraft = () => {
+    deliveryFormDirty = true;
+    /** @type {Record<string, { enabled: boolean, merge: string }>} */
+    const projDraft = {};
+    for (const p of deliveryProjects) {
+      projDraft[p.id] = { enabled: p.control.checked, merge: p.mergeSel.value };
+    }
+    deliveryDraft = {
+      integratePlanItems: integrate.control.checked,
+      enabled: deliveryEnabled.control.checked,
+      draft: deliveryDraftSwitch.control.checked,
+      remote: deliveryRemote.value,
+      initialUrl: initialDeliveryUrl,
+      url: deliveryUrl.value,
+      provider: deliveryProvider.value,
+      merge: deliveryMerge.value,
+      seniorReviewMode: deliveryReviewMode.value,
+      seniorReviewFiles: deliveryReviewFiles.value,
+      prFeedbackRounds: deliveryFeedbackRounds.value,
+      reviewAgents: deliveryAgents.value,
+      ownerLogins: deliveryOwners.value,
+      projects: projDraft,
+    };
+  };
+  const bindDirty = (node, eventName = 'input') => { node.addEventListener(eventName, syncDeliveryDraft); return node; };
+  bindDirty(integrate.control, 'change');
+  bindDirty(deliveryEnabled.control, 'change');
+  bindDirty(deliveryDraftSwitch.control, 'change');
+  bindDirty(deliveryRemote);
+  bindDirty(deliveryUrl);
+  bindDirty(deliveryProvider);
+  bindDirty(deliveryMerge, 'change');
+  bindDirty(deliveryReviewMode, 'change');
+  bindDirty(deliveryReviewFiles);
+  bindDirty(deliveryFeedbackRounds);
+  bindDirty(deliveryAgents);
+  bindDirty(deliveryOwners);
+  for (const p of deliveryProjects) {
+    bindDirty(p.control, 'change');
+    bindDirty(p.mergeSel, 'change');
+  }
   const withBusyButton = (btn, fn) => async () => {
     btn.disabled = true;
     try { await fn(); } finally { if (btn.isConnected) btn.disabled = false; }
@@ -397,7 +442,7 @@ async function overview() {
     card('Plans', el('div', { class: 'list' }, planRows.length ? planRows : el('p', { class: 'small', text: 'No plans yet.' }))),
     card('Plan integration & delivery',
       el('p', { class: 'small', text: `Version ${integration.version}. Integrate items: ${integration.integratePlanItems ? 'on' : 'off'}. Delivery: ${delivery.enabled ? 'enabled' : 'disabled'}${delivery.url ? ` (${delivery.url})` : ''}.` }),
-      integrate.view, deliveryEnabled.view, deliveryDraft.view,
+      integrate.view, deliveryEnabled.view, deliveryDraftSwitch.view,
       el('label', {}, 'Remote', deliveryRemote),
       el('label', {}, 'URL', deliveryUrl),
       el('label', {}, 'Provider', deliveryProvider),
@@ -424,7 +469,7 @@ async function overview() {
         /** @type {Record<string, any>} */
         const deliveryPatch = {
           enabled: deliveryEnabled.control.checked,
-          draft: deliveryDraft.control.checked,
+          draft: deliveryDraftSwitch.control.checked,
           remote: deliveryRemote.value.trim() || 'origin',
           provider: deliveryProvider.value.trim() || 'github-gh',
           merge: deliveryMerge.value,
@@ -445,6 +490,7 @@ async function overview() {
             delivery: deliveryPatch,
           });
           deliveryFormDirty = false;
+          deliveryDraft = null;
           return res;
         });
       } }, 'Save delivery settings')),

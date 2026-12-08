@@ -5,7 +5,7 @@ import { OrchError } from '../errors.mjs';
 import { openStore, addProject, setProjectSetup, enqueue, submitPlan, approvePlan, abandonPlan, showPlan, reviewPlan, addPlanFixItem, resolvePlanFeedback, closeGoal, parkItem, requeueItem, archiveItem, acceptItem, summary, answerCheck, requestCheckNow, showOperatorReview, startOperatorReview, validateOperatorReview, skipOperatorAdvice, readOperatorReviewDiff, publicForemanEvent, overrideOperatorReviewPass, overrideOperatorReviewChanges, addProjectLearning, listProjectLearnings, promoteProjectLearning, listSupersededAttempts, cleanupSupersededAttempt } from './api.mjs';
 import { runForeman } from './daemon.mjs';
 import { foremanHolder } from './lock.mjs';
-import { readSettings, saveSettings, stripUrlUserinfo, redactDeliverySettings } from './settings.mjs';
+import { readSettings, saveSettings, stripUrlUserinfo, redactDeliverySettings, preserveRedactedDeliveryUrls } from './settings.mjs';
 import { loadConfig } from '../config.mjs';
 import { operatorRouteResolver } from './operator-route.mjs';
 import { compileSafePattern } from './task-routing.mjs';
@@ -196,7 +196,7 @@ export async function cmdForeman(args, io = console, options = {}) {
               }
             }
           }
-          patch.delivery = deliveryPatch;
+          patch.delivery = preserveRedactedDeliveryUrls(deliveryPatch, readSettings(store).delivery, { restoreOmittedProjectUrl: false });
         }
         const integrateRaw = args['integrate-plan-items'] !== undefined ? args['integrate-plan-items'] : args.integratePlanItems;
         if (integrateRaw !== undefined) {
@@ -411,8 +411,7 @@ export async function cmdForeman(args, io = console, options = {}) {
           return { plans, exitCode: 0 };
         }
         if (a1 === 'show' && a2) {
-          const rawView = showPlan(store, a2);
-          const view = { ...rawView, pr: rawView.pr ? { ...rawView.pr, url: stripUrlUserinfo(rawView.pr.url) } : null };
+          const view = showPlan(store, a2);
           const p = view.plan;
           const prUrlText = view.pr?.url ? cleanTerminalText(view.pr.url) : null;
           const lines = [

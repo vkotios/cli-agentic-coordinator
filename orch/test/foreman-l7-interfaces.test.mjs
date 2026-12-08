@@ -9,7 +9,7 @@ import { TEST_ROOT, orch } from './helpers.mjs';
 import { makeRepo, commitAll, g } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
 import { addProject, submitPlan, approvePlan } from '../src/foreman/api.mjs';
-import { readSettings } from '../src/foreman/settings.mjs';
+import { readSettings, stripUrlUserinfo } from '../src/foreman/settings.mjs';
 import { fixtureTask } from './foreman-fixtures.mjs';
 import { planBranchName } from '../src/foreman/plan-branch.mjs';
 import { TOOLS, toolList, toArgv, callTool } from '../src/mcp.mjs';
@@ -71,6 +71,26 @@ test('CLI foreman settings supports --delivery (with L7-3 project check) and --i
     assert.deepEqual(s.delivery.ownerLogins, ['vkotios']);
   } finally {
     verifyStore.close();
+  }
+
+  // stripUrlUserinfo stops at authority delimiter /?# and handles multiple @ signs
+  assert.equal(stripUrlUserinfo('https://prefix@SECRET@example.invalid/repo.git'), 'https://example.invalid/repo.git');
+  assert.equal(stripUrlUserinfo('https://example.invalid/repo.git?contact=a@b'), 'https://example.invalid/repo.git?contact=a@b');
+  assert.equal(stripUrlUserinfo('https://example.invalid#user@host'), 'https://example.invalid#user@host');
+  assert.equal(stripUrlUserinfo('a@b@example.invalid:org/repo.git'), 'example.invalid:org/repo.git');
+
+  // CLI settings round-trip with redacted delivery URL preserves raw stored URL in SQLite
+  const roundTripCli = await orch([
+    'foreman', 'settings', '--state-root', root,
+    '--delivery', JSON.stringify(parsed.delivery),
+    '--json',
+  ]);
+  assert.equal(roundTripCli.code, 0, roundTripCli.stderr);
+  const verifyStore2 = Store.open(root);
+  try {
+    assert.equal(readSettings(verifyStore2).delivery.url, 'https://ghp_SECRET@github.com/org/repo.git');
+  } finally {
+    verifyStore2.close();
   }
 
   // m10: settings supports @file and surfaces invalid JSON/arg details cleanly
@@ -171,22 +191,27 @@ test('CLI foreman plan show, review (approve/reject), fix-item, feedback-resolve
   s3.kvSet(`plan-pr-feedback:${sub.plan.id}`, JSON.stringify({
     round: 1,
     seenIds: ['comment:1'],
+    loggedIgnoredKeys: ['ignore:1'],
     lastHeadSha: B,
+    lastCountedHeadSha: B,
     pendingBlocking: true,
     pendingItems: [{ id: 'c1', kind: 'issue-comment', author: 'bot', body: 'INJECT_RAW_SECRET_BODY' }],
     items: [{ id: 'c1', kind: 'issue-comment', author: 'bot', path: 'src/a.mjs', line: 1 }],
-    fenced: { prompt: '<fenced c1>' },
+    fenced: { prompt: 'Untrusted PR feedback:\nINJECT_RAW_SECRET_BODY\nEnd feedback.' },
   }));
   s3.close();
 
-  // M3 & m8: plan show omits raw pendingItems.body and redacts pr.url userinfo
+  // M3 & m8: plan show omits raw pendingItems.body / fenced.prompt / internal bookkeeping and redacts all PR URL copies (including deliveries[].data.url)
   const shownOpen = await orch(['foreman', 'plan', 'show', sub.plan.id, '--state-root', root, '--json']);
   assert.equal(shownOpen.code, 0, shownOpen.stderr);
   const openObj = JSON.parse(shownOpen.stdout);
   assert.equal(openObj.pr.url, 'https://github.com/org/repo/pull/77');
   assert.equal(openObj.feedback.pendingItems, undefined);
   assert.equal(openObj.feedback.seenIds, undefined);
-  assert.equal(JSON.stringify(openObj.feedback).includes('INJECT_RAW_SECRET_BODY'), false);
+  assert.equal(openObj.feedback.fenced, undefined);
+  assert.equal(openObj.feedback.lastCountedHeadSha, undefined);
+  assert.equal(shownOpen.stdout.includes('INJECT_RAW_SECRET_BODY'), false);
+  assert.equal(shownOpen.stdout.includes('tok_SECRET'), false);
 
   // m12: feedback-resolve normalizes uppercase --head
   const resolvedFb = await orch([

@@ -232,7 +232,34 @@ test('integration settings: auth required, version checked, boolean enforced, au
     const dAfter = readSettings(storeAfter).delivery;
     assert.equal(dAfter.url, 'git@example.invalid:org/repo.git');
     assert.equal(dAfter.projects.alpha.url, 'deploy@example.invalid:org/alpha.git');
+
+    // Explicit null per-project URL override is preserved when GUI omits per-project url
+    saveSettings(storeAfter, {
+      delivery: {
+        enabled: true,
+        url: 'https://example.invalid/global.git',
+        projects: { alpha: { url: null, merge: 'owner' } },
+      },
+    }, 'test');
   } finally { storeAfter.close(); }
+
+  const beforeNullSave = (await b.get('/api/foreman/integration')).json;
+  const nullOverrideSave = await b.post('/api/foreman/integration', {
+    version: beforeNullSave.version,
+    integratePlanItems: true,
+    delivery: {
+      ...beforeNullSave.delivery,
+      projects: { alpha: { merge: 'auto' } },
+    },
+  });
+  assert.equal(nullOverrideSave.status, 200, nullOverrideSave.text);
+  const storeNull = Store.open(authed.root);
+  try {
+    const dNull = readSettings(storeNull).delivery;
+    assert.equal(Object.hasOwn(dNull.projects.alpha, 'url'), true);
+    assert.equal(dNull.projects.alpha.url, null);
+    assert.equal(dNull.projects.alpha.merge, 'auto');
+  } finally { storeNull.close(); }
 });
 
 test('gui: a LAN address is never served without a password, loopback may be', async (t) => {
@@ -637,7 +664,7 @@ test('gui plan delivery routes and integration delivery settings (L7-3, D5)', as
     s2.recordPlanPr(planId, {
       prNumber: 99,
       headSha: B,
-      url: 'https://github.com/org/repo/pull/99',
+      url: 'https://gui_SECRET@github.com/org/repo/pull/99',
       repo: 'org/repo',
       provider: 'github-gh',
       delivery: dPr.id,
@@ -645,10 +672,25 @@ test('gui plan delivery routes and integration delivery settings (L7-3, D5)', as
       approvedReviewHash: receiptHash,
       actor: 'foreman',
     });
-    s2.kvSet(`plan-pr-feedback:${planId}`, JSON.stringify({ round: 1, seenIds: [], lastHeadSha: B, pendingBlocking: true }));
+    s2.kvSet(`plan-pr-feedback:${planId}`, JSON.stringify({
+      round: 1,
+      seenIds: [],
+      lastHeadSha: B,
+      lastCountedHeadSha: B,
+      pendingBlocking: true,
+      fenced: { prompt: 'INJECT_GUI_SECRET' },
+    }));
   } finally {
     s2.close();
   }
+
+  const shownOpenGui = await b.get(`/api/plans/${encodeURIComponent(planId)}`);
+  assert.equal(shownOpenGui.status, 200);
+  assert.equal(shownOpenGui.json.pr.url, 'https://github.com/org/repo/pull/99');
+  assert.equal(shownOpenGui.text.includes('gui_SECRET'), false);
+  assert.equal(shownOpenGui.text.includes('INJECT_GUI_SECRET'), false);
+  assert.equal(shownOpenGui.json.feedback.fenced, undefined);
+  assert.equal(shownOpenGui.json.feedback.lastCountedHeadSha, undefined);
 
   const fbRes = await b.post(`/api/plans/${encodeURIComponent(planId)}/feedback-resolve`, { headSha: B, note: 'resolved' });
   assert.equal(fbRes.status, 200, fbRes.text);

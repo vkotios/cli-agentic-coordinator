@@ -351,7 +351,7 @@ export async function buildDigest(store, cfg = null, options = {}) {
     guiUrl: options.guiUrl,
   });
 
-  const planRows = store.q('SELECT state, COUNT(*) AS n FROM plans GROUP BY state').all();
+  const planRows = store.q('SELECT state, COUNT(*) AS n FROM plans GROUP BY state ORDER BY state').all();
   /** @type {Record<string, number>} */
   const plansByState = Object.create(null);
   let plansTotal = 0;

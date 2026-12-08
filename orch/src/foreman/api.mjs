@@ -12,7 +12,7 @@ import { readRun } from '../store.mjs';
 import { reviewTree, gitSafe } from './git.mjs';
 import { readClaim, cmdClaim, cmdRelease } from '../claims.mjs';
 import { withWpOperation } from '../resources.mjs';
-import { readSettings } from './settings.mjs';
+import { readSettings, stripUrlUserinfo } from './settings.mjs';
 import { canonicalId } from '../models.mjs';
 import { verifyRestoredSnapshot } from './review-restore.mjs';
 import { renderCorrectionContract } from './review-contract.mjs';
@@ -154,20 +154,57 @@ export function abandonPlan(store, id, actor, reason = null, options = {}) {
   return store.abandonPlan(id, actor, reason, options);
 }
 
-/** Return a plan with its goal, items, deliveries, receipt, PR metadata, approval/rejection, redacted feedback, checks, and delivery state. */
+const PUBLIC_DELIVERY_DATA_KEYS = [
+  'action', 'prNumber', 'headSha', 'mergedHeadSha', 'branch', 'base',
+  'expectedBase', 'actualBase', 'expectedHeadSha', 'actualHeadSha',
+  'reason', 'merged', 'repo', 'provider',
+];
+
+const PUBLIC_DELIVERY_STATE_KEYS = [
+  'status', 'stage', 'headSha', 'prNumber', 'round', 'limit', 'failed',
+  'expectedBase', 'actualBase', 'expectedHeadSha', 'actualHeadSha',
+  'error', 'reason', 'at', 'since',
+];
+
+function projectPublicDeliveryData(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  /** @type {Record<string, any>} */
+  const out = {};
+  for (const key of PUBLIC_DELIVERY_DATA_KEYS) {
+    if (Object.hasOwn(data, key) && data[key] !== undefined) out[key] = data[key];
+  }
+  if (Object.hasOwn(data, 'url')) out.url = stripUrlUserinfo(data.url);
+  return out;
+}
+
+function projectPublicDeliveryState(state) {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) return null;
+  /** @type {Record<string, any>} */
+  const out = {};
+  for (const key of PUBLIC_DELIVERY_STATE_KEYS) {
+    if (Object.hasOwn(state, key) && state[key] !== undefined) out[key] = state[key];
+  }
+  return out;
+}
+
+/** Return a plan with its goal, items, projected deliveries, receipt, redacted PR metadata, approval/rejection, redacted feedback, checks, and projected delivery state. */
 export function showPlan(store, id) {
   const plan = store.getPlan(id);
   if (!plan) throw new OrchError(`no such plan: ${id}`, 'foreman-no-plan');
   const goal = store.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal) ?? null;
   const items = store.listPlanItems(id);
-  const deliveries = store.listDeliveries({ plan: id });
+  const deliveries = store.listDeliveries({ plan: id }).map((d) => ({
+    ...d,
+    data: projectPublicDeliveryData(d.data),
+  }));
+  const rawPr = store.getPlanPr(id);
+  const pr = rawPr ? { ...rawPr, url: stripUrlUserinfo(rawPr.url) } : null;
   const rawFeedback = store.getPlanFeedback(id);
   const feedback = rawFeedback
     ? {
       round: Number.isInteger(rawFeedback.round) ? rawFeedback.round : 0,
       pendingBlocking: rawFeedback.pendingBlocking === true,
       lastHeadSha: rawFeedback.lastHeadSha ?? null,
-      lastCountedHeadSha: rawFeedback.lastCountedHeadSha ?? null,
       truncated: rawFeedback.truncated === true,
       items: Array.isArray(rawFeedback.items)
         ? rawFeedback.items.map((it) => ({
@@ -178,7 +215,6 @@ export function showPlan(store, id) {
           line: it.line ?? null,
         }))
         : [],
-      fenced: rawFeedback.fenced ?? null,
     }
     : null;
   return {
@@ -187,8 +223,8 @@ export function showPlan(store, id) {
     items,
     deliveries,
     receipt: store.getPlanReceipt(id),
-    pr: store.getPlanPr(id),
-    deliveryState: store.getPlanDeliveryState(id),
+    pr,
+    deliveryState: projectPublicDeliveryState(store.getPlanDeliveryState(id)),
     approval: store.getPlanReviewApproval(id),
     rejection: store.getPlanReviewRejection(id),
     feedback,
