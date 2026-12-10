@@ -116,16 +116,20 @@ test('vibe guard: output is pure ASCII and one line, whatever the input contains
   assert.match(r.stdout, /^[\x20-\x7e]+$/);
 });
 
-test('vibe guard: argv elements keep their boundaries when the command line is rebuilt for the rules', () => {
+test('vibe guard: argv elements keep their boundaries when checked directly', () => {
   for (const input of [
     { command: 'C:\\Program Files\\Tools\\codex.exe', args: ['exec', 'do it'] },
     { command: 'codex', args: ['exec', 'help me fix this bug'] },
+    { command: 'codex', args: ['exec', 'Please say " --help " then proceed'] },
     { command: 'vibe', args: ['line 1\nline 2', '-p'] },
+    { command: 'git', args: ['push', '--force'] },
+    { command: 'bash', args: ['-c', 'rm -rf /'] },
   ]) {
     assert.equal(hook(pre('process_start', input)).decision?.decision, 'deny', JSON.stringify(input));
   }
   for (const input of [
     { command: 'git', args: ['commit', '-m', 'fix: help text; update'] },
+    { command: 'git', args: ['commit', '-m', 'fix; rm -rf /'] },
     { command: 'C:\\Program Files\\Git\\bin\\git.exe', args: ['status'] },
   ]) {
     assert.equal(hook(pre('process_start', input)).stdout, '', JSON.stringify(input));

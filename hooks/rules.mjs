@@ -177,7 +177,10 @@ function decodeEncoded(b64) {
  * @returns {{block:boolean, reason?:string, rule?:string, cli?:string}}
  */
 function checkSegment(seg, depth, vars) {
-  const toks = tokenize(seg);
+  return checkTokens(tokenize(seg), depth, vars, seg);
+}
+
+function checkTokens(toks, depth, vars, rawSeg = null) {
   let i = 0;
   // FIX c1: a `$name` / `${name}` token is read through the variables assigned earlier in
   // the same command text (see collectVars).
@@ -195,7 +198,8 @@ function checkSegment(seg, depth, vars) {
     if (low === 'start') {
       // cmd `start ["title"] [/b /wait ...] program ...`
       i++;
-      if (toks[i] && /^['"]/.test(seg.slice(toks[i].start, toks[i].start + 1)) && !WORKERS.includes(programName(val(i)))) i++;
+      if (toks[i] && rawSeg !== null && /^['"]/.test(rawSeg.slice(toks[i].start, toks[i].start + 1)) && !WORKERS.includes(programName(val(i)))) i++;
+      else if (toks[i] && rawSeg === null && !WORKERS.includes(programName(val(i))) && !/^\/[a-z]+$/i.test(val(i)) && toks[i + 1]) i++;
       while (/^\/[a-z]+$/i.test(val(i))) i++;
       continue;
     }
@@ -207,10 +211,17 @@ function checkSegment(seg, depth, vars) {
   // orch itself: always allowed (it is the sanctioned launcher).
   if (prog === 'orch') return ok;
 
+  const restArgvText = (k) => (rawSeg !== null
+    ? unquoteWhole(restOf(rawSeg, toks[k]))
+    : (toks.length === k + 2 ? val(k + 1) : toks.slice(k + 1).map((t) => valFromString(t.value)).join(' ')));
+  function valFromString(s) {
+    return s && !/[\s'"`;|&(){}<>$]/.test(s) ? s : `"${String(s).replace(/"/g, '')}"`;
+  }
+
   // wrappers -> recurse into the wrapped command text
   if (prog === 'cmd') {
     const k = toks.findIndex((t, idx) => idx > i && /^\/[ck]$/i.test(t.value));
-    return k > 0 ? checkText(unquoteWhole(restOf(seg, toks[k])), depth + 1, vars) : ok;
+    return k > 0 ? checkText(restArgvText(k), depth + 1, vars) : ok;
   }
   if (prog === 'powershell' || prog === 'pwsh') {
     for (let k = i + 1; k < toks.length; k++) {
@@ -219,7 +230,7 @@ function checkSegment(seg, depth, vars) {
         const decoded = decodeEncoded(val(k + 1));
         return decoded ? checkText(decoded, depth + 1, vars) : ok;
       }
-      if (/^-c(o(m(m(a(n(d)?)?)?)?)?)?$/.test(v)) return checkText(unquoteWhole(restOf(seg, toks[k])), depth + 1, vars);
+      if (/^-c(o(m(m(a(n(d)?)?)?)?)?)?$/.test(v)) return checkText(restArgvText(k), depth + 1, vars);
       if (/^-f(i(le?)?)?$/.test(v)) return ok;
     }
     return ok;
@@ -228,7 +239,7 @@ function checkSegment(seg, depth, vars) {
     const k = toks.findIndex((t, idx) => idx > i && t.value === '-c');
     return k > 0 ? checkText(val(k + 1), depth + 1, vars) : ok;
   }
-  if (prog === 'invoke-expression' || prog === 'iex') return checkText(unquoteWhole(restOf(seg, toks[i])), depth + 1, vars);
+  if (prog === 'invoke-expression' || prog === 'iex') return checkText(restArgvText(i), depth + 1, vars);
   if (prog === 'start-process' || prog === 'saps') {
     let file = null;
     let inArgs = false;
@@ -550,6 +561,184 @@ export function checkPath(filePath) {
   if (/^\.env(\..+)?$/i.test(name) && name.toLowerCase() !== '.env.example')
     return deny('Blocked: .env files hold secrets. Do not read or modify them.', 'env-file');
   return ok;
+}
+
+function checkDestructiveArgv(argv, cwd, depth = 0) {
+  if (depth > MAX_NESTING) {
+    return deny(`Blocked: the command nests shells/wrappers more than ${MAX_NESTING} levels deep, too deep for the guard to inspect. Run it without the extra wrapping.`, 'nesting-too-deep');
+  }
+  const parts = Array.isArray(argv) ? argv.map((x) => String(x)) : [];
+  let i = 0;
+  for (;;) {
+    const v = parts[i];
+    if (v === undefined) return ok;
+    const low = v.toLowerCase();
+    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || ['call', 'exec', 'nohup', 'time', 'command', 'builtin', 'sudo', 'env'].includes(low)) {
+      i++;
+      continue;
+    }
+    break;
+  }
+  const prog = programName(parts[i]);
+  const args = parts.slice(i + 1);
+  if (!prog) return ok;
+
+  if (prog === 'cmd') {
+    const k = args.findIndex((a) => /^\/[ck]$/i.test(a));
+    return k >= 0 ? checkDestructive(args.slice(k + 1).join(' '), cwd) : ok;
+  }
+  if (prog === 'powershell' || prog === 'pwsh') {
+    for (let k = 0; k < args.length; k++) {
+      const low = args[k].toLowerCase();
+      if (/^-(e|ec|en|enc|enco|encod|encode|encoded|encodedc\w*)$/.test(low)) {
+        const decoded = decodeEncoded(args[k + 1] || '');
+        return decoded ? checkDestructive(decoded, cwd) : ok;
+      }
+      if (/^-c(o(m(m(a(n(d)?)?)?)?)?)?$/.test(low)) {
+        return checkDestructive(args.slice(k + 1).join(' '), cwd);
+      }
+    }
+    return ok;
+  }
+  if (['bash', 'sh', 'zsh', 'dash', 'wsl'].includes(prog)) {
+    const k = args.indexOf('-c');
+    return k >= 0 && args[k + 1] !== undefined ? checkDestructive(args[k + 1], cwd) : ok;
+  }
+  if (prog === 'invoke-expression' || prog === 'iex') {
+    return checkDestructive(args.join(' '), cwd);
+  }
+
+  if (prog === 'rm') {
+    let rec = false;
+    let force = false;
+    let afterDash = false;
+    const targets = [];
+    for (const a of args) {
+      if (!afterDash && a === '--') { afterDash = true; continue; }
+      if (!afterDash && a.startsWith('--')) {
+        if (a === '--recursive') rec = true;
+        if (a === '--force') force = true;
+        continue;
+      }
+      if (!afterDash && /^-[^-]+$/.test(a)) {
+        if (/[rR]/.test(a)) rec = true;
+        if (/f/.test(a)) force = true;
+        continue;
+      }
+      targets.push(a);
+    }
+    if (rec && force && !(targets.length > 0 && targets.every((t) => SCRATCH_PATH.test(t)))) {
+      return deny(
+        "Blocked: recursive forced delete (rm -rf). Deleting files needs the owner's explicit consent; stop and explain what would be removed. An orch worktree is removed with `orch worktree remove <id>`.",
+        'rm-rf',
+      );
+    }
+  }
+
+  if (['remove-item', 'ri', 'rmdir', 'rd', 'del', 'erase'].includes(prog)) {
+    const isPsRecurse = args.some((a) => /^-r(e(c(u(r(se?)?)?)?)?)?$/i.test(a));
+    const isCmdRecurse = ['rmdir', 'rd', 'del', 'erase'].includes(prog) && args.some((a) => /^\/s$/i.test(a));
+    if (isPsRecurse || isCmdRecurse) {
+      const targets = args.filter((a) => a && !a.startsWith('-') && !/^\/[A-Za-z]{1,2}$/.test(a));
+      if (!(targets.length > 0 && targets.every((t) => SCRATCH_PATH.test(t)))) {
+        return deny("Blocked: recursive delete. Deleting files needs the owner's explicit consent. An orch worktree is removed with `orch worktree remove <id>`.", 'recursive-delete');
+      }
+    }
+  }
+
+  let gitSub = null;
+  if (prog === 'git') {
+    let gitCwd = cwd;
+    let k = 0;
+    while (k < args.length) {
+      const v = args[k];
+      if (!v.startsWith('-')) break;
+      const name = v.includes('=') ? v.slice(0, v.indexOf('=')) : v;
+      if (name === '-C' && !v.includes('=')) {
+        const d = args[k + 1] || '';
+        gitCwd = d ? (/^([A-Za-z]:|[\\/])/.test(d) ? d : `${gitCwd || '.'}/${d}`) : gitCwd;
+        k += 2;
+      } else if (GIT_VALUE_OPTS.has(name) && !v.includes('=')) k += 2;
+      else k += 1;
+    }
+    gitSub = args[k] || '';
+    const subArgs = args.slice(k + 1);
+    const dashDash = subArgs.indexOf('--');
+    const preDash = dashDash >= 0 ? subArgs.slice(0, dashDash) : subArgs;
+    if (gitSub === 'push') {
+      if (preDash.some((a) => a === '--force' || a === '-f' || a === '--force-with-lease' || a.startsWith('--force-with-lease=') || /^\+[\w/.-]+/.test(a))) {
+        return deny('Blocked: force push rewrites shared history.', 'force-push');
+      }
+    }
+    if (gitSub === 'reset' && preDash.includes('--hard')) {
+      return deny('Blocked: git reset --hard discards work irrecoverably.', 'reset-hard');
+    }
+    if (gitSub === 'clean' && preDash.some((a) => a === '--force' || /^-[^-]*f/.test(a))) {
+      return deny('Blocked: git clean -f deletes untracked files irrecoverably.', 'git-clean');
+    }
+    if (gitSub === 'branch' && (preDash.includes('-D') || ((preDash.includes('-d') || preDash.includes('--delete')) && (preDash.includes('-f') || preDash.includes('--force'))))) {
+      return deny('Blocked: force-deleting a branch. For an orch slice branch use `orch worktree remove <id> --delete-branch` (refuses unmerged work).', 'branch-force-delete');
+    }
+    if (gitSub === 'stash' && (subArgs[0] === 'drop' || subArgs[0] === 'clear')) {
+      return deny('Blocked: dropping stashes loses work.', 'stash-drop');
+    }
+    if (gitSub === 'checkout' && dashDash >= 0) {
+      const checkoutPaths = subArgs.slice(dashDash + 1).filter((a) => a && !a.startsWith('-'));
+      if (checkoutPaths.length && dirtyPaths(checkoutPaths, gitCwd)) {
+        return deny(
+          'Blocked: git checkout -- over uncommitted changes destroys them. Use `git show <ref>:<path>` to inspect, or commit/stash first.',
+          'checkout-dirty',
+        );
+      }
+    }
+    if (gitSub === 'restore' && (!preDash.includes('--staged') || preDash.includes('--worktree'))) {
+      const restorePaths = [];
+      for (let m = 0; m < subArgs.length; m++) {
+        const a = subArgs[m];
+        if (a === '--') {
+          restorePaths.push(...subArgs.slice(m + 1).filter(Boolean));
+          break;
+        }
+        if (a === '-s' || a === '--source') { m++; continue; }
+        if (!a.startsWith('-')) restorePaths.push(a);
+      }
+      if (dirtyPaths(restorePaths, gitCwd)) {
+        return deny('Blocked: git restore over uncommitted changes destroys them. Commit or stash first.', 'restore-dirty');
+      }
+    }
+    if ((gitSub === 'commit' || gitSub === 'push') && (preDash.includes('--no-verify') || (gitSub === 'commit' && preDash.some((a) => /^-[^-]*n/.test(a))))) {
+      return deny("Blocked: --no-verify skips the repository's git hooks.", 'no-verify');
+    }
+  } else {
+    for (const a of args) {
+      if (/\bdrop\s+(database|schema|table)\b/i.test(a)) {
+        return deny('Blocked: DROP statement. Schema changes go through a migration with the owner\'s approval.', 'sql-drop');
+      }
+    }
+  }
+
+  for (let m = 0; m < args.length; m++) {
+    const a = args[m];
+    if (prog === 'git' && gitSub === 'commit' && (a === '-m' || a === '--message')) {
+      m++;
+      continue;
+    }
+    if (prog === 'git' && gitSub === 'commit' && a.startsWith('--message=')) continue;
+    const pCheck = checkPath(a);
+    if (pCheck.block) return pCheck;
+    if (ENV_FILE.test(` ${a}`)) return deny('Blocked: .env files hold secrets. Do not read, print or modify them.', 'env-file');
+  }
+  return ok;
+}
+
+/** Structured argv check that keeps prompt/message boundaries intact without shell re-quoting. */
+export function checkArgv(argv, cwd) {
+  const parts = Array.isArray(argv) ? argv.map((x) => String(x)) : [];
+  if (!parts.length) return ok;
+  const toks = parts.map((value) => ({ value, start: 0, end: 0 }));
+  const w = checkTokens(toks, 0, {}, null);
+  if (w.block) return w;
+  return checkDestructiveArgv(parts, cwd);
 }
 
 /** Both families, worker launch first (its reason names the orch command). */

@@ -112,7 +112,7 @@ function parseTomlAssignment(line) {
  */
 export function mergeVibeConfig(existing, { alias, name, provider, thinking = null }) {
   const lines = String(existing || '').split(/\r?\n/);
-  const firstSection = lines.findIndex((l) => /^\s*\[/.test(l) || l.replace(/\s*$/, '') === BEGIN);
+  const firstSection = lines.findIndex((l) => /^\s*\[/.test(l) || l.replace(/^\uFEFF/, '').replace(/\s*$/, '') === BEGIN);
   const preambleEnd = firstSection < 0 ? lines.length : firstSection;
   const preamble = lines.slice(0, preambleEnd).filter((l) => parseTomlAssignment(l)?.key !== 'active_model');
   const body = lines.slice(preambleEnd);
@@ -128,7 +128,7 @@ export function mergeVibeConfig(existing, { alias, name, provider, thinking = nu
   while (i < body.length) {
     if (/^\s*\[\[\s*models\s*\]\]/.test(body[i])) {
       let j = i + 1;
-      while (j < body.length && !/^\s*\[/.test(body[j]) && body[j].replace(/\s*$/, '') !== BEGIN) j++;
+      while (j < body.length && !/^\s*\[/.test(body[j]) && body[j].replace(/^\uFEFF/, '').replace(/\s*$/, '') !== BEGIN) j++;
       const blockLines = body.slice(i + 1, j);
       const parsed = blockLines.map((line) => ({ line, assign: parseTomlAssignment(line) }));
       const sameModel = parsed.some(({ assign }) => assign && ((assign.key === 'alias' && assign.stringValue === alias) || (assign.key === 'name' && assign.stringValue === name)));

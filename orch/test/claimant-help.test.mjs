@@ -1,5 +1,5 @@
-// Every place that lists the accepted `--by` values must list exactly the claimants orch accepts (CLAIMANTS).
-// The help text is static, so this test is what stops it drifting again.
+// Every static CLI and MCP `--by` usage string listed here matches CLAIMANTS in order.
+// (Separate GUI allowlists exist in src/gui/server.mjs and gui/app.js.)
 // Only lists (containing `|`) are checked; placeholders such as `--by <x>` or `--by <holder>` are not claimant lists.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

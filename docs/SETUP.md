@@ -379,7 +379,7 @@ the file or enforces a deny, which only a live controller trial can show.
 Things to know before relying on them:
 
 - **Trust.** Vibe loads project config, hooks and `AGENTS.md` only for a trusted folder;
-  `vibe -p` without `--trust` (or a `trusted_folders.toml` entry) skips them silently, so
+  `vibe -p` without `--trust` (or a `trusted_folders.toml` entry) ignores them and prints a warning, so
   the orch tools and the guard are both missing. Muse loads project rules and hooks after
   workspace trust (`--trust-workspace` per run, or a saved trust decision); headless
   without trust it only prints a warning.

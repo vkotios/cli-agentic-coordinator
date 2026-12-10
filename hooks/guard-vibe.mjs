@@ -7,15 +7,10 @@
 //   {"decision":"deny","reason":"<text>"}. An unreadable payload fails loudly (non-zero
 //   exit, reason on stderr, nothing on stdout) so `strict = true` in hooks.toml denies it.
 // Sources: Vibe 2.26.0 shipped hook docs. Rules are reused from rules.mjs, not copied.
-import { checkCommand, checkPath } from './rules.mjs';
+import { checkArgv, checkCommand, checkPath } from './rules.mjs';
 
 const SHELL_TOOLS = new Set(['bash', 'git_bash', 'powershell', 'process_start']);
 const FILE_TOOLS = new Set(['read_file', 'write_file', 'search_replace', 'edit']);
-const NEEDS_QUOTES = /[\s'"`;|&(){}<>`$]/;
-
-function shellToken(s) {
-  return s && !NEEDS_QUOTES.test(s) ? s : '"' + s.replace(/"/g, '\\"') + '"';
-}
 
 export function decideVibe(input) {
   if (!input || input.hook_event_name !== 'pre_tool') return { block: false };
@@ -30,8 +25,8 @@ export function decideVibe(input) {
     if (args.args != null && (!Array.isArray(args.args) || !args.args.every((a) => typeof a === 'string')))
       return { block: true, reason: 'Blocked: tool args are malformed (must be an array of strings).' };
     const rest = Array.isArray(args.args) ? args.args : [];
-    const line = rest.length ? [cmd, ...rest].map(shellToken).join(' ') : cmd;
-    return checkCommand(line, input.cwd || process.cwd());
+    const cwd = input.cwd || process.cwd();
+    return rest.length ? checkArgv([cmd, ...rest], cwd) : checkCommand(cmd, cwd);
   }
   if (FILE_TOOLS.has(base)) {
     for (const field of ['file_path', 'path']) {

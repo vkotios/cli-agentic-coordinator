@@ -70,13 +70,39 @@ export function planManagedToml(existing, body, { recordedSha = null, update = f
     offset = lineStart;
   }
 
-  const beginCount = lineOffsets.filter(l => l.lineText === BEGIN).length;
-  const endCount = lineOffsets.filter(l => l.lineText === END).length;
+  const beginCount = lineOffsets.filter(l => l.lineText.replace(/[ \t]+$/, '') === BEGIN).length;
+  const endCount = lineOffsets.filter(l => l.lineText.replace(/[ \t]+$/, '') === END).length;
 
   // No markers present – append case
   if (beginCount === 0 && endCount === 0) {
     if (existing === '') {
       return { action: 'update', detail: 'empty file', sha: desiredSha, content: desiredBlock };
+    }
+    const desiredArrayTables = new Set();
+    for (const ln of desiredBlockLF.split('\n')) {
+      const m = /^\s*\[\[\s*([A-Za-z0-9_-]+)\s*\]\]/.exec(ln);
+      if (m) desiredArrayTables.add(m[1]);
+    }
+    if (desiredArrayTables.size > 0) {
+      let inPreamble = true;
+      for (const entry of lineOffsets) {
+        const line = entry.lineText.trim();
+        if (!line || line.startsWith('#')) continue;
+        if (line.startsWith('[')) {
+          inPreamble = false;
+          const tbl = /^\[\s*([A-Za-z0-9_-]+)\s*\](?:\s*(?:#.*)?)?$/.exec(line);
+          if (tbl && desiredArrayTables.has(tbl[1])) {
+            return { action: 'refused', detail: `existing TOML declaration for "${tbl[1]}" conflicts with managed [[${tbl[1]}]] block; left untouched`, sha: desiredSha };
+          }
+          continue;
+        }
+        if (inPreamble) {
+          const kv = /^([A-Za-z0-9_-]+)\s*=/.exec(line);
+          if (kv && desiredArrayTables.has(kv[1])) {
+            return { action: 'refused', detail: `existing TOML declaration for "${kv[1]}" conflicts with managed [[${kv[1]}]] block; left untouched`, sha: desiredSha };
+          }
+        }
+      }
     }
     let prefix = existing;
     // Ensure existing ends with a newline
@@ -91,8 +117,8 @@ export function planManagedToml(existing, body, { recordedSha = null, update = f
   if (beginCount !== 1 || endCount !== 1) {
     return { action: 'refused', detail: 'incorrect marker count', sha: desiredSha };
   }
-  const beginEntry = lineOffsets.find(l => l.lineText === BEGIN);
-  const endEntry = lineOffsets.find(l => l.lineText === END);
+  const beginEntry = lineOffsets.find(l => l.lineText.replace(/[ \t]+$/, '') === BEGIN);
+  const endEntry = lineOffsets.find(l => l.lineText.replace(/[ \t]+$/, '') === END);
   if (!beginEntry || !endEntry || beginEntry.offset > endEntry.offset) {
     return { action: 'refused', detail: 'marker order issue', sha: desiredSha };
   }
@@ -101,7 +127,7 @@ export function planManagedToml(existing, body, { recordedSha = null, update = f
   const beginPos = beginEntry.offset;
   const endPos = endEntry.offset;
   // Find the end of the line after END marker (including its newline characters)
-  let afterEndIdx = endPos + END.length;
+  let afterEndIdx = endPos + endEntry.lineText.length;
   let afterEndLineEnd = existing.indexOf('\n', afterEndIdx);
   if (afterEndLineEnd === -1) {
     afterEndLineEnd = existing.length;
@@ -110,10 +136,17 @@ export function planManagedToml(existing, body, { recordedSha = null, update = f
   }
   const currentBlock = existing.slice(beginPos, afterEndLineEnd);
   const currentBlockLF = currentBlock.replace(/\r\n/g, '\n');
+  const normalizeMarkerLine = (ln) => {
+    const trimmed = ln.replace(/[ \t]+$/, '');
+    return trimmed === BEGIN || trimmed === END ? trimmed : ln;
+  };
 
   // Handle END at EOF without trailing newline (rule 8)
   const endAtEOFNoNewline = afterEndIdx === existing.length;
-  const currentBlockLFForCompare = endAtEOFNoNewline ? currentBlockLF + '\n' : currentBlockLF;
+  const currentBlockLFForCompare = (endAtEOFNoNewline ? currentBlockLF + '\n' : currentBlockLF)
+    .split('\n')
+    .map(normalizeMarkerLine)
+    .join('\n');
   if (currentBlockLFForCompare === desiredBlockLF) {
     return { action: 'unchanged', detail: 'block already up-to-date', sha: desiredSha };
   }

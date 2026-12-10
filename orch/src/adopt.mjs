@@ -45,6 +45,12 @@ export const MUSE_TOOLS = ['bash', 'powershell', 'read_file', 'edit_file', 'writ
 export const MUSE_MATCHER = MUSE_TOOLS.join('|');
 export const GUARD_COMMAND = `node "${fwd(GUARD_PATH)}"`;
 
+export function museGuardProblem(guardPath) {
+  if (/[\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(guardPath)) return 'guard path contains a line break or control character — cannot be placed in a shell command';
+  if (/["$`%]/.test(guardPath)) return 'guard path contains a shell-significant character — cannot be placed in a shell command';
+  return null;
+}
+
 /**
  * Build the two Vibe TOML block bodies from kit paths.
  * @param {string} orchPath  Forward-slash path to orch.mjs
@@ -383,11 +389,18 @@ export async function planAdopt(repoArg, opts = {}) {
   );
 
   // 5. Muse hook (project .muse/hooks.json; Muse uses the same guard as Claude Code).
-  if (harnesses.includes('muse')) items.push(
-    planJson(repo, '.muse/hooks.json', (obj) => mergePreToolUse(obj, MUSE_MATCHER, MUSE_TOOLS, { type: 'command', command: GUARD_COMMAND, timeout: 20 }, { roots, update }), {
-      newFileExtra: { schema_version: 1 },
-    }),
-  );
+  if (harnesses.includes('muse')) {
+    const museProblem = museGuardProblem(fwd(GUARD_PATH));
+    if (museProblem) {
+      items.push({ path: '.muse/hooks.json', action: 'refused', detail: museProblem });
+    } else {
+      items.push(
+        planJson(repo, '.muse/hooks.json', (obj) => mergePreToolUse(obj, MUSE_MATCHER, MUSE_TOOLS, { type: 'command', command: GUARD_COMMAND, timeout: 20 }, { roots, update }), {
+          newFileExtra: { schema_version: 1 },
+        }),
+      );
+    }
+  }
 
   // 6. Vibe managed TOML blocks
   if (harnesses.includes('vibe')) {
@@ -415,7 +428,7 @@ export async function planAdopt(repoArg, opts = {}) {
     }
   }
 
-  // 6. the manifest: every copy adopt wrote, or found identical to its own output
+  // 7. the manifest: every copy adopt wrote, or found identical to its own output
   const manifestContent = (successful) => {
     const files = { ...manifest.files }, blocks = { ...manifest.blocks }, toml_blocks = { ...manifest.toml_blocks };
     for (const it of successful) {

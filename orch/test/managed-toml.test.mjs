@@ -145,3 +145,22 @@ test('managed toml: every plan detail is plain ASCII', () => {
   ];
   for (const p of plans) assert.match(p.detail, /^[\x20-\x7e]+$/, p.action);
 });
+
+test('managed toml: trailing whitespace on marker lines never causes duplicate append', () => {
+  const spaced = `${BEGIN}   \n${BODY}\n${END}\t \n`;
+  assert.equal(planManagedToml(spaced, BODY).action, 'unchanged');
+  const stale = planManagedToml(spaced, `${BODY}\nextra = 1`, { recordedSha: sha(block()), update: true });
+  assert.equal(stale.action, 'update');
+  assert.equal(stale.content.split(BEGIN).length - 1, 1);
+});
+
+test('managed toml: refuses append when owner file declares incompatible array or table key', () => {
+  const conflict = 'mcp_servers = []\n';
+  const plan = planManagedToml(conflict, '[[mcp_servers]]\nname = "orch"\n');
+  assert.equal(plan.action, 'refused');
+  assert.match(plan.detail, /mcp_servers/i);
+  const tblConflict = '[mcp_servers]\nfoo = 1\n';
+  assert.equal(planManagedToml(tblConflict, '[[mcp_servers]]\nname = "orch"\n').action, 'refused');
+  // Existing [[mcp_servers]] entry still appends cleanly
+  assert.equal(planManagedToml('[[mcp_servers]]\nname = "other"\n', '[[mcp_servers]]\nname = "orch"\n').action, 'update');
+});

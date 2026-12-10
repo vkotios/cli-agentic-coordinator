@@ -259,10 +259,20 @@ test('vibe adopt: kit paths with shell-significant or control characters are ref
   assert.doesNotThrow(() => vibeBlocks('/tmp/a"b$c/orch.mjs', 'C:/k/g.mjs'), 'the orch path sits in a TOML literal, not in a shell command');
 });
 
-test('vibe adopt: the [[models]] scan stops at a BEGIN marker line even when it carries trailing whitespace', async () => {
+test('vibe adopt: the [[models]] scan stops at a BEGIN marker line even when it carries trailing whitespace or BOM', async () => {
   const { mergeVibeConfig } = await import('../src/adapters/vibe.mjs');
-  const text = `[[models]]\nname = "m"\nprovider = "mistral"\nalias = "a"\n\n${BEGIN}  \n[[mcp_servers]]\nname = "orch"\n${END}\n`;
-  const merged = mergeVibeConfig(text, { alias: 'a', name: 'm', provider: 'mistral' });
-  assert.ok(merged.includes(`${BEGIN}  \n[[mcp_servers]]\nname = "orch"\n${END}`), 'the marker line stays attached to its block');
-  assert.ok(merged.indexOf(BEGIN) < merged.indexOf(END));
+  for (const prefix of ['', '\uFEFF']) {
+    const text = `${prefix}[[models]]\nname = "m"\nprovider = "mistral"\nalias = "a"\n\n${prefix}${BEGIN}  \n[[mcp_servers]]\nname = "orch"\n${END}\n`;
+    const merged = mergeVibeConfig(text, { alias: 'a', name: 'm', provider: 'mistral' });
+    assert.ok(merged.includes(`${BEGIN}  \n[[mcp_servers]]\nname = "orch"\n${END}`), `marker intact (${JSON.stringify(prefix)})`);
+    assert.ok(merged.indexOf(BEGIN) < merged.indexOf(END));
+  }
+});
+
+test('muse adopt: shell-significant or control characters in guard path are refused', async () => {
+  const { museGuardProblem } = await import('../src/adopt.mjs');
+  for (const bad of ['/tmp/$HOME-kit/hooks/guard.mjs', '/tmp/a"b/guard.mjs', 'C:/%TEMP%/guard.mjs']) {
+    assert.ok(typeof museGuardProblem(bad) === 'string', bad);
+  }
+  assert.equal(museGuardProblem('C:/Program Files/kit/hooks/guard.mjs'), null);
 });
