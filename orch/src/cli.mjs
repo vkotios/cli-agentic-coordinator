@@ -11,6 +11,7 @@ import {
   cmdWaitLane,
   cmdMonitor,
   cmdGc,
+  cmdEval,
 } from './commands.mjs';
 import { OrchError } from './errors.mjs';
 import { loadConfig } from './config.mjs';
@@ -37,7 +38,7 @@ export const BOOLEANS = new Set([
   // slice 3
   'dry-run', 'update', 'apply', 'refresh', 'advice', 'adopt',
   // foreman / gui
-  'once', 'no-foreman',
+  'once', 'no-foreman', 'approve', 'reject', 'replace-delivery-urls',
 ]);
 export const REPEATABLE = new Set(['flag', 'allow', 'blind', 'harness', 'instruction-file']);
 
@@ -52,7 +53,12 @@ export function parseArgs(argv) {
     const eq = tok.indexOf('=');
     const name = (eq >= 0 ? tok.slice(2, eq) : tok.slice(2)).trim();
     if (BOOLEANS.has(name)) {
-      out[name] = eq >= 0 ? tok.slice(eq + 1) !== 'false' : true;
+      if (eq >= 0) {
+        const raw = tok.slice(eq + 1);
+        out[name] = name === 'replace-delivery-urls' ? (raw === 'true' ? true : raw === 'false' ? false : raw) : raw !== 'false';
+      } else {
+        out[name] = true;
+      }
       continue;
     }
     const value = eq >= 0 ? tok.slice(eq + 1) : argv[++i];
@@ -70,7 +76,7 @@ export function parseArgs(argv) {
 /** Commands `runCommand` knows. `mcp` is not one of them: it is a server, started by bin/orch.mjs. */
 export const COMMANDS = [
   'run', 'status', 'result', 'log', 'cancel', 'list', 'wait-lane', 'monitor', 'gc',
-  'claim', 'release', 'claims', 'worktree', 'scope', 'review', 'gate', 'record', 'pick', 'adopt', 'cleanup', 'finish', 'maintain', 'usage', 'quota', 'modelrouter', 'setup', 'enqueue', 'foreman', 'gui',
+  'claim', 'release', 'claims', 'worktree', 'scope', 'review', 'gate', 'record', 'pick', 'adopt', 'cleanup', 'finish', 'maintain', 'usage', 'quota', 'modelrouter', 'setup', 'enqueue', 'foreman', 'gui', 'eval',
 ];
 
 /**
@@ -141,6 +147,8 @@ export async function runCommand(cmd, args, io) {
       return cmdForeman(args, io);
     case 'gui':
       return cmdGui(args, io);
+    case 'eval':
+      return cmdEval(args, io);
     default:
       throw new OrchError(`unknown command: ${cmd}`, 'unknown-command');
   }

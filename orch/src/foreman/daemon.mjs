@@ -7,8 +7,10 @@ import { Store } from './store.mjs';
 import { Dispatcher } from './dispatcher.mjs';
 import { makeCall } from './engine.mjs';
 import { readSettings } from './settings.mjs';
+import { notifyTick, DEFAULT_NOTIFY_TICK_BUDGET_MS } from './notify.mjs';
 import { Progress } from './progress.mjs';
 import { IgmClient } from './igm.mjs';
+import { makeFetchBase } from './fetch-base.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -26,7 +28,7 @@ export async function runForeman({ stateRoot = null, once = false, tickSeconds =
     const progress = progressFactory
       ? progressFactory(store, cfg.stateRoot)
       : new Progress({ store, stateRoot: cfg.stateRoot, call, igm: settings.igmUrl ? new IgmClient({ baseUrl: settings.igmUrl, keyEnv: settings.igmKeyEnv }) : null, thresholds: settings.progress });
-    const dispatcher = new Dispatcher({ store, stateRoot: cfg.stateRoot, call, progress });
+    const dispatcher = new Dispatcher({ store, stateRoot: cfg.stateRoot, call, progress, fetchBase: makeFetchBase() });
     store.event('foreman-started', { actor: 'foreman', data: { pid: process.pid } });
     log(`foreman started (pid ${process.pid})`);
     for (;;) {
@@ -37,6 +39,16 @@ export async function runForeman({ stateRoot = null, once = false, tickSeconds =
       } catch (error) {
         store.event('tick-error', { actor: 'foreman', data: { error: String(error && error.message ? error.message : error) } });
         log(`tick failed: ${error && error.message ? error.message : error}`);
+      }
+      try {
+        // Owner attention notifications (P2B-S2): read settings fresh every tick, never fail the tick.
+        await notifyTick(store, cfg, readSettings(store), {
+          deadlineMs: DEFAULT_NOTIFY_TICK_BUDGET_MS,
+          foremanRunning: true,
+        });
+      } catch (error) {
+        store.event('notify-error', { actor: 'foreman', data: { channel: 'notify', error: String(error && error.message ? error.message : error) } });
+        log(`notify failed: ${error && error.message ? error.message : error}`);
       }
       if (once) break;
       const seconds = tickSeconds ?? readSettings(store).tickSeconds;

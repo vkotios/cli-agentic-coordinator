@@ -89,3 +89,7 @@ Submit complete findings validation, or skip current advice only, with the displ
 Reload stale requests. Investigate breaches; a pass or skipped advice returns to ordinary needs-review
 and does not authorize acceptance or merge. Public Start requires project qualification, which the
 default daemon does not currently provide. Overrides require the displayed version and a reason.
+
+For Foreman plan-level delivery (`plan-review`, `pr-open`), inspect with `foreman_plan_show`,
+approve or reject via `foreman_plan_review`, attach rework via `foreman_plan_fix_item`, or abandon
+with `foreman_plan_abandon`. See `foreman-queue.md` for details and owner-only actions.

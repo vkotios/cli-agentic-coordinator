@@ -290,6 +290,16 @@ without WSL or Docker. It verifies the selected account and preserves provider-s
 and unknown values. See [collector setup and coverage](docs/USAGE.md#cursor-copilot-and-muse-subscription-helper)
 for credentials, account fingerprints and qualification prerequisites.
 
+## Foreman
+
+The Foreman is orch's deterministic SQLite dispatcher, control-plane web GUI (`orch gui serve`),
+and opt-in plan-to-PR delivery engine. By default items stop at `needs-review` for manual
+acceptance; when `integratePlanItems` is enabled, `delivery.enabled` is true, and the project is
+listed in `delivery.projects` (with passing item review), it integrates reviewed items onto
+`orch/plan/<plan-id>`, runs plan checks, enforces optional senior review, opens PRs, handles fenced
+PR review feedback, and optionally auto-merges with `--match-head-commit` — without ever directly
+writing to the default branch. See [docs/FOREMAN.md](docs/FOREMAN.md).
+
 ## Cleanup and finalization
 
 After recording every run and finishing reviews, preview the owned resources and close the package:
@@ -495,8 +505,9 @@ pipes and kill paths, so it comes in two sizes, switched by one variable:
 
 - `npm test` - the fast default: every test runs, and the process-level stress tests (lane contention,
   keeper death, monitor kill, cancel, wait-lane, claim race, ledger concurrency) run their scenario once.
-- `npm run test:stress` - the same tests at their full repetition counts (20x for most); about
-  25 minutes. Run it after changing the lane, keeper, monitor, cancel or claim code.
+- `npm run test:stress` - runs only the stress-bearing test files registered under `stress` in
+  `orch/tools/ci-policy.json`, one file at a time, at full repetition counts (20x for most).
+  It takes about 25 minutes. Run it after changing the lane, keeper, monitor, cancel or claim code.
 
 The switch is `ORCH_TEST_REPS`: unset = 1 (or the full counts when started as `npm run test:stress`),
 `stress` = full counts, a number = that many repetitions. CI runs typecheck + `npm test` on every push

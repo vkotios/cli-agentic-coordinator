@@ -9,7 +9,46 @@ let epoch = 0;          // bumps on sign-in/out so a late response never repopul
 let timer = null;
 let busy = false;       // a refresh is in flight (polls never overlap)
 let lastHtml = '';      // the rendered screen; an unchanged poll leaves the DOM alone
-const ui = { expanded: new Set(), project: '', state: '', runDetail: null, stream: 'stdout', job: null, preview: null };
+let authHasPassword = false;
+let deliveryFormDirty = false;
+let deliveryDraft = null;
+let refreshSeq = 0;
+const ui = { expanded: new Set(), expandedPlans: new Set(), focusPlan: null, project: '', state: '', runDetail: null, stream: 'stdout', job: null, preview: null };
+
+function applyHashRoute() {
+  const raw = (window.location.hash || '').replace(/^#/, '');
+  try {
+    if (raw.startsWith('item=')) {
+      const id = decodeURIComponent(raw.slice(5));
+      if (id) {
+        screen = 'queue';
+        ui.project = '';
+        ui.state = '';
+        ui.expanded.add(id);
+        screenChanged = true;
+      }
+    } else if (raw.startsWith('plan=')) {
+      const id = decodeURIComponent(raw.slice(5));
+      if (id) {
+        screen = 'overview';
+        ui.expandedPlans.add(id);
+        ui.focusPlan = id;
+        screenChanged = true;
+      }
+    }
+  } catch {
+    // Ignore malformed percent-encoding in hash fragments (m3).
+  }
+}
+window.addEventListener('hashchange', () => { applyHashRoute(); if (!$('app').hidden) refresh(true); });
+
+const safeExternalHref = (raw) => {
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : null;
+  } catch { return null; }
+};
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -43,6 +82,7 @@ async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
   if (!response.ok) {
     if (response.status === 401) signedOut('Session expired. Sign in again.');
     const error = new Error(data.error || `HTTP ${response.status}`);
+    error.code = data.code || null;
     error.details = data.details || null;
     throw error;
   }
@@ -52,13 +92,14 @@ async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
 // ---- dialog ----------------------------------------------------------------------------------
 
 let resolveDialog = null;
-function ask({ title, text, action = 'Continue', detail = null, reason = false }) {
+function ask({ title, text, action = 'Continue', detail = null, reason = false, maxLength = 500 }) {
   if (resolveDialog) return Promise.resolve(null);
   $('confirm-title').textContent = title;
   $('confirm-text').textContent = text;
   $('confirm-detail').hidden = !detail;
   $('confirm-detail').textContent = detail || '';
   $('confirm-reason-field').hidden = !reason;
+  $('confirm-reason').maxLength = maxLength;
   $('confirm-reason').value = '';
   $('confirm-accept').textContent = action;
   $('confirm-accept').disabled = reason;
@@ -79,10 +120,16 @@ async function act(label, fn) {
   const my = epoch;
   try {
     const result = await fn();
-    if (my === epoch) { notice(label); await refresh(true); }
+    if (my === epoch) { notice(typeof label === 'function' ? label(result) : label); await refresh(true); }
     return result;
   } catch (error) {
-    if (my === epoch) notice(error.details?.length ? `${error.message}` : error.message);
+    if (my === epoch) {
+      if (error.code === 'foreman-plan-delivering') {
+        notice(`Cannot modify while a plan for this goal is delivering; abandon the plan first or wait for it to merge. (${error.message})`);
+      } else {
+        notice(error.details?.length ? `${error.message}` : error.message);
+      }
+    }
     return null;
   }
 }
@@ -91,6 +138,7 @@ async function act(label, fn) {
 
 function signedOut(message = '') {
   epoch += 1; csrf = ''; clearInterval(timer); timer = null;
+  deliveryFormDirty = false; deliveryDraft = null;
   $('login').hidden = false; $('app').hidden = true; $('signout').hidden = true;
   $('connection').textContent = 'DISCONNECTED'; $('connection').className = 'badge';
   $('login-error').textContent = message; $('password').value = '';
@@ -98,6 +146,7 @@ function signedOut(message = '') {
 }
 async function signedIn(session) {
   epoch += 1; csrf = session.csrf_token;
+  applyHashRoute();
   $('login').hidden = true; $('app').hidden = false; $('signout').hidden = false;
   $('connection').textContent = 'CONNECTED'; $('connection').className = 'badge';
   await refresh(true);
@@ -121,7 +170,7 @@ $('login-form').addEventListener('submit', async (event) => {
 $('signout').onclick = async () => { try { await api('/api/auth/logout', {}); } catch { /* signing out anyway */ } signedOut('Signed out.'); };
 
 let screenChanged = true;
-for (const tab of document.querySelectorAll('.tab')) tab.addEventListener('click', () => { screen = tab.dataset.screen; ui.runDetail = null; screenChanged = true; refresh(true); });
+for (const tab of document.querySelectorAll('.tab')) tab.addEventListener('click', () => { screen = tab.dataset.screen; ui.runDetail = null; deliveryFormDirty = false; deliveryDraft = null; screenChanged = true; refresh(true); });
 
 // ---- screens ---------------------------------------------------------------------------------
 
@@ -129,29 +178,49 @@ async function refresh(force) {
   if ($('app').hidden || (busy && !force)) return;
   busy = true;
   const my = epoch;
+  const seq = ++refreshSeq;
+  const targetScreen = screen;
   try {
-    for (const tab of document.querySelectorAll('.tab')) tab.setAttribute('aria-current', String(tab.dataset.screen === screen));
-    // A form the person is typing in is never rebuilt under them.
-    if (!force && document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName) && $('screen').contains(document.activeElement)) return;
-    const view = await ({ overview, queue, claims, runs, worktrees }[screen])();
+    for (const tab of document.querySelectorAll('.tab')) tab.setAttribute('aria-current', String(tab.dataset.screen === targetScreen));
+    // A form the person is typing in or a dirty delivery form is never rebuilt under them on background polls.
+    if (!force && ((targetScreen === 'overview' && deliveryFormDirty) || (document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName) && $('screen').contains(document.activeElement)))) return;
+    const view = await ({ overview, queue, claims, runs, worktrees }[targetScreen])();
+    if (my !== epoch || seq !== refreshSeq || screen !== targetScreen) return;
     // Replace the DOM only when something changed: a button must not be swapped between the pointer
     // going down and coming up, and a poll should not flicker.
-    if (my === epoch && (force && screenChanged || view.outerHTML !== lastHtml)) { $('screen').replaceChildren(view); lastHtml = view.outerHTML; }
+    if (force && screenChanged || view.outerHTML !== lastHtml) { $('screen').replaceChildren(view); lastHtml = view.outerHTML; }
+    if (targetScreen === 'overview' && ui.focusPlan) {
+      const focusId = ui.focusPlan;
+      ui.focusPlan = null;
+      const target = document.getElementById(`plan-${focusId}`);
+      if (target) {
+        target.classList.add('highlight');
+        target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      } else {
+        ui.expandedPlans.delete(focusId);
+        notice(`Plan ${focusId} not found.`);
+      }
+    }
     screenChanged = false;
     $('connection').textContent = 'CONNECTED'; $('connection').className = 'badge';
   } catch (error) {
-    if (my === epoch) { $('connection').textContent = 'UNAVAILABLE'; $('connection').className = 'badge warn'; notice(`${error.message} Retrying.`); }
-  } finally { busy = false; }
+    if (my === epoch && seq === refreshSeq) { $('connection').textContent = 'UNAVAILABLE'; $('connection').className = 'badge warn'; notice(`${error.message} Retrying.`); }
+  } finally {
+    if (seq === refreshSeq) busy = false;
+  }
 }
 
 const stateChip = (state, tag) => el('span', { class: `state ${state}`, text: tag ? `${state}:${tag}` : state });
 
 async function overview() {
-  const [o, reviewSettings] = await Promise.all([api('/api/overview'), api('/api/foreman/review-settings')]);
+  const [o, reviewSettings, integration, plansData] = await Promise.all([api('/api/overview'), api('/api/foreman/review-settings'), api('/api/foreman/integration'), api('/api/plans')]);
   const learningSets = await Promise.all(o.projects.map(p => api(`/api/projects/${p.id}/learnings`)));
   const review = reviewSettings.review;
   const switchField = (label, value) => { const control = el('input', { type: 'checkbox', checked: value }); return { control, view: el('label', {}, control, ` ${label}`) }; };
   const enabled = switchField('Enable review', review.enabled);
+  const draft = deliveryDraft;
+  const draftVersion = draft ? draft.version : integration.version;
+  const integrate = switchField('Integrate reviewed plan items onto plan branches', draft ? draft.integratePlanItems : integration.integratePlanItems);
   const projects = o.projects.map(p => ({ id: p.id, ...switchField(p.id, review.projects.includes(p.id)) }));
   const booleans = ['improvementEscalation', 'acceptanceFailuresSendBack'].map(key => ({ key, ...switchField(key, review[key]) }));
   const numbers = ['maxConcurrent', 'maxFailedAttempts', 'improvementRounds', 'improvementFollowUps', 'escalationCorrections'].map(key => {
@@ -190,8 +259,168 @@ async function overview() {
     : o.igm.error ? el('p', { class: 'error', text: `Gateway unreachable: ${o.igm.error}` })
       : el('div', {}, el('div', { class: 'big', text: o.igm.chat_slots ? `${o.igm.chat_slots.total - (o.igm.chat_slots.available ?? 0)}/${o.igm.chat_slots.total} slots busy` : 'slots unknown' }),
         el('p', { class: 'small', text: `${o.igm.loaded_model || 'no model'} · queued ${o.igm.admission?.queue?.length ?? 0} · mode ${o.igm.admission?.mode ?? '?'} · reserved ${o.igm.admission?.reserved_now ?? 0}` }));
-  const goals = o.goals.map((g) => el('div', { class: 'item' }, el('span', { class: 'grow', text: `${g.project}/${g.id}: ${g.text}` }), el('span', { class: 'state', text: g.status }),
-    g.status === 'proposed' ? el('button', { class: 'small', onclick: () => act(`Goal ${g.id} approved.`, () => api(`/api/goals/${g.project}/${encodeURIComponent(g.id)}/approve`, {})) }, 'Approve') : null));
+  const plans = plansData.plans || [];
+  const planDetails = new Map(await Promise.all(plans.filter((p) => ui.expandedPlans.has(p.id)).map(async (p) => [p.id, await api(`/api/plans/${encodeURIComponent(p.id)}`).catch(() => null)])));
+  const delivery = integration.delivery || {};
+  const registeredProjectIds = integration.registeredProjects || o.projects.map((p) => p.id);
+  const initialDeliveryUrl = draft ? draft.initialUrl : (delivery.url || '');
+  const deliveryEnabled = switchField('Enable delivery', draft ? draft.enabled : delivery.enabled === true);
+  const deliveryDraftSwitch = switchField('Create PRs as drafts', draft ? draft.draft : delivery.draft === true);
+  const deliveryRemote = el('input', { value: draft ? draft.remote : (delivery.remote || 'origin'), 'aria-label': 'Delivery remote' });
+  const deliveryUrl = el('input', { value: draft ? draft.url : initialDeliveryUrl, placeholder: 'https://github.com/org/repo.git', 'aria-label': 'Delivery URL' });
+  const deliveryProvider = el('input', { value: draft ? draft.provider : (delivery.provider || 'github-gh'), 'aria-label': 'Delivery provider' });
+  const deliveryMerge = el('select', { 'aria-label': 'Merge policy' }, ['owner', 'auto'].map((m) => el('option', { value: m, text: m, selected: m === (draft ? draft.merge : (delivery.merge || 'owner')) })));
+  const deliveryReviewMode = el('select', { 'aria-label': 'Senior review mode' }, ['auto', 'always'].map((m) => el('option', { value: m, text: m, selected: m === (draft ? draft.seniorReviewMode : (delivery.seniorReviewMode || 'auto')) })));
+  const deliveryReviewFiles = el('input', { type: 'number', min: '1', max: '500', value: String(draft ? draft.seniorReviewFiles : (delivery.seniorReviewFiles ?? 20)), 'aria-label': 'Senior review file threshold' });
+  const deliveryFeedbackRounds = el('input', { type: 'number', min: '1', max: '10', value: String(draft ? draft.prFeedbackRounds : (delivery.prFeedbackRounds ?? 3)), 'aria-label': 'PR feedback rounds' });
+  const deliveryAgents = el('input', { value: draft ? draft.reviewAgents : (delivery.reviewAgents || []).join(', '), placeholder: 'coderabbitai[bot], ...', 'aria-label': 'Review agents' });
+  const deliveryOwners = el('input', { value: draft ? draft.ownerLogins : (delivery.ownerLogins || []).join(', '), placeholder: 'owner login(s)', 'aria-label': 'Owner logins' });
+  const deliveryProjects = registeredProjectIds.map((pid) => {
+    const pDraft = draft?.projects?.[pid];
+    const sw = switchField(pid, pDraft ? pDraft.enabled : Boolean(delivery.projects && Object.hasOwn(delivery.projects, pid)));
+    const existingMerge = pDraft ? pDraft.merge : (delivery.projects?.[pid]?.merge || 'inherit');
+    const mergeSel = el('select', { 'aria-label': `Merge policy for ${pid}` }, ['inherit', 'owner', 'auto'].map((m) => el('option', { value: m, text: m === 'inherit' ? 'inherit default' : m, selected: m === existingMerge })));
+    return { id: pid, ...sw, mergeSel, row: el('div', { class: 'row' }, sw.view, mergeSel) };
+  });
+  const discardDeliveryBtn = el('button', {
+    type: 'button',
+    class: 'secondary small',
+    hidden: !draft,
+    onclick: () => {
+      deliveryFormDirty = false;
+      deliveryDraft = null;
+      screenChanged = true;
+      refresh(true);
+    },
+  }, 'Discard edits');
+  const syncDeliveryDraft = () => {
+    deliveryFormDirty = true;
+    discardDeliveryBtn.hidden = false;
+    /** @type {Record<string, { enabled: boolean, merge: string }>} */
+    const projDraft = {};
+    for (const p of deliveryProjects) {
+      projDraft[p.id] = { enabled: p.control.checked, merge: p.mergeSel.value };
+    }
+    deliveryDraft = {
+      version: draftVersion,
+      integratePlanItems: integrate.control.checked,
+      enabled: deliveryEnabled.control.checked,
+      draft: deliveryDraftSwitch.control.checked,
+      remote: deliveryRemote.value,
+      initialUrl: initialDeliveryUrl,
+      url: deliveryUrl.value,
+      provider: deliveryProvider.value,
+      merge: deliveryMerge.value,
+      seniorReviewMode: deliveryReviewMode.value,
+      seniorReviewFiles: deliveryReviewFiles.value,
+      prFeedbackRounds: deliveryFeedbackRounds.value,
+      reviewAgents: deliveryAgents.value,
+      ownerLogins: deliveryOwners.value,
+      projects: projDraft,
+    };
+  };
+  const bindDirty = (node, eventName = 'input') => { node.addEventListener(eventName, syncDeliveryDraft); return node; };
+  bindDirty(integrate.control, 'change');
+  bindDirty(deliveryEnabled.control, 'change');
+  bindDirty(deliveryDraftSwitch.control, 'change');
+  bindDirty(deliveryRemote);
+  bindDirty(deliveryUrl);
+  bindDirty(deliveryProvider);
+  bindDirty(deliveryMerge, 'change');
+  bindDirty(deliveryReviewMode, 'change');
+  bindDirty(deliveryReviewFiles);
+  bindDirty(deliveryFeedbackRounds);
+  bindDirty(deliveryAgents);
+  bindDirty(deliveryOwners);
+  for (const p of deliveryProjects) {
+    bindDirty(p.control, 'change');
+    bindDirty(p.mergeSel, 'change');
+  }
+  const withBusyButton = (btn, fn) => async () => {
+    btn.disabled = true;
+    try { await fn(); } finally { if (btn.isConnected) btn.disabled = false; }
+  };
+  const planRows = plans.map((p) => {
+    const open = ui.expandedPlans.has(p.id);
+    const detail = planDetails.get(p.id);
+    const row = el('div', { id: `plan-${p.id}` },
+      el('div', { class: 'item' }, stateChip(p.state),
+        el('span', { class: 'grow' }, el('b', { text: p.id }), ` · ${p.project}/${p.goal}`, p.branch ? ` · ${p.branch}` : '', p.head_sha ? ` · ${p.head_sha.slice(0, 8)}` : '', p.pr_number ? ` · PR #${p.pr_number}` : ''),
+        el('button', { class: 'secondary small', 'aria-expanded': String(open), onclick: () => { if (open) ui.expandedPlans.delete(p.id); else ui.expandedPlans.add(p.id); screenChanged = true; refresh(true); } }, open ? 'Hide' : 'Details')));
+    if (open && detail) {
+      const prHref = safeExternalHref(detail.pr?.url);
+      const awaitingReview = p.state === 'plan-review' || (p.state === 'pr-open' && detail.deliveryState?.status === 'plan-review-required');
+      const livePlan = ['approved', 'integrating', 'plan-review', 'pr-open'].includes(p.state);
+      const actionBtns = [];
+      if (authHasPassword && awaitingReview && detail.receipt?.receiptHash && p.head_sha) {
+        const approveBtn = el('button', { class: 'small' }, 'Approve review');
+        approveBtn.onclick = withBusyButton(approveBtn, async () => {
+          const answer = await ask({ title: `Approve senior review for ${p.id}?`, text: `Type the receipt sha256 (${detail.receipt.receiptHash}) to approve head ${p.head_sha.slice(0, 8)}.`, action: 'Approve review', detail: JSON.stringify(detail.receipt, null, 2), reason: true });
+          if (answer) await act(`Senior review approved for ${p.id}.`, () => api(`/api/plans/${encodeURIComponent(p.id)}/review`, { decision: 'approve', headSha: p.head_sha, receiptHash: answer.reason }));
+        });
+        const rejectBtn = el('button', { class: 'danger small' }, 'Reject review…');
+        rejectBtn.onclick = withBusyButton(rejectBtn, async () => {
+          const answer = await ask({ title: `Reject senior review for ${p.id}?`, text: 'Record why this plan revision needs rework.', action: 'Reject review', reason: true, maxLength: 200 });
+          if (answer) await act(`Senior review rejected for ${p.id}.`, () => api(`/api/plans/${encodeURIComponent(p.id)}/review`, { decision: 'reject', headSha: p.head_sha, reason: answer.reason }));
+        });
+        actionBtns.push(approveBtn, rejectBtn);
+      }
+      if (authHasPassword && detail.feedback?.pendingBlocking && p.head_sha) {
+        const resolveBtn = el('button', { class: 'secondary small' }, 'Resolve feedback…');
+        resolveBtn.onclick = withBusyButton(resolveBtn, async () => {
+          const answer = await ask({ title: `Resolve PR feedback for ${p.id}?`, text: `Mark feedback resolved on head ${p.head_sha.slice(0, 8)}.`, action: 'Resolve feedback', reason: true, maxLength: 200 });
+          if (answer) await act(`Feedback resolved for ${p.id}.`, () => api(`/api/plans/${encodeURIComponent(p.id)}/feedback-resolve`, { headSha: p.head_sha, note: answer.reason }));
+        });
+        actionBtns.push(resolveBtn);
+      }
+      if (authHasPassword && livePlan) {
+        const abandonBtn = el('button', { class: 'danger small' }, 'Abandon…');
+        abandonBtn.onclick = withBusyButton(abandonBtn, async () => {
+          const answer = await ask({ title: `Abandon plan ${p.id}?`, text: 'The plan becomes failed and stops dispatching.', action: 'Abandon plan', reason: true, maxLength: 200 });
+          if (answer) await act(`Plan ${p.id} abandoned.`, () => api(`/api/plans/${encodeURIComponent(p.id)}/abandon`, { reason: answer.reason }));
+        });
+        actionBtns.push(abandonBtn);
+      }
+      const intShaByItem = new Map();
+      for (const d of detail.deliveries || []) {
+        if (d.kind === 'integrate' && d.state === 'done' && d.item && (d.to_sha || d.target_sha)) {
+          intShaByItem.set(d.item, d.to_sha || d.target_sha);
+        }
+      }
+      const failedChecks = Array.isArray(detail.planChecks?.results)
+        ? detail.planChecks.results.filter((r) => !r.ok).map((r) => r.command || r.id).filter(Boolean)
+        : [];
+      row.append(el('div', { class: 'detail' },
+        el('div', { class: 'small', text: `branch ${p.branch || 'none'} · base ${p.base || 'none'} · head ${p.head_sha || 'none'}` }),
+        prHref ? el('div', { class: 'small' }, 'PR: ', el('a', { href: prHref, target: '_blank', rel: 'noopener noreferrer', text: detail.pr.url })) : null,
+        detail.deliveryState ? el('p', { class: 'error', text: `Delivery state (${detail.deliveryState.status}): ${detail.deliveryState.error || detail.deliveryState.reason || ''}` }) : null,
+        detail.planChecks ? el('div', { class: 'small', text: `Plan checks: ${detail.planChecks.ok ? 'passed' : 'failed'}${failedChecks.length ? ` (${failedChecks.join(', ')})` : ''}` }) : null,
+        detail.receipt ? el('div', { class: 'small', text: `Receipt ${detail.receipt.receiptHash?.slice(0, 12) || '?'} · seniorReview: ${detail.receipt.seniorReview?.verdict || 'unknown'}${(detail.receipt.seniorReview?.triggers || []).length ? ` (${detail.receipt.seniorReview.triggers.join(', ')})` : ''}` }) : null,
+        detail.feedback?.pendingBlocking ? el('div', { class: 'small', text: `Pending PR feedback round ${detail.feedback.round}/${delivery.prFeedbackRounds ?? 3} (${(detail.feedback.items || []).length} item(s))` }) : null,
+        el('div', { class: 'small', text: `Items (${detail.items.length}): ${detail.items.map((i) => { const s = intShaByItem.get(i.id); return `${i.id}:${i.state}${s ? '@' + s.slice(0, 8) : ''}`; }).join(', ') || 'none'}` }),
+        actionBtns.length ? el('div', { class: 'actions' }, actionBtns) : (!authHasPassword && livePlan ? el('p', { class: 'small', text: 'Set a GUI password to run plan delivery actions.' }) : null)));
+    }
+    return row;
+  });
+  const goals = o.goals.map((g) => {
+    const done = g.progress?.done ?? 0;
+    const total = g.progress?.total ?? 0;
+    const goalPlans = plans.filter((p) => p.project === g.project && p.goal === g.id);
+    return el('div', { class: 'item' },
+      el('span', { class: 'grow' }, `${g.project}/${g.id}: ${g.text} `, el('span', { class: 'small', text: `progress ${done}/${total}` })),
+      el('span', { class: 'state', text: g.status }),
+      g.status === 'proposed' ? el('button', { class: 'small', onclick: () => act(`Goal ${g.id} approved.`, () => api(`/api/goals/${g.project}/${encodeURIComponent(g.id)}/approve`, {})) }, 'Approve') : null,
+      g.status !== 'met' ? el('button', { class: 'small', onclick: () => act(`Goal ${g.id} closed as met.`, () => api(`/api/goals/${g.project}/${encodeURIComponent(g.id)}/close`, {})) }, 'Close goal') : null,
+      ...goalPlans.filter((p) => p.state === 'proposed').map((p) => el('span', { class: 'small' },
+        `plan ${p.id} sha256 ${p.sha256} `,
+        el('button', {
+          class: 'small',
+          onclick: async () => {
+            const answer = await ask({ title: `Approve plan ${p.id}?`, text: 'Type the plan sha256 shown next to the button to approve exactly this revision.', action: 'Approve plan', reason: true });
+            if (answer) await act(`Plan ${p.id} approved.`, () => api(`/api/plans/${encodeURIComponent(p.id)}/approve`, { sha256: answer.reason }));
+          },
+        }, 'Approve plan'))));
+  });
   const projectCards = o.projects.map((p, index) => el('div', { class: 'item' },
     el('span', { class: 'grow' }, el('b', { text: p.id }), ` ${p.repo}`, el('br'),
       el('span', { class: 'small', text: p.setup ? `setup: ${p.setup.argv.join(' ')} (timeout ${p.setup.timeout_s} s)` : 'no setup command' }),
@@ -224,6 +453,62 @@ async function overview() {
         try { for (const x of structured) next[x.key] = JSON.parse(x.control.value); } catch { notice('Risk paths and tiers must be valid JSON.'); return; }
         await act('Review settings saved.', () => api('/api/foreman/review-settings', { version: reviewSettings.version, review: next }));
       } }, 'Save review settings')),
+    card('Plans', el('div', { class: 'list' }, planRows.length ? planRows : el('p', { class: 'small', text: 'No plans yet.' }))),
+    card('Plan integration & delivery',
+      el('p', { class: 'small', text: `Version ${draftVersion}${draft && draft.version !== integration.version ? ` (stale — server is at ${integration.version})` : ''}. Integrate items: ${integration.integratePlanItems ? 'on' : 'off'}. Delivery: ${delivery.enabled ? 'enabled' : 'disabled'}${delivery.url ? ` (${delivery.url})` : ''}.` }),
+      integrate.view, deliveryEnabled.view, deliveryDraftSwitch.view,
+      el('label', {}, 'Remote', deliveryRemote),
+      el('label', {}, 'URL', deliveryUrl),
+      el('label', {}, 'Provider', deliveryProvider),
+      el('label', {}, 'Merge mode', deliveryMerge),
+      el('label', {}, 'Senior review mode', deliveryReviewMode),
+      el('label', {}, 'Senior review files threshold', deliveryReviewFiles),
+      el('label', {}, 'PR feedback rounds limit', deliveryFeedbackRounds),
+      el('label', {}, 'Review agents (comma-separated)', deliveryAgents),
+      el('label', {}, 'Owner logins (comma-separated)', deliveryOwners),
+      el('div', {}, el('span', { class: 'small', text: 'Delivery-enabled registered projects (and per-project merge override):' }), deliveryProjects.map((p) => p.row)),
+      el('button', { onclick: async () => {
+        const prevProjects = delivery.projects || {};
+        /** @type {Record<string, any>} */
+        const nextProjects = {};
+        for (const p of deliveryProjects) {
+          if (p.control.checked) {
+            const { url: _omittedRedactedUrl, ...restPrev } = prevProjects[p.id] || {};
+            if (p.mergeSel.value === 'inherit') delete restPrev.merge;
+            else restPrev.merge = p.mergeSel.value;
+            nextProjects[p.id] = restPrev;
+          }
+        }
+        const parseList = (raw) => raw.split(',').map((s) => s.trim()).filter(Boolean);
+        /** @type {Record<string, any>} */
+        const deliveryPatch = {
+          enabled: deliveryEnabled.control.checked,
+          draft: deliveryDraftSwitch.control.checked,
+          remote: deliveryRemote.value.trim() || 'origin',
+          provider: deliveryProvider.value.trim() || 'github-gh',
+          merge: deliveryMerge.value,
+          seniorReviewMode: deliveryReviewMode.value,
+          seniorReviewFiles: Number(deliveryReviewFiles.value),
+          prFeedbackRounds: Number(deliveryFeedbackRounds.value),
+          reviewAgents: parseList(deliveryAgents.value),
+          ownerLogins: parseList(deliveryOwners.value),
+          projects: nextProjects,
+        };
+        if (deliveryUrl.value.trim() !== initialDeliveryUrl) {
+          deliveryPatch.url = deliveryUrl.value.trim() || null;
+        }
+        await act('Integration & delivery settings saved.', async () => {
+          const res = await api('/api/foreman/integration', {
+            version: draftVersion,
+            integratePlanItems: integrate.control.checked,
+            delivery: deliveryPatch,
+          });
+          deliveryFormDirty = false;
+          deliveryDraft = null;
+          return res;
+        });
+      } }, 'Save delivery settings'),
+      discardDeliveryBtn),
     card('Local lane', el('div', { class: 'big', text: `${lane.used}/${lane.total} permits used` }),
       el('p', { class: 'small', text: lane.permits.map((p) => `#${p.permit} ${p.state === 'free' ? 'free' : p.holder_run || p.state}`).join(' · ') })),
     card('Inference gateway', gateway),
@@ -277,7 +562,7 @@ async function queue() {
   const projects = overviewData.projects;
   const filters = el('div', { class: 'row' },
     el('select', { 'aria-label': 'Project', onchange: (e) => { ui.project = e.target.value; refresh(true); } }, el('option', { value: '', text: 'All projects' }), projects.map((p) => el('option', { value: p.id, text: p.id, selected: p.id === ui.project }))),
-    el('select', { 'aria-label': 'State', onchange: (e) => { ui.state = e.target.value; refresh(true); } }, el('option', { value: '', text: 'All states' }), ['ready', 'blocked', 'running', 'verifying', 'reviewing', 'awaiting-validation', 'needs-review', 'parked', 'done', 'archived'].map((s) => el('option', { value: s, text: s, selected: s === ui.state }))),
+    el('select', { 'aria-label': 'State', onchange: (e) => { ui.state = e.target.value; refresh(true); } }, el('option', { value: '', text: 'All states' }), ['ready', 'blocked', 'running', 'verifying', 'reviewing', 'awaiting-validation', 'needs-review', 'integration-pending', 'integrated', 'parked', 'done', 'archived'].map((s) => el('option', { value: s, text: s, selected: s === ui.state }))),
     projects.map((p) => el('button', { class: 'secondary small', onclick: async () => {
       const ok = await ask({ title: `${p.paused ? 'Resume' : 'Pause'} project ${p.id}?`, text: p.paused ? 'Its ready items can start again.' : 'None of its items will start. Running work finishes.', action: p.paused ? 'Resume' : 'Pause' });
       if (ok) await act(`Project ${p.id} ${p.paused ? 'resumed' : 'paused'}.`, () => api(`/api/projects/${p.id}/${p.paused ? 'resume' : 'pause'}`, {}));
@@ -372,7 +657,7 @@ function itemDetail({ item, events, checks, runs, review, superseded }) {
     const r = await ask({ title: `Park ${item.id}?`, text: 'It will not start until you requeue it.', action: 'Park', reason: true });
     if (r) await act('Parked.', () => post('park', { reason: r.reason }));
   }));
-  if (['parked', 'needs-review'].includes(item.state)) a.push(button('Requeue', () => act('Back in the queue.', () => post('requeue'))));
+  if (['parked', 'needs-review'].includes(item.state)) a.push(button('Requeue', () => act((result) => result?.warning ? `Back in the queue. Warning: ${result.warning}` : 'Back in the queue.', () => post('requeue'))));
   if (item.state === 'needs-review') a.push(button('Accept…', async () => {
     const r = await ask({ title: `Accept ${item.id}?`, text: 'Use this after you have reviewed and merged the work yourself. The Foreman does not merge. Its worktree is kept until you clean it up.', action: 'Accept' });
     if (r) await act('Accepted.', () => post('accept'));
@@ -386,7 +671,7 @@ function itemDetail({ item, events, checks, runs, review, superseded }) {
   if (!['running', 'verifying'].includes(item.state)) a.push(priority);
   return el('div', {},
     item.park_reason ? el('p', { class: 'error', text: `Parked (${item.park_tag}): ${item.park_reason}` }) : null,
-    el('div', { class: 'small', text: `project ${item.project} · goal ${item.goal_ref || 'none'} · size ${item.size} · latency ${item.latency} · attempt ${item.attempt} · depends on ${item.depends_on.join(', ') || 'nothing'}` }),
+    el('div', { class: 'small', text: `project ${item.project} · goal ${item.goal_ref || 'none'}${item.plan_id ? ` · plan ${item.plan_id}` : ''} · size ${item.size} · latency ${item.latency} · attempt ${item.attempt} · depends on ${item.depends_on.join(', ') || 'nothing'}` }),
     el('h3', { text: 'Acceptance' }), el('pre', { text: item.spec.acceptance.map((c) => c.kind === 'rubric' ? `rubric: ${c.text}` : `${c.kind}: ${c.argv.join(' ')}`).join('\n') }),
     el('h3', { text: 'Allowed files' }), el('pre', { text: item.spec.allowlist.join('\n') }),
     el('div', { class: 'actions' }, a),
@@ -482,8 +767,15 @@ function previewView(p, by) {
 
 (async () => {
   try {
-    const response = await fetch('/api/auth/session', { credentials: 'same-origin' });
-    if (response.ok) await signedIn(await response.json());
+    const [cfgResp, sesResp] = await Promise.all([
+      fetch('/api/auth/config', { credentials: 'same-origin' }).catch(() => null),
+      fetch('/api/auth/session', { credentials: 'same-origin' }),
+    ]);
+    if (cfgResp && cfgResp.ok) {
+      const cfg = await cfgResp.json().catch(() => null);
+      authHasPassword = Boolean(cfg?.password);
+    }
+    if (sesResp.ok) await signedIn(await sesResp.json());
     else signedOut('');
   } catch { signedOut('The server is not reachable.'); }
 })();

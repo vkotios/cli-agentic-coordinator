@@ -340,6 +340,12 @@ export const TOOLS = {
     opts: { item: S('the work item as a JSON object, passed as a string'), by: S('--by <who is adding it>') },
     required: ['item'],
   },
+  foreman_plan_submit: {
+    cmd: 'enqueue',
+    description: 'Submit a whole plan batch to the Foreman, exactly like `orch enqueue --plan <file>`. The plan is a JSON object { project, goal: { id, text }, items: [...] } passed as a string; batch items carry a local id and reference each other (or existing items) in depends_on. The whole batch is validated at once and nothing is inserted on any error; the result carries the plan id, its sha256, the goal and the local-id to item-id mapping. Batch items dispatch only after the goal is approved AND the plan is approved with `orch foreman plan approve <plan> --sha <sha256>`.',
+    opts: { plan: S('the plan as a JSON object, passed as a string (same as enqueue --plan <file>)'), by: S('--by <who is submitting it>') },
+    required: ['plan'],
+  },
   foreman_status: {
     cmd: 'foreman',
     sub: ['status'],
@@ -349,8 +355,44 @@ export const TOOLS = {
   foreman_items: {
     cmd: 'foreman',
     sub: ['items'],
-    description: 'List Foreman work items, optionally for one project or state (ready, blocked, running, verifying, needs-review, parked, done). Read only.',
+    description: 'List Foreman work items, optionally for one project or state (ready, blocked, running, verifying, reviewing, awaiting-validation, needs-review, integration-pending, integrated, parked, done, archived). Read only.',
     opts: { project: S('--project <id>'), state: S('--state <state>') },
+  },
+  foreman_plan_list: {
+    cmd: 'foreman',
+    sub: ['plan', 'list'],
+    description: 'List Foreman plans, optionally filtered by project or goal. Read only.',
+    opts: { project: S('--project <id>'), goal: S('--goal <id>') },
+  },
+  foreman_plan_show: {
+    cmd: 'foreman',
+    sub: ['plan', 'show'],
+    description: 'Show a plan with its goal, items, deliveries, PR metadata, receipt, review status, feedback, and checks. Read only.',
+    pos: [{ key: 'plan', desc: 'the plan id', required: true }],
+    opts: {},
+  },
+  foreman_plan_review: {
+    cmd: 'foreman',
+    sub: ['plan', 'review'],
+    description: 'Approve (with receipt hash) or reject (with reason) a plan awaiting senior plan review at a specific head SHA.',
+    pos: [{ key: 'plan', desc: 'the plan id', required: true }],
+    opts: { approve: B('--approve'), reject: B('--reject'), head: S('--head <sha>'), receipt: S('--receipt <sha256>'), reason: S('--reason <one-line reason>'), by: S('--by <who is reviewing>') },
+    required: ['head'],
+  },
+  foreman_plan_abandon: {
+    cmd: 'foreman',
+    sub: ['plan', 'abandon'],
+    description: 'Abandon a live plan so its items stop dispatching (pass force:true to abandon even with a preparing delivery).',
+    pos: [{ key: 'plan', desc: 'the plan id', required: true }],
+    opts: { reason: S('--reason <one-line reason>'), force: B('--force'), by: S('--by <who is abandoning>') },
+  },
+  foreman_plan_fix_item: {
+    cmd: 'foreman',
+    sub: ['plan', 'fix-item'],
+    description: 'Add a validated rework fix item onto a live delivering plan (integrating, plan-review, or pr-open).',
+    pos: [{ key: 'plan', desc: 'the plan id', required: true }],
+    opts: { item: S('the fix work item as a JSON object string'), by: S('--by <who is adding it>') },
+    required: ['item'],
   },
   foreman_checks: {
     cmd: 'foreman',

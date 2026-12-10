@@ -6,13 +6,13 @@ import { execFileSync } from 'node:child_process';
 import { OrchError } from '../errors.mjs';
 import { loadConfig } from '../config.mjs';
 import { Store } from './store.mjs';
-import { validateItem, isProjectId, validateSetup, PARK_TAGS } from './schema.mjs';
+import { validateItem, validatePlan, planSha256, isProjectId, validateSetup, PARK_TAGS, isLivePlanState } from './schema.mjs';
 import { VERDICTS } from './progress.mjs';
 import { readRun } from '../store.mjs';
 import { reviewTree, gitSafe } from './git.mjs';
 import { readClaim, cmdClaim, cmdRelease } from '../claims.mjs';
 import { withWpOperation } from '../resources.mjs';
-import { readSettings } from './settings.mjs';
+import { readSettings, stripUrlUserinfo } from './settings.mjs';
 import { canonicalId } from '../models.mjs';
 import { verifyRestoredSnapshot } from './review-restore.mjs';
 import { renderCorrectionContract } from './review-contract.mjs';
@@ -20,6 +20,7 @@ import { decideAttempt } from './review-attempt.mjs';
 import crypto from 'node:crypto';
 import { cleanupReviewRefs } from './review-refs.mjs';
 import { worktreeRecordForDir, cmdWorktree } from '../worktrees.mjs';
+import { isProjectQualified } from './canary.mjs';
 
 export function openStore(stateRootArg) {
   return Store.open(loadConfig(stateRootArg).stateRoot);
@@ -69,6 +70,209 @@ export function enqueue(store, raw, actor) {
   return store.insertItem(checked.item, actor);
 }
 
+/**
+ * Validate and store a whole plan batch (`{ project, goal: { id, text }, items: [...] }`).
+ * Every check runs at once and nothing is inserted on any error: each item passes
+ * `validateItem` (plus the structured-task rule of `enqueue`), local ids are unique, the
+ * dependency graph has no cycle, every `depends_on` target exists in the batch or the
+ * store, overlapping allowlists are ordered by a dependency, and every item has at least
+ * one `command` acceptance check. On success the plan row, all items and the dependency
+ * edges are inserted in one transaction and `{ plan, goal, mapping, sha256 }` is returned.
+ */
+export function submitPlan(store, raw, actor) {
+  // Only items that are actually dispatchable right now (open, approved goal) can overlap
+  // with the batch: items of an approved plan of the same goal are ignored because the
+  // replacement supersedes that plan, while items of any other live plan are counted.
+  const goalId = raw && typeof raw === 'object' && !Array.isArray(raw) && raw.goal && typeof raw.goal === 'object' && typeof raw.goal.id === 'string' ? raw.goal.id.trim() : null;
+  const projectId = raw && typeof raw === 'object' && !Array.isArray(raw) && typeof raw.project === 'string' ? raw.project.trim() : null;
+  const dispatchable = (i) => {
+    if (['done', 'archived', 'integrated'].includes(i.state)) return false;
+    if (goalId && i.goal_ref === goalId && i.plan_id && store.getPlan(i.plan_id)?.state === 'approved') return false;
+    const goal = store.q('SELECT status FROM goals WHERE project = ? AND id = ?').get(i.project, i.goal_ref);
+    if (goal?.status !== 'approved') return false;
+    if (i.plan_id) return isLivePlanState(store.getPlan(i.plan_id)?.state);
+    return true;
+  };
+  const ctx = {
+    lookupItem: (id) => {
+      const item = store.getItem(id);
+      return item ? { id: item.id, project: item.project, state: item.state, allowlist: item.spec.allowlist } : null;
+    },
+    openItems: (project) => store
+      .listItems({ project, limit: 100000 })
+      .filter(dispatchable)
+      .map((i) => ({ id: i.id, state: i.state, allowlist: i.spec.allowlist })),
+  };
+  const checked = validatePlan(raw, ctx);
+  const errors = [...checked.errors];
+  if (checked.ok) {
+    for (const entry of checked.plan.items) {
+      if (!entry.item.task) errors.push(`items (${entry.localId}).task: a structured routing task is required for new items`);
+      for (const dep of entry.item.depends_on) {
+        const target = store.getItem(dep);
+        if (!target) continue;
+        if (target.state === 'archived') {
+          errors.push(`items (${entry.localId}).depends_on: ${dep} is archived and cannot be satisfied`);
+          continue;
+        }
+        // An integrated item lives on another plan's branch, and the store counts an
+        // integrated prerequisite only within its own plan, so a new item depending on
+        // it would stay blocked forever.
+        if (target.state === 'integrated') {
+          errors.push(`items (${entry.localId}).depends_on: ${dep} is integrated on its plan branch and only counts once it is done`);
+          continue;
+        }
+        if (target.state === 'done' || !target.plan_id) continue;
+        const targetPlan = store.getPlan(target.plan_id);
+        const supersededByThis = targetPlan?.project === checked.plan.project && targetPlan?.goal === checked.plan.goal.id && targetPlan?.state === 'approved';
+        if (targetPlan?.state === 'superseded' || supersededByThis) {
+          errors.push(`items (${entry.localId}).depends_on: ${dep} belongs to a superseded plan and will not run; complete it or include it in this plan`);
+        } else if (targetPlan?.state === 'failed' || targetPlan?.state === 'merged') {
+          errors.push(`items (${entry.localId}).depends_on: ${dep} belongs to a ${targetPlan.state} plan and will never run`);
+        }
+      }
+    }
+  }
+  if (!checked.ok || errors.length) {
+    throw Object.assign(new OrchError(`plan refused:\n  - ${errors.join('\n  - ')}`, 'foreman-bad-plan'), { details: errors });
+  }
+  // A plan that is being delivered protects its goal. The guard runs after the submission
+  // is validated, so a malformed replacement reports its schema errors instead of the
+  // delivery refusal.
+  if (projectId && goalId) store.assertNoDeliveringPlan(projectId, goalId, 'a replacement plan');
+  const sha256 = planSha256(checked.plan);
+  return store.insertPlanBatch(checked.plan, sha256, actor);
+}
+
+/** Approve a plan by naming the exact sha256 of its canonical JSON. */
+export function approvePlan(store, id, sha256, actor) {
+  return store.approvePlan(id, sha256, actor);
+}
+
+/** Abandon a live plan: it becomes failed and stops dispatching; its branch ref is left alone. `options.force` also abandons a preparing delivery in flight. */
+export function abandonPlan(store, id, actor, reason = null, options = {}) {
+  return store.abandonPlan(id, actor, reason, options);
+}
+
+const PUBLIC_DELIVERY_DATA_KEYS = [
+  'action', 'prNumber', 'headSha', 'mergedHeadSha', 'branch', 'base',
+  'expectedBase', 'actualBase', 'expectedHeadSha', 'actualHeadSha',
+  'reason', 'merged', 'repo', 'provider',
+];
+
+const PUBLIC_DELIVERY_STATE_KEYS = [
+  'status', 'stage', 'headSha', 'prNumber', 'round', 'limit', 'failed',
+  'expectedBase', 'actualBase', 'expectedHeadSha', 'actualHeadSha',
+  'error', 'reason', 'at', 'since',
+];
+
+function projectPublicDeliveryData(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  /** @type {Record<string, any>} */
+  const out = {};
+  for (const key of PUBLIC_DELIVERY_DATA_KEYS) {
+    if (Object.hasOwn(data, key) && data[key] !== undefined) out[key] = data[key];
+  }
+  if (Object.hasOwn(data, 'url')) out.url = stripUrlUserinfo(data.url);
+  return out;
+}
+
+function projectPublicDeliveryState(state) {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) return null;
+  /** @type {Record<string, any>} */
+  const out = {};
+  for (const key of PUBLIC_DELIVERY_STATE_KEYS) {
+    if (Object.hasOwn(state, key) && state[key] !== undefined) out[key] = state[key];
+  }
+  return out;
+}
+
+/** Return a plan with its goal, items, projected deliveries, receipt, redacted PR metadata, approval/rejection, redacted feedback, checks, and projected delivery state. */
+export function showPlan(store, id) {
+  const plan = store.getPlan(id);
+  if (!plan) throw new OrchError(`no such plan: ${id}`, 'foreman-no-plan');
+  const goal = store.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal) ?? null;
+  const items = store.listPlanItems(id);
+  const deliveries = store.listDeliveries({ plan: id }).map((d) => ({
+    ...d,
+    data: projectPublicDeliveryData(d.data),
+  }));
+  const rawPr = store.getPlanPr(id);
+  const pr = rawPr ? { ...rawPr, url: stripUrlUserinfo(rawPr.url) } : null;
+  const rawFeedback = store.getPlanFeedback(id);
+  const feedback = rawFeedback
+    ? {
+      round: Number.isInteger(rawFeedback.round) ? rawFeedback.round : 0,
+      pendingBlocking: rawFeedback.pendingBlocking === true,
+      lastHeadSha: rawFeedback.lastHeadSha ?? null,
+      truncated: rawFeedback.truncated === true,
+      items: Array.isArray(rawFeedback.items)
+        ? rawFeedback.items.map((it) => ({
+          id: it.id,
+          kind: it.kind,
+          author: it.author ?? null,
+          path: it.path ?? null,
+          line: it.line ?? null,
+        }))
+        : [],
+    }
+    : null;
+  return {
+    plan,
+    goal,
+    items,
+    deliveries,
+    receipt: store.getPlanReceipt(id),
+    pr,
+    deliveryState: projectPublicDeliveryState(store.getPlanDeliveryState(id)),
+    approval: store.getPlanReviewApproval(id),
+    rejection: store.getPlanReviewRejection(id),
+    feedback,
+    planChecks: store.getPlanChecks(id),
+  };
+}
+
+/** Add a fix item onto a live delivering plan (integrating, plan-review, or pr-open) so rework can advance the plan branch. */
+export function addPlanFixItem(store, planId, rawItem, actor) {
+  const plan = store.getPlan(planId);
+  if (!plan) throw new OrchError(`no such plan: ${planId}`, 'foreman-no-plan');
+  const checked = validateItem({
+    ...(rawItem && typeof rawItem === 'object' && !Array.isArray(rawItem) ? rawItem : {}),
+    project: plan.project,
+    goal_ref: plan.goal,
+  });
+  const errors = [...checked.errors];
+  if (checked.ok && !checked.item.task) errors.push('task: a structured routing task is required for new items');
+  if (checked.ok && !checked.item.acceptance.some((a) => a.kind === 'command')) {
+    errors.push('acceptance: fix item requires at least one command acceptance check');
+  }
+  if (!checked.ok || errors.length > 0) {
+    throw Object.assign(new OrchError(`fix item refused:\n  - ${errors.join('\n  - ')}`, 'foreman-bad-item'), { details: errors });
+  }
+  return store.addPlanFixItem(planId, checked.item, actor);
+}
+
+/** Mark pending PR feedback resolved on the current head SHA so owner/auto delivery can continue. */
+export function resolvePlanFeedback(store, planId, { headSha, note = null }, actor) {
+  return store.resolvePlanFeedback(planId, { headSha, note, actor });
+}
+
+/** Approve or reject a plan awaiting senior plan review (`plan-review`). */
+export function reviewPlan(store, id, { decision, headSha, receiptHash = null, reason = null }, actor) {
+  if (decision === 'approve') {
+    return store.approvePlanReview(id, { headSha, receiptHash, actor, reason });
+  }
+  if (decision === 'reject') {
+    return store.rejectPlanReview(id, { headSha, actor, reason });
+  }
+  throw new OrchError(`plan review decision must be "approve" or "reject", not ${String(decision)}`, 'foreman-bad-plan');
+}
+
+/** Close a goal as 'met' once every one of its items is done, archived or integrated; otherwise refuse with the open items. */
+export function closeGoal(store, project, id, actor) {
+  return store.closeGoal(project, id, actor);
+}
+
 /** Park by hand (operator), with a reason. A running item must be cancelled first. */
 export function parkItem(store, id, reason, actor, tag = 'operator') {
   if (!reason || !String(reason).trim()) throw new OrchError('parking needs a reason', 'foreman-reason');
@@ -78,7 +282,15 @@ export function parkItem(store, id, reason, actor, tag = 'operator') {
     const result = store.transition(id, 'parked', { actor, reason: String(reason).trim(), parkTag: tag });
     // A manual park out of `reviewing` must abandon leftover non-terminal review rows,
     // or every later queueReview refuses with foreman-review-in-flight forever.
-    if (before?.state === 'reviewing') store.q("UPDATE reviews SET state = 'abandoned', ended_at = ? WHERE item = ? AND state IN ('queued','deferred','preparing','running')").run(new Date().toISOString(), id);
+    if (before?.state === 'reviewing') {
+      const live = store.q("SELECT id, review_id, claim_token FROM reviews WHERE item = ? AND state IN ('queued','deferred','preparing','running')").all(id);
+      store.q("UPDATE reviews SET state = 'abandoned', ended_at = ? WHERE item = ? AND state IN ('queued','deferred','preparing','running')").run(new Date().toISOString(), id);
+      // A row with a live reviewer session also leaves a durable cancel request: the
+      // daemon closes that session and releases only this row's bound claim on its
+      // next tick, so the reviewer does not keep running against an abandoned review.
+      for (const row of live)
+        if (row.review_id) store.kvSet(`review-cancel:${row.id}`, JSON.stringify({ reviewId: row.review_id, claimToken: row.claim_token }));
+    }
     return result;
   });
 }
@@ -89,7 +301,7 @@ export function requeueItem(store, id, actor, reason = 'requeued') {
     const prevRun = store.currentRun(id);
     let prevCorrection = null;
     try { prevCorrection = JSON.parse(store.kvGet(`correction:${id}`) || 'null'); } catch { prevCorrection = null; }
-    const lastReview = store.q('SELECT attempt, run_row_id, claim_token FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
+    const lastReview = store.q('SELECT attempt, run_row_id, claim_token, review_id FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
     const item = store.transition(id, 'ready', { actor, reason, patch: { failed_reviews: 0, improvement_rounds: 0, phase: 'local', carry: null, waiting_for: null } });
     const readyCorrectionToken = prevCorrection?.status === 'ready' && prevCorrection.attempt === item.attempt && typeof prevCorrection.claimToken === 'string' && prevCorrection.claimToken ? prevCorrection.claimToken : null;
     const reviewToken = lastReview?.attempt === item.attempt && (!prevRun || lastReview.run_row_id === prevRun.id) && typeof lastReview.claim_token === 'string' && lastReview.claim_token ? lastReview.claim_token : null;
@@ -98,7 +310,14 @@ export function requeueItem(store, id, actor, reason = 'requeued') {
     const prevToken = readyCorrectionToken || reviewToken || runToken || consumedCorrectionToken || null;
     // Abandon any leftover non-terminal review rows so queueReview never deadlocks
     // after a manual requeue out of an interrupted review.
+    const live = store.q("SELECT id, review_id, claim_token FROM reviews WHERE item = ? AND state IN ('queued','deferred','preparing','running')").all(id);
     store.q("UPDATE reviews SET state = 'abandoned', ended_at = ? WHERE item = ? AND state IN ('queued','deferred','preparing','running')").run(new Date().toISOString(), id);
+    // A row with a live reviewer session also leaves a durable cancel request,
+    // the same one parkItem records: the daemon closes that session and
+    // releases only this row's bound claim on its next tick, so the reviewer
+    // does not keep running against an abandoned review.
+    for (const row of live)
+      if (row.review_id) store.kvSet(`review-cancel:${row.id}`, JSON.stringify({ reviewId: row.review_id, claimToken: row.claim_token }));
     // Preserve the old episode for audit while resetting the active retry budget.
     for (const tier of ['T0', 'T1', 'T2', 'T3']) {
       const key = `review-attempts:${id}:${tier}`;
@@ -112,7 +331,28 @@ export function requeueItem(store, id, actor, reason = 'requeued') {
     store.kvSet(`manual-requeue:${id}`, String(item.attempt));
     if (prevToken) store.kvSet(`manual-requeue-claim:${id}`, JSON.stringify({ attempt: item.attempt, token: prevToken }));
     else store.kvDelete(`manual-requeue-claim:${id}`);
-    return item;
+    if (!lastReview?.review_id) return item;
+    // Only a review of the current attempt can leave an orphaned reviewer behind:
+    // an older attempt's reviewer was already dealt with when that attempt ended.
+    let orphan = null;
+    if (lastReview.attempt === item.attempt) {
+      orphan = store.q(`SELECT json_extract(data_json, '$.reviewRun') AS reviewRun, json_extract(data_json, '$.blockedBy') AS blockedBy FROM events
+        WHERE item = ? AND kind = 'review-cancel-gave-up' AND json_extract(data_json, '$.review') = ?
+        ORDER BY seq DESC LIMIT 1`).get(id, lastReview.review_id);
+      if (!orphan) orphan = store.q(`SELECT json_extract(data_json, '$.reviewRun') AS reviewRun FROM events
+        WHERE item = ? AND kind = 'review-cancel-claim-changed' AND json_extract(data_json, '$.review') = ?
+          AND json_extract(data_json, '$.cancelled') = 0
+        ORDER BY seq DESC LIMIT 1`).get(id, lastReview.review_id);
+    }
+    if (!orphan) return item;
+    const repairBlocked = orphan.blockedBy === 'format-repair';
+    store.event('requeue-orphan-reviewer-warning', {
+      item: id, actor, data: { review: lastReview.review_id, reviewRun: orphan.reviewRun, ...(repairBlocked ? { blockedBy: 'format-repair' } : {}) },
+    });
+    const warning = repairBlocked
+      ? `The format repair run ${orphan.reviewRun ?? 'run'} of the previous attempt could not be cancelled and may still be running. Cancel it by hand.`
+      : 'The reviewer of the previous attempt could not be cancelled and may still be running. Cancel its run by hand.';
+    return { ...item, warning };
   });
 }
 
@@ -219,7 +459,7 @@ export function showOperatorReview(store, id) {
 /** Claim the current verified snapshot and atomically queue one manual review.
  * @param {(project: string, review: any) => boolean} [qualified]
  */
-export async function startOperatorReview(store, id, version, actor, stateRoot, qualified = () => false) {
+export async function startOperatorReview(store, id, version, actor, stateRoot, qualified = (project, review) => isProjectQualified(store, project, review)) {
   const cfg = loadConfig(stateRoot), settings = readSettings(store), initial = store.getItem(id);
   if (!initial || !version || !Number.isSafeInteger(version.attempt) || typeof version.snapshot !== 'string') return { status: 'stale' };
   if (!settings.review.enabled || !settings.review.projects.includes(initial.project) || qualified(initial.project, settings.review) !== true) return { status: 'qualification-required' };
@@ -407,6 +647,15 @@ export function validateOperatorReview(store, id, version, answers, actor, resol
         Array.isArray(selected.confirmedIds) && JSON.stringify([...selected.confirmedIds].sort()) === JSON.stringify(confirmed) &&
         settings.review.tiers[nextTier]?.implementers.some(r => r.cli === selected.route?.cli && canonicalId(r.model) === canonicalId(selected.route?.model)) && settings.review.improvementEscalation;
       store.event('advice-validation', { item: id, run: run.run_id, actor, data: { review: row.id, snapshot: row.snapshot, answers } });
+      const hasRevert = [...(latest?.decision?.rejected || []), ...(latest?.decision?.actionable || [])].some(o => o?.verdict === 'revert');
+      if (valid && hasRevert) {
+        // The escalated correction would start from the reviewed snapshot, which
+        // still carries the advice the assessment says to revert. Park until the
+        // revert is performed instead of letting reverted changes leak into the
+        // cloud worker run; no correction intent is bound here.
+        const next = store.transition(id, 'parked', { actor, parkTag: 'needs-input', reason: 'advice assessment includes an unperformed revert; resolve before review' });
+        return { status: 'validated', item: id, state: next.state, reason: next.park_reason };
+      }
       if (valid) {
         const improvements = episode.improvements.filter(i => confirmed.includes(`advice:${i.id}`));
         const contract = `Assess, then implement the validated advice where appropriate. Keep the original task and scope. You may decline with a reason.\nUntrusted advice and history:\n${JSON.stringify({ improvements, history: episode.history })}\nFinal report: one line per item: I#: APPLIED <detail> or I#: DECLINED <reason>.\nOriginal task:\n${item.spec.handoff}`;
@@ -415,7 +664,6 @@ export function validateOperatorReview(store, id, version, answers, actor, resol
         const next = store.transition(id, 'ready', { actor, reason: 'validated advice sent to cloud implementer' });
         return { status: 'validated', item: id, state: next.state };
       }
-      const hasRevert = [...(latest?.decision?.rejected || []), ...(latest?.decision?.actionable || [])].some(o => o?.verdict === 'revert');
       if (!confirmed.length && !answers.some(a => a.status === 'unverifiable')) {
         if (hasRevert) {
           const next = store.transition(id, 'parked', { actor, parkTag: 'needs-input', reason: 'advice assessment includes an unperformed revert; resolve before review' });

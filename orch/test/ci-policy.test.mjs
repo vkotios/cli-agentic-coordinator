@@ -5,11 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { validatePolicy, selectPlan, changedSince, resolveBaseline, inputDependencies, readPolicy } from '../tools/ci-plan.mjs';
-import { executeGroups, checkRequiredJobs } from '../tools/ci-run.mjs';
-const policy = () => ({ version: 1, critical: ['orch/src/keeper.mjs'], shared: ['orch/test/helpers.mjs', 'orch/package-lock.json', 'orch/tools/**', '.github/**'], ignored: ['docs/**', 'README.md'], groups: { contracts: { stage: 'commit', execution: 'parallel', files: ['orch/test/unit.test.mjs'], inputs: [] }, native: { stage: 'commit', execution: 'serial', files: ['orch/test/native.test.mjs'], inputs: ['orch/src/keeper.mjs'] }, review: { stage: 'integration', execution: 'serial', files: ['orch/test/review.test.mjs'], inputs: ['orch/src/review.mjs'] }, routing: { stage: 'integration', execution: 'parallel', files: ['orch/test/routing.test.mjs'], inputs: ['orch/src/routing.mjs'] } } });
+import { validatePolicy, selectPlan, changedSince, resolveBaseline, inputDependencies, readPolicy, testInventory, stressCallers } from '../tools/ci-plan.mjs';
+import { executeGroups, executeFiles, checkRequiredJobs } from '../tools/ci-run.mjs';
+const policy = () => ({ version: 1, critical: ['orch/src/keeper.mjs'], shared: ['orch/test/helpers.mjs', 'orch/package-lock.json', 'orch/tools/**', '.github/**'], ignored: ['docs/**', 'README.md'], stress: ['orch/test/native.test.mjs'], groups: { contracts: { stage: 'commit', execution: 'parallel', files: ['orch/test/unit.test.mjs'], inputs: [] }, native: { stage: 'commit', execution: 'serial', files: ['orch/test/native.test.mjs'], inputs: ['orch/src/keeper.mjs'] }, review: { stage: 'integration', execution: 'serial', files: ['orch/test/review.test.mjs'], inputs: ['orch/src/review.mjs'] }, routing: { stage: 'integration', execution: 'parallel', files: ['orch/test/routing.test.mjs'], inputs: ['orch/src/routing.mjs'] } } });
 test('inventory refuses new tests without a group instead of silently skipping them', () => { assert.throws(() => validatePolicy(policy(), ['orch/test/unit.test.mjs', 'orch/test/native.test.mjs', 'orch/test/review.test.mjs', 'orch/test/routing.test.mjs', 'orch/test/new.test.mjs']), /unclassified.*new.test/); });
 test('inventory refuses duplicate and missing registered tests', () => { const p = policy(); p.groups.review.files.push('orch/test/unit.test.mjs'); assert.throws(() => validatePolicy(p, ['orch/test/unit.test.mjs', 'orch/test/native.test.mjs', 'orch/test/review.test.mjs', 'orch/test/routing.test.mjs']), /duplicate/); assert.throws(() => validatePolicy(policy(), ['orch/test/unit.test.mjs']), /missing/); });
+test('inventory refuses stress files that are unregistered, duplicated or unsafe', () => { const unregistered = policy(); unregistered.stress = ['orch/test/review.test.mjs', 'orch/test/unregistered.test.mjs']; assert.throws(() => validatePolicy(unregistered, ['orch/test/unit.test.mjs', 'orch/test/native.test.mjs', 'orch/test/review.test.mjs', 'orch/test/routing.test.mjs']), /unregistered stress/); const duplicated = policy(); duplicated.stress = ['orch/test/native.test.mjs', 'orch/test/native.test.mjs']; assert.throws(() => validatePolicy(duplicated, ['orch/test/unit.test.mjs', 'orch/test/native.test.mjs', 'orch/test/review.test.mjs', 'orch/test/routing.test.mjs']), /duplicate stress/); const unsafe = policy(); unsafe.stress = ['../outside.test.mjs']; assert.throws(() => validatePolicy(unsafe, ['orch/test/unit.test.mjs', 'orch/test/native.test.mjs', 'orch/test/review.test.mjs', 'orch/test/routing.test.mjs']), /stress.*path/); const missing = policy(); delete missing.stress; assert.throws(() => validatePolicy(missing, ['orch/test/unit.test.mjs', 'orch/test/native.test.mjs', 'orch/test/review.test.mjs', 'orch/test/routing.test.mjs']), /Invalid CI policy/); });
 test('inventory rejects unsupported execution and unsafe test paths', () => { const p = policy(); p.groups.review.execution = 'unbounded'; assert.throws(() => validatePolicy(p, []), /execution/); const q = policy(); q.groups.review.files = ['../outside.test.mjs']; assert.throws(() => validatePolicy(q, []), /path/); });
 test('an unrelated documentation change retains commit checks without full integration', () => { const out = selectPlan(policy(), { changedFiles: ['docs/SETUP.md'] }); assert.deepEqual(out.commit, ['contracts', 'native']); assert.deepEqual(out.integration, []); assert.equal(out.stress, false); });
 test('feature changes select their integration group and declared dependants', () => { const out = selectPlan(policy(), { changedFiles: ['orch/src/routing.mjs'], dependencies: { review: ['orch/src/routing.mjs'] } }); assert.deepEqual(out.integration, ['review', 'routing']); assert.equal(out.stress, false); });
@@ -99,4 +100,61 @@ test('stress mode reaches the real repetition helper even under the verify lifec
         const out = await executeGroups(root, { groups: { lifecycle: { execution: 'serial', files: ['orch/test/stress.test.mjs'] } } }, ['lifecycle'], { stress: true, quiet: true });
         assert.equal(out.code, 0); assert.equal(out.phases[0].counts.pass, 1);
     } finally { if (old === undefined) delete process.env.ORCH_G3_REPS; else process.env.ORCH_G3_REPS = old; }
+});
+
+test('every test file calling testReps is registered in stress coverage, and nothing else is', () => {
+    const root = fileURLToPath(new URL('../../', import.meta.url)), p = readPolicy(root);
+    assert.equal(validatePolicy(p, testInventory(root), undefined), true);
+    // Parsed as code, so the synthetic fixture this file writes (a testReps call
+    // inside a template literal) does not count as a stress-bearing test.
+    assert.deepEqual(stressCallers(root), [...p.stress].sort());
+    assert.deepEqual([...p.stress].sort(), ['orch/test/cancel.test.mjs', 'orch/test/keeper.test.mjs', 'orch/test/lane.test.mjs', 'orch/test/ledger.test.mjs', 'orch/test/monitor.test.mjs', 'orch/test/waitlane.test.mjs', 'orch/test/workflow.test.mjs']);
+});
+
+test('stress mode runs only the registered stress files, serially, with repetitions enabled', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-stress-only-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
+    const pre = "import {test} from 'node:test';import fs from 'node:fs';import assert from 'node:assert/strict';";
+    fs.writeFileSync(path.join(root, 'orch/test/stress.test.mjs'), pre + "test('stress file runs',()=>{fs.writeFileSync('stress.ran','');assert.equal(process.env.ORCH_TEST_REPS,'stress');});");
+    fs.writeFileSync(path.join(root, 'orch/test/plain.test.mjs'), pre + "test('non-stress file must not run',()=>{fs.writeFileSync('plain.ran','');});");
+    const out = await executeFiles(root, ['orch/test/stress.test.mjs'], { quiet: true, label: 'stress', stress: true });
+    assert.equal(out.scope, 'stress');
+    assert.equal(out.code, 0);
+    assert.equal(out.phases.length, 1);
+    assert.equal(out.phases[0].concurrency, 1);
+    assert.deepEqual(out.files, ['orch/test/stress.test.mjs']);
+    assert.equal(out.phases[0].counts.pass, 1);
+    assert.equal(fs.existsSync(path.join(root, 'orch/stress.ran')), true);
+    assert.equal(fs.existsSync(path.join(root, 'orch/plain.ran')), false);
+    await assert.rejects(executeFiles(root, [], { quiet: true, label: 'stress', stress: true }), /No CI files/);
+});
+
+test('runStressMode selects the stress inventory from policy', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-stress-mode-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
+    const stress = 'orch/test/stress.test.mjs', plain = 'orch/test/plain.test.mjs';
+    fs.writeFileSync(path.join(root, stress), "import {test} from 'node:test';import assert from 'node:assert/strict';test('stress enabled',()=>assert.equal(process.env.ORCH_TEST_REPS,'stress'));");
+    fs.writeFileSync(path.join(root, plain), "throw new Error('non-stress file ran');");
+    const { runStressMode } = await import('../tools/ci-run.mjs');
+    const out = await runStressMode(root, {
+        stress: [stress], groups: { all: { execution: 'parallel', files: [stress, plain] } },
+    }, { quiet: true });
+    assert.equal(out.scope, 'stress');
+    assert.equal(out.code, 0);
+    assert.deepEqual(out.files, [stress]);
+    assert.equal(out.phases[0].concurrency, 1);
+    assert.equal(out.phases[0].counts.pass, 1);
+});
+
+test('stress inventory finds aliased calls and ignores strings and comments', t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-stress-alias-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
+    const aliased = 'orch/test/aliased.test.mjs', plain = 'orch/test/plain.test.mjs';
+    const imported = "import { testReps as reps } from './helpers.mjs';\n";
+    fs.writeFileSync(path.join(root, aliased), imported + "reps(20, 'ORCH_TEST_REPS');\n");
+    fs.writeFileSync(path.join(root, plain), imported + "// reps(20);\nconst text = 'reps(20)';\n");
+    assert.deepEqual(stressCallers(root), [aliased]);
 });

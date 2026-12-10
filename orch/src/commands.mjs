@@ -32,6 +32,8 @@ import { readArchived, readArchivedAsync, evidenceIdsAsync, evidencePath, assert
 import { withQuotaAdmission } from './quota.mjs';
 import { prepareRoutingLaunch } from './routing.mjs';
 import { codexSessionFromRollout } from './adapters/codex.mjs';
+import { runEvalCommand } from './eval/runner.mjs';
+import { reportEvalCommand } from './eval/report.mjs';
 
 export const KEEPER = path.resolve(fileURLToPath(new URL('./keeper.mjs', import.meta.url)));
 export const MONITOR = path.resolve(fileURLToPath(new URL('./monitor.mjs', import.meta.url)));
@@ -1340,6 +1342,21 @@ export async function cmdGc(args, io = console) {
     : { ...results[0], removed: results.flatMap((r) => r.removed), permits: results.map((r, permit) => ({ permit, lane_state: r.lane_state, holder_run: r.holder_run })) };
   emit(args, io, out, `lane ${laneName}: ${results.map((r) => r.lane_state).join(', ')}; removed ${out.removed.length} stale lane file(s)`);
   return { ...out, exitCode: 0 };
+}
+
+/* ------------------------------------------------------------------ eval --- */
+
+/**
+ * Phase 4 evaluation harness: `orch eval run` executes pre-registered cases
+ * through `orch run` / `orch review` in throwaway worktrees, and
+ * `orch eval report` aggregates the saved records. The implementation lives in
+ * `src/eval/`; this is only the dispatch.
+ */
+export async function cmdEval(args, io = console) {
+  const sub = (args._ || [])[0];
+  if (sub === 'run') return runEvalCommand(args, io);
+  if (sub === 'report') return reportEvalCommand(args, io);
+  throw new OrchError('usage: orch eval run --case <id|all> --route <cli:model> [--repeats <N>] | orch eval report [--case <id>] [--json]', 'missing-arg');
 }
 
 /**

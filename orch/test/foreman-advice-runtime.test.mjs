@@ -200,6 +200,75 @@ test('all-refuted advice validation parks when assessment includes an unperforme
   assert.equal(store.getItem(item.id).park_tag, 'needs-input');
 });
 
+test('confirmed cloud escalation parks when the assessment includes an unperformed revert', async t => {
+  const c = makeCase('advice-confirm-revert'), store = Store.open(c.stateRoot);
+  t.after(() => { store.close(); c.cleanup(); });
+  const git = (...args) => execFileSync('git', args, { cwd: c.work, encoding: 'utf8', windowsHide: true }).trim();
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid');
+  fs.writeFileSync(path.join(c.work, 'file.txt'), 'original\n'); git('add', '.'); git('commit', '-qm', 'baseline');
+  const baseline = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(c.work, 'file.txt'), 'impl\n'); git('add', '.'); git('commit', '-qm', 'impl');
+  const tree = git('rev-parse', 'HEAD^{tree}'), snapshot = git('commit-tree', tree, '-p', baseline, '-m', 'snap');
+  addProject(store, { id: 'alpha', repo: c.work }, 'test');
+  const item = enqueueLegacyFixture(store, { project: 'alpha', title: 'advice', goal_ref: 'g', handoff: 'change', allowlist: ['file.txt'], acceptance: [{ kind: 'command', argv: ['node', '-v'] }], review: 'full' }, 'test');
+  const cfg = loadConfig(c.stateRoot), claim = await cmdClaim(cfg, { _: [item.id], by: 'foreman', json: true }, { log() {} });
+  assert.ok('token' in claim);
+  const run = store.startRun(item.id, { cli: 'fake', model: 'worker' }, 'foreman');
+  store.updateRun(run.id, { run_id: 'w1', worktree: c.work, state: 'finished' });
+  store.transition(item.id, 'verifying', { actor: 'foreman' });
+  const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'w1', snapshot, tree, baseline, claimToken: claim.token, autoReview: true }, 'foreman');
+  store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
+  const decision = { actionable: [{ id: 'I2', verdict: 'escalate', reason: 'needs cloud' }], retained: [], rejected: [{ id: 'I1', verdict: 'revert', reason: 'bad' }] };
+  store.kvSet('advice-episode:200', JSON.stringify({ snapshot, tree, baseline, advisor: { model: 'advisor', identitySource: 'runtime-reported' }, improvements: [{ id: 'I1', kind: 'improvement', path: 'file.txt' }, { id: 'I2', kind: 'improvement', path: 'file.txt' }], history: [] }));
+  store.kvSet(`advice-assessment:${row.id}`, JSON.stringify({ episodeId: 200, runId: run.id, workerRun: 'w1', post: { snapshot, tree, baseline, acceptance: [] } }));
+  store.finishReview(item.id, row, 'rv-1', { outcome: 'validate-advice', containment: 'clear', unresolved: false, verdict: 'advice-assessment-pending', assessment: decision }, { reviewerCli: 'fake', requestedModel: 'assessor', actualModel: 'assessor', identitySource: 'runtime-reported' }, { autoReview: true }, 'foreman');
+  const review = { ...structuredClone(DEFAULT_REVIEW_SETTINGS), enabled: true, projects: ['alpha'], riskPaths: { alpha: [] } };
+  review.tiers.T1.implementers = [{ cli: 'fake', model: 'cloud-worker' }];
+  store.setSetting('foreman', { review }, 'foreman');
+  const resolver = ({ kind }) => kind === 'advice' ? { runId: run.id, snapshot, tier: 'T1', route: { cli: 'fake', model: 'cloud-worker' }, confirmedIds: ['advice:I2'] } : null;
+  const res = validateOperatorReview(store, item.id, { round: row.round, snapshot }, [{ id: 'advice:I2', status: 'confirmed', note: 'apply in cloud' }], 'operator', resolver);
+  assert.equal(res.state, 'parked');
+  assert.equal(store.getItem(item.id).park_tag, 'needs-input');
+  assert.match(store.getItem(item.id).park_reason, /unperformed revert/);
+  assert.equal(store.kvGet(`correction:${item.id}`), null);
+});
+
+test('confirmed cloud escalation binds when the assessment has no unperformed revert', async t => {
+  const c = makeCase('advice-confirm-clean'), store = Store.open(c.stateRoot);
+  t.after(() => { store.close(); c.cleanup(); });
+  const git = (...args) => execFileSync('git', args, { cwd: c.work, encoding: 'utf8', windowsHide: true }).trim();
+  git('init', '-q'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.invalid');
+  fs.writeFileSync(path.join(c.work, 'file.txt'), 'original\n'); git('add', '.'); git('commit', '-qm', 'baseline');
+  const baseline = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(c.work, 'file.txt'), 'impl\n'); git('add', '.'); git('commit', '-qm', 'impl');
+  const tree = git('rev-parse', 'HEAD^{tree}'), snapshot = git('commit-tree', tree, '-p', baseline, '-m', 'snap');
+  addProject(store, { id: 'alpha', repo: c.work }, 'test');
+  const item = enqueueLegacyFixture(store, { project: 'alpha', title: 'advice', goal_ref: 'g', handoff: 'change', allowlist: ['file.txt'], acceptance: [{ kind: 'command', argv: ['node', '-v'] }], review: 'full' }, 'test');
+  const cfg = loadConfig(c.stateRoot), claim = await cmdClaim(cfg, { _: [item.id], by: 'foreman', json: true }, { log() {} });
+  assert.ok('token' in claim);
+  const run = store.startRun(item.id, { cli: 'fake', model: 'worker' }, 'foreman');
+  store.updateRun(run.id, { run_id: 'w1', worktree: c.work, state: 'finished' });
+  store.transition(item.id, 'verifying', { actor: 'foreman' });
+  const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'w1', snapshot, tree, baseline, claimToken: claim.token, autoReview: true }, 'foreman');
+  store.prepareReview(item.id, row); store.attachReview(item.id, row, 'rv-1');
+  const decision = { actionable: [{ id: 'I2', verdict: 'escalate', reason: 'needs cloud' }], retained: [], rejected: [] };
+  store.kvSet('advice-episode:200', JSON.stringify({ snapshot, tree, baseline, advisor: { model: 'advisor', identitySource: 'runtime-reported' }, improvements: [{ id: 'I1', kind: 'improvement', path: 'file.txt' }, { id: 'I2', kind: 'improvement', path: 'file.txt' }], history: [] }));
+  store.kvSet(`advice-assessment:${row.id}`, JSON.stringify({ episodeId: 200, runId: run.id, workerRun: 'w1', post: { snapshot, tree, baseline, acceptance: [] } }));
+  store.finishReview(item.id, row, 'rv-1', { outcome: 'validate-advice', containment: 'clear', unresolved: false, verdict: 'advice-assessment-pending', assessment: decision }, { reviewerCli: 'fake', requestedModel: 'assessor', actualModel: 'assessor', identitySource: 'runtime-reported' }, { autoReview: true }, 'foreman');
+  const review = { ...structuredClone(DEFAULT_REVIEW_SETTINGS), enabled: true, projects: ['alpha'], riskPaths: { alpha: [] } };
+  review.tiers.T1.implementers = [{ cli: 'fake', model: 'cloud-worker' }];
+  store.setSetting('foreman', { review }, 'foreman');
+  const resolver = ({ kind }) => kind === 'advice' ? { runId: run.id, snapshot, tier: 'T1', route: { cli: 'fake', model: 'cloud-worker' }, confirmedIds: ['advice:I2'] } : null;
+  const res = validateOperatorReview(store, item.id, { round: row.round, snapshot }, [{ id: 'advice:I2', status: 'confirmed', note: 'apply in cloud' }], 'operator', resolver);
+  assert.equal(res.state, 'ready');
+  const intent = JSON.parse(store.kvGet(`correction:${item.id}`));
+  assert.equal(intent.kind, 'advice');
+  assert.equal(intent.stage, 'cloud');
+  assert.equal(intent.tier, 'T1');
+  assert.deepEqual(intent.improvementIds, ['I2']);
+  assert.equal(intent.source.snapshot, snapshot);
+});
+
 test('follow-up revert refuses to resurrect earlier revert or drop earlier kept advice', async t => {
   const c = makeCase('advice-followup-safe-restore'), store = Store.open(c.stateRoot);
   t.after(() => { store.close(); c.cleanup(); });

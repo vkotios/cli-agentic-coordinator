@@ -22,18 +22,18 @@ function gitEnv() {
  * Run git once. `core.quotepath=off` so non-ASCII paths come back as UTF-8, never as
  * octal escapes.
  * @param {string[]} args
- * @param {{cwd?:string, timeoutMs?:number}} [opts]
+ * @param {{cwd?:string, timeoutMs?:number, env?: Record<string, string>}} [opts]
  * @returns {Promise<{ok:boolean, code:number, stdout:string, stderr:string, args:string[]}>}
  */
 export function git(args, opts = {}) {
-  const { cwd, timeoutMs = 60000 } = opts;
+  const { cwd, timeoutMs = 60000, env = gitEnv() } = opts;
   const full = ['-c', 'core.quotepath=off', ...args];
   return new Promise((resolve) => {
     try {
       execFile(
         'git',
         full,
-        { cwd, env: gitEnv(), encoding: 'buffer', windowsHide: true, timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 },
+        { cwd, env, encoding: 'buffer', windowsHide: true, timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 },
         (err, stdout, stderr) => {
           const code = err ? (typeof (/** @type {any} */ (err).code) === 'number' ? /** @type {any} */ (err).code : -1) : 0;
           resolve({
@@ -54,7 +54,7 @@ export function git(args, opts = {}) {
 /**
  * Run git and throw a clean OrchError when it fails.
  * @param {string[]} args
- * @param {{cwd?:string, timeoutMs?:number}} [opts]
+ * @param {{cwd?:string, timeoutMs?:number, env?: Record<string, string>}} [opts]
  */
 export async function gitOk(args, opts = {}) {
   const r = await git(args, opts);

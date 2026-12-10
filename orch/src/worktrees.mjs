@@ -18,6 +18,7 @@ import { requireClaim, wpKey } from './claims.mjs';
 import { paths, readRun, keeperFacts } from './store.mjs';
 import { evaluateScope } from './scope.mjs';
 import { beginResource, confirmResource, readResource, withWpOperation, withResourceLock, removeResource, assertPackageOpen } from './resources.mjs';
+import { hardenedGitPrefix, hardenedGitEnv } from './foreman/git.mjs';
 
 const wtDir = (cfg) => path.join(cfg.stateRoot, 'worktrees');
 const wtFile = (cfg, id) => path.join(wtDir(cfg), `${id}.json`);
@@ -53,7 +54,11 @@ export async function cmdWorktree(cfg, args, io, opts = {}) {
   if (sub === 'create') return withWpOperation(cfg, args.wp, () => worktreeCreate(cfg, args, io, opts));
   if (sub === 'list') return worktreeListCmd(cfg, args, io);
   if (sub === 'remove') {
-    const rec = readJson(wtFile(cfg, (args._ || [])[1] || ''), null);
+    const id = (args._ || [])[1] || '';
+    // The worktree record may not exist (creation interrupted after the resource was
+    // confirmed but before the record was written); the resource carries the same wp, so
+    // the claim check and the package lock can still be resolved from it.
+    const rec = readJson(wtFile(cfg, id), null) ?? readResource(cfg, id);
     return withWpOperation(cfg, rec && rec.wp, () => {
       if (opts.expectedClaimToken !== undefined) {
         if (!rec?.wp) throw new OrchError('expected claim requires a work package', 'claim-changed');
@@ -93,9 +98,25 @@ async function worktreeCreate(cfg, args, io, opts = {}) {
 
   const exclude = await ensureWorktreesExcluded(top);
   const id = `wt-${wk}-${sk}-${crypto.randomBytes(3).toString('hex')}`;
+  // The filter validation runs BEFORE the resource intent is published: a refusal
+  // (a filter that cannot be neutralised, or an enumeration that failed) must leave
+  // no durable intent behind for recovery to trip over with no worktree to remove.
+  // The filter names come from the immutable baseline tree; the clearing/pinning
+  // flags override whatever program the repository config names at add time, so there
+  // is no check-then-run window.
+  const prefix = hardenedGitPrefix(top, baseline);
+  if (prefix === null) throw new OrchError(`refused: the filters named in ${baseline} cannot be neutralised for the worktree checkout (requires Git 2.40+ for --source attribute inspection)`, 'worktree-refused');
   const resource = await beginResource(cfg, { id, kind: 'implementation', wp, by, slice, repo: top, root: path.join(top, '.worktrees'), path: wtPath, branch, baseline });
   await withResourceLock(cfg, resource, async () => {
-    await gitOk(['worktree', 'add', '-b', branch, wtPath, baseline], { cwd: top, timeoutMs: 120000 });
+    // Hardened checkout: the repository config is worker-writable, so the worktree add
+    // must not run programs it selects (filters, fsmonitor, hooks, diff drivers) or
+    // inherit daemon credentials. The -c flags match the canary's worktree add, and the
+    // filters the baseline tree names are cleared one by one (hardenedGitPrefix) --
+    // clearing a filter leaves the raw bytes in place, so the checkout succeeds with
+    // intact content, except canonical git-lfs whose approved commands are pinned so
+    // LFS files check out as real content. The environment is the reduced safe env,
+    // not the daemon's.
+    await gitOk([...prefix, '-c', 'core.autocrlf=false', 'worktree', 'add', '-b', branch, wtPath, baseline], { cwd: top, timeoutMs: 120000, env: hardenedGitEnv() });
     await confirmResource(cfg, resource);
   });
   let real = wtPath;
@@ -131,8 +152,14 @@ async function worktreeListCmd(cfg, args, io) {
     const exists = fs.existsSync(r.path);
     let dirty = null;
     if (exists && !removedAt) {
-      const st = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: r.path });
-      dirty = st.ok ? splitZ(st.stdout).length : null;
+      // The status inspects the worktree: same config isolation as the create
+      // checkout, so a filter or fsmonitor the repository config names cannot run
+      // while listing. When the enumeration fails the entry is unknown, not wrong.
+      const prefix = typeof r.baseline === 'string' && r.baseline ? hardenedGitPrefix(r.repo, r.baseline) : null;
+      if (prefix !== null) {
+        const st = await git([...prefix, 'status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: r.path, env: hardenedGitEnv() });
+        dirty = st.ok ? splitZ(st.stdout).length : null;
+      }
     }
     rows.push({ id: r.id, wp: r.wp, slice: r.slice, path: r.path, branch: r.branch, baseline: r.baseline, created_at: r.created_at, removed_at: removedAt || null, cleanup_state: resource?.state || null, exists, dirty_entries: dirty });
   }
@@ -152,8 +179,27 @@ async function worktreeRemove(cfg, args, io) {
   if (!id) throw new OrchError('usage: orch worktree remove <id> [--force] [--delete-branch]', 'missing-arg');
   if (!/^[A-Za-z0-9._-]+$/.test(id)) throw new OrchError(`invalid worktree id "${id}"`, 'bad-id');
   const file = wtFile(cfg, id);
-  const rec = readJson(file, null);
-  if (!rec) throw new OrchError(`no orch-recorded worktree ${id}: orch removes only worktrees it created and recorded`, 'not-recorded');
+  let rec = readJson(file, null);
+  if (!rec) {
+    // No worktree record: creation may have been interrupted after the resource was
+    // confirmed but before the record was written. A confirmed implementation resource
+    // carries the same identity (wp, slice, repo, path, branch, baseline), so removal
+    // proceeds from it and the record is written afterwards as a tombstone, so a repeat
+    // remove is idempotent. Anything else is still refused: orch removes only worktrees
+    // it created and recorded (or confirmed as a resource).
+    const resource = readResource(cfg, id);
+    if (!resource || resource.kind !== 'implementation') {
+      throw new OrchError(`no orch-recorded worktree ${id}: orch removes only worktrees it created and recorded`, 'not-recorded');
+    }
+    if (resource.state === 'removed') {
+      const tombstone = { id: resource.id, wp: resource.wp, slice: resource.slice, by: resource.by, repo: resource.repo, path: resource.path, branch: resource.branch, base_ref: resource.base_ref ?? 'HEAD', baseline: resource.baseline, created_at: resource.created_at ?? resource.confirmed_at, created_by: 'orch worktree create', removed_at: resource.removed_at ?? nowIso(), removed_by: args.by || null, removed_forced: !!args.force, branch_result: 'kept', path_still_exists: fs.existsSync(resource.path) };
+      writeJsonAtomic(file, tombstone);
+      const out = { id, remove: 'already-removed', removed_at: tombstone.removed_at };
+      emit(args, io, out, `${id} was already removed at ${tombstone.removed_at}`);
+      return { ...out, exitCode: 0 };
+    }
+    rec = { id: resource.id, wp: resource.wp, slice: resource.slice, by: resource.by, repo: resource.repo, path: resource.path, branch: resource.branch, base_ref: resource.base_ref ?? 'HEAD', baseline: resource.baseline, created_at: resource.created_at ?? resource.confirmed_at, created_by: 'orch worktree create' };
+  }
   if (rec.removed_at) {
     const out = { id, remove: 'already-removed', removed_at: rec.removed_at };
     emit(args, io, out, `${id} was already removed at ${rec.removed_at}`);
@@ -170,19 +216,35 @@ async function worktreeRemove(cfg, args, io) {
   const list = await worktreeList(rec.repo);
   if (!list) throw new OrchError(`cannot list worktrees of ${rec.repo}; nothing removed`, 'git-failed');
   const entry = list.find((w) => samePath(w.path, rec.path));
-  if (!entry) {
+  // Git may already have removed the worktree while a later resource-state write
+  // failed, leaving the resource cleanup-pending: the path is gone from the
+  // registration and from disk, so let removeResource verify that absence under the
+  // resource's identity checks and finish the cleanup, instead of refusing here.
+  // A path that still exists but is not registered is still refused: something
+  // orch did not record is there, and only an operator should decide about it.
+  const alreadyGone = !entry && !fs.existsSync(rec.path);
+  if (!entry && !alreadyGone) {
     throw new OrchError(`${rec.path} is not a registered worktree of ${rec.repo} any more; nothing removed (inspect it yourself)`, 'not-registered');
   }
-  if (entry.branch && entry.branch !== `refs/heads/${rec.branch}`) {
+  if (entry && entry.branch && entry.branch !== `refs/heads/${rec.branch}`) {
     throw new OrchError(`${rec.path} is on ${entry.branch}, not the recorded ${rec.branch}; nothing removed`, 'branch-changed');
   }
-  const st = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: rec.path });
-  if (!st.ok) throw new OrchError(`git status failed in ${rec.path}; refusing to remove what cannot be inspected`, 'git-failed');
-  const dirty = splitZ(st.stdout);
-  if (dirty.length && !force) {
-    const out = { id, remove: 'refused', reason: 'uncommitted changes', entries: dirty.slice(0, 50) };
-    emit(args, io, out, `remove refused: ${rec.path} has ${dirty.length} uncommitted entr${dirty.length === 1 ? 'y' : 'ies'}:\n  ${dirty.slice(0, 20).join('\n  ')}\nCommit them, or pass --force to discard them.`);
-    return { ...out, exitCode: 3 };
+  let dirty = [];
+  if (!alreadyGone) {
+    // The status inspects the worktree, so it runs with the same config isolation as
+    // the create checkout (hardenedGitPrefix): the repository config is
+    // worker-writable and a filter or fsmonitor it names must not run here.
+    if (typeof rec.baseline !== 'string' || !rec.baseline) throw new OrchError(`cannot verify ${rec.path} safely: no recorded baseline; refusing to remove what cannot be inspected`, 'git-failed');
+    const prefix = hardenedGitPrefix(rec.repo, rec.baseline);
+    if (prefix === null) throw new OrchError(`cannot verify ${rec.path} safely: the filter enumeration failed; refusing to remove what cannot be inspected`, 'git-failed');
+    const st = await git([...prefix, 'status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: rec.path, env: hardenedGitEnv() });
+    if (!st.ok) throw new OrchError(`git status failed in ${rec.path}; refusing to remove what cannot be inspected`, 'git-failed');
+    dirty = splitZ(st.stdout);
+    if (dirty.length && !force) {
+      const out = { id, remove: 'refused', reason: 'uncommitted changes', entries: dirty.slice(0, 50) };
+      emit(args, io, out, `remove refused: ${rec.path} has ${dirty.length} uncommitted entr${dirty.length === 1 ? 'y' : 'ies'}:\n  ${dirty.slice(0, 20).join('\n  ')}\nCommit them, or pass --force to discard them.`);
+      return { ...out, exitCode: 3 };
+    }
   }
   const rm = await removeResource(cfg, resource, { force });
   if (rm.state !== 'removed') {

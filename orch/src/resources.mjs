@@ -10,6 +10,7 @@ import { wpKey, readClaim, requireClaim } from './claims.mjs';
 import { paths, readRun, TERMINAL, keeperFacts } from './store.mjs';
 import { readProcessTable, verifyIdentity } from './procs.mjs';
 import { sha256File } from './scope.mjs';
+import { hardenedGitPrefix, hardenedGitEnv } from './foreman/git.mjs';
 import { listRunEvidence, readArchived } from './archive.mjs';
 import { reconcileHelpers } from './helper-reconciliation.mjs';
 import { sameStamp } from './stamp.mjs';
@@ -328,7 +329,13 @@ export async function inspectRemoval(cfg, r, { force = false, review = null, per
     if (review.containment !== 'clean' && review.containment !== 'not-applicable') return { action: 'retain', reason: 'review incident or uncertain containment; evidence retained' };
     if (identity.entry.head !== r.baseline) return { action: 'retain', reason: 'review HEAD changed; evidence retained' };
   }
-  const status = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored', '--no-renames'], { cwd: r.path });
+  // The status inspects the worktree, so it runs with the same config isolation as
+  // the create checkout: the repository config is worker-writable and a filter or
+  // fsmonitor it names must not run during removal. When the enumeration fails the
+  // content is unreadable and the resource is retained, not removed blind.
+  const prefix = typeof r.baseline === 'string' && r.baseline ? hardenedGitPrefix(r.repo, r.baseline) : null;
+  if (prefix === null) return { action: 'retain', reason: 'content unreadable' };
+  const status = await git([...prefix, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored', '--no-renames'], { cwd: r.path, env: hardenedGitEnv() });
   if (!status.ok) return { action: 'retain', reason: 'content unreadable' };
   const dirty = status.stdout.split('\0').filter(Boolean);
   const expected = new Set(review ? (review.blinded || []).map((p) => ` D ${p}`) : []);

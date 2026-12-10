@@ -56,6 +56,24 @@ export async function executeGroups(root, policy, ids, { quiet = false, label = 
         console.log('CI_RESULT ' + JSON.stringify(result));
     return result;
 }
+/** Run an explicit file list (the registered stress files) as one serial batch,
+ * instead of re-running every group. `--mode full` still runs all groups. */
+export async function executeFiles(root, files, { quiet = false, label = 'files', stress = false } = {}) {
+    const unique = [...new Set(files)];
+    if (!unique.length)
+        throw Error('No CI files to run');
+    const started = Date.now();
+    if (!quiet)
+        console.log(`CI ${label}: stress files (${unique.join(', ')}), one file at a time`);
+    const r = await runTests(root, unique, 1, stress, quiet);
+    const result = { scope: label, groups: [label], files: unique, stress, elapsedMs: Date.now() - started, code: r.code, phases: [{ groups: [label], ...r }] };
+    if (!quiet)
+        console.log('CI_RESULT ' + JSON.stringify(result));
+    return result;
+}
+export function runStressMode(root, policy, options = {}) {
+    return executeFiles(root, policy.stress, { label: 'stress', stress: true, ...options });
+}
 export function saveResult(root, result) { const dir = path.join(root, 'orch/.state-test/ci-results'); fs.mkdirSync(dir, { recursive: true }); const file = path.join(dir, `${result.scope}-${Date.now()}-${process.pid}.json`); fs.writeFileSync(file, JSON.stringify(result, null, 2) + '\n'); if (process.env.GITHUB_STEP_SUMMARY) {
     const rows = result.phases.map(p => `| ${p.groups.join(', ')} | ${p.counts.tests ?? 'unavailable'} | ${p.counts.pass ?? 'unavailable'} | ${p.counts.fail ?? 'unavailable'} | ${p.counts.skipped ?? 'unavailable'} | ${(p.elapsedMs / 1000).toFixed(1)} |`);
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\n### ${result.scope} checks (${result.code === 0 ? 'passed' : 'failed'})\n\nThis reports only the selected groups; full acceptance is a separate result.\n\n| Groups | Tests | Passed | Failed | Skipped | Seconds |\n|---|---:|---:|---:|---:|---:|\n${rows.join('\n')}\n`);
@@ -79,8 +97,14 @@ async function main() {
             throw Error('Expected a registered integration group');
         ids = [id];
     }
-    else if (['full', 'stress'].includes(mode))
+    else if (mode === 'full')
         ids = Object.keys(policy.groups);
+    else if (mode === 'stress') {
+        const result = await runStressMode(ROOT, policy);
+        saveResult(ROOT, result);
+        process.exitCode = result.code;
+        return;
+    }
     else if (mode === 'affected') {
         const plan = await createPlan({ base: value('--base'), head: value('--head') ?? 'HEAD' });
         console.log('CI_PLAN ' + JSON.stringify(plan));
@@ -88,7 +112,7 @@ async function main() {
     }
     else
         throw Error('Unknown CI mode ' + mode);
-    const result = await executeGroups(ROOT, policy, ids, { label: mode, stress: mode === 'stress' });
+    const result = await executeGroups(ROOT, policy, ids, { label: mode, stress: false });
     saveResult(ROOT, result);
     process.exitCode = result.code;
 }

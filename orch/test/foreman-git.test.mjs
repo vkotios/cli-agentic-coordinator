@@ -12,7 +12,7 @@ import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { TEST_ROOT } from './helpers.mjs';
 import { makeRepo } from './wf-helpers.mjs';
-import { gitSafe, openInspection, carryReviewTree, reviewTree as inspectReviewTree } from '../src/foreman/git.mjs';
+import { gitSafe, openInspection, carryReviewTree, reviewTree as inspectReviewTree, refAbsent, advanceRef } from '../src/foreman/git.mjs';
 import { IGNORED_LISTING_BUDGET, ignoredOutsideAllowlist } from '../src/foreman/acceptance.mjs';
 import { worktreeFingerprint } from '../src/foreman/progress.mjs';
 
@@ -429,4 +429,92 @@ test('git: line-ending settings from the user\'s global config are honoured (a C
   process.env.GIT_CONFIG_GLOBAL = path.join(base, 'no-such-global');
   touch();
   assert.match(gitSafe(dir, ['status', '--porcelain']).stdout, /M a\.txt/, 'control: without the setting every CRLF file would look modified');
+});
+
+test('git: refAbsent is true only when git positively says the ref is missing', (t) => {
+  const c = setup(t, 'refabsent');
+  const head = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  const ref = 'refs/heads/orch/plan/alpha-plan-0001';
+  assert.equal(refAbsent(c.dir, 'refs/heads/main'), false, 'an existing ref is not absent');
+  assert.equal(refAbsent(c.dir, 'refs/heads/nope'), true, 'a missing ref is absent');
+  assert.equal(refAbsent(c.dir, ref), true, 'a missing plan ref is absent');
+  sh(c.dir, 'update-ref', ref, head);
+  assert.equal(refAbsent(c.dir, ref), false, 'the existing plan ref is not absent');
+  sh(c.dir, 'pack-refs', '--all');
+  assert.equal(refAbsent(c.dir, ref), false, 'a packed existing ref is not absent');
+  assert.equal(refAbsent(c.dir, 'refs/heads/also-nope'), true, 'a missing ref stays absent when everything is packed');
+  // Refused shapes are never reported absent: they are unknown, not missing.
+  for (const bad of /** @type {any[]} */ (['', '-x', 'a'.repeat(257), null, undefined, 7])) {
+    assert.equal(refAbsent(c.dir, bad), false, String(bad));
+  }
+  // An inspection that cannot be set up is unknown, not absent.
+  const plain = path.join(c.base, 'notarepo');
+  fs.mkdirSync(plain, { recursive: true });
+  assert.equal(openInspection(plain).ok, false, 'the control: the inspection fails on a plain directory');
+  assert.equal(refAbsent(plain, 'refs/heads/main'), false, 'a setup failure is not absence');
+  fs.writeFileSync(path.join(plain, '.git'), 'gitdir: ../nowhere\n');
+  assert.equal(refAbsent(plain, 'refs/heads/main'), false, 'a broken .git file is not absence either');
+});
+
+test('git: refAbsent is false for a dangling symbolic ref that exists', (t) => {
+  const c = setup(t, 'refabsent-symref');
+  sh(c.dir, 'symbolic-ref', 'refs/heads/dangler', 'refs/heads/nonexistent');
+  let verified = false;
+  try { sh(c.dir, 'show-ref', '--verify', '--quiet', '--', 'refs/heads/dangler'); verified = true; } catch { /* exits 1 */ }
+  assert.equal(verified, false, 'the scenario: show-ref cannot verify a dangling symbolic ref');
+  assert.equal(refAbsent(c.dir, 'refs/heads/dangler'), false, 'a dangling symbolic ref exists, so it is not absent');
+  assert.equal(refAbsent(c.dir, 'refs/heads/nonexistent'), true, 'its unborn target really is absent');
+});
+
+test('git: refAbsent is false when packed-refs exists but could not be copied', (t) => {
+  const c = setup(t, 'refabsent-packed');
+  const head = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  const ref = 'refs/heads/orch/plan/alpha-plan-0001';
+  sh(c.dir, 'update-ref', ref, head);
+  sh(c.dir, 'pack-refs', '--all'); // the ref now lives only in packed-refs
+  // A loose ref HEAD points at, so the inspection still opens without packed-refs.
+  sh(c.dir, 'update-ref', 'refs/heads/loose', head);
+  sh(c.dir, 'symbolic-ref', 'HEAD', 'refs/heads/loose');
+  // The repository is this test's own: replace packed-refs by a directory, so the copy fails.
+  const packedPath = path.join(c.dir, '.git', 'packed-refs');
+  fs.rmSync(packedPath, { force: true });
+  fs.mkdirSync(packedPath);
+  assert.equal(refAbsent(c.dir, ref), false, 'a packed ref the inspection could not see is unknown, not absent');
+  assert.equal(refAbsent(c.dir, 'refs/heads/never-made'), false, 'even a name that is not in the packed file is unknown while packed-refs is unreadable');
+  // A missing packed-refs file stays fine: the read goes through again. (The ref that lived
+  // only in the packed file went away with it, so the loose ref is the control.)
+  fs.rmSync(packedPath, { recursive: true, force: true });
+  assert.equal(refAbsent(c.dir, 'refs/heads/loose'), false, 'the loose ref is still not absent');
+  assert.equal(refAbsent(c.dir, 'refs/heads/never-made'), true, 'the missing name is absent again');
+});
+
+test('git: advanceRef reports unknown when packed-refs changes during the update, and the old behaviour when it does not', (t) => {
+  const c = setup(t, 'advance-packed-race');
+  const head = sh(c.dir, 'rev-parse', 'HEAD').trim();
+  const ref = 'refs/heads/orch/plan/alpha-plan-0001';
+  sh(c.dir, 'update-ref', ref, head);
+  const tree = sh(c.dir, 'rev-parse', `${head}^{tree}`).trim();
+  const first = sh(c.dir, 'commit-tree', tree, '-p', head, '-m', 'first').trim();
+  const second = sh(c.dir, 'commit-tree', tree, '-p', first, '-m', 'second').trim();
+  sh(c.dir, 'pack-refs', '--all');
+  const packedPath = path.join(c.dir, '.git', 'packed-refs');
+  assert.equal(fs.existsSync(packedPath), true, 'the fixture really packed its refs');
+  // Unchanged packed-refs: the old behaviour (a clean move) is kept.
+  assert.deepEqual(advanceRef(c.dir, ref, first, head), { ok: true });
+  assert.equal(sh(c.dir, 'rev-parse', ref).trim(), first, 'the ref moved');
+  // packed-refs changes between the update and the second hash: the result is unknown.
+  // The mutation appends a valid packed line (git rejects `#` comment lines), so the file
+  // stays usable and the change is purely the concurrent pack this guard watches for.
+  const res = advanceRef(c.dir, ref, second, first, {
+    afterUpdate: () => fs.appendFileSync(packedPath, `${second} refs/heads/orch/plan/probe\n`),
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.unknown, true);
+  assert.equal(res.error, 'packed-refs changed during the ref update; the result is unknown');
+  assert.equal(sh(c.dir, 'rev-parse', ref).trim(), second, 'the ref itself still moved');
+  assert.equal(sh(c.dir, 'rev-parse', 'refs/heads/orch/plan/probe').trim(), second, 'the appended line is a valid packed ref');
+  // A non-function afterUpdate is refused without touching the ref.
+  const bad = advanceRef(c.dir, ref, second, second, { afterUpdate: /** @type {any} */ (7) });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /afterUpdate/);
 });
