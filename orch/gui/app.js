@@ -35,6 +35,8 @@ const state = {
   screen: 'overview',
   route: null, // { type: 'item'|'plan'|'run', id: string } | null
   csrf: '',
+  epoch: 0,
+  authHasPassword: false,
   overview: null,
   items: null,
   overviewTab: 'action', // 'action' | 'goals' | 'projects'
@@ -81,17 +83,23 @@ function stateBadgeClass(kind) {
   return `badge ${kind}`;
 }
 
+function safeExternalHref(raw) {
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : null;
+  } catch { return null; }
+}
+
 function notice(text, kind = 'ok') {
   const box = $('notice');
   if (!text) {
-    box.hidden = true;
     box.textContent = '';
     box.className = '';
     return;
   }
   box.textContent = text;
   box.className = kind;
-  box.hidden = false;
 }
 
 function fieldWrap(labelText, control, { span2 = false } = {}) {
@@ -119,6 +127,7 @@ function mount(nodes) {
 // ---- API & Confirmation ---------------------------------------------------------------------
 
 async function api(url, { method = 'GET', body, signal } = {}) {
+  const my = state.epoch;
   const headers = {};
   let payload;
   if (body !== undefined) {
@@ -127,6 +136,11 @@ async function api(url, { method = 'GET', body, signal } = {}) {
   }
   if (method !== 'GET' && state.csrf) headers['X-CSRF-Token'] = state.csrf;
   const res = await fetch(url, { method, headers, body: payload, credentials: 'same-origin', signal });
+  if (my !== state.epoch && url !== '/api/auth/login') {
+    const staleErr = new Error('Connection changed.');
+    staleErr.name = 'AbortError';
+    throw staleErr;
+  }
   if (res.status === 401 && url !== '/api/auth/login') {
     showLogin('Session expired. Sign in again.');
     throw new Error('Sign in required');
@@ -187,13 +201,15 @@ function ask({ title, text, detail = null, reasonRequired = false, confirmLabel 
 }
 
 async function act(label, fn) {
+  const my = state.epoch;
   try {
     const result = await fn();
+    if (my !== state.epoch) return result;
     notice(typeof label === 'function' ? label(result) : label);
     await render(false);
     return result;
   } catch (e) {
-    if (e.name !== 'AbortError') notice(e.message || 'Action failed', 'error');
+    if (my === state.epoch && e.name !== 'AbortError') notice(e.message || 'Action failed', 'error');
     return null;
   }
 }
@@ -207,6 +223,8 @@ function setConnection(ok, label) {
 }
 
 function showLogin(errMsg = '') {
+  state.epoch += 1;
+  state.csrf = '';
   stopPolling();
   $('app').hidden = true;
   $('login').hidden = false;
@@ -274,7 +292,10 @@ function updateActiveNav() {
     ? (state.route.type === 'item' ? 'queue' : state.route.type === 'plan' ? 'plans' : 'runs')
     : state.screen;
   for (const btn of document.querySelectorAll('#tabs .tab')) {
-    btn.classList.toggle('active', btn.dataset.screen === activeScreen);
+    const isActive = btn.dataset.screen === activeScreen;
+    btn.classList.toggle('active', isActive);
+    if (isActive) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
   }
 }
 
@@ -483,16 +504,20 @@ function enqueuePanel(projects) {
   const accKind = fieldWrap('Acceptance kind', el('select', {}, ['command', 'rubric'].map((v) => el('option', { value: v }, v))));
   const accValue = fieldWrap('Acceptance command or rubric', el('input', { type: 'text', placeholder: 'npm test' }));
   const handoff = fieldWrap('Handoff instructions', el('textarea', { rows: 3, placeholder: 'Context, constraints, and expected verification.' }), { span2: true });
+  const taskJson = fieldWrap('Routing task (JSON)', el('textarea', { rows: 3, className: 'mono', placeholder: '{"version":1,"type":"helper","class":"C2","size":"XS","risk":"standard","tools":[],"modalities":["text"],"contextTokens":32000,"capability":"code"}' }), { span2: true });
 
   const form = el('form', {
     className: 'panel',
     onsubmit: async (e) => {
       e.preventDefault();
+      let taskInput;
+      try { taskInput = JSON.parse(taskJson.control.value || '{}'); }
+      catch { notice('Enter a valid routing task JSON object.', 'error'); return; }
       const paths = allowlist.control.value.split(',').map((s) => s.trim()).filter(Boolean);
       const rawAcc = accValue.control.value.trim();
       const acceptance = accKind.control.value === 'rubric'
         ? [{ kind: 'rubric', rubric: rawAcc }]
-        : [{ kind: 'command', argv: rawAcc.split(/\s+/).filter(Boolean) }];
+        : [{ kind: 'command', argv: rawAcc.startsWith('[') ? JSON.parse(rawAcc) : rawAcc.split(/\s+/).filter(Boolean) }];
       const created = await act('Enqueued new work item.', () => api('/api/items', {
         method: 'POST',
         body: {
@@ -504,6 +529,7 @@ function enqueuePanel(projects) {
           review: review.control.value,
           title: title.control.value.trim(),
           ...(goalRef.control.value.trim() ? { goal_ref: goalRef.control.value.trim() } : {}),
+          task: taskInput,
           allowlist: paths,
           acceptance,
           handoff: handoff.control.value.trim(),
@@ -518,7 +544,7 @@ function enqueuePanel(projects) {
     ),
     el('div', { className: 'form-grid' },
       proj.wrap, priority.wrap, domain.wrap, size.wrap, latency.wrap, review.wrap,
-      title.wrap, goalRef.wrap, allowlist.wrap, accKind.wrap, accValue.wrap, handoff.wrap,
+      title.wrap, goalRef.wrap, allowlist.wrap, accKind.wrap, accValue.wrap, handoff.wrap, taskJson.wrap,
     ),
     el('div', { className: 'btn-row', style: 'margin-top:14px;' },
       el('button', { className: 'primary', type: 'submit' }, 'Enqueue item'),
@@ -585,8 +611,8 @@ async function renderQueue(signal) {
     renderTable(
       ['Item', 'Tier', 'Run', 'Created', { label: 'Verdict', attrs: { className: 'right' } }],
       pendingChecks.map((c) => {
-        const vSel = el('select', {}, ['pass', 'fail', 'uncertain'].map((v) => el('option', { value: v }, v)));
-        const reasonIn = el('input', { type: 'text', placeholder: 'Reason (required for fail/uncertain)', style: 'min-width:200px;' });
+        const vSel = el('select', {}, ['progressing', 'looping', 'off-track', 'blocked', 'unsure'].map((v) => el('option', { value: v }, v)));
+        const reasonIn = el('input', { type: 'text', placeholder: 'One-line reason (required)', style: 'min-width:200px;' });
         return el('tr', {},
           el('td', { className: 'mono' }, el('a', { href: `#item=${encodeURIComponent(c.item)}` }, c.item)),
           el('td', {}, `Tier ${c.tier}`),
@@ -597,7 +623,19 @@ async function renderQueue(signal) {
             el('button', {
               className: 'primary sm',
               type: 'button',
-              onclick: () => act(`Recorded verdict for ${c.item}.`, () => api(`/api/checks/${c.id}/verdict`, { method: 'POST', body: { verdict: vSel.value, reason: reasonIn.value.trim() || 'verified in GUI' } })),
+              onclick: async () => {
+                const reason = reasonIn.value.trim();
+                if (!reason) {
+                  notice('A verdict needs a one-line reason.', 'error');
+                  reasonIn.focus();
+                  return;
+                }
+                if (['looping', 'off-track', 'blocked'].includes(vSel.value)) {
+                  const ok = await ask({ title: `Answer "${vSel.value}"?`, text: `This cancels the run of ${c.item} with your verdict and parks the item.`, confirmLabel: 'Cancel run' });
+                  if (!ok.ok) return;
+                }
+                await act(`Recorded verdict for ${c.item}.`, () => api(`/api/checks/${c.id}/verdict`, { method: 'POST', body: { verdict: vSel.value, reason } }));
+              },
             }, 'Submit'),
           )),
         );
@@ -817,13 +855,15 @@ async function renderClaims(signal) {
 
 async function renderWorktrees(signal, { refreshGit = false } = {}) {
   const qs = `?scope=${state.wtScope}${refreshGit ? '&refresh=1' : ''}`;
-  const [ov, res, jobBanner] = await Promise.all([
+  const [ov, res, claimsRes, jobBanner] = await Promise.all([
     fetchOverview(signal),
     api(`/api/worktrees${qs}`, { signal }),
+    api('/api/claims', { signal }).catch(() => ({ claims: [] })),
     loadJobBanner(signal),
   ]);
   const wts = res.worktrees || [];
   const counts = res.counts || { active: wts.length, total: wts.length };
+  const claimByWp = new Map((claimsRes.claims || []).map((c) => [c.wp, c.by || 'owner']));
 
   if (wtRetryTimer) { clearTimeout(wtRetryTimer); wtRetryTimer = null; }
   if (res.status_pending && state.screen === 'worktrees' && !state.route) {
@@ -834,9 +874,11 @@ async function renderWorktrees(signal, { refreshGit = false } = {}) {
     }, 1500);
   }
 
+  const bySelect = el('select', { 'aria-label': 'Cleanup claim holder' }, CLAIMANTS.map((c) => el('option', { value: c }, c)));
   const head = el('div', { className: 'page-head' },
     el('h2', {}, 'Worktrees'),
     el('div', { className: 'status-line' },
+      el('label', { className: 'btn-row' }, el('span', {}, 'Actor:'), bySelect),
       res.status_pending ? el('span', { className: 'muted' }, 'Checking git status in background...') : el('span', {}, `${counts.active} active · ${counts.total} total recorded`),
       el('button', { className: 'secondary sm', type: 'button', onclick: () => renderWorktrees(navAbort?.signal, { refreshGit: true }).catch(() => {}) }, 'Refresh git status'),
     ),
@@ -845,18 +887,21 @@ async function renderWorktrees(signal, { refreshGit = false } = {}) {
   const previewHost = el('div', {});
 
   async function runCleanupPreview(wp) {
+    const holder = claimByWp.get(wp) || bySelect.value || 'owner';
+    bySelect.value = holder;
     const r = await api('/api/cleanup/preview', { method: 'POST', body: { wp }, signal: navAbort?.signal });
     const d = await ask({
-      title: `Cleanup preview for ${wp}`,
+      title: `Cleanup preview for ${wp} (by ${bySelect.value})`,
       text: 'Apply cleanup only after reviewing every item below.',
       detail: r.preview,
       confirmLabel: 'Apply cleanup',
     });
     if (!d.ok) return;
-    const job = await act(`Started cleanup job for ${wp}.`, () => api('/api/cleanup/apply', { method: 'POST', body: { wp, by: 'owner', confirm: true } }));
+    const actor = bySelect.value || holder;
+    const job = await act(`Started cleanup job for ${wp}.`, () => api('/api/cleanup/apply', { method: 'POST', body: { wp, by: actor, confirm: true } }));
     if (job) {
       if (job.id) state.activeJobId = job.id;
-      previewHost.replaceChildren(el('div', { className: 'banner info' }, `Cleanup job ${job.id} started for ${wp}. Refreshing in 2s...`));
+      previewHost.replaceChildren(el('div', { className: 'banner info' }, `Cleanup job ${job.id} started for ${wp} (${actor}). Refreshing in 2s...`));
       clearTimeout(wtRefreshAfterCleanupTimer);
       wtRefreshAfterCleanupTimer = setTimeout(() => render(false).catch(() => {}), 2000);
     }
@@ -953,8 +998,8 @@ async function renderProjects(signal) {
           className: 'secondary sm',
           type: 'button',
           onclick: async () => {
-            const d = await ask({ title: 'Promote learning?', text: 'Marks this lesson as promoted in project policy.', confirmLabel: 'Promote', danger: false });
-            if (d.ok) await act('Promoted learning.', () => api(`/api/projects/${encodeURIComponent(state.selectedProjectLearnings)}/learnings/promote`, { method: 'POST', body: { id: l.id, guard: l.guard } }));
+            const d = await ask({ title: 'Record a guard to promote learning?', text: `Name the test, lint rule, script, or risk path enforcing this lesson (current: ${l.guard || 'none-yet'}).`, reasonRequired: true, confirmLabel: 'Promote', danger: false });
+            if (d.ok) await act('Promoted learning.', () => api(`/api/projects/${encodeURIComponent(state.selectedProjectLearnings)}/learnings/promote`, { method: 'POST', body: { id: l.id, guard: d.reason } }));
           },
         }, 'Promote') : el('span', { className: 'muted' }, '—')),
       )),
@@ -991,6 +1036,7 @@ async function renderSettings(signal) {
   const revEscCorr = fieldWrap('Escalation corrections', el('input', { type: 'number', min: 1, max: 1000, value: r.escalationCorrections ?? 1 }));
   const revCap = fieldWrap('Reviewer capability (optional)', el('input', { type: 'text', value: r.capability || '' }));
   const revProjects = fieldWrap('Enabled project IDs (comma-separated)', el('input', { type: 'text', value: (r.projects || []).join(', ') }), { span2: true });
+  const revRiskPaths = fieldWrap('Risk paths JSON (per-project paths & lenses)', el('textarea', { rows: 4, value: JSON.stringify(r.riskPaths || {}, null, 2), className: 'mono' }), { span2: true });
   const revTiers = fieldWrap('Tier reviewer/implementer JSON', el('textarea', { rows: 4, value: JSON.stringify(r.tiers || {}, null, 2), className: 'mono' }), { span2: true });
 
   const advice = revData.adviceQuality || {};
@@ -1001,8 +1047,11 @@ async function renderSettings(signal) {
     onsubmit: async (e) => {
       e.preventDefault();
       let tiers;
+      let riskPaths;
       try { tiers = JSON.parse(revTiers.control.value || '{}'); }
       catch { notice('Tier reviewer/implementer JSON is invalid.', 'error'); return; }
+      try { riskPaths = JSON.parse(revRiskPaths.control.value || '{}'); }
+      catch { notice('Risk paths JSON is invalid.', 'error'); return; }
       const projects = revProjects.control.value.split(',').map((s) => s.trim()).filter(Boolean);
       await act('Saved review settings.', () => api('/api/foreman/review-settings', {
         method: 'POST',
@@ -1020,6 +1069,7 @@ async function renderSettings(signal) {
             escalationCorrections: Number(revEscCorr.control.value),
             capability: revCap.control.value.trim() || null,
             projects,
+            riskPaths,
             tiers,
           },
         },
@@ -1031,7 +1081,7 @@ async function renderSettings(signal) {
     el('div', { className: 'form-grid' },
       el('div', { className: 'span-2 btn-row' }, revEnabled.wrap, revEscalate.wrap, revSendBack.wrap),
       revMaxConc.wrap, revMaxFail.wrap, revImpRounds.wrap, revImpFollow.wrap, revEscCorr.wrap, revCap.wrap,
-      revProjects.wrap, revTiers.wrap,
+      revProjects.wrap, revRiskPaths.wrap, revTiers.wrap,
     ),
     el('div', { className: 'btn-row', style: 'margin-top:14px;' },
       el('button', { className: 'primary', type: 'submit' }, 'Save review settings'),
@@ -1110,29 +1160,33 @@ async function renderSettings(signal) {
       let projObj;
       try { projObj = JSON.parse(delProjects.control.value || '{}'); }
       catch { notice('Per-project delivery overrides JSON is invalid.', 'error'); return; }
-      const saved = await act('Saved plan integration & delivery settings.', () => api('/api/foreman/integration', {
-        method: 'POST',
-        body: {
-          version: draftVersion,
-          integratePlanItems: integrate.control.checked,
-          replaceDeliveryUrls: replaceUrls.control.checked,
-          delivery: {
-            enabled: delEnabled.control.checked,
-            remote: delRemote.control.value.trim(),
-            url: delUrl.control.value.trim() || null,
-            draft: delDraftPr.control.checked,
-            provider: delProvider.control.value.trim(),
-            merge: delMerge.control.value,
-            seniorReviewMode: delSeniorMode.control.value,
-            seniorReviewFiles: Number(delSeniorFiles.control.value),
-            prFeedbackRounds: Number(delFeedbackRounds.control.value),
-            reviewAgents: delAgents.control.value.split(',').map((s) => s.trim()).filter(Boolean),
-            ownerLogins: delOwners.control.value.split(',').map((s) => s.trim()).filter(Boolean),
-            projects: projObj,
+      const submittedDraft = deliveryDraft;
+      await act('Saved plan integration & delivery settings.', async () => {
+        const res = await api('/api/foreman/integration', {
+          method: 'POST',
+          body: {
+            version: draftVersion,
+            integratePlanItems: integrate.control.checked,
+            replaceDeliveryUrls: replaceUrls.control.checked,
+            delivery: {
+              enabled: delEnabled.control.checked,
+              remote: delRemote.control.value.trim(),
+              url: delUrl.control.value.trim() || null,
+              draft: delDraftPr.control.checked,
+              provider: delProvider.control.value.trim(),
+              merge: delMerge.control.value,
+              seniorReviewMode: delSeniorMode.control.value,
+              seniorReviewFiles: Number(delSeniorFiles.control.value),
+              prFeedbackRounds: Number(delFeedbackRounds.control.value),
+              reviewAgents: delAgents.control.value.split(',').map((s) => s.trim()).filter(Boolean),
+              ownerLogins: delOwners.control.value.split(',').map((s) => s.trim()).filter(Boolean),
+              projects: projObj,
+            },
           },
-        },
-      }));
-      if (saved) deliveryDraft = null;
+        });
+        if (deliveryDraft === submittedDraft) deliveryDraft = null;
+        return res;
+      });
     },
   },
     el('div', { className: 'panel-head' },
@@ -1245,66 +1299,118 @@ async function renderItemDetail(id, signal) {
   );
 
   const diffPre = el('pre', { hidden: true });
-  const findingInputs = (reviewState?.findings || []).map((finding) => {
-    const status = el('select', {}, ['confirmed', 'refuted', 'unverifiable'].map((v) => el('option', { value: v }, v)));
-    const note = el('input', { type: 'text', placeholder: 'Evidence / validation note' });
+  const validation = reviewState?.validation || null;
+  const rounds = reviewState?.rounds || [];
+  const latest = rounds.length ? rounds[rounds.length - 1] : null;
+  const revVersion = latest ? { round: latest.round, snapshot: latest.snapshot } : null;
+  const overrideVersion = reviewState?.override_version || revVersion;
+  const canOverridePass = Boolean(
+    latest && reviewState.waiting_for !== 'acceptance'
+    && (it.state === 'awaiting-validation' || (it.state === 'parked' && ['review-failed', 'review-unresolved', 'needs-input'].includes(it.park_tag))),
+  );
+  const canOverrideChanges = Boolean(
+    latest && reviewState.waiting_for !== 'acceptance'
+    && (['needs-review', 'awaiting-validation'].includes(it.state) || (it.state === 'parked' && ['review-failed', 'review-unresolved', 'needs-input'].includes(it.park_tag))),
+  );
+  const findingInputs = (validation?.findings || []).map((finding) => {
+    const status = el('select', {}, el('option', { value: '' }, 'Choose decision'), ['confirmed', 'refuted', 'unverifiable'].map((v) => el('option', { value: v }, v)));
+    const note = el('input', { type: 'text', placeholder: 'One-line evidence / reason' });
     return { finding, status, note };
   });
-  const overrideFindingsIn = fieldWrap('Override findings (one per line, for Override changes)', el('textarea', { rows: 2, placeholder: 'Optional description of changes requested' }), { span2: true });
+  const overrideFindingsIn = fieldWrap('Override findings (JSON array)', el('textarea', { rows: 3, className: 'mono', placeholder: '[{"kind":"bug","severity":"major","summary":"..."}]' }), { span2: true });
   const reviewPanel = reviewState ? el('div', { className: 'panel' },
     el('div', { className: 'panel-head' },
       el('h3', {}, 'Operator Review'),
       el('div', { className: 'btn-row' },
-        el('button', { className: 'secondary sm', type: 'button', onclick: () => act('Started operator review.', () => api(`/api/items/${encodeURIComponent(id)}/review/start`, { method: 'POST', body: { version: reviewState.version } })) }, 'Start review'),
-        el('button', {
+        reviewState.start_version ? el('button', {
+          className: 'secondary sm',
+          type: 'button',
+          onclick: () => act('Review queued.', async () => {
+            const res = await api(`/api/items/${encodeURIComponent(id)}/review/start`, { method: 'POST', body: { version: reviewState.start_version } });
+            if (res.status !== 'queued') throw new Error(`Review not queued: ${res.status}.`);
+            return res;
+          }),
+        }, 'Start review') : null,
+        revVersion ? el('button', {
           className: 'secondary sm',
           type: 'button',
           onclick: async () => {
             try {
-              const d = await api(`/api/items/${encodeURIComponent(id)}/review/diff`, { method: 'POST', body: { version: reviewState.version } });
-              diffPre.textContent = d.diff || JSON.stringify(d, null, 2);
+              const d = await api(`/api/items/${encodeURIComponent(id)}/review/diff`, { method: 'POST', body: { version: revVersion } });
+              diffPre.textContent = d.status === 'available' ? d.diff : `Diff ${d.status}.`;
               diffPre.hidden = false;
             } catch (e) { notice(e.message, 'error'); }
           },
-        }, 'Show diff'),
-        el('button', { className: 'secondary sm', type: 'button', onclick: () => act('Skipped advice.', () => api(`/api/items/${encodeURIComponent(id)}/review/skip-advice`, { method: 'POST', body: { version: reviewState.version } })) }, 'Skip advice'),
-        el('button', {
+        }, 'Show diff') : null,
+        it.state === 'awaiting-validation' && reviewState.waiting_for === 'advice' && revVersion ? el('button', {
+          className: 'secondary sm',
+          type: 'button',
+          onclick: () => act('Advice skipped.', async () => {
+            const res = await api(`/api/items/${encodeURIComponent(id)}/review/skip-advice`, { method: 'POST', body: { version: revVersion } });
+            if (res.status !== 'skipped') throw new Error('Review changed; reload before skipping advice.');
+            return res;
+          }),
+        }, 'Skip advice') : null,
+        canOverridePass ? el('button', {
           className: 'secondary sm',
           type: 'button',
           onclick: async () => {
             const d = await ask({ title: 'Override review pass?', text: 'Records an operator override passing review.', reasonRequired: true, confirmLabel: 'Override pass', danger: false });
-            if (d.ok) await act('Recorded review override pass.', () => api(`/api/items/${encodeURIComponent(id)}/review/override-pass`, { method: 'POST', body: { version: reviewState.version, reason: d.reason } }));
+            if (d.ok) await act('Review overridden.', async () => {
+              const res = await api(`/api/items/${encodeURIComponent(id)}/review/override-pass`, { method: 'POST', body: { version: revVersion, reason: d.reason } });
+              if (res.status !== 'overridden') throw new Error('Review changed; reload before overriding.');
+              return res;
+            });
           },
-        }, 'Override pass'),
-        el('button', {
+        }, 'Override pass') : null,
+        canOverrideChanges ? el('button', {
           className: 'danger sm',
           type: 'button',
           onclick: async () => {
+            let findings;
+            try { findings = JSON.parse(overrideFindingsIn.control.value); }
+            catch { notice('Enter a valid findings JSON array.', 'error'); return; }
+            if (!Array.isArray(findings) || !findings.length) { notice('Enter at least one finding in the JSON array.', 'error'); return; }
             const d = await ask({ title: 'Request changes via override?', text: 'Sends the item back for a correction round with the noted findings.', reasonRequired: true, confirmLabel: 'Request changes' });
-            const findings = overrideFindingsIn.control.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).map((text) => ({ severity: 'major', text }));
-            if (d.ok) await act('Changes requested.', () => api(`/api/items/${encodeURIComponent(id)}/review/override-changes`, { method: 'POST', body: { version: reviewState.version, reason: d.reason, findings } }));
+            if (d.ok) await act('Changes requested.', async () => {
+              const res = await api(`/api/items/${encodeURIComponent(id)}/review/override-changes`, { method: 'POST', body: { version: overrideVersion, reason: d.reason, findings } });
+              if (res.status !== 'overridden') throw new Error(`Changes not queued: ${res.status}.`);
+              return res;
+            });
           },
-        }, 'Override changes'),
+        }, 'Override changes') : null,
       ),
     ),
+    validation?.command ? el('pre', { style: 'margin-bottom:12px;' }, `Acceptance evidence\n${JSON.stringify({ command: validation.command, replay: validation.replay }, null, 2)}`) : null,
     findingInputs.length ? el('form', {
       className: 'stack',
       style: 'margin-bottom:12px;',
       onsubmit: async (e) => {
         e.preventDefault();
-        await act('Validated findings.', () => api(`/api/items/${encodeURIComponent(id)}/review/validate`, {
-          method: 'POST',
-          body: {
-            version: reviewState.version,
-            answers: findingInputs.map((x) => ({ id: x.finding.ref ?? x.finding.id, status: x.status.value, note: x.note.value.trim() })),
-          },
-        }));
+        if (findingInputs.some((x) => !x.status.value || !x.note.value.trim())) {
+          notice('Each finding needs a decision and one-line reason.', 'error');
+          return;
+        }
+        const valVersion = validation.attempt !== undefined
+          ? { attempt: validation.attempt, snapshot: validation.snapshot }
+          : { round: validation.round, snapshot: validation.snapshot };
+        await act('Validation submitted.', async () => {
+          const res = await api(`/api/items/${encodeURIComponent(id)}/review/validate`, {
+            method: 'POST',
+            body: {
+              version: valVersion,
+              answers: findingInputs.map((x) => ({ id: x.finding.ref, status: x.status.value, note: x.note.value.trim() })),
+            },
+          });
+          if (res.status === 'stale') throw new Error('Review changed; reload before validating.');
+          return res;
+        });
       },
     },
       renderTable(
         ['Ref', 'Finding', 'Verdict', 'Note'],
         findingInputs.map((x) => el('tr', {},
-          el('td', { className: 'mono' }, x.finding.ref ?? x.finding.id ?? '—'),
+          el('td', { className: 'mono' }, x.finding.ref || '—'),
           el('td', { className: 'sub-cell' }, x.finding.title || x.finding.text || x.finding.summary || JSON.stringify(x.finding)),
           el('td', {}, x.status),
           el('td', {}, x.note),
@@ -1312,18 +1418,33 @@ async function renderItemDetail(id, signal) {
       ),
       el('div', { className: 'btn-row' }, el('button', { className: 'primary sm', type: 'submit' }, 'Validate findings')),
     ) : null,
-    el('div', { style: 'margin-bottom:12px;' }, overrideFindingsIn.wrap),
-    el('pre', {}, JSON.stringify({ state: reviewState.state, findings: reviewState.findings, round: reviewState.round }, null, 2)),
+    canOverrideChanges ? el('div', { style: 'margin-bottom:12px;' }, overrideFindingsIn.wrap) : null,
+    el('pre', {}, rounds.length ? JSON.stringify(rounds, null, 2) : 'No review rounds.'),
     diffPre,
   ) : null;
 
   const supAttempts = supRes?.attempts || [];
   const supPanel = supAttempts.length ? el('div', { className: 'panel' },
-    el('div', { className: 'panel-head' },
-      el('h3', {}, `Superseded attempts (${supAttempts.length})`),
-      el('button', { className: 'secondary sm', type: 'button', onclick: () => act('Cleaned superseded attempt.', () => api(`/api/items/${encodeURIComponent(id)}/superseded/cleanup`, { method: 'POST', body: { by: 'owner' } })) }, 'Clean up'),
+    el('div', { className: 'panel-head' }, el('h3', {}, `Superseded attempts (${supAttempts.length})`)),
+    renderTable(
+      ['Attempt', 'Path', { label: 'Action', attrs: { className: 'right' } }],
+      supAttempts.map((r) => el('tr', {},
+        el('td', {}, `attempt ${r.attempt}`),
+        el('td', { className: 'mono sub-cell' }, r.path || r.resourceId || '—'),
+        el('td', { className: 'right' }, el('button', {
+          className: 'secondary sm',
+          type: 'button',
+          onclick: async () => {
+            const d = await ask({ title: `Remove attempt ${r.attempt}?`, text: 'This may discard uncommitted files in the displayed worktree. Existing resource protections still apply.', detail: r.path, confirmLabel: 'Remove worktree' });
+            if (d.ok) await act('Cleanup attempted.', async () => {
+              const res = await api(`/api/items/${encodeURIComponent(id)}/superseded/cleanup`, { method: 'POST', body: { currentRunId: supRes.currentRunId, runId: r.runId, resourceId: r.resourceId, confirm: true } });
+              if (res.status !== 'removed') throw new Error(`Worktree retained: ${res.status}.`);
+              return res;
+            });
+          },
+        }, 'Remove...')),
+      )),
     ),
-    el('pre', {}, JSON.stringify(supAttempts, null, 2)),
   ) : null;
 
   const runsPanel = el('div', { className: 'panel' },
@@ -1364,11 +1485,17 @@ async function renderItemDetail(id, signal) {
 }
 
 async function renderPlanDetail(id, signal) {
-  const [ov, plan] = await Promise.all([
+  const [ov, detail] = await Promise.all([
     fetchOverview(signal),
     api(`/api/plans/${encodeURIComponent(id)}`, { signal }),
   ]);
   void ov;
+  const plan = detail.plan || detail;
+  const items = detail.items || [];
+  const prHref = safeExternalHref(detail.pr?.url);
+  const awaitingReview = plan.state === 'plan-review' || (plan.state === 'pr-open' && detail.deliveryState?.status === 'plan-review-required');
+  const livePlan = ['approved', 'integrating', 'plan-review', 'pr-open'].includes(plan.state);
+
   const head = el('div', { className: 'page-head' },
     el('div', { className: 'btn-row' },
       el('button', { className: 'secondary sm', type: 'button', onclick: () => goScreen('plans') }, '← Plans'),
@@ -1377,51 +1504,71 @@ async function renderPlanDetail(id, signal) {
     ),
   );
 
-  const headShaIn = fieldWrap('Head SHA (for delivery review / PR feedback)', el('input', { type: 'text', value: plan.delivery_head_sha || '', placeholder: '40-char commit sha' }));
-  const receiptIn = fieldWrap('Review receipt hash (optional)', el('input', { type: 'text', placeholder: 'sha256 receipt' }));
-  const reviewReasonIn = fieldWrap('Reason / Note', el('input', { type: 'text', placeholder: 'Summary or feedback resolution note' }), { span2: true });
+  const metaPanel = el('div', { className: 'panel' },
+    el('div', { className: 'kv-grid' },
+      el('div', { className: 'kv-key' }, 'Project / Goal'), el('div', { className: 'kv-val' }, `${plan.project || '—'} / ${plan.goal || '—'}`),
+      el('div', { className: 'kv-key' }, 'Branch / Base'), el('div', { className: 'kv-val mono' }, `${plan.branch || 'none'} · base ${plan.base || 'none'}`),
+      el('div', { className: 'kv-key' }, 'Head SHA'), el('div', { className: 'kv-val mono' }, plan.head_sha || 'none'),
+      el('div', { className: 'kv-key' }, 'Plan SHA'), el('div', { className: 'kv-val mono' }, plan.sha256 || '—'),
+      detail.receipt ? el('div', { className: 'kv-key' }, 'Review receipt') : null,
+      detail.receipt ? el('div', { className: 'kv-val mono' }, `${detail.receipt.receiptHash || '?'} · seniorReview: ${detail.receipt.seniorReview?.verdict || 'unknown'}`) : null,
+      prHref ? el('div', { className: 'kv-key' }, 'Pull request') : null,
+      prHref ? el('div', { className: 'kv-val' }, el('a', { href: prHref, target: '_blank', rel: 'noopener noreferrer' }, detail.pr.url)) : null,
+    ),
+    detail.deliveryState ? el('div', { className: 'banner warn', style: 'margin-top:12px;' }, `Delivery state (${detail.deliveryState.status}): ${detail.deliveryState.error || detail.deliveryState.reason || ''}`) : null,
+    detail.feedback?.pendingBlocking ? el('div', { className: 'banner info', style: 'margin-top:12px;' }, `Pending PR feedback round ${detail.feedback.round} (${(detail.feedback.items || []).length} item(s))`) : null,
+  );
 
   const actionPanel = el('div', { className: 'panel' },
     el('div', { className: 'panel-head' }, el('h3', {}, 'Plan lifecycle & delivery review')),
-    el('div', { className: 'form-grid' }, headShaIn.wrap, receiptIn.wrap, reviewReasonIn.wrap),
-    el('div', { className: 'btn-row', style: 'margin-top:12px;' },
+    el('div', { className: 'btn-row' },
       plan.state === 'proposed' ? el('button', {
         className: 'primary sm',
         type: 'button',
         onclick: async () => {
-          const d = await ask({ title: `Approve plan ${plan.id}?`, text: `Approve with SHA ${shortSha(plan.sha256)} so Foreman can dispatch its items.`, detail: `sha256: ${plan.sha256}`, confirmLabel: 'Approve plan', danger: false });
-          if (d.ok) await act(`Approved plan ${plan.id}.`, () => api(`/api/plans/${encodeURIComponent(plan.id)}/approve`, { method: 'POST', body: { sha256: plan.sha256 } }));
+          const d = await ask({ title: `Approve plan ${plan.id}?`, text: 'Type the exact plan sha256 to approve dispatching its items.', detail: plan.sha256, reasonRequired: true, confirmLabel: 'Approve plan', danger: false });
+          if (d.ok) await act(`Approved plan ${plan.id}.`, () => api(`/api/plans/${encodeURIComponent(plan.id)}/approve`, { method: 'POST', body: { sha256: d.reason } }));
         },
       }, 'Approve plan') : null,
-      el('button', {
+      state.authHasPassword && awaitingReview && detail.receipt?.receiptHash && plan.head_sha ? el('button', {
         className: 'primary sm',
         type: 'button',
-        onclick: () => act(`Approved delivery review for ${plan.id}.`, () => api(`/api/plans/${encodeURIComponent(plan.id)}/review`, { method: 'POST', body: { decision: 'approve', headSha: headShaIn.control.value, receiptHash: receiptIn.control.value || null, reason: reviewReasonIn.control.value } })),
-      }, 'Approve delivery'),
-      el('button', {
-        className: 'danger sm',
-        type: 'button',
-        onclick: () => act(`Rejected delivery review for ${plan.id}.`, () => api(`/api/plans/${encodeURIComponent(plan.id)}/review`, { method: 'POST', body: { decision: 'reject', headSha: headShaIn.control.value, reason: reviewReasonIn.control.value } })),
-      }, 'Reject delivery'),
-      el('button', {
-        className: 'secondary sm',
-        type: 'button',
-        onclick: () => act(`Resolved PR feedback on ${plan.id}.`, () => api(`/api/plans/${encodeURIComponent(plan.id)}/feedback-resolve`, { method: 'POST', body: { headSha: headShaIn.control.value, note: reviewReasonIn.control.value } })),
-      }, 'Resolve PR feedback'),
-      el('button', {
+        onclick: async () => {
+          const d = await ask({ title: `Approve senior review for ${plan.id}?`, text: `Type the receipt sha256 (${detail.receipt.receiptHash}) to approve head ${plan.head_sha.slice(0, 8)}.`, detail: JSON.stringify(detail.receipt, null, 2), reasonRequired: true, confirmLabel: 'Approve review', danger: false });
+          if (d.ok) await act(`Senior review approved for ${plan.id}.`, () => api(`/api/plans/${encodeURIComponent(plan.id)}/review`, { method: 'POST', body: { decision: 'approve', headSha: plan.head_sha, receiptHash: d.reason } }));
+        },
+      }, 'Approve review') : null,
+      state.authHasPassword && awaitingReview && plan.head_sha ? el('button', {
         className: 'danger sm',
         type: 'button',
         onclick: async () => {
-          const d = await ask({ title: `Abandon plan ${plan.id}?`, text: 'Stops remaining delivery for this plan.', reasonRequired: false, confirmLabel: 'Abandon plan' });
-          if (d.ok) await act(`Abandoned plan ${plan.id}.`, () => api(`/api/plans/${encodeURIComponent(plan.id)}/abandon`, { method: 'POST', body: { reason: reviewReasonIn.control.value, force: false } }));
+          const d = await ask({ title: `Reject senior review for ${plan.id}?`, text: 'Record why this plan revision needs rework.', reasonRequired: true, confirmLabel: 'Reject review' });
+          if (d.ok) await act(`Senior review rejected for ${plan.id}.`, () => api(`/api/plans/${encodeURIComponent(plan.id)}/review`, { method: 'POST', body: { decision: 'reject', headSha: plan.head_sha, reason: d.reason } }));
         },
-      }, 'Abandon'),
+      }, 'Reject review') : null,
+      state.authHasPassword && detail.feedback?.pendingBlocking && plan.head_sha ? el('button', {
+        className: 'secondary sm',
+        type: 'button',
+        onclick: async () => {
+          const d = await ask({ title: `Resolve PR feedback for ${plan.id}?`, text: `Mark feedback resolved on head ${plan.head_sha.slice(0, 8)}.`, reasonRequired: true, confirmLabel: 'Resolve feedback', danger: false });
+          if (d.ok) await act(`Feedback resolved for ${plan.id}.`, () => api(`/api/plans/${encodeURIComponent(plan.id)}/feedback-resolve`, { method: 'POST', body: { headSha: plan.head_sha, note: d.reason } }));
+        },
+      }, 'Resolve feedback') : null,
+      state.authHasPassword && livePlan ? el('button', {
+        className: 'danger sm',
+        type: 'button',
+        onclick: async () => {
+          const d = await ask({ title: `Abandon plan ${plan.id}?`, text: 'Stops remaining delivery for this plan.', reasonRequired: true, confirmLabel: 'Abandon plan' });
+          if (d.ok) await act(`Abandoned plan ${plan.id}.`, () => api(`/api/plans/${encodeURIComponent(plan.id)}/abandon`, { method: 'POST', body: { reason: d.reason, force: false } }));
+        },
+      }, 'Abandon') : null,
+      !state.authHasPassword && livePlan ? el('span', { className: 'muted' }, 'Set a GUI password to run plan delivery actions.') : null,
     ),
   );
 
   const itemsTable = renderTable(
     ['State', 'Item', 'Title'],
-    (plan.items || []).map((pi) => el('tr', {},
+    items.map((pi) => el('tr', {},
       el('td', {}, el('span', { className: stateBadgeClass(pi.state) }, pi.state || 'planned')),
       el('td', { className: 'mono' }, pi.id ? el('a', { href: `#item=${encodeURIComponent(pi.id)}` }, pi.id) : (pi.localId || '—')),
       el('td', {}, pi.title || pi.item?.title || '—'),
@@ -1429,7 +1576,7 @@ async function renderPlanDetail(id, signal) {
     'No items in plan.',
   );
 
-  mount([head, el('div', { className: 'stack' }, actionPanel, itemsTable)]);
+  mount([head, el('div', { className: 'stack' }, metaPanel, actionPanel, itemsTable)]);
 }
 
 async function renderRunDetail(id, signal) {
@@ -1562,7 +1709,10 @@ function startPolling() {
   pollTimer = setInterval(() => {
     if (document.visibilityState !== 'visible') return;
     if ($('confirm')?.open) return;
-    if (state.screen === 'settings' || state.queueFormOpen || state.route) {
+    const active = document.activeElement;
+    const typingInScreen = active && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) && $('screen')?.contains(active);
+    const hasDirtyInputs = state.screen === 'queue' && [...($('screen')?.querySelectorAll('input[type="text"]') || [])].some((inp) => inp.value.trim().length > 0);
+    if (typingInScreen || hasDirtyInputs || state.screen === 'settings' || state.queueFormOpen || state.route) {
       fetchOverview().catch(() => {});
     } else if (state.screen === 'overview' || state.screen === 'queue' || state.screen === 'runs') {
       render(false);
@@ -1573,7 +1723,9 @@ function startPolling() {
 }
 
 async function enterApp(csrf, passwordConfigured) {
+  state.epoch += 1;
   state.csrf = csrf;
+  state.authHasPassword = Boolean(passwordConfigured);
   $('login').hidden = true;
   $('app').hidden = false;
   $('signout').hidden = !passwordConfigured;
@@ -1598,15 +1750,7 @@ async function boot() {
   });
 
   const cfg = await api('/api/auth/config');
-  try {
-    const sess = await api('/api/auth/session');
-    if (sess?.authenticated) {
-      await enterApp(sess.csrf_token || '', cfg.password);
-      return;
-    }
-  } catch { /* show login */ }
-
-  showLogin('');
+  state.authHasPassword = Boolean(cfg.password);
   $('login-form').onsubmit = async (e) => {
     e.preventDefault();
     $('login-error').textContent = '';
@@ -1622,6 +1766,16 @@ async function boot() {
     try { await api('/api/auth/logout', { method: 'POST', body: {} }); } catch { /* ignore */ }
     showLogin('');
   };
+
+  try {
+    const sess = await api('/api/auth/session');
+    if (sess?.authenticated) {
+      await enterApp(sess.csrf_token || '', cfg.password);
+      return;
+    }
+  } catch { /* show login */ }
+
+  showLogin('');
 }
 
 // Re-bind signout even when auto-entered via open loopback session

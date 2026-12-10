@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../config.mjs';
 import { loadRoster } from '../models.mjs';
@@ -65,11 +66,23 @@ async function mapLimit(items, concurrency, fn) {
   return out;
 }
 
-async function readJsonIfExistsAsync(file) {
+const PREFIX_WORKER_URL = new URL('./git-prefix-worker.mjs', import.meta.url);
+
+async function readJsonBoundedAsync(file, limit = 1024 * 1024, label = 'record') {
+  let st;
+  try {
+    st = await fsp.stat(file);
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw new OrchError(`unreadable ${label} ${file}`, 'record-unreadable');
+  }
+  if (!st.isFile() || st.size > limit) {
+    throw new OrchError(`${label} exceeds read limit`, 'record-unreadable');
+  }
   try {
     return JSON.parse(await fsp.readFile(file, 'utf8'));
   } catch {
-    return null;
+    throw new OrchError(`unreadable ${label} ${file}`, 'record-unreadable');
   }
 }
 
@@ -141,26 +154,28 @@ export async function startGui(options = {}) {
   const sessions = new Sessions(options.now);
   const jobs = new Map();
   let closed = false;
-  const igmCache = { at: 0, url: '', value: null, pending: null };
+  const igmCache = { at: 0, url: '', value: null, pending: null, pendingUrl: '' };
   const runsCache = { at: 0, limit: 0, value: null };
-  const wtMetaCache = { at: 0, value: null };
+  const wtMetaCache = { at: 0, value: null, pending: null };
   const wtDirtyCache = new Map();
   const wtPrefixCache = new Map();
+  const wtPrefixInflight = new Map();
   const wtDirtyInflight = new Set();
   const IGM_TTL_MS = 10000;
   const RUNS_TTL_MS = 1500;
   const WT_META_TTL_MS = 2000;
-  const WT_PREFIX_TTL_MS = 60000;
+  const WT_PREFIX_TTL_MS = 300000;
   const WT_DIRTY_TTL_MS = 30000;
   const allowedHosts = new Set(['localhost', '127.0.0.1', '[::1]', host, ...(options.allowedHosts ?? [])].map((h) => String(h).toLowerCase()));
 
   const settingsNow = () => readSettings(store);
 
   function refreshIgm(s) {
-    if (closed || igmCache.pending) return igmCache.pending;
+    if (closed) return Promise.resolve(null);
     const url = s.igmUrl;
+    if (igmCache.pending && igmCache.pendingUrl === url) return igmCache.pending;
     const client = options.igm ?? new IgmClient({ baseUrl: url, keyEnv: s.igmKeyEnv });
-    igmCache.pending = Promise.resolve()
+    const p = Promise.resolve()
       .then(() => client.status())
       .then((v) => v, (e) => ({ error: String(e?.message || e) }))
       .then((v) => {
@@ -171,8 +186,15 @@ export async function startGui(options = {}) {
         }
         return v;
       })
-      .finally(() => { igmCache.pending = null; });
-    return igmCache.pending;
+      .finally(() => {
+        if (igmCache.pending === p) {
+          igmCache.pending = null;
+          igmCache.pendingUrl = '';
+        }
+      });
+    igmCache.pending = p;
+    igmCache.pendingUrl = url;
+    return p;
   }
 
   function igmStatus() {
@@ -203,37 +225,59 @@ export async function startGui(options = {}) {
     if (!bypassCache && wtMetaCache.value && Date.now() - wtMetaCache.at < WT_META_TTL_MS) {
       return wtMetaCache.value;
     }
-    const dir = path.join(cfg.stateRoot, 'worktrees');
-    let files;
-    try {
-      files = (await fsp.readdir(dir)).filter((f) => f.endsWith('.json') && !f.startsWith('.')).sort();
-    } catch {
-      return [];
-    }
-    const items = await mapLimit(files, 16, async (f) => {
-      const r = await readJsonIfExistsAsync(path.join(dir, f));
-      if (!r || !r.id) return null;
-      let resource = null;
-      try { resource = await readJsonIfExistsAsync(resourceFile(cfg, r.id)); } catch { resource = null; }
-      const removedAt = (resource?.state === 'removed' ? resource.removed_at : r.removed_at) || null;
-      const exists = r.path ? await fsp.access(r.path).then(() => true, () => false) : false;
-      return { r, resource, removedAt, exists };
+    if (!bypassCache && wtMetaCache.pending) return wtMetaCache.pending;
+    const load = (async () => {
+      const dir = path.join(cfg.stateRoot, 'worktrees');
+      let files;
+      try {
+        files = (await fsp.readdir(dir)).filter((f) => f.endsWith('.json') && !f.startsWith('.')).sort();
+      } catch (e) {
+        if (e.code === 'ENOENT') return [];
+        throw new OrchError(`unreadable worktrees directory ${dir}`, 'record-unreadable');
+      }
+      const items = await mapLimit(files, 16, async (f) => {
+        const r = await readJsonBoundedAsync(path.join(dir, f), 1024 * 1024, 'worktree');
+        if (!r || !r.id) return null;
+        const resource = await readJsonBoundedAsync(resourceFile(cfg, r.id), 1024 * 1024, 'resource');
+        const removedAt = (resource?.state === 'removed' ? resource.removed_at : r.removed_at) || null;
+        const exists = r.path ? await fsp.access(r.path).then(() => true, () => false) : false;
+        return { r, resource, removedAt, exists };
+      });
+      const out = items.filter(Boolean);
+      if (!closed) {
+        wtMetaCache.at = Date.now();
+        wtMetaCache.value = out;
+      }
+      return out;
+    })().finally(() => {
+      if (wtMetaCache.pending === load) wtMetaCache.pending = null;
     });
-    const out = items.filter(Boolean);
-    if (!closed) {
-      wtMetaCache.at = Date.now();
-      wtMetaCache.value = out;
-    }
-    return out;
+    if (!bypassCache) wtMetaCache.pending = load;
+    return load;
   }
 
-  function cachedGitPrefix(repo, baseline) {
+  function cachedGitPrefixAsync(repo, baseline) {
     const key = `${repo}\0${baseline}`;
     const cached = wtPrefixCache.get(key);
-    if (cached && Date.now() - cached.at < WT_PREFIX_TTL_MS) return cached.prefix;
-    const prefix = hardenedGitPrefix(repo, baseline);
-    if (!closed) wtPrefixCache.set(key, { prefix, at: Date.now() });
-    return prefix;
+    if (cached && Date.now() - cached.at < WT_PREFIX_TTL_MS) return Promise.resolve(cached.prefix);
+    const inflight = wtPrefixInflight.get(key);
+    if (inflight) return inflight;
+    const p = new Promise((resolve) => {
+      let settled = false;
+      const w = new Worker(PREFIX_WORKER_URL, { workerData: { repo, baseline } });
+      w.unref();
+      w.once('message', (prefix) => {
+        settled = true;
+        if (!closed) wtPrefixCache.set(key, { prefix, at: Date.now() });
+        resolve(prefix);
+      });
+      w.once('error', () => { if (!settled) { settled = true; resolve(null); } });
+      w.once('exit', () => { if (!settled) { settled = true; resolve(null); } });
+    }).finally(() => {
+      if (wtPrefixInflight.get(key) === p) wtPrefixInflight.delete(key);
+    });
+    wtPrefixInflight.set(key, p);
+    return p;
   }
 
   function refreshWtDirty(staleRows) {
@@ -246,9 +290,7 @@ export async function startGui(options = {}) {
         let dirty = null;
         try {
           if (!closed && typeof r.baseline === 'string' && r.baseline && r.repo && r.path) {
-            await new Promise((resolve) => { const t = setTimeout(resolve, 5); t.unref?.(); });
-            if (closed) return;
-            const prefix = cachedGitPrefix(r.repo, r.baseline);
+            const prefix = await cachedGitPrefixAsync(r.repo, r.baseline);
             if (prefix !== null && !closed) {
               const st = await git([...prefix, 'status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: r.path, env: hardenedGitEnv(), timeoutMs: 8000 });
               dirty = st.ok ? splitZ(st.stdout).length : null;
@@ -900,8 +942,10 @@ export async function startGui(options = {}) {
       closed = true;
       wtDirtyCache.clear();
       wtPrefixCache.clear();
+      wtPrefixInflight.clear();
       wtMetaCache.at = 0;
       wtMetaCache.value = null;
+      wtMetaCache.pending = null;
       return new Promise((resolve) => { server.close(() => { store.close(); resolve(); }); server.closeAllConnections?.(); });
     },
   };

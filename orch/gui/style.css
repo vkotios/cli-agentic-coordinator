@@ -160,6 +160,10 @@ pre {
   color: var(--accent-ink);
   font-weight: 600;
 }
+.tab.active:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
 
 .tab-count {
   font-size: 11px;
@@ -243,6 +247,13 @@ pre {
   background: var(--surface);
   font-size: 13px;
 }
+#notice:empty {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  height: 0;
+  overflow: hidden;
+}
 #notice.ok { border-color: #2f5742; background: #13221a; color: var(--accent); }
 #notice.error { border-color: #633432; background: var(--danger-bg); color: var(--danger); }
 
@@ -259,6 +270,8 @@ pre {
   font-size: 20px;
   font-weight: 600;
   letter-spacing: -0.02em;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .status-line {
   display: flex;
@@ -573,7 +586,7 @@ tbody tr:hover { background: rgba(255, 255, 255, 0.015); }
   font-size: 12px;
   color: var(--muted);
 }
-.mini-row:first-of-type { border-top: 0; padding-top: 0; }
+.panel-head + .mini-row { border-top: 0; padding-top: 0; }
 
 .kv-grid {
   display: grid;

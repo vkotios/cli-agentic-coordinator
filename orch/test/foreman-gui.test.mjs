@@ -782,7 +782,7 @@ test('GET /api/runs honors ?limit and returns newest first with total count', as
   assert.deepEqual(res.json.runs.map((r) => r.id), [runIds[4], runIds[3]]);
 });
 
-test('GET /api/worktrees supports ?scope=active and returns counts non-blockingly', async (t) => {
+test('GET /api/worktrees supports ?scope=active, returns counts and status_pending non-blockingly', async (t) => {
   const { base } = await withGui(t, 'wt-scope', {
     setup: async (root) => {
       const wtDir = path.join(root, 'worktrees');
@@ -806,6 +806,7 @@ test('GET /api/worktrees supports ?scope=active and returns counts non-blockingl
   assert.equal(active.status, 200, active.text);
   assert.deepEqual(active.json.counts, { active: 1, missing: 1, removed: 1, total: 3 });
   assert.deepEqual(active.json.worktrees.map((w) => w.id), ['wt-active']);
+  assert.equal(active.json.status_pending, true);
 
   const all = await b.get('/api/worktrees');
   assert.equal(all.status, 200, all.text);
@@ -820,7 +821,7 @@ test('GET /api/overview includes resource counts and does not stall on slow igm.
       const timer = setTimeout(() => {
         resolve({ active: 1, max: 3 });
         resolveIgm();
-      }, 1100);
+      }, 1500);
       timer.unref?.();
     }),
   };
@@ -843,7 +844,7 @@ test('GET /api/overview includes resource counts and does not stall on slow igm.
   const first = await b.get('/api/overview');
   const elapsed = Date.now() - t0;
   assert.equal(first.status, 200, first.text);
-  assert.ok(elapsed < 1050, `overview stalled for ${elapsed}ms on slow IGM`);
+  assert.ok(elapsed < 1300, `overview stalled for ${elapsed}ms on slow IGM`);
   assert.equal(first.json.igm.pending, true);
   assert.deepEqual(first.json.resources, { claims: 1, worktrees_active: 0, worktrees_total: 0, active_runs: 0 });
 
