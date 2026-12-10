@@ -28,18 +28,46 @@ import { fileURLToPath } from 'node:url';
 import { OrchError } from './errors.mjs';
 import { topLevel } from './git.mjs';
 import { discoverEntrypoints, planBlock, targetProblem, utf8Text } from './instructions.mjs';
+import { planManagedToml } from './managed-toml.mjs';
 
 export const KIT_ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
 const fwd = (p) => p.replace(/\\/g, '/');
 
 export const GUARD_PATH = path.join(KIT_ROOT, 'hooks', 'guard.mjs');
+export const GUARD_VIBE_PATH = path.join(KIT_ROOT, 'hooks', 'guard-vibe.mjs');
 export const ORCH_BIN_PATH = path.join(KIT_ROOT, 'orch', 'bin', 'orch.mjs');
 /** Claude Code tools the guard inspects (commands, plus .env paths for the file tools). */
 export const CLAUDE_TOOLS = ['Bash', 'PowerShell', 'Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
 export const CLAUDE_MATCHER = CLAUDE_TOOLS.join('|');
 export const CODEX_TOOLS = ['Bash'];
 export const CODEX_MATCHER = '^Bash$';
+export const MUSE_TOOLS = ['bash', 'powershell', 'read_file', 'edit_file', 'write_file'];
+export const MUSE_MATCHER = MUSE_TOOLS.join('|');
 export const GUARD_COMMAND = `node "${fwd(GUARD_PATH)}"`;
+
+/**
+ * Build the two Vibe TOML block bodies from kit paths.
+ * @param {string} orchPath  Forward-slash path to orch.mjs
+ * @param {string} guardPath Forward-slash path to guard-vibe.mjs
+ * @returns {[string, string][]} [['.vibe/config.toml', body], ['.vibe/hooks.toml', body]]
+ */
+export function vibeBlocks(orchPath, guardPath) {
+  if (/['\r\n]/.test(orchPath)) throw new OrchError('kit path contains a single quote or line break — cannot be written into a TOML literal string', 'bad-kit-path');
+  if (/['\r\n]/.test(guardPath)) throw new OrchError('kit path contains a single quote or line break — cannot be written into a TOML literal string', 'bad-kit-path');
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(orchPath)) throw new OrchError('kit path contains a control character — cannot be written into a TOML literal string', 'bad-kit-path');
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(guardPath)) throw new OrchError('kit path contains a control character — cannot be written into a TOML literal string', 'bad-kit-path');
+  if (/["$`%]/.test(guardPath)) throw new OrchError('guard path contains a shell-significant character — cannot be placed in a shell command', 'bad-kit-path');
+  const configBody = ['[[mcp_servers]]', 'name = "orch"', 'transport = "stdio"', 'command = "node"', `args = ['${orchPath}', 'mcp']`, 'startup_timeout_sec = 30', 'tool_timeout_sec = 120'].join('\n');
+  const hooksBody = ['[[hooks]]', 'name = "orch-guard"', 'type = "pre_tool"', 'match = "*"', 'strict = true', 'timeout = 20', `command = 'node "${guardPath}"'`].join('\n');
+  return [['.vibe/config.toml', configBody], ['.vibe/hooks.toml', hooksBody]];
+}
+export function hooksPathFor(harness) {
+  if (harness === 'claude') return '.claude/settings.json';
+  if (harness === 'codex') return '.codex/hooks.json';
+  if (harness === 'vibe') return '.vibe/hooks.toml';
+  if (harness === 'muse') return '.muse/hooks.json';
+  return null;
+}
 export const MANIFEST = '.orch-adopt.json';
 
 /** Copied files: kit source -> repo-relative destination. `{{KIT}}` is rendered. */
@@ -231,6 +259,7 @@ export async function planAdopt(repoArg, opts = {}) {
       if (!isObj(m) || !isObj(m.files)) throw new Error('no "files" object');
       if (m.mcp_harnesses !== undefined && (!Array.isArray(m.mcp_harnesses) || m.mcp_harnesses.some(h => !['claude', 'copilot', 'muse'].includes(h)))) throw new Error('invalid MCP harness ownership');
       if (m.blocks !== undefined && !isObj(m.blocks)) throw new Error('invalid "blocks" object');
+      if (m.toml_blocks !== undefined && !isObj(m.toml_blocks)) throw new Error('invalid "toml_blocks" object');
       if (m.schema !== undefined && m.schema !== 1 && m.schema !== 2) throw new Error('unsupported manifest schema');
       for (const [rel, entry] of Object.entries(m.blocks || {})) {
         const b = /** @type {any} */ (entry);
@@ -239,7 +268,12 @@ export async function planAdopt(repoArg, opts = {}) {
           throw new Error(`invalid managed block record for ${rel}`);
         }
       }
-      manifest = { ...m, files: { ...m.files }, blocks: { ...(m.blocks || {}) }, mcp_entry: m.mcp_entry ?? null };
+      for (const [rel, shaValue] of Object.entries(m.toml_blocks || {})) {
+        if (typeof shaValue !== 'string' || !/^[a-f0-9]{64}$/.test(shaValue)) {
+          throw new Error(`invalid toml_block SHA for ${rel}`);
+        }
+      }
+      manifest = { ...m, files: { ...m.files }, blocks: { ...(m.blocks || {}) }, ...(m.toml_blocks ? { toml_blocks: { ...m.toml_blocks } } : {}), mcp_entry: m.mcp_entry ?? null };
     } catch (e) {
       manifestBad = true;
       items.push({ path: MANIFEST, action: 'refused', detail: `the adopt manifest is unreadable (${e.message}); fix or remove it by hand` });
@@ -252,7 +286,8 @@ export async function planAdopt(repoArg, opts = {}) {
 
   const readiness = discoverEntrypoints(repo, given, harnesses, opts, manifest.blocks);
   const discoverySignature = JSON.stringify(readiness);
-  const reserved = new Set([MANIFEST, '.claude/settings.json', '.codex/hooks.json', '.mcp.json',
+  const reserved = new Set([MANIFEST, '.claude/settings.json', '.codex/hooks.json', '.muse/hooks.json', '.mcp.json',
+    '.vibe/config.toml', '.vibe/hooks.toml',
     ...COPIES.map(([, rel]) => rel), ...PAYLOAD_COPIES.map(([, rel]) => rel)].map((rel) => rel.toLowerCase()));
   for (const route of readiness) {
     if (reserved.has(route.path.toLowerCase())) throw new OrchError('instruction target collides with a reserved managed file', 'bad-instruction-file');
@@ -347,17 +382,51 @@ export async function planAdopt(repoArg, opts = {}) {
     }),
   );
 
-  // 5. the manifest: every copy adopt wrote, or found identical to its own output
+  // 5. Muse hook (project .muse/hooks.json; Muse uses the same guard as Claude Code).
+  if (harnesses.includes('muse')) items.push(
+    planJson(repo, '.muse/hooks.json', (obj) => mergePreToolUse(obj, MUSE_MATCHER, MUSE_TOOLS, { type: 'command', command: GUARD_COMMAND, timeout: 20 }, { roots, update }), {
+      newFileExtra: { schema_version: 1 },
+    }),
+  );
+
+  // 6. Vibe managed TOML blocks
+  if (harnesses.includes('vibe')) {
+    let vibePairs;
+    try {
+      vibePairs = vibeBlocks(fwd(ORCH_BIN_PATH), fwd(GUARD_VIBE_PATH));
+    } catch (e) {
+      if (e instanceof OrchError && e.code === 'bad-kit-path') {
+        items.push({ path: '.vibe/config.toml', action: 'refused', detail: e.message });
+        items.push({ path: '.vibe/hooks.toml', action: 'refused', detail: e.message });
+      } else throw e;
+    }
+    if (vibePairs) {
+      for (const [rel, body] of vibePairs) {
+        const problem = targetProblem(repo, rel);
+        if (problem) { items.push({ path: rel, action: 'refused', detail: problem }); continue; }
+        const file = path.join(repo, rel);
+        let text = null;
+        try { if (fs.existsSync(file)) text = utf8Text(fs.readFileSync(file)); }
+        catch (e) { items.push({ path: rel, action: 'refused', detail: e.message }); continue; }
+        const plan = planManagedToml(text, body, { recordedSha: manifest.toml_blocks?.[rel], update });
+        const item = { path: rel, action: plan.action, detail: plan.detail, content: plan.content, before: text ?? undefined, tomlRecord: { path: rel, sha: plan.sha } };
+        items.push(item);
+      }
+    }
+  }
+
+  // 6. the manifest: every copy adopt wrote, or found identical to its own output
   const manifestContent = (successful) => {
-    const files = { ...manifest.files }, blocks = { ...manifest.blocks };
+    const files = { ...manifest.files }, blocks = { ...manifest.blocks }, toml_blocks = { ...manifest.toml_blocks };
     for (const it of successful) {
       if (it.record) files[it.path] = it.record;
       if (it.blockRecord) blocks[it.path] = it.blockRecord;
+      if (it.tomlRecord) toml_blocks[it.path] = it.tomlRecord.sha;
     }
     const mcpDone = successful.some((it) => it.path === '.mcp.json');
     return JSON.stringify({ ...manifest, tool: 'orch adopt', schema: 2, kit: fwd(KIT_ROOT),
       previous_kits: [...new Set(roots.map(fwd).filter((r) => r !== fwd(KIT_ROOT)))].sort(),
-      files: sortKeys(files), blocks: sortKeys(blocks), mcp_entry: mcpDone ? mcpRecord : manifest.mcp_entry, ...(mcpDone ? { mcp_harnesses: mcpHarnesses } : {}) }, null, 2) + '\n';
+      files: sortKeys(files), blocks: sortKeys(blocks), ...(Object.keys(toml_blocks).length ? { toml_blocks: sortKeys(toml_blocks) } : {}), mcp_entry: mcpDone ? mcpRecord : manifest.mcp_entry, ...(mcpDone ? { mcp_harnesses: mcpHarnesses } : {}) }, null, 2) + '\n';
   };
   if (!manifestBad) {
     const next = manifestContent(items.filter((i) => ['create', 'update', 'unchanged'].includes(i.action)));
@@ -368,6 +437,10 @@ export async function planAdopt(repoArg, opts = {}) {
   for (const route of readiness) {
     const entry = items.find((i) => i.path === route.path);
     if (route.harness === 'copilot' || route.harness === 'muse') route.mcp = mcpItem && ['create', 'update', 'unchanged'].includes(mcpItem.action) ? 'planned-unqualified' : 'not-confirmed';
+    if (route.harness === 'vibe') {
+      const vibeConfigItem = items.find((i) => i.path === '.vibe/config.toml');
+      route.mcp = vibeConfigItem && ['create', 'update', 'unchanged'].includes(vibeConfigItem.action) ? 'planned-unqualified' : 'not-confirmed';
+    }
     const readyActions = ['create', 'update', 'unchanged'];
     if (!readyActions.includes(entry.action)) route.warnings.push(`bootstrap ${entry.action}`);
     if (items.some((i) => ['stale', 'conflict', 'refused'].includes(i.action))) route.warnings.push('adoption contains stale, conflicting or refused items');
@@ -468,11 +541,11 @@ export async function cmdAdopt(args, io, opts = {}) {
     readiness: plan.readiness.map((r) => ({ ...r, instructions: blocked.length ? 'partial' : r.instructions,
       ...(r.mcp ? { mcp: blocked.length || r.mcp === 'not-confirmed' ? 'not-confirmed' : dryRun ? 'planned-unqualified' : 'configured-unqualified' } : {}),
       hooks: r.hooks === 'not-installed' ? r.hooks : blocked.length ? 'not-confirmed'
-        : plan.items.find((i) => i.path === (r.harness === 'claude' ? '.claude/settings.json' : '.codex/hooks.json'))?.action === 'stale'
+        : plan.items.find((i) => i.path === hooksPathFor(r.harness))?.action === 'stale'
           ? 'stale-unqualified' : dryRun ? 'planned-unqualified' : r.hooks })),
     wrote: written.length ? `${written.length} file(s)` : dryRun || blocked.length ? 'nothing' : '0 file(s)',
     written,
-    items: plan.items.map(({ content, before, record, blockRecord, ...rest }) => rest),
+    items: plan.items.map(({ content, before, record, blockRecord, tomlRecord, ...rest }) => rest),
     blocked: blocked.map((b) => b.path),
     aborted_changed_since_plan: aborted,
     write_errors: writeErrors,

@@ -95,7 +95,7 @@ export function requireClaim(cfg, wp, by, expectedToken = undefined) {
 
 export async function cmdClaim(cfg, args, io) {
   const wp = (args._ || [])[0];
-  if (!wp) throw new OrchError('usage: orch claim <WP> --by <claude-code|codex|opencode|vibe|copilot|muse|owner> [--session <label>] [--note <text>]', 'missing-arg');
+  if (!wp) throw new OrchError('usage: orch claim <WP> --by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman> [--session <label>] [--note <text>]', 'missing-arg');
   const key = wpKey(wp);
   const by = assertClaimant(args.by);
   const rec = {
@@ -136,7 +136,7 @@ export async function cmdClaim(cfg, args, io) {
 
 export async function cmdRelease(cfg, args, io) {
   const wp = (args._ || [])[0];
-  if (!wp) throw new OrchError('usage: orch release <WP> --by <claude-code|codex|opencode|vibe|copilot|muse|owner> [--force --reason <text>]', 'missing-arg');
+  if (!wp) throw new OrchError('usage: orch release <WP> --by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman> [--force --reason <text>]', 'missing-arg');
   const key = wpKey(wp);
   const by = assertClaimant(args.by);
   const force = !!args.force;

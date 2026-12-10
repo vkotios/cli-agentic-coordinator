@@ -1,0 +1,133 @@
+// Guard adapter for Mistral Vibe (hooks/guard-vibe.mjs). Vibe's pre_tool hook contract (Vibe 2.26.0 shipped docs):
+//   stdin  {"hook_event_name":"pre_tool","tool_name":"file_system.bash","tool_input":{...},"cwd":"...", ...}
+//   pass   exit 0 and empty stdout
+//   deny   exit 0 and stdout {"decision":"deny","reason":"<text>"}
+//   other  any non-zero exit, timeout or non-JSON stdout is a failure; with `strict = true` in hooks.toml a failure denies.
+// Vibe ignores the Claude-shaped output of hooks/guard.mjs, so this adapter prints Vibe's own shape.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { KIT } from './helpers.mjs';
+
+const GUARD = path.resolve(KIT, '..', 'hooks', 'guard-vibe.mjs');
+
+function hook(input, { raw = null } = {}) {
+  const r = spawnSync(process.execPath, [GUARD], { input: raw ?? JSON.stringify(input), encoding: 'utf8', cwd: KIT, windowsHide: true, timeout: 30000 });
+  const out = (r.stdout || '').trim();
+  return { status: r.status, stdout: out, stderr: r.stderr || '', decision: out ? JSON.parse(out) : null };
+}
+
+const pre = (tool_name, tool_input, extra = {}) => ({
+  hook_event_name: 'pre_tool', session_id: 's', parent_session_id: null, transcript_path: 'x', cwd: KIT, tool_name, tool_call_id: 'call_1', tool_input, ...extra,
+});
+const DIRECT = 'codex exec "do it"';
+
+test('vibe guard: a direct worker launch is denied in every shell tool Vibe can report, with exit 0', () => {
+  for (const tool of ['file_system.bash', 'bash', 'git_bash', 'powershell', 'process_start', 'File_System.Bash']) {
+    const r = hook(pre(tool, { command: DIRECT }));
+    assert.equal(r.status, 0, tool);
+    assert.equal(r.decision?.decision, 'deny', tool);
+    assert.match(r.decision.reason, /orch/i, tool);
+    assert.equal(Object.keys(r.decision).sort().join(), 'decision,reason', 'only the fields Vibe defines');
+  }
+});
+
+test('vibe guard: an ordinary command and unrelated tools pass with empty output', () => {
+  /** @type {Array<[string, object]>} */
+  const cases = [['file_system.bash', { command: 'git status' }], ['bash', { command: 'node --version' }], ['orch_run', { cli: 'codex' }], ['file_system.read_file', { file_path: 'src/a.mjs' }], ['mystery_tool', {}]];
+  for (const [tool, input] of cases) {
+    const r = hook(pre(tool, input));
+    assert.equal(r.status, 0, tool);
+    assert.equal(r.stdout, '', tool);
+  }
+});
+
+test('vibe guard: secret .env files are protected through file_path, and .env.example is not', () => {
+  for (const tool of ['file_system.read_file', 'file_system.write_file', 'file_system.search_replace', 'read_file', 'write_file', 'edit']) {
+    const bad = hook(pre(tool, { file_path: 'config/.env' }));
+    assert.equal(bad.decision?.decision, 'deny', tool);
+    assert.equal(hook(pre(tool, { file_path: 'config/.env.example' })).stdout, '', tool);
+  }
+});
+
+test('vibe guard: only pre_tool events are judged', () => {
+  for (const event of ['post_tool', 'post_agent', 'something_else']) {
+    assert.equal(hook(pre('file_system.bash', { command: DIRECT }, { hook_event_name: event })).stdout, '', event);
+  }
+});
+
+test('vibe guard: the destructive-command rules apply too', () => {
+  const r = hook(pre('file_system.bash', { command: 'git reset --hard HEAD~1' }));
+  assert.equal(r.decision?.decision, 'deny');
+});
+
+test('vibe guard: a payload it cannot read fails loudly (non-zero exit, nothing on stdout) so strict = true denies', () => {
+  for (const raw of ['not json', '', '{"tool_name":']) {
+    const r = hook(null, { raw });
+    assert.notEqual(r.status, 0, JSON.stringify(raw));
+    assert.equal(r.stdout, '', JSON.stringify(raw));
+    assert.ok(r.stderr.trim().length > 0, 'a reason on stderr');
+  }
+});
+
+test('vibe guard: a file tool may carry its path as file_path or path', () => {
+  for (const tool of ['file_system.read_file', 'write_file', 'edit']) {
+    assert.equal(hook(pre(tool, { path: 'cfg/.env' })).decision?.decision, 'deny', `${tool} path`);
+    assert.equal(hook(pre(tool, { path: 'cfg/.env.example' })).stdout, '', `${tool} path example`);
+  }
+});
+
+test('vibe guard: the full command line is judged, including an args array', () => {
+  const r = hook(pre('process_start', { command: 'codex', args: ['exec', 'do it'] }));
+  assert.equal(r.decision?.decision, 'deny');
+  assert.equal(hook(pre('process_start', { command: 'git', args: ['status'] })).stdout, '');
+});
+
+test('vibe guard: a shell tool without a usable command string is denied, not passed', () => {
+  for (const input of [{}, { command: 42 }, { command: '' }, { command: null }]) {
+    const r = hook(pre('file_system.bash', input));
+    assert.equal(r.status, 0, JSON.stringify(input));
+    assert.equal(r.decision?.decision, 'deny', JSON.stringify(input));
+    assert.match(r.decision.reason, /command/i);
+  }
+});
+
+test('vibe guard: every path-carrying field of a file tool is judged, not just the first one present', () => {
+  for (const input of [{ file_path: 'a.txt', path: 'cfg/.env' }, { file_path: 'cfg/.env', path: 'a.txt' }]) {
+    assert.equal(hook(pre('file_system.read_file', input)).decision?.decision, 'deny', JSON.stringify(input));
+  }
+  assert.equal(hook(pre('read_file', { file_path: 'a.txt', path: 'b.txt' })).stdout, '');
+});
+
+test('vibe guard: a tool_input.args that is present but not an array of strings is denied, never silently dropped', () => {
+  for (const args of ['status', ['exec', 5], { a: 1 }, [null]]) {
+    const r = hook(pre('process_start', { command: 'git', args }));
+    assert.equal(r.status, 0, JSON.stringify(args));
+    assert.equal(r.decision?.decision, 'deny', JSON.stringify(args));
+    assert.match(r.decision.reason, /args/i);
+  }
+  assert.equal(hook(pre('process_start', { command: 'git', args: [] })).stdout, '', 'an empty array is fine');
+});
+
+test('vibe guard: output is pure ASCII and one line, whatever the input contains', () => {
+  const r = hook(pre('file_system.bash', { command: `${DIRECT} # café → x` }));
+  assert.equal(r.decision?.decision, 'deny');
+  assert.match(r.stdout, /^[\x20-\x7e]+$/);
+});
+
+test('vibe guard: argv elements keep their boundaries when the command line is rebuilt for the rules', () => {
+  for (const input of [
+    { command: 'C:\\Program Files\\Tools\\codex.exe', args: ['exec', 'do it'] },
+    { command: 'codex', args: ['exec', 'help me fix this bug'] },
+    { command: 'vibe', args: ['line 1\nline 2', '-p'] },
+  ]) {
+    assert.equal(hook(pre('process_start', input)).decision?.decision, 'deny', JSON.stringify(input));
+  }
+  for (const input of [
+    { command: 'git', args: ['commit', '-m', 'fix: help text; update'] },
+    { command: 'C:\\Program Files\\Git\\bin\\git.exe', args: ['status'] },
+  ]) {
+    assert.equal(hook(pre('process_start', input)).stdout, '', JSON.stringify(input));
+  }
+});

@@ -347,11 +347,62 @@ adopted Muse requirements remain in the shared server when another harness is ad
 
 The adopter does not grant native workspace trust, inspect global MCP settings,
 resolve every nested/native configuration override, register a global server or
-install Copilot/Muse hooks. Inspect effective native discovery and trust before
+install Copilot hooks (Muse and Vibe guard hooks are described in the next
+section). Inspect effective native discovery and trust before
 use. MCP readiness is `configured-unqualified` after installation. Health keeps
 `repository-controller-profile-unqualified` visible even with a successful
 fixed-step lifecycle receipt: that receipt covers only its observed trial tool
 profile. Adoption makes no model call and grants no task-launch permission.
+
+## Vibe and Muse as orchestrators: guard hooks and trust
+
+So that a Vibe or Muse session can run as the orchestrator of an adopted repository
+(use the `orch` MCP tools and obey the same guard as Claude Code and Codex),
+adoption installs the pieces each CLI reads:
+
+| Harness | Installed | Guard |
+|---|---|---|
+| `--harness vibe` | `.vibe/config.toml` (the `orch` MCP server) and `.vibe/hooks.toml` (a `pre_tool` hook) | `hooks/guard-vibe.mjs`, `strict = true` |
+| `--harness muse` | `.muse/hooks.json` (a `PreToolUse` hook) next to the existing `.mcp.json` entry | `hooks/guard.mjs` (lower-case Muse tool names) |
+
+Vibe's two TOML files are edited only between a pair of marker lines
+(`# >>> orch (managed block, do not edit) >>>` ... `# <<< orch <<<`). Every other byte,
+including a BOM and the file's line endings, stays as the owner wrote it. A repeat
+run changes nothing, an edited block is a conflict (never replaced), damaged or
+duplicated markers are refused, and a block adopt wrote earlier that is now behind is
+`stale` until an explicit `--update`. The manifest keeps one hash per block
+(`toml_blocks`). Nothing is written if any item is a conflict or refusal.
+
+Both hooks are installed as `configured-unqualified`: nothing here proves the CLI loads
+the file or enforces a deny, which only a live controller trial can show.
+
+Things to know before relying on them:
+
+- **Trust.** Vibe loads project config, hooks and `AGENTS.md` only for a trusted folder;
+  `vibe -p` without `--trust` (or a `trusted_folders.toml` entry) skips them silently, so
+  the orch tools and the guard are both missing. Muse loads project rules and hooks after
+  workspace trust (`--trust-workspace` per run, or a saved trust decision); headless
+  without trust it only prints a warning.
+- **Fail-open vs fail-closed.** Vibe lets a tool run when a hook crashes, times out or
+  prints something unreadable, unless the hook sets `strict = true`; the installed hook does,
+  and `guard-vibe.mjs` exits non-zero on an unreadable payload so that case is denied.
+  A Muse hooks file that is malformed is dropped with only a warning, which silently loses
+  the guard: check the startup warning.
+- **Vibe reads only `AGENTS.md`.** A repository's `CLAUDE.md` is invisible to it.
+- **Environment.** Both CLIs start MCP servers with a trimmed environment and Vibe's
+  hook may run under `cmd.exe`, Git Bash or PowerShell, so the generated commands use forward
+  slashes, `node "<path>"` and literal values. A kit path containing a single quote cannot
+  be written into Vibe's TOML literal strings.
+- **Scope of the guard.** It judges shell command text and `.env` paths for the read, write
+  and edit tools. It does not judge search/grep/list tools, and it is not a sandbox.
+- **Names.** Vibe publishes MCP tools as `<server>_<tool>` (`orch_run`); Muse as
+  `mcp__<server>__<tool>` (`mcp__orch__run`).
+- **Muse hook file schema.** `.muse/hooks.json` uses the Claude-style layout with
+  `"schema_version": 1`; that shape was inferred from the CLI's documentation and binary and
+  has not been run.
+
+The generated files contain this machine's kit path; keep them out of public commits like
+`.mcp.json`.
 
 ## Adopted repository controller qualification
 
