@@ -9,37 +9,74 @@
 <script type="module" src="/app.js"></script>
 </head>
 <body>
-<header>
-  <div><span class="eyebrow">ORCH · CONTROL PLANE</span><h1>Foreman<span class="dot">.</span></h1></div>
-  <div class="head-right"><span id="connection" class="badge">DISCONNECTED</span><button id="signout" class="secondary" type="button" hidden>Sign out</button></div>
-</header>
-
-<section id="login" aria-label="Sign in">
-  <form id="login-form" novalidate>
-    <label for="password">Password</label>
-    <div class="row"><input id="password" type="password" autocomplete="current-password" aria-describedby="login-error"><button id="login-submit" type="submit">Sign in</button></div>
-    <p id="login-error" class="error" role="alert"></p>
-  </form>
+<section id="login" aria-label="Sign in" hidden>
+  <div class="login-card">
+    <div class="brand"><h1>Foreman<span class="dot">.</span></h1></div>
+    <p class="muted">Sign in to open the control plane.</p>
+    <form id="login-form" novalidate>
+      <label class="field" for="password">Password</label>
+      <div class="login-row">
+        <input id="password" type="password" autocomplete="current-password" aria-describedby="login-error">
+        <button id="login-submit" class="primary" type="submit">Sign in</button>
+      </div>
+      <p id="login-error" class="error" role="alert"></p>
+    </form>
+  </div>
 </section>
 
-<main id="app" hidden>
-  <nav id="tabs" aria-label="Screens">
-    <button data-screen="overview" class="tab" type="button">Overview</button>
-    <button data-screen="queue" class="tab" type="button">Queue</button>
-    <button data-screen="claims" class="tab" type="button">Claims</button>
-    <button data-screen="runs" class="tab" type="button">Runs</button>
-    <button data-screen="worktrees" class="tab" type="button">Worktrees</button>
-  </nav>
-  <div id="notice" role="status"></div>
-  <div id="screen"></div>
-</main>
+<div id="app" hidden>
+  <aside id="sidebar" aria-label="Control plane navigation">
+    <div class="sidebar-top">
+      <div class="brand-bar">
+        <div class="brand"><h1>Foreman<span class="dot">.</span></h1></div>
+        <button id="nav-toggle" class="secondary mobile-only" type="button" aria-expanded="false" aria-controls="tabs">Menu</button>
+      </div>
+      <nav id="tabs" aria-label="Screens">
+        <div class="nav-group">Monitor</div>
+        <button data-screen="overview" class="tab" type="button"><span class="tab-label">Overview</span><span class="tab-count" data-badge="attention" hidden></span></button>
+        <button data-screen="activity" class="tab" type="button"><span class="tab-label">Activity</span></button>
+
+        <div class="nav-group">Work</div>
+        <button data-screen="queue" class="tab" type="button"><span class="tab-label">Queue</span><span class="tab-count" data-badge="queue" hidden></span></button>
+        <button data-screen="plans" class="tab" type="button"><span class="tab-label">Plans &amp; Goals</span><span class="tab-count" data-badge="plans" hidden></span></button>
+
+        <div class="nav-group">Resources</div>
+        <button data-screen="runs" class="tab" type="button"><span class="tab-label">Runs</span><span class="tab-count" data-badge="runs" hidden></span></button>
+        <button data-screen="claims" class="tab" type="button"><span class="tab-label">Claims</span><span class="tab-count" data-badge="claims" hidden></span></button>
+        <button data-screen="worktrees" class="tab" type="button"><span class="tab-label">Worktrees</span><span class="tab-count" data-badge="worktrees" hidden></span></button>
+
+        <div class="nav-group">Configure</div>
+        <button data-screen="projects" class="tab" type="button"><span class="tab-label">Projects</span><span class="tab-count" data-badge="projects" hidden></span></button>
+        <button data-screen="settings" class="tab" type="button"><span class="tab-label">Review &amp; Delivery</span></button>
+      </nav>
+    </div>
+
+    <div class="sidebar-foot">
+      <div id="daemon-card" class="daemon-box">
+        <div class="daemon-state"><span class="led"></span><span>Checking daemon...</span></div>
+      </div>
+      <div class="foot-meta">
+        <span id="connection" class="badge">DISCONNECTED</span>
+        <button id="signout" class="secondary" type="button" hidden>Sign out</button>
+      </div>
+    </div>
+  </aside>
+
+  <main class="workspace">
+    <div id="notice" role="status" hidden></div>
+    <div id="screen"></div>
+  </main>
+</div>
 
 <dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-text">
   <h2 id="confirm-title"></h2>
   <p id="confirm-text"></p>
   <pre id="confirm-detail" hidden></pre>
   <label id="confirm-reason-field" hidden>Reason (required, recorded)<textarea id="confirm-reason" rows="3" maxlength="500"></textarea></label>
-  <div class="dialog-actions"><button id="confirm-cancel" class="secondary" type="button" autofocus>Cancel</button><button id="confirm-accept" class="danger" type="button">Continue</button></div>
+  <div class="dialog-actions">
+    <button id="confirm-cancel" class="secondary" type="button" autofocus>Cancel</button>
+    <button id="confirm-accept" class="danger" type="button">Continue</button>
+  </div>
 </dialog>
 </body>
 </html>

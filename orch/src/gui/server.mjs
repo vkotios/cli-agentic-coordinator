@@ -7,6 +7,7 @@
 // only behind a password (HttpOnly cookie, CSRF token, Host and Origin checks, login rate limit).
 import http from 'node:http';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +15,11 @@ import { loadConfig } from '../config.mjs';
 import { loadRoster } from '../models.mjs';
 import { OrchError } from '../errors.mjs';
 import { laneOccupancy } from '../commands.mjs';
+import { paths } from '../store.mjs';
+import { evidenceIdsAsync, readArchivedAsync, readDocumentAsync } from '../archive.mjs';
+import { resourceFile } from '../resources.mjs';
+import { hardenedGitPrefix, hardenedGitEnv } from '../foreman/git.mjs';
+import { git, splitZ } from '../git.mjs';
 import { Store } from '../foreman/store.mjs';
 import { makeCall } from '../foreman/engine.mjs';
 import { foremanHolder } from '../foreman/lock.mjs';
@@ -44,6 +50,28 @@ class HttpError extends Error {
 }
 
 const isLoopback = (host) => ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host);
+
+async function mapLimit(items, concurrency, fn) {
+  const out = new Array(items.length);
+  let cursor = 0;
+  async function worker() {
+    while (cursor < items.length) {
+      const i = cursor++;
+      out[i] = await fn(items[i], i);
+    }
+  }
+  const n = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(Array.from({ length: n }, worker));
+  return out;
+}
+
+async function readJsonIfExistsAsync(file) {
+  try {
+    return JSON.parse(await fsp.readFile(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
 
 const safeDecodeParam = (raw) => {
   try {
@@ -112,17 +140,165 @@ export async function startGui(options = {}) {
   const cancelling = new Set();
   const sessions = new Sessions(options.now);
   const jobs = new Map();
-  const igmCache = { at: 0, value: null };
+  let closed = false;
+  const igmCache = { at: 0, url: '', value: null, pending: null };
+  const runsCache = { at: 0, limit: 0, value: null };
+  const wtMetaCache = { at: 0, value: null };
+  const wtDirtyCache = new Map();
+  const wtPrefixCache = new Map();
+  const wtDirtyInflight = new Set();
+  const IGM_TTL_MS = 10000;
+  const RUNS_TTL_MS = 1500;
+  const WT_META_TTL_MS = 2000;
+  const WT_PREFIX_TTL_MS = 60000;
+  const WT_DIRTY_TTL_MS = 30000;
   const allowedHosts = new Set(['localhost', '127.0.0.1', '[::1]', host, ...(options.allowedHosts ?? [])].map((h) => String(h).toLowerCase()));
 
   const settingsNow = () => readSettings(store);
 
+  function refreshIgm(s) {
+    if (closed || igmCache.pending) return igmCache.pending;
+    const url = s.igmUrl;
+    const client = options.igm ?? new IgmClient({ baseUrl: url, keyEnv: s.igmKeyEnv });
+    igmCache.pending = Promise.resolve()
+      .then(() => client.status())
+      .then((v) => v, (e) => ({ error: String(e?.message || e) }))
+      .then((v) => {
+        if (!closed && settingsNow().igmUrl === url) {
+          igmCache.at = Date.now();
+          igmCache.url = url;
+          igmCache.value = v;
+        }
+        return v;
+      })
+      .finally(() => { igmCache.pending = null; });
+    return igmCache.pending;
+  }
+
   function igmStatus() {
     const s = settingsNow();
     if (!s.igmUrl) return Promise.resolve(null);
-    if (Date.now() - igmCache.at < 4000) return Promise.resolve(igmCache.value);
-    const client = options.igm ?? new IgmClient({ baseUrl: s.igmUrl, keyEnv: s.igmKeyEnv });
-    return client.status().then((v) => v, (e) => ({ error: String(e.message || e) })).then((v) => { igmCache.at = Date.now(); igmCache.value = v; return v; });
+    const sameUrl = igmCache.url === s.igmUrl && igmCache.at > 0;
+    if (sameUrl && Date.now() - igmCache.at < IGM_TTL_MS) return Promise.resolve(igmCache.value);
+    const p = refreshIgm(s);
+    if (sameUrl) return Promise.resolve(igmCache.value);
+    let timer;
+    const budget = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ pending: true }), 800);
+      timer.unref?.();
+    });
+    return Promise.race([p, budget]).finally(() => clearTimeout(timer));
+  }
+
+  async function countActiveClaims() {
+    try {
+      const files = await fsp.readdir(path.join(cfg.stateRoot, 'claims'));
+      return files.filter((f) => f.endsWith('.json') && !f.startsWith('.')).length;
+    } catch {
+      return 0;
+    }
+  }
+
+  async function readWorktreeMetaList({ bypassCache = false } = {}) {
+    if (!bypassCache && wtMetaCache.value && Date.now() - wtMetaCache.at < WT_META_TTL_MS) {
+      return wtMetaCache.value;
+    }
+    const dir = path.join(cfg.stateRoot, 'worktrees');
+    let files;
+    try {
+      files = (await fsp.readdir(dir)).filter((f) => f.endsWith('.json') && !f.startsWith('.')).sort();
+    } catch {
+      return [];
+    }
+    const items = await mapLimit(files, 16, async (f) => {
+      const r = await readJsonIfExistsAsync(path.join(dir, f));
+      if (!r || !r.id) return null;
+      let resource = null;
+      try { resource = await readJsonIfExistsAsync(resourceFile(cfg, r.id)); } catch { resource = null; }
+      const removedAt = (resource?.state === 'removed' ? resource.removed_at : r.removed_at) || null;
+      const exists = r.path ? await fsp.access(r.path).then(() => true, () => false) : false;
+      return { r, resource, removedAt, exists };
+    });
+    const out = items.filter(Boolean);
+    if (!closed) {
+      wtMetaCache.at = Date.now();
+      wtMetaCache.value = out;
+    }
+    return out;
+  }
+
+  function cachedGitPrefix(repo, baseline) {
+    const key = `${repo}\0${baseline}`;
+    const cached = wtPrefixCache.get(key);
+    if (cached && Date.now() - cached.at < WT_PREFIX_TTL_MS) return cached.prefix;
+    const prefix = hardenedGitPrefix(repo, baseline);
+    if (!closed) wtPrefixCache.set(key, { prefix, at: Date.now() });
+    return prefix;
+  }
+
+  function refreshWtDirty(staleRows) {
+    const batch = staleRows.filter(({ r }) => !wtDirtyInflight.has(r.id));
+    if (!batch.length || closed) return;
+    for (const { r } of batch) wtDirtyInflight.add(r.id);
+    (async () => {
+      await new Promise((resolve) => { const t = setTimeout(resolve, 25); t.unref?.(); });
+      await mapLimit(batch, 2, async ({ r }) => {
+        let dirty = null;
+        try {
+          if (!closed && typeof r.baseline === 'string' && r.baseline && r.repo && r.path) {
+            await new Promise((resolve) => { const t = setTimeout(resolve, 5); t.unref?.(); });
+            if (closed) return;
+            const prefix = cachedGitPrefix(r.repo, r.baseline);
+            if (prefix !== null && !closed) {
+              const st = await git([...prefix, 'status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: r.path, env: hardenedGitEnv(), timeoutMs: 8000 });
+              dirty = st.ok ? splitZ(st.stdout).length : null;
+            }
+          }
+        } catch {
+          dirty = null;
+        } finally {
+          wtDirtyInflight.delete(r.id);
+        }
+        if (!closed) wtDirtyCache.set(r.id, { dirty, checkedAt: Date.now() });
+      });
+    })().catch(() => {});
+  }
+
+  async function listRecentRunsFast(limit) {
+    if (runsCache.value && runsCache.limit === limit && Date.now() - runsCache.at < RUNS_TTL_MS) {
+      return runsCache.value;
+    }
+    const ids = await evidenceIdsAsync(cfg, 'run');
+    const recentIds = ids.slice(-limit).reverse();
+    const byRun = new Map();
+    for (const row of store.q('SELECT item, run_id FROM runs WHERE run_id IS NOT NULL').all()) byRun.set(row.run_id, row.item);
+    const runs = await mapLimit(recentIds, 8, async (id) => {
+      try {
+        const archived = await readArchivedAsync(cfg, 'run', id);
+        const r = archived ? archived.record : await readDocumentAsync(paths(cfg, id).record);
+        if (!r) throw new OrchError('run inventory record missing', 'archive-unreadable');
+        return {
+          id: r.id,
+          status: r.status,
+          reason: r.reason || null,
+          cli: r.cli,
+          lane: r.lane,
+          model_canonical: r.model_canonical,
+          dir: r.dir,
+          metadata: archived?.metadata || { state: 'available' },
+          item: byRun.get(r.id) ?? null,
+        };
+      } catch (e) {
+        return { id, status: 'record-unreadable', reason: e.message, cli: null, lane: null, model_canonical: null, dir: null, metadata: { state: 'unknown' }, item: byRun.get(id) ?? null };
+      }
+    });
+    const payload = { runs, total: ids.length };
+    if (!closed) {
+      runsCache.at = Date.now();
+      runsCache.limit = limit;
+      runsCache.value = payload;
+    }
+    return payload;
   }
 
   // ---- helpers ------------------------------------------------------------------------------
@@ -168,14 +344,23 @@ export async function startGui(options = {}) {
 
   route('GET', '/api/overview', async () => {
     const settings = settingsNow();
-    const holder = await foremanHolder(cfg.stateRoot);
+    const [holder, lane, igm, claims, wtMeta] = await Promise.all([
+      foremanHolder(cfg.stateRoot),
+      laneOccupancy(cfg, 'local'),
+      igmStatus(),
+      countActiveClaims(),
+      readWorktreeMetaList(),
+    ]);
     const progress = store.goalProgress();
+    const activeRuns = Number(store.q("SELECT COUNT(*) AS c FROM runs WHERE state IN ('preparing','running')").get().c) || 0;
+    const worktreesActive = wtMeta.filter((x) => x.exists && !x.removedAt).length;
     return {
       foreman: { running: holder !== null, holder, paused: settings.paused, in_process: options.inProcessForeman === true },
       counts: store.counts(),
-      lane: await laneOccupancy(cfg, 'local'),
-      igm: await igmStatus(),
+      lane,
+      igm,
       pending_checks: store.listChecks({ status: 'pending' }).length,
+      resources: { claims, worktrees_active: worktreesActive, worktrees_total: wtMeta.length, active_runs: activeRuns },
       projects: store.listProjects(),
       goals: store.listGoals().map((g) => ({
         ...g,
@@ -429,13 +614,16 @@ export async function startGui(options = {}) {
     return job;
   });
 
-  route('GET', '/api/runs', async () => {
+  route('GET', '/api/runs', async ({ query }) => {
+    const limit = Math.min(200, Math.max(1, Number(query.get('limit')) || 60));
+    if (!options.call) return listRecentRunsFast(limit);
     const r = await call(['list']);
     if (!r.ok && !Array.isArray(r.out)) fail(r, 'list runs');
-    const runs = (Array.isArray(r.out) ? r.out : []).slice(-60).reverse();
+    const all = Array.isArray(r.out) ? r.out : [];
+    const runs = all.slice(-limit).reverse();
     const byRun = new Map();
     for (const row of store.q('SELECT item, run_id FROM runs WHERE run_id IS NOT NULL').all()) byRun.set(row.run_id, row.item);
-    return { runs: runs.map((x) => ({ ...x, item: byRun.get(x.id) ?? null })) };
+    return { runs: runs.map((x) => ({ ...x, item: byRun.get(x.id) ?? null })), total: all.length };
   });
   route('GET', '/api/runs/([0-9-]+[0-9a-f]{6})', async ({ params }) => {
     const r = await call(['status', runOf(params[0])]);
@@ -475,15 +663,64 @@ export async function startGui(options = {}) {
         }
       }
       audit(session, 'cancel', { run: id, item }, r.ok, { reason });
+      runsCache.at = 0;
       if (!r.ok) fail(r, 'cancel');
       return r.out;
     } finally { cancelling.delete(id); }
   });
 
-  route('GET', '/api/worktrees', async () => {
-    const r = await call(['worktree', 'list']);
-    if (!r.ok) fail(r, 'worktree list');
-    return { worktrees: Array.isArray(r.out) ? r.out : r.out?.worktrees ?? r.out ?? [] };
+  route('GET', '/api/worktrees', async ({ query }) => {
+    if (options.call) {
+      const r = await call(['worktree', 'list']);
+      if (!r.ok) fail(r, 'worktree list');
+      return { worktrees: Array.isArray(r.out) ? r.out : r.out?.worktrees ?? r.out ?? [] };
+    }
+    const scope = query.get('scope') === 'active' ? 'active' : 'all';
+    const refresh = query.get('refresh') === '1';
+    const meta = await readWorktreeMetaList({ bypassCache: refresh });
+    let activeCount = 0; let missingCount = 0; let removedCount = 0;
+    for (const m of meta) {
+      if (m.removedAt) removedCount++;
+      else if (m.exists) activeCount++;
+      else missingCount++;
+    }
+    const filtered = scope === 'active' ? meta.filter((m) => m.exists && !m.removedAt) : meta;
+    const now = Date.now();
+    const stale = [];
+    let pending = false;
+    const worktrees = filtered.map((m) => {
+      const { r, resource, removedAt, exists } = m;
+      const isActive = exists && !removedAt;
+      let dirty = null;
+      if (isActive) {
+        const cached = wtDirtyCache.get(r.id);
+        const fresh = cached && (now - cached.checkedAt) < WT_DIRTY_TTL_MS && !refresh;
+        if (cached) dirty = cached.dirty;
+        if (!fresh) {
+          stale.push(m);
+          pending = true;
+        }
+      }
+      return {
+        id: r.id,
+        wp: r.wp,
+        slice: r.slice,
+        path: r.path,
+        branch: r.branch,
+        baseline: r.baseline,
+        created_at: r.created_at,
+        removed_at: removedAt,
+        cleanup_state: resource?.state || null,
+        exists,
+        dirty_entries: dirty,
+      };
+    });
+    if (stale.length) refreshWtDirty(stale);
+    return {
+      worktrees,
+      counts: { active: activeCount, missing: missingCount, removed: removedCount, total: meta.length },
+      status_pending: pending,
+    };
   });
   route('POST', '/api/cleanup/preview', async ({ body, session }) => {
     const wp = wpOf(body.wp);
@@ -497,8 +734,14 @@ export async function startGui(options = {}) {
     const by = byOf(body.by);
     need(body.confirm === true, 'cleanup needs an explicit confirmation of the previewed list');
     const job = startJob('cleanup', session, async () => {
-      const r = await call(['cleanup', '--wp', wp, '--apply', '--by', by]);
-      return { exit_code: r.exitCode, out: r.out, error: r.error };
+      try {
+        const r = await call(['cleanup', '--wp', wp, '--apply', '--by', by]);
+        return { exit_code: r.exitCode, out: r.out, error: r.error };
+      } finally {
+        wtDirtyCache.clear();
+        wtMetaCache.at = 0;
+        wtMetaCache.value = null;
+      }
     });
     audit(session, 'cleanup:apply', { wp, by, job: job.id }, true);
     return job;
@@ -653,6 +896,13 @@ export async function startGui(options = {}) {
     sessions,
     host,
     port: address.port,
-    close: () => new Promise((resolve) => { server.close(() => { store.close(); resolve(); }); server.closeAllConnections?.(); }),
+    close: () => {
+      closed = true;
+      wtDirtyCache.clear();
+      wtPrefixCache.clear();
+      wtMetaCache.at = 0;
+      wtMetaCache.value = null;
+      return new Promise((resolve) => { server.close(() => { store.close(); resolve(); }); server.closeAllConnections?.(); });
+    },
   };
 }

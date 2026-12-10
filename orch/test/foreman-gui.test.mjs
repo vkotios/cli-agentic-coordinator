@@ -25,7 +25,7 @@ function stateDir(name) {
   return root;
 }
 
-async function withGui(t, name, /** @type {{password?: boolean, setup?: (root: string) => Promise<void>, call?: any}} */ { password = true, setup, call } = {}) {
+async function withGui(t, name, /** @type {{password?: boolean, setup?: (root: string) => Promise<void>, call?: any, igm?: any}} */ { password = true, setup, call, igm } = {}) {
   const root = stateDir(name);
   const saved = process.env.ORCH_STATE_ROOT;
   process.env.ORCH_STATE_ROOT = root;
@@ -36,7 +36,7 @@ async function withGui(t, name, /** @type {{password?: boolean, setup?: (root: s
   addProject(store, { id: 'alpha', repo }, 'test');
   store.close();
   if (setup) await setup(root);
-  const gui = await startGui({ stateRoot: root, host: '127.0.0.1', port: 0, call });
+  const gui = await startGui({ stateRoot: root, host: '127.0.0.1', port: 0, call, igm });
   t.after(async () => {
     await gui.close();
     if (saved === undefined) delete process.env.ORCH_STATE_ROOT; else process.env.ORCH_STATE_ROOT = saved;
@@ -753,4 +753,105 @@ test('gui plan delivery routes and integration delivery settings (L7-3, D5)', as
   const abd = await b.post(`/api/plans/${encodeURIComponent(planId)}/abandon`, { reason: 'done testing gui' });
   assert.equal(abd.status, 200);
   assert.equal(abd.json.state, 'failed');
+});
+
+test('GET /api/runs honors ?limit and returns newest first with total count', async (t) => {
+  const runIds = [1, 2, 3, 4, 5].map((i) => `20261201-00000${i}-aa000${i}`);
+  const { base } = await withGui(t, 'runs-limit', {
+    setup: async (root) => {
+      for (const id of runIds) {
+        const dir = path.join(root, 'runs', id);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({
+          id,
+          status: 'completed',
+          reason: null,
+          cli: 'codex',
+          lane: 'local',
+          model_canonical: 'gpt-5',
+          dir: path.join(root, 'repo'),
+        }));
+      }
+    },
+  });
+  const b = browser(base);
+  await b.login();
+  const res = await b.get('/api/runs?limit=2');
+  assert.equal(res.status, 200, res.text);
+  assert.equal(res.json.total, 5);
+  assert.deepEqual(res.json.runs.map((r) => r.id), [runIds[4], runIds[3]]);
+});
+
+test('GET /api/worktrees supports ?scope=active and returns counts non-blockingly', async (t) => {
+  const { base } = await withGui(t, 'wt-scope', {
+    setup: async (root) => {
+      const wtDir = path.join(root, 'worktrees');
+      fs.mkdirSync(wtDir, { recursive: true });
+      const presentPath = path.join(root, 'repo');
+      const missingPath = path.join(root, 'missing-wt');
+      fs.writeFileSync(path.join(wtDir, 'wt-active.json'), JSON.stringify({
+        id: 'wt-active', wp: 'WP-1', slice: 's1', path: presentPath, branch: 'orch/wp1', baseline: 'a'.repeat(40), created_at: '2026-12-01T00:00:00.000Z',
+      }));
+      fs.writeFileSync(path.join(wtDir, 'wt-missing.json'), JSON.stringify({
+        id: 'wt-missing', wp: 'WP-2', slice: 's1', path: missingPath, branch: 'orch/wp2', baseline: 'b'.repeat(40), created_at: '2026-12-01T00:00:00.000Z',
+      }));
+      fs.writeFileSync(path.join(wtDir, 'wt-removed.json'), JSON.stringify({
+        id: 'wt-removed', wp: 'WP-3', slice: 's1', path: missingPath, branch: 'orch/wp3', baseline: 'c'.repeat(40), created_at: '2026-12-01T00:00:00.000Z', removed_at: '2026-12-02T00:00:00.000Z',
+      }));
+    },
+  });
+  const b = browser(base);
+  await b.login();
+  const active = await b.get('/api/worktrees?scope=active');
+  assert.equal(active.status, 200, active.text);
+  assert.deepEqual(active.json.counts, { active: 1, missing: 1, removed: 1, total: 3 });
+  assert.deepEqual(active.json.worktrees.map((w) => w.id), ['wt-active']);
+
+  const all = await b.get('/api/worktrees');
+  assert.equal(all.status, 200, all.text);
+  assert.equal(all.json.worktrees.length, 3);
+});
+
+test('GET /api/overview includes resource counts and does not stall on slow igm.status', async (t) => {
+  let resolveIgm;
+  const igmReady = new Promise((r) => { resolveIgm = r; });
+  const slowIgm = {
+    status: () => new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        resolve({ active: 1, max: 3 });
+        resolveIgm();
+      }, 1100);
+      timer.unref?.();
+    }),
+  };
+  const { base } = await withGui(t, 'slow-igm', {
+    igm: slowIgm,
+    setup: async (root) => {
+      const s = Store.open(root);
+      try {
+        saveSettings(s, { igmUrl: 'http://127.0.0.1:9999' }, 'test');
+      } finally {
+        s.close();
+      }
+      fs.mkdirSync(path.join(root, 'claims'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'claims', 'wp-1.json'), JSON.stringify({ wp: 'WP-1', by: 'owner' }));
+    },
+  });
+  const b = browser(base);
+  await b.login();
+  const t0 = Date.now();
+  const first = await b.get('/api/overview');
+  const elapsed = Date.now() - t0;
+  assert.equal(first.status, 200, first.text);
+  assert.ok(elapsed < 1050, `overview stalled for ${elapsed}ms on slow IGM`);
+  assert.equal(first.json.igm.pending, true);
+  assert.deepEqual(first.json.resources, { claims: 1, worktrees_active: 0, worktrees_total: 0, active_runs: 0 });
+
+  await igmReady;
+  let second = await b.get('/api/overview');
+  for (let i = 0; i < 20 && second.json.igm?.active !== 1; i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    second = await b.get('/api/overview');
+  }
+  assert.equal(second.json.igm?.active, 1);
 });
