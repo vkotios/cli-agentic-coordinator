@@ -256,10 +256,15 @@ jobs:
           if [ "$EVENT" = pull_request ]; then range="$PR_BASE..$PR_HEAD"; fi
           if [ "$EVENT" = push ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]; then range="$PUSH_BEFORE..$PUSH_AFTER"; fi
           if [ -n "$range" ]; then "$RUNNER_TEMP/gitleaks" git --config .gitleaks.toml --redact --verbose --no-banner --exit-code 1 --log-opts="$range" .; fi
-      - name: OSV-Scanner (known vulnerabilities in the npm lockfile)
+      - name: OSV-Scanner (known vulnerabilities in the npm lockfile; pinned release, checksum verified)
+        env:
+          OSV_SCANNER_VERSION: 2.7.1
+          OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
         run: |
-          go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1
-          "$(go env GOPATH)/bin/osv-scanner" scan -L orch/package-lock.json
+          curl -sSfL -o "$RUNNER_TEMP/osv-scanner" "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+          "$RUNNER_TEMP/osv-scanner" scan -L orch/package-lock.json
       - name: Semgrep (security-audit and javascript rule packs; never --config auto)
         env:
           SEMGREP_SEND_METRICS: "off"

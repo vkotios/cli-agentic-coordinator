@@ -40,7 +40,8 @@ export function findOnPath(name, env = process.env, platform = process.platform)
     : [''];
   for (const dir of dirs)
     for (const ext of exts) {
-      const candidate = path.join(dir, name + ext);
+      // absolute, so a relative PATH entry means the same file when launched from another cwd
+      const candidate = path.resolve(dir, name + ext);
       try { if (runnable(candidate)) return candidate; } catch { /* not here */ }
     }
   return null;

@@ -59,6 +59,8 @@ test('findOnPath finds an executable through PATH and PATHEXT, and returns null 
     assert.equal(findOnPath('shim', { PATH: dir, PATHEXT: '.EXE;.BAT;.CMD' }, 'win32'), null);
     assert.equal(findOnPath('other', { PATH: dir }, 'linux'), path.join(dir, 'other'));
     assert.equal(findOnPath('absent', { PATH: dir }, 'linux'), null);
+    const rel = path.relative(process.cwd(), later);
+    assert.equal(findOnPath('tool', { PATH: rel, PATHEXT: '.EXE' }, 'win32'), path.join(later, 'tool.EXE'), 'a relative PATH entry yields an absolute path');
     if (process.platform === 'win32') t.diagnostic('execute-bit check runs on POSIX hosts only');
     else assert.equal(findOnPath('plain', { PATH: dir }, 'linux'), null, 'a file without the execute bit is not an executable');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }

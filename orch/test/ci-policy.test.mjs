@@ -173,6 +173,9 @@ test('the security job runs a pinned, checksum-verified gitleaks that supports e
   assert.match(wf, /^\s+GITLEAKS_SHA256: [0-9a-f]{64}$/m);
   assert.match(wf, /sha256sum -c -/);
   assert.match(wf, /gitleaks" dir --config \.gitleaks\.toml/);
+  assert.doesNotMatch(wf, /go install/, 'scanners are pinned release binaries, not built from source in CI');
+  assert.match(wf, /^\s+OSV_SCANNER_SHA256: [0-9a-f]{64}$/m);
+  assert.match(wf, /osv-scanner" scan -L orch\/package-lock\.json/);
 });
 test('the CI gate job waits for the security job and requires it to succeed', () => {
   const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
