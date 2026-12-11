@@ -362,6 +362,11 @@ test('git: a worker rewriting its config continuously while Foreman inspects it 
     assert.equal(ignoredOutsideAllowlist(c.dir, []).ok, true);
   }
   flipper.kill();
+  await new Promise((resolve) => {
+    if (flipper.exitCode !== null) { resolve(); return; }
+    flipper.once('exit', resolve);
+    setTimeout(resolve, 5000);
+  });
   assert.equal(ran(c), false, 'no configured program ran in any of the runs');
 });
 

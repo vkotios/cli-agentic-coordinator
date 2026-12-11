@@ -1,0 +1,5 @@
+# Reviewed gitleaks false positives in commit history, one exact fingerprint each
+# (commit:file:rule:line). Current files never need an entry here: fix the file instead.
+# beb4ad2 repeated the OpenRouter allowlist pattern (public endpoint URLs) in a test; the
+# test no longer contains it.
+beb4ad274db4aac9f41529e91594f8434f314311:orch/test/ci-policy.test.mjs:generic-api-key:197
