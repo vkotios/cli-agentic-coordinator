@@ -29,6 +29,54 @@ export function blockText(body) {
   return `${BEGIN}\n${cleanedBody}\n${END}\n`;
 }
 
+// A TOML key segment: basic string, literal string or bare key.
+const KEY = String.raw`(?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)`;
+const ASSIGN = new RegExp(String.raw`^\s*${KEY}(?:\s*\.\s*${KEY})*\s*=\s*(.*)$`);
+// The first segment of a key or table header, captured as basic / literal / bare.
+const ROOT = String.raw`\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))`;
+const HEADER = new RegExp(String.raw`^\[(\[)?${ROOT}\s*(\.|\])`);
+const KEY_ROOT = new RegExp(String.raw`^${ROOT}\s*(\.|=)`);
+
+function closesTriple(text, delim) {
+  return delim === '"""' ? /(?:^|[^\\])(?:\\\\)*"""/.test(text) : text.includes("'''");
+}
+
+/** The root name from ROOT's three captures: basic string, literal string, bare key. */
+function rootName(basic, literal, bare) {
+  if (basic !== undefined) { try { return JSON.parse(`"${basic}"`); } catch { return basic; } }
+  return literal ?? bare;
+}
+
+/**
+ * For each line, whether it continues a multiline string opened on an earlier line
+ * (basic or literal, after a bare, quoted or dotted key). Such lines are string content:
+ * never a marker, table header or declaration.
+ * @param {string[]} lines
+ * @returns {boolean[]}
+ */
+export function multilineStringLines(lines) {
+  const inside = [];
+  let delim = null;
+  for (const ln of lines) {
+    if (delim) {
+      inside.push(true);
+      if (closesTriple(ln, delim)) delim = null;
+      continue;
+    }
+    inside.push(false);
+    const m = ASSIGN.exec(ln);
+    if (!m) continue;
+    const value = m[1].trimStart();
+    for (const d of ['"""', "'''"]) {
+      if (value.startsWith(d)) {
+        if (!closesTriple(value.slice(3), d)) delim = d;
+        break;
+      }
+    }
+  }
+  return inside;
+}
+
 /**
  * Plan how to create / update a TOML file that contains a managed block.
  * Returns {action, detail, sha, content?} according to the spec.
@@ -70,8 +118,12 @@ export function planManagedToml(existing, body, { recordedSha = null, update = f
     offset = lineStart;
   }
 
-  const beginCount = lineOffsets.filter(l => l.lineText.replace(/[ \t]+$/, '') === BEGIN).length;
-  const endCount = lineOffsets.filter(l => l.lineText.replace(/[ \t]+$/, '') === END).length;
+  // Marker lines count only outside multiline strings: a copy of the block inside an
+  // owner's string is neither proof of installation nor ours to replace.
+  const inString = multilineStringLines(lineOffsets.map((l) => l.lineText));
+  const isMarker = (l, i, marker) => !inString[i] && l.lineText.replace(/[ \t]+$/, '') === marker;
+  const beginCount = lineOffsets.filter((l, i) => isMarker(l, i, BEGIN)).length;
+  const endCount = lineOffsets.filter((l, i) => isMarker(l, i, END)).length;
 
   // No markers present – append case
   if (beginCount === 0 && endCount === 0) {
@@ -80,27 +132,32 @@ export function planManagedToml(existing, body, { recordedSha = null, update = f
     }
     const desiredArrayTables = new Set();
     for (const ln of desiredBlockLF.split('\n')) {
-      const m = /^\s*\[\[\s*([A-Za-z0-9_-]+)\s*\]\]/.exec(ln);
-      if (m) desiredArrayTables.add(m[1]);
+      const m = /^\s*\[\[\s*([A-Za-z0-9_.-]+?)\s*\]\]/.exec(ln);
+      if (m) desiredArrayTables.add(m[1].split('.')[0]);
     }
     if (desiredArrayTables.size > 0) {
+      // Any other declaration of the same root (a table, a sub-table, a dotted or quoted
+      // key, a plain value) makes the appended [[root]] invalid TOML: refuse instead.
+      // An existing [[root]] array of tables is compatible.
+      const refuse = (root) => ({ action: 'refused', detail: `existing TOML declaration for "${root}" conflicts with managed [[${root}]] block; left untouched`, sha: desiredSha });
       let inPreamble = true;
-      for (const entry of lineOffsets) {
-        const line = entry.lineText.trim();
+      for (let i = 0; i < lineOffsets.length; i++) {
+        if (inString[i]) continue;
+        const line = lineOffsets[i].lineText.trim();
         if (!line || line.startsWith('#')) continue;
         if (line.startsWith('[')) {
           inPreamble = false;
-          const tbl = /^\[\s*([A-Za-z0-9_-]+)\s*\](?:\s*(?:#.*)?)?$/.exec(line);
-          if (tbl && desiredArrayTables.has(tbl[1])) {
-            return { action: 'refused', detail: `existing TOML declaration for "${tbl[1]}" conflicts with managed [[${tbl[1]}]] block; left untouched`, sha: desiredSha };
-          }
+          const h = HEADER.exec(line);
+          if (!h) continue;
+          const root = rootName(h[2], h[3], h[4]);
+          const arrayOfRoot = h[1] !== undefined && h[5] === ']';
+          if (desiredArrayTables.has(root) && !arrayOfRoot) return refuse(root);
           continue;
         }
         if (inPreamble) {
-          const kv = /^([A-Za-z0-9_-]+)\s*=/.exec(line);
-          if (kv && desiredArrayTables.has(kv[1])) {
-            return { action: 'refused', detail: `existing TOML declaration for "${kv[1]}" conflicts with managed [[${kv[1]}]] block; left untouched`, sha: desiredSha };
-          }
+          const k = KEY_ROOT.exec(line);
+          const root = k ? rootName(k[1], k[2], k[3]) : null;
+          if (root !== null && desiredArrayTables.has(root)) return refuse(root);
         }
       }
     }
@@ -117,8 +174,8 @@ export function planManagedToml(existing, body, { recordedSha = null, update = f
   if (beginCount !== 1 || endCount !== 1) {
     return { action: 'refused', detail: 'incorrect marker count', sha: desiredSha };
   }
-  const beginEntry = lineOffsets.find(l => l.lineText.replace(/[ \t]+$/, '') === BEGIN);
-  const endEntry = lineOffsets.find(l => l.lineText.replace(/[ \t]+$/, '') === END);
+  const beginEntry = lineOffsets.find((l, i) => isMarker(l, i, BEGIN));
+  const endEntry = lineOffsets.find((l, i) => isMarker(l, i, END));
   if (!beginEntry || !endEntry || beginEntry.offset > endEntry.offset) {
     return { action: 'refused', detail: 'marker order issue', sha: desiredSha };
   }

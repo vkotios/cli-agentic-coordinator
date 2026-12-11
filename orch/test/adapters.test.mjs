@@ -13,6 +13,7 @@ import { KIT, makeCase, orch, idFrom, waitForStatus, readRunRecord, readRunFile,
 import codex, { extractCodexModel } from '../src/adapters/codex.mjs';
 import agy, { extractAgyModel, MAX_PROMPT_CHARS } from '../src/adapters/agy.mjs';
 import vibe, { ALLOWED_EFFORTS as VIBE_ALLOWED_EFFORTS, mergeVibeConfig } from '../src/adapters/vibe.mjs';
+import { BEGIN } from '../src/managed-toml.mjs';
 import { deriveStatus } from '../src/statusrules.mjs';
 
 const FIX = path.join(KIT, 'test', 'fixtures');
@@ -417,4 +418,55 @@ test('vibe: effort maps to config.toml thinking level without duplicating or clo
   } finally {
     if (prevExe === undefined) delete process.env.ORCH_VIBE_EXE; else process.env.ORCH_VIBE_EXE = prevExe;
   }
+});
+
+test('vibe merge: a managed marker or section line inside a multiline notes value stays in its block', () => {
+  const existing = [
+    'active_model = "mymodel"',
+    '',
+    '[[models]]',
+    'alias = "mymodel"',
+    'name = "mymodel-name"',
+    'notes = """',
+    'line one',
+    BEGIN,
+    'still notes',
+    '"""',
+    'temperature = 0.2',
+    '',
+  ].join('\n');
+  const merged = mergeVibeConfig(existing, { alias: 'mymodel', name: 'mymodel-name', provider: 'mistral' });
+  const block = merged.split('[[models]]').pop();
+  const notesOpens = (block.match(/"""/g) || []).length;
+  assert.equal(notesOpens % 2, 0, 'the multiline string is closed inside the model block');
+  assert.match(block, /notes = """[\s\S]*"""[\s\S]*temperature = 0\.2/, 'the whole notes value moved with the model');
+});
+
+test('vibe merge: a quoted key opens a multiline value too, so a section line inside it stays put', () => {
+  for (const key of ['"notes"', "'notes'"]) {
+    const existing = ['[[models]]', 'name = "mymodel-name"', 'provider = "mistral"', 'alias = "mymodel"', `${key} = """`, 'first', '[[models]]', 'second', '"""', '', '[other]', 'x = 1', ''].join('\n');
+    const merged = mergeVibeConfig(existing, { alias: 'mymodel', name: 'mymodel-name', provider: 'mistral' });
+    assert.ok(merged.includes('first\n[[models]]\nsecond\n"""'), `the ${key} value stays whole`);
+    assert.equal(merged.split('\n').filter((l) => l === '[[models]]').length, 2, 'one real model block plus the line inside the string');
+  }
+});
+
+test('vibe merge: an alias inside a multiline notes value never matches the merged model', () => {
+  const existing = [
+    '[[models]]',
+    'name = "other-name"',
+    'provider = "mistral"',
+    'alias = "other"',
+    'notes = """',
+    '[example]',
+    'alias = "mymodel"',
+    '"""',
+    '',
+  ].join('\n');
+  const merged = mergeVibeConfig(existing, { alias: 'mymodel', name: 'mymodel-name', provider: 'mistral' });
+  const blocks = merged.split('[[models]]');
+  assert.equal(blocks.length - 1, 2, 'the other model is preserved and the merged model appended');
+  assert.match(blocks[1], /alias = "other"/, 'the real other model stays');
+  assert.match(blocks[1], /\[example\]/, 'the multiline notes value stays inside the other block');
+  assert.match(blocks[2], /alias = "mymodel"/, 'the merged model is the appended block');
 });

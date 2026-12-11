@@ -164,3 +164,40 @@ test('managed toml: refuses append when owner file declares incompatible array o
   // Existing [[mcp_servers]] entry still appends cleanly
   assert.equal(planManagedToml('[[mcp_servers]]\nname = "other"\n', '[[mcp_servers]]\nname = "orch"\n').action, 'update');
 });
+
+test('managed toml: a dotted managed [[a.b]] block conflicts with the owner declaration of a', () => {
+  const body = '[[mcp_servers.orch]]\nname = "orch"\n';
+  assert.equal(planManagedToml('mcp_servers = []\n', body).action, 'refused');
+  assert.equal(planManagedToml('[mcp_servers]\nfoo = 1\n', body).action, 'refused');
+  assert.equal(planManagedToml('name = "x"\n', body).action, 'update');
+});
+
+test('managed toml: multiline string content is never treated as a declaration', () => {
+  const body = '[[mcp_servers]]\nname = "orch"\n';
+  const inString = 'description = """\nsample\n[mcp_servers]\nmcp_servers = 1\n"""\n';
+  assert.equal(planManagedToml(inString, body).action, 'update');
+  const oneLine = 'description = """has [mcp_servers] inside"""\n';
+  assert.equal(planManagedToml(oneLine, body).action, 'update');
+});
+
+test('managed toml: quoted, dotted and sub-table declarations of the root are refused; compatible ones append', () => {
+  const body = '[[mcp_servers]]\nname = "orch"\n';
+  for (const owner of ['["mcp_servers"]\nx = 1\n', "['mcp_servers']\nx = 1\n", 'mcp_servers.x = 1\n', '"mcp_servers".x = 1\n', '[mcp_servers.foo]\nx = 1\n', '[[mcp_servers.x]]\na = 1\n']) {
+    assert.equal(planManagedToml(owner, body, { update: true }).action, 'refused', owner);
+  }
+  // an existing array of the same root, or the same name nested under another table
+  assert.equal(planManagedToml('[[mcp_servers]]\nname = "x"\n', body).action, 'update');
+  assert.equal(planManagedToml('[a]\nmcp_servers = 1\n', body).action, 'update');
+  // a quoted key with spaces opens a multiline string like a bare key does
+  assert.equal(planManagedToml('"my key" = """\n[mcp_servers]\n"""\n', body).action, 'update');
+});
+
+test('managed toml: a copy of the block inside an owner string is not taken as installed or replaced', () => {
+  const body = '[[mcp_servers]]\nname = "orch"\n';
+  const owner = `description = """\n${blockText(body)}"""\n`;
+  const plan = planManagedToml(owner, body, { update: true });
+  assert.equal(plan.action, 'update', 'the block is appended, not reported unchanged');
+  assert.ok(plan.content.startsWith(owner), 'the owner string is left exactly as it was');
+  // marker-looking lines only inside a string do not count as markers either
+  assert.equal(planManagedToml(`notes = '''\n${BEGIN}\n'''\n`, body).action, 'update');
+});

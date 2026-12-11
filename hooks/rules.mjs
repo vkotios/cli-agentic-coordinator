@@ -181,6 +181,9 @@ function checkSegment(seg, depth, vars) {
 }
 
 function checkTokens(toks, depth, vars, rawSeg = null) {
+  if (depth > MAX_NESTING) {
+    return deny(`Blocked: the command nests shells/wrappers more than ${MAX_NESTING} levels deep, too deep for the guard to inspect. Run it without the extra wrapping.`, 'nesting-too-deep');
+  }
   let i = 0;
   // FIX c1: a `$name` / `${name}` token is read through the variables assigned earlier in
   // the same command text (see collectVars).
@@ -191,8 +194,23 @@ function checkTokens(toks, depth, vars, rawSeg = null) {
     const v = val(i);
     const low = v.toLowerCase();
     if (!v) return ok;
-    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || ['call', 'exec', 'nohup', 'time', 'command', 'builtin', 'sudo', 'env'].includes(low)) {
+    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || ['call', 'exec', 'nohup', 'time', 'command', 'builtin', 'sudo'].includes(low)) {
       i++;
+      continue;
+    }
+    if ((programName(v) || '').toLowerCase() === 'env') {
+      const values = toks.map((t) => t.value);
+      const r = envArgs(values, i + 1);
+      if (r.unknown) return deny('Blocked: an env option the guard cannot inspect. Run the command without that option.', 'env-option');
+      if (r.split !== null) {
+        // GNU env parses the split words as its own arguments again (options included),
+        // so re-read them as `env ...` rather than taking the first word as the program.
+        const combined = ['env', ...tokenize(r.split).map((t) => t.value), ...values.slice(r.next)];
+        const d = checkTokens(combined.map((value) => ({ value, start: 0, end: 0 })), depth + 1, vars);
+        if (d.block) return d;
+        return ok;
+      }
+      i = r.next;
       continue;
     }
     if (low === 'start') {
@@ -563,6 +581,41 @@ export function checkPath(filePath) {
   return ok;
 }
 
+/**
+ * Consume `env`'s own options starting at `start` (the token after `env`).
+ * Returns { next, split, unknown }: `next` indexes the executable (or, after
+ * -S/--split-string, the trailing arguments), `split` is the split-string
+ * template (a command combined with the trailing arguments), and `unknown`
+ * marks an option the guard does not know how to skip. Signal options only
+ * take attached values (`--block-signal=INT`); without `=` the next token is
+ * the executable.
+ */
+function envArgs(vals, start) {
+  let j = start;
+  for (; j < vals.length; j++) {
+    const o = String(vals[j]);
+    if (o === '--') return { next: j + 1, split: null, unknown: false };
+    if (o === '-' || o === '-i' || o === '--ignore-environment') continue;
+    if (/^(--unset|-u)=/.test(o)) continue;
+    if (o === '-u' || o === '--unset') {
+      if (!o.includes('=')) j++;
+      continue;
+    }
+    const m = /^(-S|--split-string)(=(.*))?$/.exec(o);
+    if (m) {
+      const split = m[3] !== undefined ? m[3] : String(vals[j + 1] ?? '');
+      // GNU env expands escapes (\_ is a space), ${VAR} and # comments in the split string;
+      // the guard's tokenizer does not, so such a string cannot be inspected: refuse it.
+      if (/[\\$#]/.test(split)) return { next: j, split: null, unknown: true };
+      return { next: m[3] !== undefined ? j + 1 : j + 2, split, unknown: false };
+    }
+    if (/^--(block|default)-signal(=|$)/.test(o)) continue;
+    if (o.startsWith('-')) return { next: j, split: null, unknown: true };
+    break;
+  }
+  return { next: j, split: null, unknown: false };
+}
+
 function checkDestructiveArgv(argv, cwd, depth = 0) {
   if (depth > MAX_NESTING) {
     return deny(`Blocked: the command nests shells/wrappers more than ${MAX_NESTING} levels deep, too deep for the guard to inspect. Run it without the extra wrapping.`, 'nesting-too-deep');
@@ -573,8 +626,18 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
     const v = parts[i];
     if (v === undefined) return ok;
     const low = v.toLowerCase();
-    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || ['call', 'exec', 'nohup', 'time', 'command', 'builtin', 'sudo', 'env'].includes(low)) {
+    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || ['call', 'exec', 'nohup', 'time', 'command', 'builtin', 'sudo'].includes(low)) {
       i++;
+      continue;
+    }
+    if ((programName(v) || '').toLowerCase() === 'env') {
+      const r = envArgs(parts, i + 1);
+      if (r.unknown) return deny('Blocked: an env option the guard cannot inspect. Run the command without that option.', 'env-option');
+      if (r.split !== null) {
+        // the split words are env arguments again (options included), as GNU env reads them
+        return checkDestructiveArgv(['env', ...tokenize(r.split).map((t) => t.value), ...parts.slice(r.next)], cwd, depth + 1);
+      }
+      i = r.next;
       continue;
     }
     break;
@@ -627,11 +690,14 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
       }
       targets.push(a);
     }
-    if (rec && force && !(targets.length > 0 && targets.every((t) => SCRATCH_PATH.test(t)))) {
-      return deny(
-        "Blocked: recursive forced delete (rm -rf). Deleting files needs the owner's explicit consent; stop and explain what would be removed. An orch worktree is removed with `orch worktree remove <id>`.",
-        'rm-rf',
-      );
+    if (rec && !(targets.length > 0 && targets.every((t) => SCRATCH_PATH.test(t)))) {
+      if (force) {
+        return deny(
+          "Blocked: recursive forced delete (rm -rf). Deleting files needs the owner's explicit consent; stop and explain what would be removed. An orch worktree is removed with `orch worktree remove <id>`.",
+          'rm-rf',
+        );
+      }
+      return deny("Blocked: recursive delete. Deleting files needs the owner's explicit consent. An orch worktree is removed with `orch worktree remove <id>`.", 'recursive-delete');
     }
   }
 
@@ -666,7 +732,12 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
     const dashDash = subArgs.indexOf('--');
     const preDash = dashDash >= 0 ? subArgs.slice(0, dashDash) : subArgs;
     if (gitSub === 'push') {
-      if (preDash.some((a) => a === '--force' || a === '-f' || a === '--force-with-lease' || a.startsWith('--force-with-lease=') || /^\+[\w/.-]+/.test(a))) {
+      const postDash = dashDash >= 0 ? subArgs.slice(dashDash + 1) : [];
+      const refspec = (a) => !a.startsWith('-') || a === '--';
+      if (
+        preDash.some((a) => a === '--force' || a === '-f' || a === '--force-with-lease' || a.startsWith('--force-with-lease=') || /^\+[\w/.-]+/.test(a)) ||
+        postDash.filter(refspec).some((a) => /^\+[\w/.-]+:/.test(a))
+      ) {
         return deny('Blocked: force push rewrites shared history.', 'force-push');
       }
     }
@@ -683,7 +754,7 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
       return deny('Blocked: dropping stashes loses work.', 'stash-drop');
     }
     if (gitSub === 'checkout' && dashDash >= 0) {
-      const checkoutPaths = subArgs.slice(dashDash + 1).filter((a) => a && !a.startsWith('-'));
+      const checkoutPaths = subArgs.slice(dashDash + 1).filter(Boolean);
       if (checkoutPaths.length && dirtyPaths(checkoutPaths, gitCwd)) {
         return deny(
           'Blocked: git checkout -- over uncommitted changes destroys them. Use `git show <ref>:<path>` to inspect, or commit/stash first.',
