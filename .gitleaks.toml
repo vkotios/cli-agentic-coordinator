@@ -18,7 +18,3 @@ condition = "AND"
 regexTarget = "line"
 paths = ['''^orch/test/helpers\.mjs$''']
 regexes = ['''CANARY_TOKEN''']
-
-[[allowlists]]
-description = "This configuration file names the allowed strings"
-paths = ['''^\.gitleaks\.toml$''']

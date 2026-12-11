@@ -524,8 +524,8 @@ patterns (exit 0 = clean). Outside a git work tree it falls back to walking the 
 `npm run lint` runs ESLint (`orch/eslint.config.mjs`) over `orch/` and `hooks/`. Before a push,
 `npm run gate` runs typecheck, lint, `npm test` and the release scan, then Semgrep, OSV-Scanner,
 Gitleaks (with `.gitleaks.toml`) and, on Windows, PSScriptAnalyzer when they are installed; it reports a
-missing scanner as skipped, never as passed. CI runs the same scanners in its `security` job, which the
-`CI` check requires.
+missing scanner as skipped, never as passed. CI runs Gitleaks, OSV-Scanner and Semgrep in its `security`
+job, which the `CI` check requires; PSScriptAnalyzer runs only in the local gate.
 
 ## License
 

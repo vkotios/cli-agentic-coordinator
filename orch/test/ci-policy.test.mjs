@@ -159,3 +159,19 @@ test('stress inventory finds aliased calls and ignores strings and comments', t 
     fs.writeFileSync(path.join(root, plain), imported + "// reps(20);\nconst text = 'reps(20)';\n");
     assert.deepEqual(stressCallers(root), [aliased]);
 });
+test('every GitHub Action in the workflow is pinned to a full commit SHA', () => {
+  const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
+  const uses = [...wf.matchAll(/^\s*-?\s*uses:\s*(\S+)/gm)].map((m) => m[1]);
+  assert.ok(uses.length > 0);
+  for (const u of uses) assert.match(u, /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/, `${u} is not pinned to a commit SHA`);
+});
+test('gitleaks allows exactly the two reviewed false positives, each in its own file', () => {
+  const toml = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.gitleaks.toml'), 'utf8');
+  assert.match(toml, /^\[extend\]\s*\nuseDefault = true$/m);
+  const blocks = toml.split(/^\[\[allowlists\]\]\s*$/m).slice(1);
+  assert.equal(blocks.length, 2);
+  assert.doesNotMatch(toml, /^\[allowlist\]|^\[\[rules/m, 'no other allowlist form or rule override');
+  const paths = blocks.map((b) => (b.match(/^paths = \['''(.+)'''\]$/m) || [])[1]);
+  assert.deepEqual(paths, ['^orch/src/adviser\\.mjs$', '^orch/test/helpers\\.mjs$']);
+  for (const b of blocks) { assert.match(b, /^condition = "AND"$/m); assert.match(b, /^regexes = \[/m); }
+});
