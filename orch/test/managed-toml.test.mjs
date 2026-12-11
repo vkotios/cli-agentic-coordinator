@@ -164,3 +164,18 @@ test('managed toml: refuses append when owner file declares incompatible array o
   // Existing [[mcp_servers]] entry still appends cleanly
   assert.equal(planManagedToml('[[mcp_servers]]\nname = "other"\n', '[[mcp_servers]]\nname = "orch"\n').action, 'update');
 });
+
+test('managed toml: a dotted managed [[a.b]] block conflicts with the owner declaration of a', () => {
+  const body = '[[mcp_servers.orch]]\nname = "orch"\n';
+  assert.equal(planManagedToml('mcp_servers = []\n', body).action, 'refused');
+  assert.equal(planManagedToml('[mcp_servers]\nfoo = 1\n', body).action, 'refused');
+  assert.equal(planManagedToml('name = "x"\n', body).action, 'update');
+});
+
+test('managed toml: multiline string content is never treated as a declaration', () => {
+  const body = '[[mcp_servers]]\nname = "orch"\n';
+  const inString = 'description = """\nsample\n[mcp_servers]\nmcp_servers = 1\n"""\n';
+  assert.equal(planManagedToml(inString, body).action, 'update');
+  const oneLine = 'description = """has [mcp_servers] inside"""\n';
+  assert.equal(planManagedToml(oneLine, body).action, 'update');
+});

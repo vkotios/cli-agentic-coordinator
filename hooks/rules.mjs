@@ -191,8 +191,18 @@ function checkTokens(toks, depth, vars, rawSeg = null) {
     const v = val(i);
     const low = v.toLowerCase();
     if (!v) return ok;
-    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || ['call', 'exec', 'nohup', 'time', 'command', 'builtin', 'sudo', 'env'].includes(low)) {
+    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || ['call', 'exec', 'nohup', 'time', 'command', 'builtin', 'sudo'].includes(low)) {
       i++;
+      continue;
+    }
+    if (low === 'env') {
+      const r = envArgs(toks.map((t) => t.value), i + 1);
+      if (r.unknown) return deny('Blocked: an env option the guard cannot inspect. Run the command without that option.', 'env-option');
+      if (r.split) {
+        const d = checkSegment(r.split, depth + 1);
+        if (d.block) return d;
+      }
+      i = r.next;
       continue;
     }
     if (low === 'start') {
@@ -563,6 +573,34 @@ export function checkPath(filePath) {
   return ok;
 }
 
+/**
+ * Consume `env`'s own options starting at `start` (the token after `env`).
+ * Returns { next, split, unknown }: `next` indexes the executable, `split` is
+ * the string passed to -S/--split-string (a command the guard must inspect),
+ * and `unknown` marks an option the guard does not know how to skip.
+ */
+function envArgs(vals, start) {
+  let j = start;
+  for (; j < vals.length; j++) {
+    const o = String(vals[j]);
+    if (o === '--') return { next: j + 1, split: null, unknown: false };
+    if (o === '-' || o === '-i' || o === '--ignore-environment') continue;
+    if (/^(--unset|-u)=/.test(o)) continue;
+    if (o === '-u' || o === '--unset' || /^--(block|default)-signal(=|$)/.test(o)) {
+      if (!o.includes('=')) j++;
+      continue;
+    }
+    const m = /^(-S|--split-string)(=(.*))?$/.exec(o);
+    if (m) {
+      if (m[3] !== undefined) return { next: j + 1, split: m[3], unknown: false };
+      return { next: j + 2, split: String(vals[j + 1] ?? ''), unknown: false };
+    }
+    if (o.startsWith('-')) return { next: j, split: null, unknown: true };
+    break;
+  }
+  return { next: j, split: null, unknown: false };
+}
+
 function checkDestructiveArgv(argv, cwd, depth = 0) {
   if (depth > MAX_NESTING) {
     return deny(`Blocked: the command nests shells/wrappers more than ${MAX_NESTING} levels deep, too deep for the guard to inspect. Run it without the extra wrapping.`, 'nesting-too-deep');
@@ -573,8 +611,18 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
     const v = parts[i];
     if (v === undefined) return ok;
     const low = v.toLowerCase();
-    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || ['call', 'exec', 'nohup', 'time', 'command', 'builtin', 'sudo', 'env'].includes(low)) {
+    if (v === '&' || v === '.' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(v) || ['call', 'exec', 'nohup', 'time', 'command', 'builtin', 'sudo'].includes(low)) {
       i++;
+      continue;
+    }
+    if (low === 'env') {
+      const r = envArgs(parts, i + 1);
+      if (r.unknown) return deny('Blocked: an env option the guard cannot inspect. Run the command without that option.', 'env-option');
+      if (r.split) {
+        const d = checkDestructive(r.split, cwd);
+        if (d.block) return d;
+      }
+      i = r.next;
       continue;
     }
     break;
@@ -627,11 +675,14 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
       }
       targets.push(a);
     }
-    if (rec && force && !(targets.length > 0 && targets.every((t) => SCRATCH_PATH.test(t)))) {
-      return deny(
-        "Blocked: recursive forced delete (rm -rf). Deleting files needs the owner's explicit consent; stop and explain what would be removed. An orch worktree is removed with `orch worktree remove <id>`.",
-        'rm-rf',
-      );
+    if (rec && !(targets.length > 0 && targets.every((t) => SCRATCH_PATH.test(t)))) {
+      if (force) {
+        return deny(
+          "Blocked: recursive forced delete (rm -rf). Deleting files needs the owner's explicit consent; stop and explain what would be removed. An orch worktree is removed with `orch worktree remove <id>`.",
+          'rm-rf',
+        );
+      }
+      return deny("Blocked: recursive delete. Deleting files needs the owner's explicit consent. An orch worktree is removed with `orch worktree remove <id>`.", 'recursive-delete');
     }
   }
 
@@ -666,7 +717,12 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
     const dashDash = subArgs.indexOf('--');
     const preDash = dashDash >= 0 ? subArgs.slice(0, dashDash) : subArgs;
     if (gitSub === 'push') {
-      if (preDash.some((a) => a === '--force' || a === '-f' || a === '--force-with-lease' || a.startsWith('--force-with-lease=') || /^\+[\w/.-]+/.test(a))) {
+      const postDash = dashDash >= 0 ? subArgs.slice(dashDash + 1) : [];
+      const refspec = (a) => !a.startsWith('-') || a === '--';
+      if (
+        preDash.some((a) => a === '--force' || a === '-f' || a === '--force-with-lease' || a.startsWith('--force-with-lease=') || /^\+[\w/.-]+/.test(a)) ||
+        postDash.filter(refspec).some((a) => /^\+[\w/.-]+:/.test(a))
+      ) {
         return deny('Blocked: force push rewrites shared history.', 'force-push');
       }
     }
@@ -683,7 +739,7 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
       return deny('Blocked: dropping stashes loses work.', 'stash-drop');
     }
     if (gitSub === 'checkout' && dashDash >= 0) {
-      const checkoutPaths = subArgs.slice(dashDash + 1).filter((a) => a && !a.startsWith('-'));
+      const checkoutPaths = subArgs.slice(dashDash + 1).filter(Boolean);
       if (checkoutPaths.length && dirtyPaths(checkoutPaths, gitCwd)) {
         return deny(
           'Blocked: git checkout -- over uncommitted changes destroys them. Use `git show <ref>:<path>` to inspect, or commit/stash first.',

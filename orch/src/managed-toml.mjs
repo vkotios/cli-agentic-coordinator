@@ -80,14 +80,25 @@ export function planManagedToml(existing, body, { recordedSha = null, update = f
     }
     const desiredArrayTables = new Set();
     for (const ln of desiredBlockLF.split('\n')) {
-      const m = /^\s*\[\[\s*([A-Za-z0-9_-]+)\s*\]\]/.exec(ln);
-      if (m) desiredArrayTables.add(m[1]);
+      const m = /^\s*\[\[\s*([A-Za-z0-9_.-]+?)\s*\]\]/.exec(ln);
+      if (m) desiredArrayTables.add(m[1].split('.')[0]);
     }
     if (desiredArrayTables.size > 0) {
       let inPreamble = true;
+      let tripleDelim = null;
       for (const entry of lineOffsets) {
         const line = entry.lineText.trim();
+        if (tripleDelim) {
+          if (line.includes(tripleDelim)) tripleDelim = null;
+          continue;
+        }
         if (!line || line.startsWith('#')) continue;
+        const opensTriple = (d) => {
+          const m = /^\S+\s*=\s*("""|''')(.*)$/.exec(line);
+          return m && m[1] === d ? !m[2].includes(d) : false;
+        };
+        if (opensTriple('"""')) { tripleDelim = '"""'; continue; }
+        if (opensTriple("'''")) { tripleDelim = "'''"; continue; }
         if (line.startsWith('[')) {
           inPreamble = false;
           const tbl = /^\[\s*([A-Za-z0-9_-]+)\s*\](?:\s*(?:#.*)?)?$/.exec(line);

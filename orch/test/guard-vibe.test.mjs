@@ -6,6 +6,8 @@
 // Vibe ignores the Claude-shaped output of hooks/guard.mjs, so this adapter prints Vibe's own shape.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { KIT } from './helpers.mjs';
@@ -131,7 +133,41 @@ test('vibe guard: argv elements keep their boundaries when checked directly', ()
     { command: 'git', args: ['commit', '-m', 'fix: help text; update'] },
     { command: 'git', args: ['commit', '-m', 'fix; rm -rf /'] },
     { command: 'C:\\Program Files\\Git\\bin\\git.exe', args: ['status'] },
+    { command: 'env', args: ['FOO=1', 'git', 'status'] },
+    { command: 'git', args: ['push', '--', 'origin', 'HEAD:main'] },
   ]) {
     assert.equal(hook(pre('process_start', input)).stdout, '', JSON.stringify(input));
   }
+});
+
+test('vibe guard: env-wrapped and option-shadowed destructive argv is denied', () => {
+  for (const input of [
+    { command: 'env', args: ['-i', 'rm', '-rf', 'victim'] },
+    { command: 'env', args: ['--ignore-environment', 'rm', '-r', 'ordinary-dir'] },
+    { command: 'env', args: ['-u', 'FOO', 'rm', '-r', 'ordinary-dir'] },
+    { command: 'env', args: ['-S', 'rm -rf victim', 'x'] },
+    { command: 'env', args: ['--split-string=rm -rf victim', 'x'] },
+    { command: 'rm', args: ['-r', 'ordinary-dir'] },
+    { command: 'rm', args: ['-rf', 'ordinary-dir'] },
+    { command: 'git', args: ['push', '--', 'origin', '+HEAD:main'] },
+    { command: 'env', args: ['--mystery-option', 'rm', '-rf', 'victim'] },
+  ]) {
+    assert.equal(hook(pre('process_start', input)).decision?.decision, 'deny', JSON.stringify(input));
+  }
+});
+
+test('vibe guard: a leading-dash pathspec after -- is still checked for dirty checkout', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-vibe-checkout-'));
+  const repo = path.join(base, 'repo');
+  fs.mkdirSync(repo);
+  const g = (...a) => spawnSync('git', ['-C', repo, ...a], { encoding: 'utf8', windowsHide: true });
+  g('init', '-q');
+  g('config', 'user.email', 't@t'); g('config', 'user.name', 't');
+  fs.writeFileSync(path.join(repo, '-draft.txt'), 'one\n');
+  g('add', '--', '-draft.txt');
+  g('commit', '-q', '-m', 'init');
+  fs.writeFileSync(path.join(repo, '-draft.txt'), 'two\n');
+  const denied = hook(pre('process_start', { command: 'git', args: ['checkout', '--', '-draft.txt'] }, { cwd: repo }));
+  assert.equal(denied.decision?.decision, 'deny', 'a leading-dash pathspec is a pathspec after --');
+  fs.rmSync(base, { recursive: true, force: true });
 });

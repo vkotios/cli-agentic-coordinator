@@ -13,6 +13,7 @@ import { KIT, makeCase, orch, idFrom, waitForStatus, readRunRecord, readRunFile,
 import codex, { extractCodexModel } from '../src/adapters/codex.mjs';
 import agy, { extractAgyModel, MAX_PROMPT_CHARS } from '../src/adapters/agy.mjs';
 import vibe, { ALLOWED_EFFORTS as VIBE_ALLOWED_EFFORTS, mergeVibeConfig } from '../src/adapters/vibe.mjs';
+import { BEGIN } from '../src/managed-toml.mjs';
 import { deriveStatus } from '../src/statusrules.mjs';
 
 const FIX = path.join(KIT, 'test', 'fixtures');
@@ -417,4 +418,26 @@ test('vibe: effort maps to config.toml thinking level without duplicating or clo
   } finally {
     if (prevExe === undefined) delete process.env.ORCH_VIBE_EXE; else process.env.ORCH_VIBE_EXE = prevExe;
   }
+});
+
+test('vibe merge: a managed marker or section line inside a multiline notes value stays in its block', () => {
+  const existing = [
+    'active_model = "mymodel"',
+    '',
+    '[[models]]',
+    'alias = "mymodel"',
+    'name = "mymodel-name"',
+    'notes = """',
+    'line one',
+    BEGIN,
+    'still notes',
+    '"""',
+    'temperature = 0.2',
+    '',
+  ].join('\n');
+  const merged = mergeVibeConfig(existing, { alias: 'mymodel', name: 'mymodel-name', provider: 'mistral' });
+  const block = merged.split('[[models]]').pop();
+  const notesOpens = (block.match(/"""/g) || []).length;
+  assert.equal(notesOpens % 2, 0, 'the multiline string is closed inside the model block');
+  assert.match(block, /notes = """[\s\S]*"""[\s\S]*temperature = 0\.2/, 'the whole notes value moved with the model');
 });
