@@ -38,12 +38,16 @@ export function findOnPath(name, env = process.env, platform = process.platform)
   const exts = platform === 'win32'
     ? String(env.PATHEXT ?? '.COM;.EXE').split(';').filter((e) => /^\.(exe|com)$/i.test(e))
     : [''];
-  for (const dir of dirs)
+  for (const entry of dirs) {
+    // Resolve the directory through the filesystem (as the shell does, so "link/.." follows
+    // the link) and keep it absolute, so the file launched from another cwd is the one found.
+    let dir;
+    try { dir = fs.realpathSync(entry); } catch { continue; }
     for (const ext of exts) {
-      // absolute, so a relative PATH entry means the same file when launched from another cwd
-      const candidate = path.resolve(dir, name + ext);
+      const candidate = path.join(dir, name + ext);
       try { if (runnable(candidate)) return candidate; } catch { /* not here */ }
     }
+  }
   return null;
 }
 

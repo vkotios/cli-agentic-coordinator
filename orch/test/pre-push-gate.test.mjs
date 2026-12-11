@@ -43,8 +43,9 @@ test('gate fails when any step failed and names every failed step', () => {
 });
 
 test('findOnPath finds an executable through PATH and PATHEXT, and returns null otherwise', (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-gate-'));
-  const later = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-gate-'));
+  // real paths: findOnPath resolves PATH directories through the filesystem (macOS /var -> /private/var)
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'orch-gate-')));
+  const later = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'orch-gate-')));
   t.after(() => fs.rmSync(later, { recursive: true, force: true }));
   try {
     fs.writeFileSync(path.join(dir, 'tool.CMD'), '');
@@ -60,7 +61,9 @@ test('findOnPath finds an executable through PATH and PATHEXT, and returns null 
     assert.equal(findOnPath('other', { PATH: dir }, 'linux'), path.join(dir, 'other'));
     assert.equal(findOnPath('absent', { PATH: dir }, 'linux'), null);
     const rel = path.relative(process.cwd(), later);
-    assert.equal(findOnPath('tool', { PATH: rel, PATHEXT: '.EXE' }, 'win32'), path.join(later, 'tool.EXE'), 'a relative PATH entry yields an absolute path');
+    const same = (a, b) => process.platform === 'win32' ? a?.toLowerCase() === b.toLowerCase() : a === b;
+    const found = findOnPath('tool', { PATH: rel, PATHEXT: '.EXE' }, 'win32');
+    assert.ok(path.isAbsolute(found) && same(found, path.join(later, 'tool.EXE')), `a relative PATH entry yields an absolute path (got ${found})`);
     if (process.platform === 'win32') t.diagnostic('execute-bit check runs on POSIX hosts only');
     else assert.equal(findOnPath('plain', { PATH: dir }, 'linux'), null, 'a file without the execute bit is not an executable');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
