@@ -148,7 +148,25 @@ export function mergeVibeConfig(existing, { alias, name, provider, thinking = nu
         j++;
       }
       const blockLines = body.slice(i + 1, j);
-      const parsed = blockLines.map((line) => ({ line, assign: parseTomlAssignment(line) }));
+      const parsed = [];
+      let parseTriple = null;
+      for (const line of blockLines) {
+        if (parseTriple) {
+          if (hasClosingTripleQuote(line, parseTriple)) parseTriple = null;
+          parsed.push({ line, assign: null });
+          continue;
+        }
+        const assign = parseTomlAssignment(line);
+        parsed.push({ line, assign });
+        if (assign) {
+          for (const delim of ['"""', "'''"]) {
+            if (assign.rest.startsWith(delim)) {
+              if (!hasClosingTripleQuote(assign.rest.slice(3), delim)) parseTriple = delim;
+              break;
+            }
+          }
+        }
+      }
       const sameModel = parsed.some(({ assign }) => assign && ((assign.key === 'alias' && assign.stringValue === alias) || (assign.key === 'name' && assign.stringValue === name)));
       if (sameModel) {
         let inTriple = null;

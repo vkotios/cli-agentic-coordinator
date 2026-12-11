@@ -195,12 +195,15 @@ function checkTokens(toks, depth, vars, rawSeg = null) {
       i++;
       continue;
     }
-    if (low === 'env') {
-      const r = envArgs(toks.map((t) => t.value), i + 1);
+    if ((programName(v) || '').toLowerCase() === 'env') {
+      const values = toks.map((t) => t.value);
+      const r = envArgs(values, i + 1);
       if (r.unknown) return deny('Blocked: an env option the guard cannot inspect. Run the command without that option.', 'env-option');
-      if (r.split) {
-        const d = checkSegment(r.split, depth + 1);
+      if (r.split !== null) {
+        const combined = [...tokenize(r.split).map((t) => t.value), ...values.slice(r.next)];
+        const d = checkTokens(combined.map((value) => ({ value, start: 0, end: 0 })), depth + 1, vars);
         if (d.block) return d;
+        return ok;
       }
       i = r.next;
       continue;
@@ -575,9 +578,12 @@ export function checkPath(filePath) {
 
 /**
  * Consume `env`'s own options starting at `start` (the token after `env`).
- * Returns { next, split, unknown }: `next` indexes the executable, `split` is
- * the string passed to -S/--split-string (a command the guard must inspect),
- * and `unknown` marks an option the guard does not know how to skip.
+ * Returns { next, split, unknown }: `next` indexes the executable (or, after
+ * -S/--split-string, the trailing arguments), `split` is the split-string
+ * template (a command combined with the trailing arguments), and `unknown`
+ * marks an option the guard does not know how to skip. Signal options only
+ * take attached values (`--block-signal=INT`); without `=` the next token is
+ * the executable.
  */
 function envArgs(vals, start) {
   let j = start;
@@ -586,7 +592,7 @@ function envArgs(vals, start) {
     if (o === '--') return { next: j + 1, split: null, unknown: false };
     if (o === '-' || o === '-i' || o === '--ignore-environment') continue;
     if (/^(--unset|-u)=/.test(o)) continue;
-    if (o === '-u' || o === '--unset' || /^--(block|default)-signal(=|$)/.test(o)) {
+    if (o === '-u' || o === '--unset') {
       if (!o.includes('=')) j++;
       continue;
     }
@@ -595,6 +601,7 @@ function envArgs(vals, start) {
       if (m[3] !== undefined) return { next: j + 1, split: m[3], unknown: false };
       return { next: j + 2, split: String(vals[j + 1] ?? ''), unknown: false };
     }
+    if (/^--(block|default)-signal(=|$)/.test(o)) continue;
     if (o.startsWith('-')) return { next: j, split: null, unknown: true };
     break;
   }
@@ -615,12 +622,11 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
       i++;
       continue;
     }
-    if (low === 'env') {
+    if ((programName(v) || '').toLowerCase() === 'env') {
       const r = envArgs(parts, i + 1);
       if (r.unknown) return deny('Blocked: an env option the guard cannot inspect. Run the command without that option.', 'env-option');
-      if (r.split) {
-        const d = checkDestructive(r.split, cwd);
-        if (d.block) return d;
+      if (r.split !== null) {
+        return checkDestructiveArgv([...tokenize(r.split).map((t) => t.value), ...parts.slice(r.next)], cwd, depth + 1);
       }
       i = r.next;
       continue;

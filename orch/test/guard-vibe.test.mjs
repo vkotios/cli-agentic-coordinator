@@ -135,6 +135,8 @@ test('vibe guard: argv elements keep their boundaries when checked directly', ()
     { command: 'C:\\Program Files\\Git\\bin\\git.exe', args: ['status'] },
     { command: 'env', args: ['FOO=1', 'git', 'status'] },
     { command: 'git', args: ['push', '--', 'origin', 'HEAD:main'] },
+    { command: 'env', args: ['--block-signal=INT', 'git', 'status'] },
+    { command: '/usr/bin/env', args: ['git', 'status'] },
   ]) {
     assert.equal(hook(pre('process_start', input)).stdout, '', JSON.stringify(input));
   }
@@ -151,6 +153,11 @@ test('vibe guard: env-wrapped and option-shadowed destructive argv is denied', (
     { command: 'rm', args: ['-rf', 'ordinary-dir'] },
     { command: 'git', args: ['push', '--', 'origin', '+HEAD:main'] },
     { command: 'env', args: ['--mystery-option', 'rm', '-rf', 'victim'] },
+    { command: 'env', args: ['--block-signal', 'git', 'reset', '--hard', 'HEAD'] },
+    { command: 'env', args: ['-S', 'rm', '-rf', 'victim'] },
+    { command: 'env', args: ['--split-string=rm', '-rf', 'victim', 'x'] },
+    { command: '/usr/bin/env', args: ['rm', '-rf', 'victim'] },
+    { command: 'C:\\Program Files\\env.exe', args: ['rm', '-rf', 'victim'] },
   ]) {
     assert.equal(hook(pre('process_start', input)).decision?.decision, 'deny', JSON.stringify(input));
   }

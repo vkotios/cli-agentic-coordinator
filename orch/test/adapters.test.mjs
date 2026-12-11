@@ -441,3 +441,23 @@ test('vibe merge: a managed marker or section line inside a multiline notes valu
   assert.equal(notesOpens % 2, 0, 'the multiline string is closed inside the model block');
   assert.match(block, /notes = """[\s\S]*"""[\s\S]*temperature = 0\.2/, 'the whole notes value moved with the model');
 });
+
+test('vibe merge: an alias inside a multiline notes value never matches the merged model', () => {
+  const existing = [
+    '[[models]]',
+    'name = "other-name"',
+    'provider = "mistral"',
+    'alias = "other"',
+    'notes = """',
+    '[example]',
+    'alias = "mymodel"',
+    '"""',
+    '',
+  ].join('\n');
+  const merged = mergeVibeConfig(existing, { alias: 'mymodel', name: 'mymodel-name', provider: 'mistral' });
+  const blocks = merged.split('[[models]]');
+  assert.equal(blocks.length - 1, 2, 'the other model is preserved and the merged model appended');
+  assert.match(blocks[1], /alias = "other"/, 'the real other model stays');
+  assert.match(blocks[1], /\[example\]/, 'the multiline notes value stays inside the other block');
+  assert.match(blocks[2], /alias = "mymodel"/, 'the merged model is the appended block');
+});
