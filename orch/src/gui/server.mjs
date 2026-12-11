@@ -86,6 +86,41 @@ async function readJsonBoundedAsync(file, limit = 1024 * 1024, label = 'record')
   }
 }
 
+/**
+ * A resource record that exceeds the JSON read limit is a valid removal snapshot (one
+ * sha256 + identity per removed file). Read only the summary fields the worktree table
+ * needs: `state` lives near the top of the record, `removed_at` is assigned last, so a
+ * bounded head chunk covers the first and a bounded tail chunk the second.
+ */
+async function readResourceSummaryAsync(file) {
+  let st;
+  try {
+    st = await fsp.stat(file);
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw new OrchError(`unreadable resource ${file}`, 'record-unreadable');
+  }
+  if (!st.isFile()) throw new OrchError(`unreadable resource ${file}`, 'record-unreadable');
+  if (st.size <= 1024 * 1024) return readJsonBoundedAsync(file, 1024 * 1024, 'resource');
+  const chunk = 1024 * 1024;
+  const fh = await fsp.open(file, 'r');
+  try {
+    const head = Buffer.alloc(chunk);
+    const headRead = await fh.read(head, 0, chunk, 0);
+    const state = /"state"\s*:\s*"([A-Za-z-]+)"/.exec(head.slice(0, headRead.bytesRead).toString('utf8'))?.[1] ?? null;
+    let removedAt = null;
+    if (state === 'removed') {
+      const tailLen = Math.min(chunk, st.size);
+      const tail = Buffer.alloc(tailLen);
+      const tailRead = await fh.read(tail, 0, tailLen, Math.max(0, st.size - tailLen));
+      removedAt = /"removed_at"\s*:\s*"([^"]*)"/.exec(tail.slice(0, tailRead.bytesRead).toString('utf8'))?.[1] ?? null;
+    }
+    return { state, removed_at: removedAt };
+  } finally {
+    await fh.close();
+  }
+}
+
 const safeDecodeParam = (raw) => {
   try {
     return decodeURIComponent(raw);
@@ -238,7 +273,7 @@ export async function startGui(options = {}) {
       const items = await mapLimit(files, 16, async (f) => {
         const r = await readJsonBoundedAsync(path.join(dir, f), 1024 * 1024, 'worktree');
         if (!r || !r.id) return null;
-        const resource = await readJsonBoundedAsync(resourceFile(cfg, r.id), 1024 * 1024, 'resource');
+        const resource = await readResourceSummaryAsync(resourceFile(cfg, r.id));
         const removedAt = (resource?.state === 'removed' ? resource.removed_at : r.removed_at) || null;
         const exists = r.path ? await fsp.access(r.path).then(() => true, () => false) : false;
         return { r, resource, removedAt, exists };

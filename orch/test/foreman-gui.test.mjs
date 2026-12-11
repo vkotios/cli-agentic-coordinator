@@ -856,3 +856,34 @@ test('GET /api/overview includes resource counts and does not stall on slow igm.
   }
   assert.equal(second.json.igm?.active, 1);
 });
+
+test('GET /api/worktrees reads an oversized removal resource record as a summary', async (t) => {
+  const { base } = await withGui(t, 'wt-big-resource', {
+    setup: async (root) => {
+      const wtDir = path.join(root, 'worktrees');
+      fs.mkdirSync(wtDir, { recursive: true });
+      const resDir = path.join(root, 'resources');
+      fs.mkdirSync(resDir, { recursive: true });
+      const missingPath = path.join(root, 'missing-wt');
+      fs.writeFileSync(path.join(wtDir, 'wt-big.json'), JSON.stringify({
+        id: 'wt-big', wp: 'WP-9', slice: 's1', path: missingPath, branch: 'orch/wp9', baseline: 'd'.repeat(40), created_at: '2026-12-01T00:00:00.000Z',
+      }));
+      // A real removal snapshot carries one sha256 + identity per removed file; this one
+      // exceeds the 1 MiB JSON read limit, with removed_at assigned last like the CLI writes it.
+      const resource = { id: 'wt-big', kind: 'worktree', state: 'removed', removal_snapshot: { files: {}, head: 'e'.repeat(40) } };
+      for (let i = 0; i < 6000; i++) resource.removal_snapshot.files[`src/file-${i}.mjs`] = { sha256: 'f'.repeat(64), identity: { size: 1234, mtime: 1700000000 } };
+      resource.cleanup_error = null;
+      resource.removed_at = '2026-12-02T00:00:00.000Z';
+      fs.writeFileSync(path.join(resDir, 'wt-big.json'), JSON.stringify(resource, null, 2));
+      assert.ok(fs.statSync(path.join(resDir, 'wt-big.json')).size > 1024 * 1024, 'the resource record exceeds the JSON read limit');
+    },
+  });
+  const b = browser(base);
+  await b.login();
+  const res = await b.get('/api/worktrees');
+  assert.equal(res.status, 200, res.text);
+  const wt = res.json.worktrees.find((w) => w.id === 'wt-big');
+  assert.ok(wt, 'the worktree row loads despite the oversized resource');
+  assert.equal(wt.removed_at, '2026-12-02T00:00:00.000Z');
+  assert.equal(wt.cleanup_state, 'removed');
+});
