@@ -165,16 +165,25 @@ test('every GitHub Action in the workflow is pinned to a full commit SHA', () =>
   assert.ok(uses.length > 0);
   for (const u of uses) assert.match(u, /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/, `${u} is not pinned to a commit SHA`);
 });
+test('the security job runs a pinned, checksum-verified gitleaks that supports every CI event', () => {
+  const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
+  assert.doesNotMatch(wf, /gitleaks\/gitleaks-action/, 'the action rejects release events and defaults to a gitleaks without [[allowlists]]');
+  const version = (wf.match(/^\s+GITLEAKS_VERSION: (\d+)\.(\d+)\.(\d+)$/m) || []).slice(1).map(Number);
+  assert.ok(version.length === 3 && (version[0] > 8 || (version[0] === 8 && version[1] >= 25)), 'gitleaks 8.25+ reads [[allowlists]]');
+  assert.match(wf, /^\s+GITLEAKS_SHA256: [0-9a-f]{64}$/m);
+  assert.match(wf, /sha256sum -c -/);
+  assert.match(wf, /gitleaks" dir --config \.gitleaks\.toml/);
+});
 test('the CI gate job waits for the security job and requires it to succeed', () => {
   const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
-  const sec = wf.match(/^  security:\n([\s\S]*?)(?=^  \S)/m);
+  const sec = wf.match(/^ {2}security:\n([\s\S]*?)(?=^ {2}\S)/m);
   assert.ok(sec, 'security job exists');
-  assert.doesNotMatch(sec[1], /^    if:/m, 'security runs on every event');
-  const gate = wf.match(/^  ci:\n([\s\S]*?)(?=^  \S|(?![\s\S]))/m);
+  assert.doesNotMatch(sec[1], /^ {4}if:/m, 'security runs on every event');
+  const gate = wf.match(/^ {2}ci:\n([\s\S]*?)(?=^ {2}\S|(?![\s\S]))/m);
   assert.ok(gate, 'CI gate job exists');
-  const needs = (gate[1].match(/^    needs: \[(.+)\]$/m) || [])[1]?.split(',').map((s) => s.trim());
+  const needs = (gate[1].match(/^ {4}needs: \[(.+)\]$/m) || [])[1]?.split(',').map((s) => s.trim());
   assert.ok(needs?.includes('security'), 'CI gate needs security');
-  assert.match(gate[1], /^          CI_SECURITY_REQUIRED: true$/m);
+  assert.match(gate[1], /^ {10}CI_SECURITY_REQUIRED: true$/m);
 });
 test('gitleaks allows exactly the two reviewed false positives, each in its own file', () => {
   const toml = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.gitleaks.toml'), 'utf8');
@@ -185,6 +194,13 @@ test('gitleaks allows exactly the two reviewed false positives, each in its own 
   const paths = blocks.map((b) => (b.match(/^paths = \['''(.+)'''\]$/m) || [])[1]);
   assert.deepEqual(paths, ['^orch/src/adviser\\.mjs$', '^orch/test/helpers\\.mjs$']);
   const regexes = blocks.map((b) => (b.match(/^regexes = \['''(.+)'''\]$/m) || [])[1]);
-  assert.deepEqual(regexes, ['https://openrouter\\.ai/api/(v1/key|alpha/decisions)', "^export const CANARY_TOKEN = '[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}';$"]);
+  assert.deepEqual(regexes, ["(?m)^const KEY_URL='https://openrouter\\.ai/api/v1/key',DECISIONS_URL='https://openrouter\\.ai/api/alpha/decisions';$", "(?m)^export const CANARY_TOKEN = '[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}';$"]);
+  // each exception matches exactly one line of its own file, and nothing in the other file
+  const files = ['orch/src/adviser.mjs', 'orch/test/helpers.mjs'].map((f) => fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), f), 'utf8').split(/\r?\n/));
+  regexes.forEach((r, i) => {
+    const re = new RegExp(r.replace(/^\(\?m\)/, ''));
+    assert.equal(files[i].filter((l) => re.test(l)).length, 1, `exception ${i + 1} matches exactly one line`);
+    assert.equal(files[1 - i].filter((l) => re.test(l)).length, 0);
+  });
   for (const b of blocks) assert.match(b, /^condition = "AND"$/m);
 });

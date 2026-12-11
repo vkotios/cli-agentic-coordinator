@@ -30,7 +30,7 @@
     "test:setup": "node --test --test-concurrency=1 --test-force-exit test/setup-p07a.test.mjs test/setup-p07b.test.mjs test/setup-p07c.test.mjs test/setup-p07d.test.mjs test/setup-p07e.test.mjs test/setup-p07f.test.mjs test/setup-p07g.test.mjs test/controller-p04g.test.mjs test/repository-controller-p04i.test.mjs",
     "test:usage": "node --test --test-concurrency=1 --test-force-exit test/usage-p08a.test.mjs test/usage-p08b.test.mjs test/quota-p08c.test.mjs test/routing-p05a.test.mjs test/adviser-p05b.test.mjs",
     "typecheck": "tsc -p tsconfig.json",
-    "lint": "eslint . && cd .. && eslint --config orch/eslint.config.mjs hooks",
+    "lint": "node tools/lint.mjs",
     "gate": "node tools/pre-push-gate.mjs",
     "test:full": "node tools/ci-run.mjs --mode full",
     "test:plan": "node tools/ci-plan.mjs",

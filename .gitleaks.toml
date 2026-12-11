@@ -4,17 +4,19 @@ title = "cli-agentic-coordinator gitleaks configuration"
 [extend]
 useDefault = true
 
-# Two known false positives, each allowed only in its own file and only for its exact text.
+# Two known false positives, each allowed only in its own file and only on its exact line
+# (gitleaks tests the line with its line break, hence (?m) for the anchors). Needs gitleaks
+# 8.25 or newer for [[allowlists]].
 [[allowlists]]
 description = "OpenRouter public API endpoint URLs (no credential) in the advice client"
 condition = "AND"
 regexTarget = "line"
 paths = ['''^orch/src/adviser\.mjs$''']
-regexes = ['''https://openrouter\.ai/api/(v1/key|alpha/decisions)''']
+regexes = ['''(?m)^const KEY_URL='https://openrouter\.ai/api/v1/key',DECISIONS_URL='https://openrouter\.ai/api/alpha/decisions';$''']
 
 [[allowlists]]
 description = "Synthetic canary string the test suite uses to prove prompts are not leaked"
 condition = "AND"
 regexTarget = "line"
 paths = ['''^orch/test/helpers\.mjs$''']
-regexes = ['''^export const CANARY_TOKEN = '[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}';$''']
+regexes = ['''(?m)^export const CANARY_TOKEN = '[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}';$''']
