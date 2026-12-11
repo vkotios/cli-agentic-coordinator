@@ -310,8 +310,12 @@ shims npm installs are deliberately **not** accepted (see opencode below).
   `mcp__orch__controller_step` tool, the CLI's saved device sign-in location and
   bound runtime/tool evidence. Shell/writes and foreign personal context are disabled;
   other tool profiles remain unqualified. Separate `orch adopt --harness muse`
-  preserves native fallback instructions and merges owned project MCP wiring,
-  without trust grants or native launches. See [repository adoption](SETUP.md#copilot-and-muse-repository-adoption).
+  preserves native fallback instructions and merges owned project MCP wiring and the
+  guard hook (`.muse/hooks.json`, lower-case Muse tool names), without trust grants or
+  native launches. See [repository adoption](SETUP.md#copilot-and-muse-repository-adoption)
+  and [guard hooks and trust](SETUP.md#vibe-and-muse-as-orchestrators-guard-hooks-and-trust).
+  Muse loads project rules and hooks only after workspace trust; headless runs pass
+  `--trust-workspace`, and without it Muse only prints a warning.
 
 ## aider (implementer)
 

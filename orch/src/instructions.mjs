@@ -175,7 +175,7 @@ export function discoverEntrypoints(repo, given, harnesses, args = {}, priorBloc
     return { harness, path: rel, discovery, ownerSources: [], warnings,
       refusal: unresolved ? 'unresolved Codex instruction discovery; use --instruction-file codex=<path>' : null,
       maxBytes: settings.maxBytes,
-      instructions: 'prepared', hooks: harness === 'claude' || harness === 'codex' ? 'configured-unqualified' : 'not-installed',
+      instructions: 'prepared', hooks: (harness === 'claude' || harness === 'codex' || harness === 'vibe' || harness === 'muse') ? 'configured-unqualified' : 'not-installed',
       qualification: 'not-run' };
   });
   // A shared AGENTS.md must keep Muse's original fallback owner rules explicit.

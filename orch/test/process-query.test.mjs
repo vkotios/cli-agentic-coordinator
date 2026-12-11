@@ -9,11 +9,13 @@ import {execFile,spawn} from 'node:child_process';
 const keeperSource=fs.readFileSync(new URL('../src/keeper.mjs',import.meta.url),'utf8');
 const captureSource=keeperSource.slice(keeperSource.indexOf('function captureWorkerIdentity('),keeperSource.indexOf('\nfunction closeFds('));
 async function captureIdentity({stdout='',error=null,exited=false,pid=42,parent=43,native=false,nativeDelayMs=0,spawnFailure=false}={}){
-  const events=[];let command;
+  const events=[],timers=[];let command,calls=0,context;
   await new Promise(resolve=>{
-    const context=vm.createContext({process:{platform:'win32',pid:parent},workerExited:exited,F:{keeper:'keeper.ndjson'},nowIso:()=>new Date().toISOString(),
+    // setTimeout only records the keeper's bounded retry; retryAll() below runs them.
+    context=vm.createContext({process:{platform:'win32',pid:parent},workerExited:exited,F:{keeper:'keeper.ndjson'},nowIso:()=>new Date().toISOString(),
+      setTimeout:(fn,ms)=>{timers.push({fn,ms});return {unref(){}};},
       append:(_file,event)=>events.push(event),execFile:(exe,args,options,callback)=>{
-        command=args.at(-1);
+        calls++;command=args.at(-1);
         assert.equal(options.timeout,15000,'the one-shot identity read must stay bounded at fifteen seconds');
         if(spawnFailure){queueMicrotask(()=>resolve());throw Error('spawn unavailable');}
         if(native)return execFile(exe,[...args.slice(0,-1),`Start-Sleep -Milliseconds ${nativeDelayMs}; `+command],options,(err,out)=>{callback(err,out);resolve();});
@@ -21,7 +23,13 @@ async function captureIdentity({stdout='',error=null,exited=false,pid=42,parent=
       }});
     vm.runInContext(captureSource+'\ncaptureWorkerIdentity('+pid+');',context);
   });
-  return {events:events.filter(event=>event.event==='worker-identity'),diagnostics:events.filter(event=>event.event!=='worker-identity'),command};
+  const retryAll=async({exitAfter=Infinity}={})=>{
+    for(let n=0;timers.length;n++){
+      if(n>=exitAfter)context.workerExited=true;
+      timers.shift().fn();await new Promise(r=>setImmediate(r));
+    }
+  };
+  return {events:events.filter(event=>event.event==='worker-identity'),diagnostics:events.filter(event=>event.event!=='worker-identity'),command,timers,retryAll,calls:()=>calls,allEvents:()=>events};
 }
 
 const row=(pid,parent,ms)=>JSON.stringify({ProcessId:pid,ParentProcessId:parent,CreationDate:`/Date(${ms})/`});
@@ -45,6 +53,19 @@ test('keeper never records foreign, malformed, failed or exited-child identity e
   }
   assert.equal((await captureIdentity({stdout:row(42,43,1700000000123),exited:true})).events.length,0);
   assert.equal((await captureIdentity({spawnFailure:true})).events.length,0);
+});
+
+test('keeper retries a failed identity query at most twice, two seconds apart, and never after the worker exited',async()=>{
+  const failed=Object.assign(Error('timeout'),{killed:true});
+  const result=await captureIdentity({error:failed});
+  assert.deepEqual(result.timers.map(t=>t.ms),[2000],'one retry is scheduled after the first failure');
+  await result.retryAll();
+  assert.equal(result.calls(),3,'the first query plus at most two retries');
+  assert.deepEqual(result.allEvents().map(e=>e.event),Array(3).fill('worker-identity-unavailable'),'each failed attempt is recorded; nothing is invented');
+  const exiting=await captureIdentity({error:failed});
+  await exiting.retryAll({exitAfter:0});
+  assert.equal(exiting.calls(),1,'no retry runs once the worker has exited');
+  assert.equal((await captureIdentity({error:failed,exited:true})).timers.length,0,'an exited worker schedules no retry');
 });
 
 test('keeper reads a genuine Windows child birth and parent',{skip:process.platform!=='win32',timeout:45000},async()=>{

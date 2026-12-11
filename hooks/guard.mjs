@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// PreToolUse guard hook for Claude Code (and Codex, same JSON contract).
+// PreToolUse guard hook for Claude Code, Codex and Muse (compatible JSON contract).
 //
 // Input (stdin): the hook JSON, e.g. {"hook_event_name":"PreToolUse","tool_name":"Bash",
-//   "tool_input":{"command":"..."},"cwd":"..."}. Codex sends its shell tool as tool_name
-//   "Bash" with tool_input.command.
+//   "tool_input":{"command":"..."},"cwd":"..."}. Tool names are matched case-insensitively
+//   (so Muse lowercase names such as `bash`, `read_file`, `edit_file`, `write_file` and the
+//   `path` field work alongside Claude Code / Codex `file_path` and `notebook_path`).
 // Output: nothing (no decision, the normal permission flow applies) or, to deny,
 //   {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",
 //    "permissionDecisionReason":"<one line naming the orch command to use>"}}
@@ -12,15 +13,24 @@
 // Codex hooks engine (codex-rs/hooks, rust-v0.154.0).
 import { checkCommand, checkPath } from './rules.mjs';
 
-const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
-const FILE_TOOLS = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+const SHELL_TOOLS = new Set(['bash', 'powershell']);
+const FILE_TOOLS = new Set(['read', 'edit', 'write', 'multiedit', 'notebookedit', 'read_file', 'edit_file', 'write_file']);
 
 export function decide(input) {
-  const tool = input && typeof input.tool_name === 'string' ? input.tool_name : '';
+  const tool = input && typeof input.tool_name === 'string' ? input.tool_name.toLowerCase() : '';
   const args = input && input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {};
   const cwd = (input && input.cwd) || process.env.CLAUDE_PROJECT_DIR || process.cwd();
   if (SHELL_TOOLS.has(tool)) return checkCommand(args.command, cwd);
-  if (FILE_TOOLS.has(tool)) return checkPath(args.file_path || args.notebook_path);
+  if (FILE_TOOLS.has(tool)) {
+    for (const field of ['file_path', 'path', 'notebook_path']) {
+      const value = args[field];
+      if (value != null) {
+        const result = checkPath(value);
+        if (result.block) return result;
+      }
+    }
+    return { block: false };
+  }
   return { block: false };
 }
 
