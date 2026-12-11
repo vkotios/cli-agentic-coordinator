@@ -19,6 +19,7 @@ import { setting } from '../config.mjs';
 import { resolveCliExe } from '../exe.mjs';
 import { isAscii, nonAsciiSamples, readJson } from '../util.mjs';
 import { protocolErrorText } from '../statusrules.mjs';
+import { BEGIN } from '../managed-toml.mjs';
 
 export const DEFAULT_VIBE_LOG_DIR = path.join(os.homedir(), '.vibe', 'logs');
 export const ALLOWED_EFFORTS = ['off', 'low', 'medium', 'high', 'max'];
@@ -111,7 +112,7 @@ function parseTomlAssignment(line) {
  */
 export function mergeVibeConfig(existing, { alias, name, provider, thinking = null }) {
   const lines = String(existing || '').split(/\r?\n/);
-  const firstSection = lines.findIndex((l) => /^\s*\[/.test(l));
+  const firstSection = lines.findIndex((l) => /^\s*\[/.test(l) || l.replace(/^\uFEFF/, '').replace(/\s*$/, '') === BEGIN);
   const preambleEnd = firstSection < 0 ? lines.length : firstSection;
   const preamble = lines.slice(0, preambleEnd).filter((l) => parseTomlAssignment(l)?.key !== 'active_model');
   const body = lines.slice(preambleEnd);
@@ -127,9 +128,46 @@ export function mergeVibeConfig(existing, { alias, name, provider, thinking = nu
   while (i < body.length) {
     if (/^\s*\[\[\s*models\s*\]\]/.test(body[i])) {
       let j = i + 1;
-      while (j < body.length && !/^\s*\[/.test(body[j])) j++;
+      let scanTriple = null;
+      while (j < body.length) {
+        const l = body[j];
+        if (scanTriple) {
+          if (hasClosingTripleQuote(l, scanTriple)) scanTriple = null;
+          j++;
+          continue;
+        }
+        if (/^\s*\[/.test(l) || l.replace(/^\uFEFF/, '').replace(/\s*$/, '') === BEGIN) break;
+        // Same assignment parser as below: a quoted key ("notes" = """...) also opens a
+        // multiline string, or a section line inside it would end the block early.
+        const rest = parseTomlAssignment(l)?.rest ?? '';
+        for (const delim of ['"""', "'''"]) {
+          if (rest.startsWith(delim)) {
+            if (!hasClosingTripleQuote(rest.slice(3), delim)) scanTriple = delim;
+            break;
+          }
+        }
+        j++;
+      }
       const blockLines = body.slice(i + 1, j);
-      const parsed = blockLines.map((line) => ({ line, assign: parseTomlAssignment(line) }));
+      const parsed = [];
+      let parseTriple = null;
+      for (const line of blockLines) {
+        if (parseTriple) {
+          if (hasClosingTripleQuote(line, parseTriple)) parseTriple = null;
+          parsed.push({ line, assign: null });
+          continue;
+        }
+        const assign = parseTomlAssignment(line);
+        parsed.push({ line, assign });
+        if (assign) {
+          for (const delim of ['"""', "'''"]) {
+            if (assign.rest.startsWith(delim)) {
+              if (!hasClosingTripleQuote(assign.rest.slice(3), delim)) parseTriple = delim;
+              break;
+            }
+          }
+        }
+      }
       const sameModel = parsed.some(({ assign }) => assign && ((assign.key === 'alias' && assign.stringValue === alias) || (assign.key === 'name' && assign.stringValue === name)));
       if (sameModel) {
         let inTriple = null;

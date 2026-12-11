@@ -93,6 +93,8 @@
         "orch/test/foreman-plan-review.test.mjs",
         "orch/test/foreman-pr-feedback.test.mjs",
         "orch/test/foreman-pr-provider.test.mjs",
+        "orch/test/claimant-help.test.mjs",
+        "orch/test/managed-toml.test.mjs",
         "orch/test/pre-push-gate.test.mjs"
       ],
       "inputs": []
@@ -226,10 +228,12 @@
       "files": [
         "orch/test/adopt.test.mjs",
         "orch/test/adoption-p01.test.mjs",
-        "orch/test/adoption-p04h.test.mjs"
+        "orch/test/adoption-p04h.test.mjs",
+        "orch/test/adoption-vibe-muse.test.mjs"
       ],
       "inputs": [
         "orch/src/adopt.mjs",
+        "orch/src/managed-toml.mjs",
         "orch/src/instructions.mjs",
         ".agents/**",
         "templates/**"
@@ -280,7 +284,9 @@
       "stage": "integration",
       "execution": "parallel",
       "files": [
-        "orch/test/guard.test.mjs"
+        "orch/test/guard.test.mjs",
+        "orch/test/guard-vibe.test.mjs",
+        "orch/test/guard-muse.test.mjs"
       ],
       "inputs": [
         "hooks/**"
