@@ -40,6 +40,7 @@
     "docs/**",
     ".coderabbit.yaml",
     ".gitleaks.toml",
+    ".gitleaksignore",
     "orch/eslint.config.mjs"
   ],
   "stress": [

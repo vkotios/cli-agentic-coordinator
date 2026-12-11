@@ -68,7 +68,7 @@ export function planSteps({ has, base = 'origin/main', platform = process.platfo
   };
   optional('semgrep', 'semgrep', ['scan', '--metrics=off', '--config', 'p/security-audit', '--config', 'p/javascript', '--error', 'orch/src', 'orch/bin', 'orch/gui', 'hooks'], ROOT, { SEMGREP_SEND_METRICS: 'off' });
   optional('osv-scanner', 'osv-scanner', ['scan', '-L', 'orch/package-lock.json'], ROOT);
-  optional('gitleaks', 'gitleaks', ['git', '--config', '.gitleaks.toml', `--log-opts=${base}..HEAD`, '.'], ROOT);
+  optional('gitleaks', 'gitleaks', ['git', '--config', '.gitleaks.toml', '--redact', `--log-opts=${base}..HEAD`, '.'], ROOT);
   if (platform === 'win32') {
     const ps = has('powershell');
     const script = "$ErrorActionPreference = 'Stop'; if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) { exit 3 }; Import-Module PSScriptAnalyzer; $r = Invoke-ScriptAnalyzer -Path 'viewer/tail-view.ps1' -Severity Warning,Error; $r | Format-Table -AutoSize | Out-String | Write-Output; if ($r) { exit 1 }";

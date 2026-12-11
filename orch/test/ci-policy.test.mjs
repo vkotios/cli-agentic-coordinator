@@ -194,7 +194,13 @@ test('gitleaks allows exactly the two reviewed false positives, each in its own 
   const paths = blocks.map((b) => (b.match(/^paths = \['''(.+)'''\]$/m) || [])[1]);
   assert.deepEqual(paths, ['^orch/src/adviser\\.mjs$', '^orch/test/helpers\\.mjs$']);
   const regexes = blocks.map((b) => (b.match(/^regexes = \['''(.+)'''\]$/m) || [])[1]);
-  assert.deepEqual(regexes, ["(?m)^const KEY_URL='https://openrouter\\.ai/api/v1/key',DECISIONS_URL='https://openrouter\\.ai/api/alpha/decisions';$", "(?m)^export const CANARY_TOKEN = '[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}';$"]);
+  // The exact patterns are not repeated here (a literal copy is itself a gitleaks finding):
+  // each must be anchored to one whole line, without an open-ended wildcard.
+  assert.equal(regexes.length, 2);
+  for (const r of regexes) {
+    assert.match(r, /^\(\?m\)\^.+\$$/, 'anchored to a whole line');
+    assert.doesNotMatch(r, /\.[*+]/, 'no open-ended wildcard');
+  }
   // each exception matches exactly one line of its own file, and nothing in the other file
   const files = ['orch/src/adviser.mjs', 'orch/test/helpers.mjs'].map((f) => fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), f), 'utf8').split(/\r?\n/));
   regexes.forEach((r, i) => {
@@ -203,4 +209,7 @@ test('gitleaks allows exactly the two reviewed false positives, each in its own 
     assert.equal(files[1 - i].filter((l) => re.test(l)).length, 0);
   });
   for (const b of blocks) assert.match(b, /^condition = "AND"$/m);
+  // .gitleaksignore holds only reviewed history false positives, each one exact fingerprint
+  const ignore = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.gitleaksignore'), 'utf8').split(/\r?\n/).filter((l) => l && !l.startsWith('#'));
+  assert.deepEqual(ignore, ['beb4ad274db4aac9f41529e91594f8434f314311:orch/test/ci-policy.test.mjs:generic-api-key:197']);
 });

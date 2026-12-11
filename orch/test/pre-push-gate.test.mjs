@@ -31,6 +31,7 @@ test('gate scanner commands use fixed rule packs, metrics off, the lockfile and 
   assert.equal(semgrep.env.SEMGREP_SEND_METRICS, 'off');
   assert.deepEqual(steps.find((s) => s.name === 'osv-scanner').args, ['scan', '-L', 'orch/package-lock.json']);
   assert.ok(steps.find((s) => s.name === 'gitleaks').args.includes('--log-opts=refs/heads/release..HEAD'));
+  assert.ok(steps.find((s) => s.name === 'gitleaks').args.includes('--redact'), 'findings are redacted in the terminal');
   assert.equal(steps.some((s) => s.name === 'PSScriptAnalyzer'), false);
   assert.equal(planSteps({ has: () => null, platform: 'win32' }).find((s) => s.name === 'PSScriptAnalyzer').missing, 'powershell');
 });
