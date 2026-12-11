@@ -355,20 +355,18 @@ test('git: a worker rewriting its config continuously while Foreman inspects it 
     const A = fs.readFileSync(a, 'utf8'), B = fs.readFileSync(b, 'utf8');
     let i = 0; setInterval(() => { for (let n = 0; n < 50; n++) { try { fs.writeFileSync(file, (i++ % 2) ? A : B); } catch {} } }, 1);
   `, c.cfg, path.join(c.base, 'clean.cfg'), path.join(c.base, 'planted.cfg')], { stdio: 'ignore', windowsHide: true });
-  t.after(async () => {
-    flipper.kill();
-    await new Promise((resolve) => {
-      if (flipper.exitCode !== null) { resolve(); return; }
-      flipper.once('exit', resolve);
-      setTimeout(resolve, 5000);
-    });
-  });
+  t.after(() => flipper.kill());
   await new Promise((r) => setTimeout(r, 300));
   for (let i = 0; i < 12; i++) {
     worktreeFingerprint(c.dir);
     assert.equal(ignoredOutsideAllowlist(c.dir, []).ok, true);
   }
   flipper.kill();
+  await new Promise((resolve) => {
+    if (flipper.exitCode !== null) { resolve(); return; }
+    flipper.once('exit', resolve);
+    setTimeout(resolve, 5000);
+  });
   assert.equal(ran(c), false, 'no configured program ran in any of the runs');
 });
 
