@@ -372,6 +372,33 @@ export class Store {
     return new Store(path.join(dir, 'foreman.db'));
   }
 
+  /**
+   * Open an EXISTING Foreman database read-only, for inspection (`orch session-brief`):
+   * no directory is created, the journal mode is not set and nothing is migrated. A
+   * database whose schema version differs from this orch is refused, never upgraded.
+   * Only read methods may be called on the result.
+   * @param {string} stateRoot
+   * @returns {Store}
+   */
+  static openReadOnly(stateRoot) {
+    const file = path.join(foremanDir(stateRoot), 'foreman.db');
+    if (!fs.existsSync(file)) throw new OrchError(`no Foreman database at ${file}`, 'foreman-no-db');
+    /** @type {Store} */
+    const store = Object.create(Store.prototype);
+    store.file = file;
+    store.depth = 0;
+    store.integrating = false;
+    store.db = new DatabaseSync(file, { readOnly: true });
+    try {
+      const version = store.q('PRAGMA user_version').get().user_version;
+      if (version !== SCHEMA_VERSION) throw new OrchError(`the Foreman database is schema version ${version}; this orch reads version ${SCHEMA_VERSION} and does not migrate it here`, 'foreman-db-version');
+    } catch (error) {
+      store.db.close();
+      throw error;
+    }
+    return store;
+  }
+
   close() {
     this.db.close();
   }

@@ -186,7 +186,9 @@ See [SETUP.md](docs/SETUP.md) for answer files, privacy, approval, health and re
 
    In Claude Code, approve the project `.mcp.json` when asked. Verify hook support and trust separately
    for your installed harness; adoption does not establish enforcement.
-5. **First run.** Write a handoff from `templates/handoff.md`, then:
+5. **First run.** Start with `orch session-brief --repo C:\path\to\your-repo`: a read-only snapshot of
+   adoption, claims, worktrees, the Foreman queue and policy, with what needs setup or an owner decision.
+   Write a handoff from `templates/handoff.md`, then:
 
    ```powershell
    orch claim WP-01 --by claude-code
@@ -195,7 +197,8 @@ See [SETUP.md](docs/SETUP.md) for answer files, privacy, approval, health and re
    orch status <run id>
    ```
 
-   In practice the orchestrator does all of this for you through the `orchestrate` skill or the MCP tools.
+   In practice the orchestrator does all of this for you through the `orchestrate` skill or the MCP tools;
+   it runs the session brief first and asks you before planning when the goal or setup is unclear.
 
 ## Configuration
 

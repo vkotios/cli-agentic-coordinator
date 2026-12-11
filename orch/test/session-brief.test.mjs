@@ -8,7 +8,8 @@ import crypto from 'node:crypto';
 import { TEST_ROOT } from './helpers.mjs';
 import { makeRepo } from './wf-helpers.mjs';
 import { runCommand } from '../src/cli.mjs';
-import { Store } from '../src/foreman/store.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { Store, SCHEMA_VERSION } from '../src/foreman/store.mjs';
 import { addProject } from '../src/foreman/api.mjs';
 import { saveSettings } from '../src/foreman/settings.mjs';
 import { KIT_ROOT, MANIFEST, lf, sha, renderKitText } from '../src/adopt.mjs';
@@ -110,4 +111,56 @@ test('session-brief refuses a path that is not a git repository', async (t) => {
   fs.mkdirSync(plain);
   fs.writeFileSync(path.join(plain, '.git'), 'gitdir: does-not-exist\n');
   await assert.rejects(runCommand('session-brief', { _: [], repo: plain, 'state-root': stateRoot, json: true }, { log() {} }), /not inside a git repository/);
+});
+
+const dbFile = (stateRoot) => path.join(stateRoot, 'foreman', 'foreman.db');
+const fileHash = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const userVersion = (file) => { const db = new DatabaseSync(file, { readOnly: true }); try { return db.prepare('PRAGMA user_version').get().user_version; } finally { db.close(); } };
+
+test('session-brief reads an existing Foreman database without changing it', async (t) => {
+  const { repo, stateRoot } = setup(t, 'dbsame');
+  const store = Store.open(stateRoot);
+  try { addProject(store, { id: 'alpha', repo }, 'test'); } finally { store.close(); }
+  const before = fileHash(dbFile(stateRoot));
+  const { out } = await brief(repo, stateRoot);
+  assert.equal(out.foreman.database, 'present');
+  assert.deepEqual(out.foreman.projects.map((p) => p.id), ['alpha']);
+  assert.equal(fileHash(dbFile(stateRoot)), before, 'the database file is byte-identical after the brief');
+  assert.equal(userVersion(dbFile(stateRoot)), SCHEMA_VERSION);
+});
+
+test('session-brief reports a database of another schema version and never migrates it', async (t) => {
+  const { repo, stateRoot } = setup(t, 'dbold');
+  const store = Store.open(stateRoot);
+  store.close();
+  const db = new DatabaseSync(dbFile(stateRoot));
+  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION - 1}`);
+  db.close();
+  const before = fileHash(dbFile(stateRoot));
+  const { out } = await brief(repo, stateRoot);
+  assert.equal(out.foreman.database, 'present');
+  assert.equal(out.foreman.readable, false);
+  assert.match(out.foreman.reason, /schema version/);
+  assert.ok(out.checklist.onboarding.some((x) => /Foreman database not read/.test(x)));
+  assert.equal(userVersion(dbFile(stateRoot)), SCHEMA_VERSION - 1, 'not migrated');
+  assert.equal(fileHash(dbFile(stateRoot)), before);
+});
+
+test('session-brief lists this repository\'s recorded worktrees: dirty ones and ones missing on disk', async (t) => {
+  const { repo, stateRoot } = setup(t, 'wt');
+  const io = { log() {} };
+  assert.equal((await runCommand('claim', { _: ['WP-B'], by: 'owner', 'state-root': stateRoot }, io)).exitCode, 0);
+  const one = await runCommand('worktree', { _: ['create'], repo, wp: 'WP-B', slice: 's1', by: 'owner', 'state-root': stateRoot }, io);
+  const two = await runCommand('worktree', { _: ['create'], repo, wp: 'WP-B', slice: 's2', by: 'owner', 'state-root': stateRoot }, io);
+  fs.writeFileSync(path.join(one.path, 'scratch.txt'), 'uncommitted\n');
+  fs.rmSync(two.path, { recursive: true, force: true });
+  const { out } = await brief(repo, stateRoot);
+  const byId = Object.fromEntries(out.worktrees.map((w) => [w.id, w]));
+  assert.equal(byId[one.id].exists, true);
+  assert.equal(byId[one.id].dirty_entries, 1);
+  assert.equal(byId[two.id].exists, false);
+  assert.ok(out.checklist.decisions.some((x) => x.includes(one.id) && /1 uncommitted entry/.test(x)));
+  assert.ok(out.checklist.decisions.some((x) => /1 recorded worktree\(s\) are missing on disk/.test(x)));
+  const other = setup(t, 'wt-other');
+  assert.deepEqual((await brief(other.repo, stateRoot)).out.worktrees, [], 'another repository does not see them');
 });

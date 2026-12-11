@@ -6,10 +6,11 @@
 // checklist split into "needs onboarding" and "needs a decision".
 //
 // Read-only by construction:
-//  - the Foreman database is opened only when it already exists, so no database is ever
-//    created where there is none (an existing database of an older schema is migrated on
-//    open, exactly as by `orch foreman status`);
-//    SQLite may still create or fold its -wal/-shm side files on open and close;
+//  - the Foreman database is opened only when it already exists, read-only
+//    (Store.openReadOnly): no directory, journal-mode change or migration; a database of
+//    another schema version is reported, not read; all Foreman reads share one read
+//    transaction, so they form one snapshot. SQLite itself may create its -wal/-shm side
+//    files for a read-only reader of a WAL database;
 //  - claims, worktree and adoption records are read with readers that treat a missing
 //    directory as empty;
 //  - every git call is bounded by a short timeout.
@@ -122,7 +123,13 @@ export function policyProjection(settings, projectIds) {
 async function foremanState(cfg, repo) {
   const dbFile = path.join(foremanDir(cfg.stateRoot), 'foreman.db');
   if (!fs.existsSync(dbFile)) return { database: 'absent' };
-  const store = Store.open(cfg.stateRoot);
+  let store;
+  try { store = Store.openReadOnly(cfg.stateRoot); }
+  catch (e) {
+    if (e instanceof OrchError && e.code === 'foreman-db-version') return { database: 'present', readable: false, reason: e.message };
+    throw e;
+  }
+  store.db.exec('BEGIN');
   try {
     const holder = await foremanHolder(cfg.stateRoot);
     const projects = store.listProjects().filter((p) => typeof p.repo === 'string' && samePath(p.repo, repo));
@@ -147,6 +154,7 @@ async function foremanState(cfg, repo) {
       policy: policyProjection(settings, ids),
     };
   } finally {
+    try { store.db.exec('COMMIT'); } catch { /* a read transaction has nothing to keep */ }
     store.close();
   }
 }
@@ -166,6 +174,7 @@ export function checklist(brief) {
   }
   const f = brief.foreman;
   if (f.database === 'absent') onboarding.push('Foreman is not set up on this state root (needed only for queue/plan mode)');
+  else if (f.readable === false) onboarding.push(`Foreman database not read: ${f.reason}`);
   else {
     if (!f.projects.length) onboarding.push('no Foreman project is registered for this repository (needed only for queue/plan mode)');
     for (const s of ATTENTION_STATES) if (f.attention[s]) decisions.push(`${f.attention[s]} Foreman item(s) ${s}`);
@@ -194,6 +203,7 @@ function formatText(b) {
   lines.push(`worktrees (this repository, not removed): ${present.length} present${gone ? `, ${gone} missing on disk (listed in --json)` : ''}${present.map((w) => `\n  ${w.id}  ${w.wp}/${w.slice}  ${w.dirty_entries === null ? 'status unknown' : `${w.dirty_entries} uncommitted`}`).join('')}`);
   const f = b.foreman;
   if (f.database === 'absent') lines.push('foreman: not set up (no database)');
+  else if (f.readable === false) lines.push(`foreman: database not read (${f.reason})`);
   else {
     lines.push(`foreman: ${f.running ? 'running' : 'not running'}${f.policy.paused ? ', paused' : ''}; projects ${f.projects.map((p) => p.id).join(', ') || '(none for this repository)'}`);
     lines.push(`policy: review ${f.policy.review.enabled ? 'on' : 'off'}, integrate plan items ${f.policy.integrate_plan_items ? 'on' : 'off'}, delivery ${f.policy.delivery.enabled ? `on (merge ${f.policy.delivery.merge})` : 'off'}`);
