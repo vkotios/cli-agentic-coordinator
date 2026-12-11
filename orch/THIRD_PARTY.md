@@ -13,6 +13,9 @@ programs already on the machine (`powershell.exe`, `taskkill.exe`, `where.exe`, 
 | package | version | licence | why |
 |---|---|---|---|
 | `@types/node` | ^24 | MIT | type definitions for the Node built-ins used above |
+| `eslint` | ^10.16.0 | MIT | `npm run lint` and the local pre-push gate |
+| `@eslint/js` | ^10.0.1 | MIT | ESLint's recommended rule set used by `orch/eslint.config.mjs` |
+| `globals` | ^17.15.0 | MIT | Node and browser global names for the ESLint configuration |
 
 ## Code ported from the author's earlier project
 

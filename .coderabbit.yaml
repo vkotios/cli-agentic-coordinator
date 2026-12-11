@@ -1,0 +1,33 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  profile: chill
+  path_filters:
+    - "!**/.state-test/**"
+    - "!**/.worktrees/**"
+  path_instructions:
+    - path: "orch/src/gui/**"
+      instructions: >-
+        Local owner GUI server. Check that every state-changing endpoint stays behind the
+        password session, that responses never include credentials (URL userinfo, tokens,
+        environment values), and that no request handler runs a blocking or unbounded git call.
+    - path: "orch/src/foreman/**"
+      instructions: >-
+        Foreman queue, plan delivery and review. Owner-only actions (plan approve, feedback
+        resolve, settings) must not become reachable from controller or MCP paths. Pushes go only
+        to the Foreman's own plan branches; merges only through the PR provider with a
+        head-commit match. Check that read views redact credentials.
+    - path: "orch/src/keeper.mjs"
+      instructions: >-
+        Process keeper. Nothing may kill a run automatically; process identity must be checked
+        (pid plus creation time) before acting on a pid. Check Windows, Linux and macOS paths.
+    - path: "orch/src/adapters/**"
+      instructions: >-
+        Worker CLI adapters. Check that worker stdin stays closed, that arguments are passed as an
+        argv array (no shell string building), and that the recorded model identity is not
+        guessed.
+    - path: "hooks/**"
+      instructions: >-
+        Guard hooks that stop direct worker CLI launches. Check that new rules do not let a
+        quoted, wrapped or path-qualified launch through, and that legitimate orch commands are
+        still allowed.

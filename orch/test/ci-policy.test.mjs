@@ -32,6 +32,7 @@ test('runner executes isolated files together, then exclusive files, retaining a
 test('runner propagates a real assertion failure and does not start later groups', async (t) => { const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-fail-')); t.after(() => fs.rmSync(root, { recursive: true, force: true })); fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true }); fs.writeFileSync(path.join(root, 'orch/test/a.test.mjs'), "import {test} from 'node:test';import assert from 'node:assert/strict';test('failure',()=>assert.equal(1,2));"); fs.writeFileSync(path.join(root, 'orch/test/b.test.mjs'), "import fs from 'node:fs';fs.writeFileSync('should-not-start','');"); const out = await executeGroups(root, { groups: { p: { execution: 'parallel', files: ['orch/test/a.test.mjs'] }, s: { execution: 'serial', files: ['orch/test/b.test.mjs'] } } }, ['p', 's'], { quiet: true, label: 'subset' }); assert.notEqual(out.code, 0); assert.equal(out.phases[0].counts.fail, 1); assert.equal(fs.existsSync(path.join(root, 'orch/should-not-start')), false); });
 test('aggregate gate refuses missing, cancelled and skipped required jobs', () => { assert.equal(checkRequiredJobs({ plan: 'success', commit: 'success', integration: 'skipped', stress: 'skipped', full: 'skipped' }, { integration: false, stress: false, full: false }), true); for (const value of ['failure', 'cancelled', 'skipped', undefined])
     assert.throws(() => checkRequiredJobs({ plan: 'success', commit: value, integration: 'skipped', stress: 'skipped', full: 'skipped' }, { integration: false, stress: false, full: false }), /commit/); assert.throws(() => checkRequiredJobs({ plan: 'success', commit: 'success', integration: 'skipped', stress: 'skipped', full: 'skipped' }, { integration: true, stress: false, full: false }), /integration/); assert.throws(() => checkRequiredJobs({ full: 'skipped' }, { full: true }), /full/); });
+test('aggregate gate requires the security job when asked, on every event kind', () => { const ok = { plan: 'success', commit: 'success', integration: 'skipped', stress: 'skipped', full: 'skipped' }; assert.equal(checkRequiredJobs({ ...ok, security: 'success' }, { integration: false, stress: false, full: false, security: true }), true); assert.equal(checkRequiredJobs({ full: 'success', security: 'success' }, { full: true, security: true }), true); for (const value of ['failure', 'cancelled', 'skipped', undefined]) { assert.throws(() => checkRequiredJobs({ ...ok, security: value }, { integration: false, stress: false, full: false, security: true }), /security/); assert.throws(() => checkRequiredJobs({ full: 'success', security: value }, { full: true, security: true }), /security/); } });
 
 test('uncertain dependency matches cannot hide an otherwise unknown input', () => {
     const out = selectPlan(policy(), { changedFiles: ['orch/src/unmapped.mjs'], dependencies: { review: ['**'] } });
@@ -157,4 +158,61 @@ test('stress inventory finds aliased calls and ignores strings and comments', t 
     fs.writeFileSync(path.join(root, aliased), imported + "reps(20, 'ORCH_TEST_REPS');\n");
     fs.writeFileSync(path.join(root, plain), imported + "// reps(20);\nconst text = 'reps(20)';\n");
     assert.deepEqual(stressCallers(root), [aliased]);
+});
+test('every GitHub Action in the workflow is pinned to a full commit SHA', () => {
+  const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
+  const uses = [...wf.matchAll(/^\s*-?\s*uses:\s*(\S+)/gm)].map((m) => m[1]);
+  assert.ok(uses.length > 0);
+  for (const u of uses) assert.match(u, /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/, `${u} is not pinned to a commit SHA`);
+});
+test('the security job runs a pinned, checksum-verified gitleaks that supports every CI event', () => {
+  const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
+  assert.doesNotMatch(wf, /gitleaks\/gitleaks-action/, 'the action rejects release events and defaults to a gitleaks without [[allowlists]]');
+  const version = (wf.match(/^\s+GITLEAKS_VERSION: (\d+)\.(\d+)\.(\d+)$/m) || []).slice(1).map(Number);
+  assert.ok(version.length === 3 && (version[0] > 8 || (version[0] === 8 && version[1] >= 25)), 'gitleaks 8.25+ reads [[allowlists]]');
+  assert.match(wf, /^\s+GITLEAKS_SHA256: [0-9a-f]{64}$/m);
+  assert.match(wf, /sha256sum -c -/);
+  assert.match(wf, /gitleaks" dir --config \.gitleaks\.toml/);
+  assert.doesNotMatch(wf, /go install/, 'scanners are pinned release binaries, not built from source in CI');
+  assert.match(wf, /^\s+OSV_SCANNER_SHA256: [0-9a-f]{64}$/m);
+  assert.match(wf, /osv-scanner" scan -L orch\/package-lock\.json/);
+});
+test('the CI gate job waits for the security job and requires it to succeed', () => {
+  const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
+  const sec = wf.match(/^ {2}security:\n([\s\S]*?)(?=^ {2}\S)/m);
+  assert.ok(sec, 'security job exists');
+  assert.doesNotMatch(sec[1], /^ {4}if:/m, 'security runs on every event');
+  const gate = wf.match(/^ {2}ci:\n([\s\S]*?)(?=^ {2}\S|(?![\s\S]))/m);
+  assert.ok(gate, 'CI gate job exists');
+  const needs = (gate[1].match(/^ {4}needs: \[(.+)\]$/m) || [])[1]?.split(',').map((s) => s.trim());
+  assert.ok(needs?.includes('security'), 'CI gate needs security');
+  assert.match(gate[1], /^ {10}CI_SECURITY_REQUIRED: true$/m);
+});
+test('gitleaks allows exactly the two reviewed false positives, each in its own file', () => {
+  const toml = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.gitleaks.toml'), 'utf8');
+  assert.match(toml, /^\[extend\]\s*\nuseDefault = true$/m);
+  const blocks = toml.split(/^\[\[allowlists\]\]\s*$/m).slice(1);
+  assert.equal(blocks.length, 2);
+  assert.doesNotMatch(toml, /^\[allowlist\]|^\[\[rules/m, 'no other allowlist form or rule override');
+  const paths = blocks.map((b) => (b.match(/^paths = \['''(.+)'''\]$/m) || [])[1]);
+  assert.deepEqual(paths, ['^orch/src/adviser\\.mjs$', '^orch/test/helpers\\.mjs$']);
+  const regexes = blocks.map((b) => (b.match(/^regexes = \['''(.+)'''\]$/m) || [])[1]);
+  // The exact patterns are not repeated here (a literal copy is itself a gitleaks finding):
+  // each must be anchored to one whole line, without an open-ended wildcard.
+  assert.equal(regexes.length, 2);
+  for (const r of regexes) {
+    assert.match(r, /^\(\?m\)\^.+\$$/, 'anchored to a whole line');
+    assert.doesNotMatch(r, /\.[*+]/, 'no open-ended wildcard');
+  }
+  // each exception matches exactly one line of its own file, and nothing in the other file
+  const files = ['orch/src/adviser.mjs', 'orch/test/helpers.mjs'].map((f) => fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), f), 'utf8').split(/\r?\n/));
+  regexes.forEach((r, i) => {
+    const re = new RegExp(r.replace(/^\(\?m\)/, ''));
+    assert.equal(files[i].filter((l) => re.test(l)).length, 1, `exception ${i + 1} matches exactly one line`);
+    assert.equal(files[1 - i].filter((l) => re.test(l)).length, 0);
+  });
+  for (const b of blocks) assert.match(b, /^condition = "AND"$/m);
+  // .gitleaksignore holds only reviewed history false positives, each one exact fingerprint
+  const ignore = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.gitleaksignore'), 'utf8').split(/\r?\n/).filter((l) => l && !l.startsWith('#'));
+  assert.deepEqual(ignore, ['beb4ad274db4aac9f41529e91594f8434f314311:orch/test/ci-policy.test.mjs:generic-api-key:197']);
 });
