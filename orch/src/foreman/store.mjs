@@ -390,6 +390,7 @@ export class Store {
     store.integrating = false;
     store.db = new DatabaseSync(file, { readOnly: true });
     try {
+      store.db.exec('PRAGMA busy_timeout = 5000');
       const version = store.q('PRAGMA user_version').get().user_version;
       if (version !== SCHEMA_VERSION) throw new OrchError(`the Foreman database is schema version ${version}; this orch reads version ${SCHEMA_VERSION} and does not migrate it here`, 'foreman-db-version');
     } catch (error) {

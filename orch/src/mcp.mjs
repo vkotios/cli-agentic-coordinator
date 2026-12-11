@@ -221,7 +221,7 @@ export const TOOLS = {
   },
   session_brief: {
     cmd: 'session-brief',
-    description: 'orch session-brief: read-only session-start snapshot of a repository: adoption freshness, open claims (global: a claim records no repository), recorded worktrees, the Foreman queue for its projects and the review/delivery policy (no URLs or credentials), with a checklist of what needs onboarding and what needs an owner decision. Creates no state.',
+    description: 'orch session-brief: read-only session-start snapshot of a repository: adoption freshness, open claims (global: a claim records no repository), recorded worktrees, the Foreman queue for its projects and the review/delivery policy (no URLs or credentials), with a checklist of what needs onboarding and what needs an owner decision. Changes no orch state (SQLite may add its -wal/-shm side files beside an existing Foreman database).',
     opts: { repo: S('--repo <path> (default: the current directory)') },
   },
   claims: {

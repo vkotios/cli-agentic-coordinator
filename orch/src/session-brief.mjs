@@ -9,8 +9,9 @@
 //  - the Foreman database is opened only when it already exists, read-only
 //    (Store.openReadOnly): no directory, journal-mode change or migration; a database of
 //    another schema version is reported, not read; all Foreman reads share one read
-//    transaction, so they form one snapshot. SQLite itself may create its -wal/-shm side
-//    files for a read-only reader of a WAL database;
+//    transaction, so they form one snapshot; any open or read failure is reported, not
+//    raised. SQLite itself may create its -wal/-shm side files for a read-only reader of a
+//    WAL database;
 //  - claims, worktree and adoption records are read with readers that treat a missing
 //    directory as empty;
 //  - every git call is bounded by a short timeout.
@@ -34,6 +35,9 @@ import { foremanHolder } from './foreman/lock.mjs';
 const GIT_TIMEOUT_MS = 10000;
 const ATTENTION_STATES = ['needs-review', 'awaiting-validation', 'parked', 'blocked'];
 const OWNER_PLAN_STATES = ['proposed', 'plan-review', 'pr-open'];
+
+/** @param {unknown} v */
+const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 
 /** Adoption freshness of the files `orch adopt` copied (manifest `files`), without git. */
 export function adoptionState(repo) {
@@ -62,6 +66,9 @@ export function adoptionState(repo) {
     manifest: 'present',
     kit_moved: kitPath ? !samePath(kitPath, KIT_ROOT) : null,
     files: Object.fromEntries(Object.entries(out).map(([k, v]) => [k, v.length])),
+    // Managed instruction blocks, TOML blocks and the MCP entry are not compared here.
+    unchecked_managed: (isObj(manifest.blocks) ? Object.keys(manifest.blocks).length : 0)
+      + (isObj(manifest.toml_blocks) ? Object.keys(manifest.toml_blocks).length : 0) + (manifest.mcp_entry ? 1 : 0),
     stale: out.stale, edited: out.edited, missing: out.missing, unknown: out.unknown,
   };
 }
@@ -119,18 +126,24 @@ export function policyProjection(settings, projectIds) {
   };
 }
 
+/** @param {unknown} e */
+function foremanReason(e) {
+  const code = e && typeof e === 'object' && 'code' in e && typeof e.code === 'string' ? e.code : null;
+  const msg = e instanceof Error ? e.message : String(e);
+  return code && !msg.includes(code) ? `${code}: ${msg}` : msg;
+}
+
 /** Foreman state for this repository's projects; null database means "not set up". */
 async function foremanState(cfg, repo) {
   const dbFile = path.join(foremanDir(cfg.stateRoot), 'foreman.db');
   if (!fs.existsSync(dbFile)) return { database: 'absent' };
+  // A preflight must not fail on the Foreman database: any open or read failure (another
+  // schema version, a busy or recovering database, a file removed meanwhile) is reported.
   let store;
   try { store = Store.openReadOnly(cfg.stateRoot); }
-  catch (e) {
-    if (e instanceof OrchError && e.code === 'foreman-db-version') return { database: 'present', readable: false, reason: e.message };
-    throw e;
-  }
-  store.db.exec('BEGIN');
+  catch (e) { return { database: 'present', readable: false, reason: foremanReason(e) }; }
   try {
+    store.db.exec('BEGIN');
     const holder = await foremanHolder(cfg.stateRoot);
     const projects = store.listProjects().filter((p) => typeof p.repo === 'string' && samePath(p.repo, repo));
     const ids = projects.map((p) => p.id);
@@ -153,6 +166,8 @@ async function foremanState(cfg, repo) {
       proposed_goals: goals,
       policy: policyProjection(settings, ids),
     };
+  } catch (e) {
+    return { database: 'present', readable: false, reason: foremanReason(e) };
   } finally {
     try { store.db.exec('COMMIT'); } catch { /* a read transaction has nothing to keep */ }
     store.close();
@@ -196,7 +211,7 @@ function formatText(b) {
   const lines = [`session brief for ${b.repo}`];
   const a = b.adoption;
   lines.push(a.manifest === 'present'
-    ? `adoption: ${a.files.current} current, ${a.files.stale} stale, ${a.files.edited} edited, ${a.files.missing} missing${a.kit_moved ? ' (kit path moved)' : ''}`
+    ? `adoption (copied files): ${a.files.current} current, ${a.files.stale} stale, ${a.files.edited} edited, ${a.files.missing} missing${a.kit_moved ? ' (kit path moved)' : ''}${a.unchecked_managed ? `; ${a.unchecked_managed} managed block(s) not checked here` : ''}`
     : `adoption: manifest ${a.manifest}`);
   lines.push(`claims (global): ${b.claims.count}${b.claims.claims.map((c) => `\n  ${c.wp}  ${c.by ?? 'UNREADABLE'}${c.age ? `  age ${c.age}` : ''}${c.note ? `  - ${c.note}` : ''}`).join('')}`);
   const present = b.worktrees.filter((w) => w.exists), gone = b.worktrees.length - present.length;
@@ -216,7 +231,9 @@ function formatText(b) {
 export async function cmdSessionBrief(args, io) {
   const cfg = loadConfig(args['state-root']);
   const given = path.resolve(typeof args.repo === 'string' && args.repo ? args.repo : process.cwd());
-  if (!fs.existsSync(given) || !fs.statSync(given).isDirectory()) throw new OrchError(`--repo is not a directory: ${given}`, 'bad-repo');
+  let isDir = false;
+  try { isDir = fs.statSync(given).isDirectory(); } catch { /* reported below */ }
+  if (!isDir) throw new OrchError(`--repo is not a directory: ${given}`, 'bad-repo');
   const r = await git(['rev-parse', '--show-toplevel'], { cwd: given, timeoutMs: GIT_TIMEOUT_MS });
   const top = r.ok ? r.stdout.trim() : null;
   if (!top) throw new OrchError(`--repo is not inside a git repository or worktree: ${given}`, 'bad-repo');

@@ -86,7 +86,7 @@ test('session-brief reports claims as global and adoption freshness from the man
     'stale.md': { body: 'an older kit copy\n', recorded: 'an older kit copy\n' },
     'edited.md': { body: 'edited by hand\n', recorded: kit },
   };
-  const manifest = { tool: 'orch adopt', schema: 2, kit: KIT_ROOT.replace(/\\/g, '/'), files: {}, blocks: {} };
+  const manifest = { tool: 'orch adopt', schema: 2, kit: KIT_ROOT.replace(/\\/g, '/'), files: {}, blocks: { 'AGENTS.md': { sha256: 'x' } }, mcp_entry: { command: 'node' } };
   for (const [rel, f] of Object.entries(files)) {
     fs.writeFileSync(path.join(repo, rel), f.body);
     manifest.files[rel] = { source, sha256: sha(f.recorded) };
@@ -98,6 +98,7 @@ test('session-brief reports claims as global and adoption freshness from the man
   assert.equal(out.adoption.kit_moved, false);
   assert.deepEqual(out.adoption.files, { current: 1, stale: 1, edited: 1, missing: 1, unknown: 0 });
   assert.deepEqual([out.adoption.stale, out.adoption.edited, out.adoption.missing], [['stale.md'], ['edited.md'], ['missing.md']]);
+  assert.equal(out.adoption.unchecked_managed, 2, 'managed blocks and the MCP entry are counted as not checked');
   assert.equal(out.claims.count, 1);
   assert.equal(out.claims.claims[0].wp, 'WP-OTHER');
   assert.ok(out.checklist.decisions.some((s) => /across all repositories/.test(s)));
@@ -144,6 +145,19 @@ test('session-brief reports a database of another schema version and never migra
   assert.ok(out.checklist.onboarding.some((x) => /Foreman database not read/.test(x)));
   assert.equal(userVersion(dbFile(stateRoot)), SCHEMA_VERSION - 1, 'not migrated');
   assert.equal(fileHash(dbFile(stateRoot)), before);
+});
+
+test('session-brief reports an unreadable Foreman database instead of failing the preflight', async (t) => {
+  const { repo, stateRoot } = setup(t, 'dbbad');
+  fs.mkdirSync(path.dirname(dbFile(stateRoot)), { recursive: true });
+  fs.writeFileSync(dbFile(stateRoot), 'this is not a SQLite database, but it is long enough to be read as one header\n'.repeat(4));
+  const before = fileHash(dbFile(stateRoot));
+  const { out } = await brief(repo, stateRoot);
+  assert.equal(out.foreman.database, 'present');
+  assert.equal(out.foreman.readable, false);
+  assert.ok(out.foreman.reason.length > 0);
+  assert.ok(out.checklist.onboarding.some((x) => /Foreman database not read/.test(x)));
+  assert.equal(fileHash(dbFile(stateRoot)), before, 'the file is left as it was');
 });
 
 test('session-brief lists this repository\'s recorded worktrees: dirty ones and ones missing on disk', async (t) => {
