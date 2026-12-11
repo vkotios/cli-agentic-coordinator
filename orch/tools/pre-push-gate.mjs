@@ -33,12 +33,20 @@ export function findOnPath(name, env = process.env, platform = process.platform)
 }
 
 /**
+ * @typedef {{ name: string, required: boolean, cmd?: string, args?: string[], cwd?: string,
+ *   env?: Record<string, string>, missing?: string, missingExit?: number, missingTool?: string }} Step
+ */
+
+/**
  * The ordered list of steps. `has(name)` returns an executable path or null.
  * Each step: { name, required, cmd, args, cwd } or, for a missing optional tool,
  * { name, required: false, missing: '<tool>' }.
+ * @param {{ has: (name: string) => string | null, base?: string, platform?: string, node?: string }} options
+ * @returns {Step[]}
  */
-export function planSteps({ has, base = 'origin/main', platform = process.platform, node = process.execPath } = {}) {
+export function planSteps({ has, base = 'origin/main', platform = process.platform, node = process.execPath }) {
   const eslint = path.join(ORCH, 'node_modules', 'eslint', 'bin', 'eslint.js');
+  /** @type {Step[]} */
   const steps = [
     { name: 'typecheck', required: true, cmd: node, args: [path.join(ORCH, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', 'tsconfig.json'], cwd: ORCH },
     { name: 'lint (orch)', required: true, cmd: node, args: [eslint, '.'], cwd: ORCH },
