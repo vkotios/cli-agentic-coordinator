@@ -442,6 +442,15 @@ test('vibe merge: a managed marker or section line inside a multiline notes valu
   assert.match(block, /notes = """[\s\S]*"""[\s\S]*temperature = 0\.2/, 'the whole notes value moved with the model');
 });
 
+test('vibe merge: a quoted key opens a multiline value too, so a section line inside it stays put', () => {
+  for (const key of ['"notes"', "'notes'"]) {
+    const existing = ['[[models]]', 'name = "mymodel-name"', 'provider = "mistral"', 'alias = "mymodel"', `${key} = """`, 'first', '[[models]]', 'second', '"""', '', '[other]', 'x = 1', ''].join('\n');
+    const merged = mergeVibeConfig(existing, { alias: 'mymodel', name: 'mymodel-name', provider: 'mistral' });
+    assert.ok(merged.includes('first\n[[models]]\nsecond\n"""'), `the ${key} value stays whole`);
+    assert.equal(merged.split('\n').filter((l) => l === '[[models]]').length, 2, 'one real model block plus the line inside the string');
+  }
+});
+
 test('vibe merge: an alias inside a multiline notes value never matches the merged model', () => {
   const existing = [
     '[[models]]',

@@ -137,8 +137,9 @@ export function mergeVibeConfig(existing, { alias, name, provider, thinking = nu
           continue;
         }
         if (/^\s*\[/.test(l) || l.replace(/^\uFEFF/, '').replace(/\s*$/, '') === BEGIN) break;
-        const assign = /^\s*[A-Za-z0-9_-]+\s*=\s*(.*)$/.exec(l);
-        const rest = assign ? assign[1] : '';
+        // Same assignment parser as below: a quoted key ("notes" = """...) also opens a
+        // multiline string, or a section line inside it would end the block early.
+        const rest = parseTomlAssignment(l)?.rest ?? '';
         for (const delim of ['"""', "'''"]) {
           if (rest.startsWith(delim)) {
             if (!hasClosingTripleQuote(rest.slice(3), delim)) scanTriple = delim;
