@@ -90,7 +90,8 @@
         "orch/test/foreman-pr-feedback.test.mjs",
         "orch/test/foreman-pr-provider.test.mjs",
         "orch/test/claimant-help.test.mjs",
-        "orch/test/managed-toml.test.mjs"
+        "orch/test/managed-toml.test.mjs",
+        "orch/test/session-brief.test.mjs"
       ],
       "inputs": []
     },

@@ -219,6 +219,11 @@ export const TOOLS = {
     opts: { by: S('--by <x>'), force: B('--force'), reason: S('--reason <t> (required with force)') },
     required: ['by'],
   },
+  session_brief: {
+    cmd: 'session-brief',
+    description: 'orch session-brief: read-only session-start snapshot of a repository: adoption freshness, open claims (global: a claim records no repository), recorded worktrees, the Foreman queue for its projects and the review/delivery policy (no URLs or credentials), with a checklist of what needs onboarding and what needs an owner decision. Creates no state.',
+    opts: { repo: S('--repo <path> (default: the current directory)') },
+  },
   claims: {
     cmd: 'claims',
     description: 'orch claims: every claim with its age; never reclaimed automatically. Read-only.',

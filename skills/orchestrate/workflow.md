@@ -7,7 +7,7 @@ The why of every step: `{{KIT}}/ORCHESTRATOR.md`. Worker launch details: `{{KIT}
 Below, `orch` means `node "{{KIT}}/orch/bin/orch.mjs"` (in the kit repo itself, `{{KIT}}` is the repo root).
 The same commands exist as MCP tools of the `orch` server (`orch mcp`): run, status, result, log_tail,
 cancel, wait_lane, claim, release, claims, worktree_create, worktree_list, scope, review, review_finish,
-gate_record, gate_status, record, pick, cleanup, finish, usage, quota. Supported claim identities are `claude-code`, `codex`,
+gate_record, gate_status, record, pick, cleanup, finish, usage, quota, session_brief. Supported claim identities are `claude-code`, `codex`,
 `opencode`, `vibe`, and `owner`; the same identity must hold and release the claim. Controller readiness
 requires live qualification with the adopted repository's configured models and tool permissions;
 preparing instructions alone does not establish end-to-end controller support.
@@ -18,6 +18,36 @@ implementation code yourself. A guard or hook that blocks you is a stop conditio
 The guard reads command TEXT: it stops the direct forms and the common wrappers, but it cannot see a launch
 from a script file, an alias or function, or a variable set in an earlier command. It prevents accidents; it
 is not a sandbox - the rule above is yours to keep, not the guard's.
+
+## Session start (before the first plan or launch in a session)
+
+1. **Inspect before asking.** Run `orch session-brief --repo <repo> [--json]` (MCP `session_brief`). It is
+   read-only and creates no state. It reports adoption freshness, open claims (global: a claim records no
+   repository, so do not present it as this repository's), worktree records, the Foreman queue (attention
+   items, pending checks, plans awaiting the owner) and the effective review/delivery policy with
+   credentials removed.
+2. **If the goal is unclear or the repository is not set up**, show the owner 3-5 bullets of what is open,
+   then ask, before writing a plan or launching anything:
+   (a) the goal, its acceptance checks and what is out of scope;
+   (b) one interactive work package (`orch run`) or the Foreman queue/plan;
+   (c) review gate, plan integration and delivery merge mode (owner-only settings: the owner changes them);
+   (d) existing claims and worktrees: resume, clean up, or leave untouched.
+   An unconfigured repository goes through `orch setup start` / `preview` / `apply` (ORCHESTRATOR.md);
+   the brief does not replace it.
+3. **Confirm the plan** with the owner before changing the queue or settings or launching runs.
+
+## Owner decision brief
+
+Every point where the owner decides (plan approval, needs-review acceptance, plan-review sign-off,
+review escalation or `stop-round-cap`, PR feedback resolution, keeping or removing dirty or unmerged
+work) gets four short parts, never a bare status:
+
+1. **Decision needed** - the exact choice.
+2. **Why and evidence** - checks and their results, reviewer findings, diff scope, the risk if skipped.
+3. **Recommendation** - the option you recommend and its trade-off against the others.
+4. **Exact execution path** - the owner command or GUI screen, with what it needs: plan sha256, head
+   SHA and receipt hash for sign-off; reason and revisit condition for retained work.
+   You direct owner-only actions; you never perform them.
 
 ## Sequence for one work package (WP) and one slice
 

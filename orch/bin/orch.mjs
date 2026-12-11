@@ -52,6 +52,8 @@ Workflow (slice 2)
   orch claim <WP> --by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman> [--session <s>] [--note <t>]
   orch release <WP> --by <x> [--force --reason <t>]      only the holder, or --force (recorded)
   orch claims [--json]                                    every claim with its age; never auto-reclaimed
+  orch session-brief [--repo <path>] [--json]             read-only session-start snapshot: adoption, claims (global),
+                                                          worktrees, Foreman queue and policy, and what needs the owner
   orch worktree create --repo <path> --wp <WP> --slice <id> --by <x> [--base <ref>]
   orch worktree list [--json]
   orch worktree remove <id> [--force] [--delete-branch]   only orch-recorded worktrees
