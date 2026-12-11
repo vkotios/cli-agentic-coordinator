@@ -43,7 +43,9 @@ async function launch(c, holdS = 40, extra = []) {
       const l = keeperLines(c.stateRoot, id).find((x) => x.event === 'worker-identity');
       return l ? l.worker_created_at : null;
     },
-    { timeoutMs: 20000, what: 'the worker OS creation time' },
+    // Windows retries a timed-out identity query (keeper.mjs), so the wait must cover
+    // a failed attempt plus the retries, not just one 15 s query.
+    { timeoutMs: 60000, what: 'the worker OS creation time' },
   );
   return { id, workerPid, workerCreatedAt };
 }

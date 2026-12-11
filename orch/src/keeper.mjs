@@ -639,37 +639,47 @@ function captureWorkerIdentity(pid) {
   try {
     // Birth and parent come from one CIM row. The parent check and live-child guard
     // remain mandatory: never bind a replacement PID or fill a missing identity from a
-    // monitor's later snapshot.
+    // monitor's later snapshot. A loaded Windows runner can time out one PowerShell
+    // query outright (the same reason procs.mjs retries while budget remains), so a
+    // failed query is retried a bounded number of times while the worker is still
+    // provably ours; every guard is re-evaluated on each attempt.
     const cmd =
       `Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}" | ` +
       'Select-Object ProcessId,ParentProcessId,CreationDate | ConvertTo-Json -Compress -Depth 2';
-    const ps = execFile(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd],
-      // Starting powershell.exe alone took more than 5 s on freshly booted hosted runners.
-      // Same bound as procs.mjs IDENTITY_QUERY_MS (this file imports only Node built-ins).
-      { encoding: 'utf8', windowsHide: true, timeout: 15000, maxBuffer: 1024 * 1024 },
-      (err, stdout) => {
-        if (err) {
-          append(F.keeper, { event: 'worker-identity-unavailable', reason: err.killed ? 'query-timeout' : 'query-error', at: nowIso() });
-          return;
-        }
-        // Record ONLY while this is provably still our child: the worker has not exited
-        // (so its pid cannot have been reused) and the process answering is parented by
-        // this keeper. Otherwise record nothing - an absent identity stays `unknown`, and
-        // every kill path refuses on `unknown` (astra H4).
-        if (workerExited) return;
-        const out = String(stdout || '');
-        const id = /"ProcessId":(\d+)/.exec(out);
-        if (!id || Number(id[1]) !== Number(pid)) return;
-        const pp = /"ParentProcessId":(\d+)/.exec(out);
-        if (!pp || Number(pp[1]) !== process.pid) return;
-        const m = /\/Date\((-?\d+)/.exec(out);
-        if (!m) return;
-        append(F.keeper, { event: 'worker-identity', worker_pid: Number(pid), worker_created_at: `ms:${m[1]}`, at: nowIso() });
-      },
-    );
-    ps.on('error', () => {});
+    const attempt = (remaining) => {
+      const ps = execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd],
+        // Starting powershell.exe alone took more than 5 s on freshly booted hosted runners.
+        // Same bound as procs.mjs IDENTITY_QUERY_MS (this file imports only Node built-ins).
+        { encoding: 'utf8', windowsHide: true, timeout: 15000, maxBuffer: 1024 * 1024 },
+        (err, stdout) => {
+          if (err) {
+            append(F.keeper, { event: 'worker-identity-unavailable', reason: err.killed ? 'query-timeout' : 'query-error', at: nowIso() });
+            if (!workerExited && remaining > 0) {
+              const retry = setTimeout(() => { if (!workerExited) attempt(remaining - 1); }, 2000);
+              retry.unref?.();
+            }
+            return;
+          }
+          // Record ONLY while this is provably still our child: the worker has not exited
+          // (so its pid cannot have been reused) and the process answering is parented by
+          // this keeper. Otherwise record nothing - an absent identity stays `unknown`, and
+          // every kill path refuses on `unknown` (astra H4).
+          if (workerExited) return;
+          const out = String(stdout || '');
+          const id = /"ProcessId":(\d+)/.exec(out);
+          if (!id || Number(id[1]) !== Number(pid)) return;
+          const pp = /"ParentProcessId":(\d+)/.exec(out);
+          if (!pp || Number(pp[1]) !== process.pid) return;
+          const m = /\/Date\((-?\d+)/.exec(out);
+          if (!m) return;
+          append(F.keeper, { event: 'worker-identity', worker_pid: Number(pid), worker_created_at: `ms:${m[1]}`, at: nowIso() });
+        },
+      );
+      ps.on('error', () => {});
+    };
+    attempt(2);
   } catch {
     /* best-effort; nothing else may fill it in (astra H4), so a failure leaves `unknown` */
   }
