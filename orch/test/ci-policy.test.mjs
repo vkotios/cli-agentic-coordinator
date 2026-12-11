@@ -165,6 +165,17 @@ test('every GitHub Action in the workflow is pinned to a full commit SHA', () =>
   assert.ok(uses.length > 0);
   for (const u of uses) assert.match(u, /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/, `${u} is not pinned to a commit SHA`);
 });
+test('the CI gate job waits for the security job and requires it to succeed', () => {
+  const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
+  const sec = wf.match(/^  security:\n([\s\S]*?)(?=^  \S)/m);
+  assert.ok(sec, 'security job exists');
+  assert.doesNotMatch(sec[1], /^    if:/m, 'security runs on every event');
+  const gate = wf.match(/^  ci:\n([\s\S]*?)(?=^  \S|(?![\s\S]))/m);
+  assert.ok(gate, 'CI gate job exists');
+  const needs = (gate[1].match(/^    needs: \[(.+)\]$/m) || [])[1]?.split(',').map((s) => s.trim());
+  assert.ok(needs?.includes('security'), 'CI gate needs security');
+  assert.match(gate[1], /^          CI_SECURITY_REQUIRED: true$/m);
+});
 test('gitleaks allows exactly the two reviewed false positives, each in its own file', () => {
   const toml = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.gitleaks.toml'), 'utf8');
   assert.match(toml, /^\[extend\]\s*\nuseDefault = true$/m);
