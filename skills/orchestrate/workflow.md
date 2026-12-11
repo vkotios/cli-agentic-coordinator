@@ -22,7 +22,8 @@ is not a sandbox - the rule above is yours to keep, not the guard's.
 ## Session start (before the first plan or launch in a session)
 
 1. **Inspect before asking.** Run `orch session-brief --repo <repo> [--json]` (MCP `session_brief`). It is
-   read-only and changes no orch state. It reports adoption freshness, open claims (global: a claim records no
+   read-only: it changes no orch state and runs no migration (SQLite may add its `-wal`/`-shm` side
+   files beside an existing Foreman database). It reports adoption freshness, open claims (global: a claim records no
    repository, so do not present it as this repository's), worktree records, the Foreman queue (attention
    items, pending checks, plans awaiting the owner) and the effective review/delivery policy with
    credentials removed.
@@ -38,9 +39,10 @@ is not a sandbox - the rule above is yours to keep, not the guard's.
 
 ## Owner decision brief
 
-Every point where the owner decides (plan approval, needs-review acceptance, plan-review sign-off,
-review escalation or `stop-round-cap`, PR feedback resolution, keeping or removing dirty or unmerged
-work) gets four short parts, never a bare status:
+Every point where the owner decides (plan approval, needs-review acceptance, review escalation or
+`stop-round-cap`, PR feedback resolution, keeping or removing dirty or unmerged work) gets four short
+parts, never a bare status. Plan-level delivery review (`foreman_plan_review`) is the controller's own
+call, not an owner decision:
 
 1. **Decision needed** - the exact choice.
 2. **Why and evidence** - checks and their results, reviewer findings, diff scope, the risk if skipped.

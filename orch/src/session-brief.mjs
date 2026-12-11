@@ -14,7 +14,13 @@
 //    WAL database;
 //  - claims, worktree and adoption records are read with readers that treat a missing
 //    directory as empty;
-//  - every git call is bounded by a short timeout.
+//  - git calls made here are bounded by a 10 s timeout; dirty checks reuse the Foreman's
+//    hardened git prefix (its own git calls are bounded at 30 s each) and stop after a
+//    60 s total budget, after which the remaining worktrees are listed unchecked.
+// Run from a linked worktree, the brief resolves the main repository through the git common
+// directory, so Foreman projects and worktree records (which name the main checkout) match.
+// Attention entries come from the Foreman's own derivation (deriveAttention), projected to
+// item/plan id, reason and action: no title, GUI link or other free text.
 // Claims carry no repository, so they are reported as global (every project), never as
 // this repository's. Policy is an allow-list projection of settings: no URL, command,
 // environment variable or other free-text field is emitted.
@@ -31,9 +37,10 @@ import { hardenedGitPrefix, hardenedGitEnv } from './foreman/git.mjs';
 import { Store, foremanDir } from './foreman/store.mjs';
 import { readSettings } from './foreman/settings.mjs';
 import { foremanHolder } from './foreman/lock.mjs';
+import { deriveAttention } from './foreman/attention.mjs';
 
 const GIT_TIMEOUT_MS = 10000;
-const ATTENTION_STATES = ['needs-review', 'awaiting-validation', 'parked', 'blocked'];
+const DIRTY_BUDGET_MS = 60000;
 const OWNER_PLAN_STATES = ['proposed', 'plan-review', 'pr-open'];
 
 /** @param {unknown} v */
@@ -82,6 +89,7 @@ async function claimsState(cfg) {
 /** Recorded worktrees of this repository that are not removed, with bounded dirty checks. */
 async function worktreesState(cfg, repo) {
   const rows = [];
+  const deadline = Date.now() + DIRTY_BUDGET_MS;
   for (const r of listWorktreeRecords(cfg)) {
     if (!r || typeof r.repo !== 'string' || !samePath(r.repo, repo)) continue;
     let resource = null;
@@ -90,14 +98,16 @@ async function worktreesState(cfg, repo) {
     if (removedAt) continue;
     const exists = typeof r.path === 'string' && fs.existsSync(r.path);
     let dirty = null;
-    if (exists && typeof r.baseline === 'string' && r.baseline) {
+    let unchecked = false;
+    if (exists && Date.now() > deadline) unchecked = true;
+    else if (exists && typeof r.baseline === 'string' && r.baseline) {
       const prefix = hardenedGitPrefix(r.repo, r.baseline);
       if (prefix !== null) {
         const st = await git([...prefix, 'status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: r.path, env: hardenedGitEnv(), timeoutMs: GIT_TIMEOUT_MS });
         dirty = st.ok ? splitZ(st.stdout).length : null;
       }
     }
-    rows.push({ id: r.id, wp: r.wp, slice: r.slice, branch: r.branch, path: r.path, exists, dirty_entries: dirty, cleanup_state: resource?.state ?? null });
+    rows.push({ id: r.id, wp: r.wp, slice: r.slice, branch: r.branch, path: r.path, exists, dirty_entries: dirty, ...(unchecked ? { dirty_check: 'skipped: time budget' } : {}), cleanup_state: resource?.state ?? null });
   }
   return rows;
 }
@@ -155,12 +165,16 @@ async function foremanState(cfg, repo) {
     const plans = ids.flatMap((id) => store.listPlans({ project: id })).filter((p) => OWNER_PLAN_STATES.includes(p.state)).map((p) => ({ id: p.id, project: p.project, goal: p.goal, state: p.state }));
     const goals = ids.flatMap((id) => store.listGoals(id)).filter((g) => g.status === 'proposed').map((g) => ({ id: g.id, project: g.project, status: g.status }));
     const settings = readSettings(store);
+    const entries = await deriveAttention(store, { stateRoot: cfg.stateRoot, guiUrl: '', foremanRunning: holder !== null });
+    const attention = entries
+      .filter((e) => e.project === null || ids.includes(e.project))
+      .map((e) => ({ item: e.item ?? null, plan: typeof e.plan === 'string' ? e.plan : null, reason: String(e.reason), action: String(e.action) }));
     return {
       database: 'present',
       running: holder !== null,
       projects: projects.map((p) => ({ id: p.id, paused: !!p.paused })),
       counts,
-      attention: Object.fromEntries(ATTENTION_STATES.map((s) => [s, counts[s] || 0])),
+      attention,
       pending_checks: pending,
       plans,
       proposed_goals: goals,
@@ -179,7 +193,7 @@ export function checklist(brief) {
   const onboarding = [];
   const decisions = [];
   const a = brief.adoption;
-  if (a.manifest === 'absent') onboarding.push('repository is not adopted: run `orch setup start` (or `orch adopt --repo <repo> --dry-run`) with the owner');
+  if (a.manifest === 'absent') onboarding.push('repository is not adopted: run `orch setup start --repo <repo> --harness <harness> --session <private directory>` (or `orch adopt --repo <repo> --dry-run`) with the owner');
   else if (a.manifest === 'unreadable') onboarding.push('adoption manifest is unreadable: inspect .orch-adopt.json before adopting again');
   else {
     if (a.kit_moved) onboarding.push('adoption points at another kit path: preview `orch adopt --repo <repo> --update --dry-run`');
@@ -192,7 +206,9 @@ export function checklist(brief) {
   else if (f.readable === false) onboarding.push(`Foreman database not read: ${f.reason}`);
   else {
     if (!f.projects.length) onboarding.push('no Foreman project is registered for this repository (needed only for queue/plan mode)');
-    for (const s of ATTENTION_STATES) if (f.attention[s]) decisions.push(`${f.attention[s]} Foreman item(s) ${s}`);
+    const groups = new Map();
+    for (const e of f.attention) { const k = `${e.reason} (next: ${e.action})`; groups.set(k, (groups.get(k) || 0) + 1); }
+    for (const [k, n] of groups) decisions.push(`${n} Foreman attention entr${n === 1 ? 'y' : 'ies'}: ${k}`);
     if (f.pending_checks) decisions.push(`${f.pending_checks} pending Foreman progress check(s)`);
     for (const p of f.plans) decisions.push(`plan ${p.id} (${p.project}) is ${p.state}${p.state === 'proposed' ? ': owner approval (`orch foreman plan approve`)' : p.state === 'plan-review' ? ': senior review (`foreman_plan_show`, then `foreman_plan_review`)' : ': PR open; check delivery status'}`);
     for (const g of f.proposed_goals) decisions.push(`goal ${g.id} (${g.project}) is proposed: owner approval`);
@@ -215,12 +231,14 @@ function formatText(b) {
     : `adoption: manifest ${a.manifest}`);
   lines.push(`claims (global): ${b.claims.count}${b.claims.claims.map((c) => `\n  ${c.wp}  ${c.by ?? 'UNREADABLE'}${c.age ? `  age ${c.age}` : ''}${c.note ? `  - ${c.note}` : ''}`).join('')}`);
   const present = b.worktrees.filter((w) => w.exists), gone = b.worktrees.length - present.length;
-  lines.push(`worktrees (this repository, not removed): ${present.length} present${gone ? `, ${gone} missing on disk (listed in --json)` : ''}${present.map((w) => `\n  ${w.id}  ${w.wp}/${w.slice}  ${w.dirty_entries === null ? 'status unknown' : `${w.dirty_entries} uncommitted`}`).join('')}`);
+  if (b.checkout !== b.repo) lines.push(`checkout: ${b.checkout} (a linked worktree of the repository above)`);
+  lines.push(`worktrees (this repository, not removed): ${present.length} present${gone ? `, ${gone} missing on disk (listed in --json)` : ''}${present.map((w) => `\n  ${w.id}  ${w.wp}/${w.slice}  ${w.dirty_check ? 'not checked (time budget)' : w.dirty_entries === null ? 'status unknown' : `${w.dirty_entries} uncommitted`}`).join('')}`);
   const f = b.foreman;
   if (f.database === 'absent') lines.push('foreman: not set up (no database)');
   else if (f.readable === false) lines.push(`foreman: database not read (${f.reason})`);
   else {
     lines.push(`foreman: ${f.running ? 'running' : 'not running'}${f.policy.paused ? ', paused' : ''}; projects ${f.projects.map((p) => p.id).join(', ') || '(none for this repository)'}`);
+    lines.push(`attention: ${f.attention.length} entr${f.attention.length === 1 ? 'y' : 'ies'}; pending checks ${f.pending_checks}`);
     lines.push(`policy: review ${f.policy.review.enabled ? 'on' : 'off'}, integrate plan items ${f.policy.integrate_plan_items ? 'on' : 'off'}, delivery ${f.policy.delivery.enabled ? `on (merge ${f.policy.delivery.merge})` : 'off'}`);
   }
   lines.push('needs onboarding:' + (b.checklist.onboarding.length ? b.checklist.onboarding.map((s) => `\n  - ${s}`).join('') : ' nothing'));
@@ -237,10 +255,19 @@ export async function cmdSessionBrief(args, io) {
   const r = await git(['rev-parse', '--show-toplevel'], { cwd: given, timeoutMs: GIT_TIMEOUT_MS });
   const top = r.ok ? r.stdout.trim() : null;
   if (!top) throw new OrchError(`--repo is not inside a git repository or worktree: ${given}`, 'bad-repo');
-  const repo = path.resolve(top);
+  const checkout = path.resolve(top);
+  // A linked worktree's common directory is <main checkout>/.git: state records name the main checkout.
+  let repo = checkout;
+  const common = await git(['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: given, timeoutMs: GIT_TIMEOUT_MS });
+  if (common.ok) {
+    const dir = path.resolve(common.stdout.trim());
+    if (path.basename(dir) === '.git') repo = path.dirname(dir);
+  }
+  if (samePath(repo, checkout)) repo = checkout;
   const brief = {
     repo,
-    adoption: adoptionState(repo),
+    checkout,
+    adoption: adoptionState(checkout),
     claims: await claimsState(cfg),
     worktrees: await worktreesState(cfg, repo),
     foreman: await foremanState(cfg, repo),

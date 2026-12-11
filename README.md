@@ -188,7 +188,8 @@ See [SETUP.md](docs/SETUP.md) for answer files, privacy, approval, health and re
    for your installed harness; adoption does not establish enforcement.
 5. **First run.** Start with `orch session-brief --repo C:\path\to\your-repo`: a read-only snapshot of
    adoption, claims, worktrees, the Foreman queue and policy, with what needs setup or an owner decision.
-   Write a handoff from `templates/handoff.md`, then:
+   Resolve what it lists and confirm the goal and plan with the owner first; then write a handoff from
+   `templates/handoff.md` and:
 
    ```powershell
    orch claim WP-01 --by claude-code

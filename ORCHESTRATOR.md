@@ -59,7 +59,7 @@ For a failed or abandoned trial, inspect active jobs and use exact-approved
 - Exception: after 3 failed attempts **and** an adjudicator ruling (§5), you may intervene. Record `controller-intervened`.
 
 ## 2. Lifecycle of a work package (WP)
-0. **Session start** — before planning or launching anything, run `orch session-brief --repo <repo>` (MCP: `session_brief`), a read-only snapshot of adoption, claims, worktrees, the Foreman queue and policy. If the goal is unclear or the repository is not set up, ask the owner first (workflow.md, "Session start"). It is preflight only: it neither replaces `orch setup` nor performs an owner-only action.
+0. **Session start** — before planning or launching anything, run `orch session-brief --repo <repo>` (MCP: `session_brief`), a read-only snapshot of adoption, claims, worktrees, the Foreman queue and policy. If the goal is unclear or the repository is not set up, ask the owner first (`skills/orchestrate/workflow.md`, "Session start"). It is preflight only: it neither replaces `orch setup` nor performs an owner-only action.
 1. **Understand** — read the code you will specify (not only trackers). Use a code-graph or search tool first if you have one.
 2. **Spec & plan** — brainstorm, then write a plan. A finished plan is a turn boundary: wait for the owner's go.
 3. **Slice** — XS (<20 lines) / S (20–100, one file) for local models; M (100–300, few files) only for cloud workers. One slice = one handoff = one worktree.
@@ -165,4 +165,4 @@ remain owner-only through the CLI or password-authenticated GUI. See `docs/FOREM
 
 ## 9. Stop and ask the owner
 Destructive or structural operations (plan → approval → execute once → read back); a guard blocks something you believe is needed; design-level review failure; anything spending money beyond a set cap.
-Every such stop, and every owner decision (plan approval, acceptance, plan sign-off, review escalation, PR feedback resolution, keeping or removing unmerged work), uses the four-part decision brief in workflow.md: decision needed, why and evidence, recommendation, exact execution path.
+Every such stop, and every owner decision (plan approval, acceptance, review escalation, PR feedback resolution, keeping or removing unmerged work), uses the four-part decision brief in `skills/orchestrate/workflow.md`: decision needed, why and evidence, recommendation, exact execution path.
