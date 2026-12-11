@@ -17,4 +17,4 @@ description = "Synthetic canary string the test suite uses to prove prompts are 
 condition = "AND"
 regexTarget = "line"
 paths = ['''^orch/test/helpers\.mjs$''']
-regexes = ['''CANARY_TOKEN''']
+regexes = ['''^export const CANARY_TOKEN = '[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}';$''']

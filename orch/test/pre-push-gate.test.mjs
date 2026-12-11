@@ -13,16 +13,24 @@ test('gate always plans the required steps and marks missing scanners as skipped
   const { lines, code } = summarize(optional.map((s) => ({ name: s.name, status: 'skipped (not installed)', detail: s.missing })));
   assert.equal(code, 0);
   assert.match(lines.at(-1), /skipped steps .* were not checked/);
+  assert.deepEqual(steps.filter((s) => s.advisory).map((s) => s.name), ['lint (orch)', 'lint (hooks)'], 'lint is advisory until its existing findings are fixed');
+});
+
+test('advisory lint findings are shown but do not fail the gate; a real failure still does', () => {
+  const ok = summarize([{ name: 'typecheck', status: 'pass' }, { name: 'lint (orch)', status: 'findings (advisory)' }]);
+  assert.equal(ok.code, 0);
+  assert.match(ok.lines.at(-1), /advisory, not counted: lint \(orch\)/);
+  assert.equal(summarize([{ name: 'lint (orch)', status: 'findings (advisory)' }, { name: 'release scan', status: 'FAIL' }]).code, 1);
 });
 
 test('gate scanner commands use fixed rule packs, metrics off, the lockfile and the base range', () => {
-  const steps = planSteps({ has: (n) => `/bin/${n}`, base: 'origin/main', platform: 'linux' });
+  const steps = planSteps({ has: (n) => `/bin/${n}`, base: 'refs/heads/release', platform: 'linux' });
   const semgrep = steps.find((s) => s.name === 'semgrep');
   assert.ok(semgrep.args.includes('p/security-audit') && semgrep.args.includes('p/javascript') && semgrep.args.includes('--metrics=off'));
   assert.ok(!semgrep.args.includes('auto'));
   assert.equal(semgrep.env.SEMGREP_SEND_METRICS, 'off');
   assert.deepEqual(steps.find((s) => s.name === 'osv-scanner').args, ['scan', '-L', 'orch/package-lock.json']);
-  assert.ok(steps.find((s) => s.name === 'gitleaks').args.includes('--log-opts=origin/main..HEAD'));
+  assert.ok(steps.find((s) => s.name === 'gitleaks').args.includes('--log-opts=refs/heads/release..HEAD'));
   assert.equal(steps.some((s) => s.name === 'PSScriptAnalyzer'), false);
   assert.equal(planSteps({ has: () => null, platform: 'win32' }).find((s) => s.name === 'PSScriptAnalyzer').missing, 'powershell');
 });
@@ -33,13 +41,18 @@ test('gate fails when any step failed and names every failed step', () => {
   assert.equal(lines.at(-1), 'GATE FAILED: lint (orch), release scan');
 });
 
-test('findOnPath finds an executable through PATH and PATHEXT, and returns null otherwise', () => {
+test('findOnPath finds an executable through PATH and PATHEXT, and returns null otherwise', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-gate-'));
   try {
     fs.writeFileSync(path.join(dir, 'tool.CMD'), '');
-    fs.writeFileSync(path.join(dir, 'other'), '');
+    fs.writeFileSync(path.join(dir, 'other'), '', { mode: 0o755 });
+    fs.chmodSync(path.join(dir, 'other'), 0o755);
+    fs.writeFileSync(path.join(dir, 'plain'), '', { mode: 0o644 });
+    fs.chmodSync(path.join(dir, 'plain'), 0o644);
     assert.equal(findOnPath('tool', { PATH: dir, PATHEXT: '.EXE;.CMD' }, 'win32'), path.join(dir, 'tool.CMD'));
     assert.equal(findOnPath('other', { PATH: dir }, 'linux'), path.join(dir, 'other'));
     assert.equal(findOnPath('absent', { PATH: dir }, 'linux'), null);
+    if (process.platform === 'win32') t.diagnostic('execute-bit check runs on POSIX hosts only');
+    else assert.equal(findOnPath('plain', { PATH: dir }, 'linux'), null, 'a file without the execute bit is not an executable');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

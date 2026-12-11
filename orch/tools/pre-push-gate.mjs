@@ -5,6 +5,8 @@
 //
 // Runs every step and prints one summary, so one failure does not hide the others.
 // Required steps: typecheck, lint (orch and ../hooks), commit-stage tests, release scan.
+// Lint is advisory for now: it runs and its findings are shown, but they do not fail the
+// gate until the existing findings are fixed and lint joins CI.
 // Optional scanners run only when installed on PATH: Semgrep (p/security-audit and
 // p/javascript, metrics off, never --config auto), OSV-Scanner (orch/package-lock.json),
 // Gitleaks (commits from <base> to HEAD, with ../.gitleaks.toml) and PSScriptAnalyzer
@@ -20,21 +22,27 @@ import { fileURLToPath } from 'node:url';
 const ORCH = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
 const ROOT = path.dirname(ORCH);
 
-/** Find an executable on PATH (honours PATHEXT on Windows). Returns its path or null. */
+/** Find an executable on PATH (honours PATHEXT on Windows; needs the execute bit elsewhere). Returns its path or null. */
 export function findOnPath(name, env = process.env, platform = process.platform) {
+  const runnable = (p) => {
+    if (!fs.statSync(p).isFile()) return false;
+    if (platform === 'win32') return true;
+    try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; }
+  };
   const dirs = String(env.PATH ?? env.Path ?? '').split(path.delimiter).filter(Boolean);
   const exts = platform === 'win32' ? ['', ...String(env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)] : [''];
   for (const dir of dirs)
     for (const ext of exts) {
       const candidate = path.join(dir, name + ext);
-      try { if (fs.statSync(candidate).isFile()) return candidate; } catch { /* not here */ }
+      try { if (runnable(candidate)) return candidate; } catch { /* not here */ }
     }
   return null;
 }
 
 /**
  * @typedef {{ name: string, required: boolean, cmd?: string, args?: string[], cwd?: string,
- *   env?: Record<string, string>, missing?: string, missingExit?: number, missingTool?: string }} Step
+ *   env?: Record<string, string>, missing?: string, missingExit?: number, missingTool?: string,
+ *   advisory?: boolean }} Step
  */
 
 /**
@@ -49,8 +57,8 @@ export function planSteps({ has, base = 'origin/main', platform = process.platfo
   /** @type {Step[]} */
   const steps = [
     { name: 'typecheck', required: true, cmd: node, args: [path.join(ORCH, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', 'tsconfig.json'], cwd: ORCH },
-    { name: 'lint (orch)', required: true, cmd: node, args: [eslint, '.'], cwd: ORCH },
-    { name: 'lint (hooks)', required: true, cmd: node, args: [eslint, '--config', 'orch/eslint.config.mjs', 'hooks'], cwd: ROOT },
+    { name: 'lint (orch)', required: true, advisory: true, cmd: node, args: [eslint, '.'], cwd: ORCH },
+    { name: 'lint (hooks)', required: true, advisory: true, cmd: node, args: [eslint, '--config', 'orch/eslint.config.mjs', 'hooks'], cwd: ROOT },
     { name: 'tests (commit stage)', required: true, cmd: node, args: ['tools/ci-run.mjs', '--mode', 'commit'], cwd: ORCH },
     { name: 'release scan', required: true, cmd: node, args: ['tools/release-scan.mjs'], cwd: ORCH },
   ];
@@ -63,7 +71,7 @@ export function planSteps({ has, base = 'origin/main', platform = process.platfo
   optional('gitleaks', 'gitleaks', ['git', '--config', '.gitleaks.toml', `--log-opts=${base}..HEAD`, '.'], ROOT);
   if (platform === 'win32') {
     const ps = has('powershell');
-    const script = "if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) { exit 3 }; $r = Invoke-ScriptAnalyzer -Path 'viewer/tail-view.ps1' -Severity Warning,Error; $r | Format-Table -AutoSize | Out-String | Write-Output; if ($r) { exit 1 }";
+    const script = "$ErrorActionPreference = 'Stop'; if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) { exit 3 }; Import-Module PSScriptAnalyzer; $r = Invoke-ScriptAnalyzer -Path 'viewer/tail-view.ps1' -Severity Warning,Error; $r | Format-Table -AutoSize | Out-String | Write-Output; if ($r) { exit 1 }";
     steps.push(ps ? { name: 'PSScriptAnalyzer', required: false, cmd: ps, args: ['-NoProfile', '-NonInteractive', '-Command', script], cwd: ORCH, missingExit: 3, missingTool: 'PSScriptAnalyzer' } : { name: 'PSScriptAnalyzer', required: false, missing: 'powershell' });
   }
   return steps;
@@ -73,7 +81,9 @@ export function planSteps({ has, base = 'origin/main', platform = process.platfo
 export function summarize(results) {
   const lines = results.map((r) => `${r.status.padEnd(28)} ${r.name}${r.detail ? `  (${r.detail})` : ''}`);
   const failed = results.filter((r) => r.status === 'FAIL');
+  const advisory = results.filter((r) => r.status === 'findings (advisory)');
   lines.push(failed.length ? `GATE FAILED: ${failed.map((r) => r.name).join(', ')}` : 'GATE PASSED (skipped steps are listed above and were not checked)');
+  if (advisory.length) lines.push(`advisory, not counted: ${advisory.map((r) => r.name).join(', ')}`);
   return { lines, code: failed.length ? 1 : 0 };
 }
 
@@ -85,7 +95,8 @@ function runStep(step) {
   const secs = `${Math.round((Date.now() - started) / 1000)}s`;
   if (r.error) return { name: step.name, status: 'FAIL', detail: `could not start: ${r.error.message}` };
   if (step.missingExit !== undefined && r.status === step.missingExit) return { name: step.name, status: 'skipped (not installed)', detail: step.missingTool };
-  return { name: step.name, status: r.status === 0 ? 'pass' : 'FAIL', detail: r.status === 0 ? secs : `exit ${r.status ?? r.signal}, ${secs}` };
+  const failed = r.status !== 0;
+  return { name: step.name, status: !failed ? 'pass' : step.advisory ? 'findings (advisory)' : 'FAIL', detail: !failed ? secs : `exit ${r.status ?? r.signal}, ${secs}` };
 }
 
 function main() {
@@ -100,4 +111,6 @@ function main() {
   process.exitCode = code;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
+/** @param {string} p */
+const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) main();

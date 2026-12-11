@@ -184,5 +184,7 @@ test('gitleaks allows exactly the two reviewed false positives, each in its own 
   assert.doesNotMatch(toml, /^\[allowlist\]|^\[\[rules/m, 'no other allowlist form or rule override');
   const paths = blocks.map((b) => (b.match(/^paths = \['''(.+)'''\]$/m) || [])[1]);
   assert.deepEqual(paths, ['^orch/src/adviser\\.mjs$', '^orch/test/helpers\\.mjs$']);
-  for (const b of blocks) { assert.match(b, /^condition = "AND"$/m); assert.match(b, /^regexes = \[/m); }
+  const regexes = blocks.map((b) => (b.match(/^regexes = \['''(.+)'''\]$/m) || [])[1]);
+  assert.deepEqual(regexes, ['https://openrouter\\.ai/api/(v1/key|alpha/decisions)', "^export const CANARY_TOKEN = '[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}';$"]);
+  for (const b of blocks) assert.match(b, /^condition = "AND"$/m);
 });
