@@ -181,6 +181,9 @@ function checkSegment(seg, depth, vars) {
 }
 
 function checkTokens(toks, depth, vars, rawSeg = null) {
+  if (depth > MAX_NESTING) {
+    return deny(`Blocked: the command nests shells/wrappers more than ${MAX_NESTING} levels deep, too deep for the guard to inspect. Run it without the extra wrapping.`, 'nesting-too-deep');
+  }
   let i = 0;
   // FIX c1: a `$name` / `${name}` token is read through the variables assigned earlier in
   // the same command text (see collectVars).
@@ -600,8 +603,11 @@ function envArgs(vals, start) {
     }
     const m = /^(-S|--split-string)(=(.*))?$/.exec(o);
     if (m) {
-      if (m[3] !== undefined) return { next: j + 1, split: m[3], unknown: false };
-      return { next: j + 2, split: String(vals[j + 1] ?? ''), unknown: false };
+      const split = m[3] !== undefined ? m[3] : String(vals[j + 1] ?? '');
+      // GNU env expands escapes (\_ is a space), ${VAR} and # comments in the split string;
+      // the guard's tokenizer does not, so such a string cannot be inspected: refuse it.
+      if (/[\\$#]/.test(split)) return { next: j, split: null, unknown: true };
+      return { next: m[3] !== undefined ? j + 1 : j + 2, split, unknown: false };
     }
     if (/^--(block|default)-signal(=|$)/.test(o)) continue;
     if (o.startsWith('-')) return { next: j, split: null, unknown: true };

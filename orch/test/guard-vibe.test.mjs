@@ -162,6 +162,11 @@ test('vibe guard: env-wrapped and option-shadowed destructive argv is denied', (
     { command: 'env', args: ['-S', '-i git reset --hard HEAD'] },
     { command: 'env', args: ['--split-string=-u FOO rm -rf victim'] },
     { command: 'env', args: ['-S', '-S rm -rf victim'] },
+    // escapes, variables and comments GNU env expands but the guard cannot: refused
+    { command: 'env', args: ['-S', 'rm\\_-rf\\_victim'] },
+    { command: 'env', args: ['-S', '${X}rm -rf victim'] },
+    { command: 'env', args: ['--split-string=codex\\_exec\\_hi'] },
+    { command: 'env', args: ['-S', 'node #comment'] },
   ]) {
     assert.equal(hook(pre('process_start', input)).decision?.decision, 'deny', JSON.stringify(input));
   }
