@@ -870,12 +870,22 @@ test('GET /api/worktrees reads an oversized removal resource record as a summary
       }));
       // A real removal snapshot carries one sha256 + identity per removed file; this one
       // exceeds the 1 MiB JSON read limit, with removed_at assigned last like the CLI writes it.
-      const resource = { id: 'wt-big', kind: 'worktree', state: 'removed', removal_snapshot: { files: {}, head: 'e'.repeat(40) } };
+      // A removed directory named removed_at leaves a nested identity under that name.
+      const resource = { id: 'wt-big', kind: 'worktree', state: 'removed', removal_snapshot: { dirs: { removed_at: '1:101:1700000000000000000' }, files: {}, head: 'e'.repeat(40) } };
       for (let i = 0; i < 6000; i++) resource.removal_snapshot.files[`src/file-${i}.mjs`] = { sha256: 'f'.repeat(64), identity: { size: 1234, mtime: 1700000000 } };
       resource.cleanup_error = null;
       resource.removed_at = '2026-12-02T00:00:00.000Z';
       fs.writeFileSync(path.join(resDir, 'wt-big.json'), JSON.stringify(resource, null, 2));
       assert.ok(fs.statSync(path.join(resDir, 'wt-big.json')).size > 1024 * 1024, 'the resource record exceeds the JSON read limit');
+      // The same, with removed_at created BEFORE the snapshot (key order kept on update)
+      // and a nested removed_at after it: only the top-level key counts.
+      fs.writeFileSync(path.join(wtDir, 'wt-big2.json'), JSON.stringify({
+        id: 'wt-big2', wp: 'WP-9', slice: 's2', path: path.join(root, 'missing-wt2'), branch: 'orch/wp9b', baseline: 'd'.repeat(40), created_at: '2026-12-01T00:00:00.000Z',
+      }));
+      const early = { id: 'wt-big2', kind: 'worktree', state: 'removed', removed_at: '2026-12-03T00:00:00.000Z', removal_snapshot: { files: {}, head: 'e'.repeat(40) } };
+      for (let i = 0; i < 6000; i++) early.removal_snapshot.files[`src/file-${i}.mjs`] = { sha256: 'f'.repeat(64), identity: { size: 1234, mtime: 1700000000 } };
+      early.removal_snapshot.dirs = { removed_at: '1:101:1700000000000000000' };
+      fs.writeFileSync(path.join(resDir, 'wt-big2.json'), JSON.stringify(early, null, 2));
     },
   });
   const b = browser(base);
@@ -886,4 +896,6 @@ test('GET /api/worktrees reads an oversized removal resource record as a summary
   assert.ok(wt, 'the worktree row loads despite the oversized resource');
   assert.equal(wt.removed_at, '2026-12-02T00:00:00.000Z');
   assert.equal(wt.cleanup_state, 'removed');
+  const wt2 = res.json.worktrees.find((w) => w.id === 'wt-big2');
+  assert.equal(wt2?.removed_at, '2026-12-03T00:00:00.000Z', 'the top-level timestamp, not a nested removed_at');
 });

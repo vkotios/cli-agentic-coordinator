@@ -1415,8 +1415,9 @@ async function renderItemDetail(id, signal) {
             try { findings = JSON.parse(overrideFindingsIn.control.value); }
             catch { notice('Enter a valid findings JSON array.', 'error'); return; }
             if (!Array.isArray(findings) || !findings.length) { notice('Enter at least one finding in the JSON array.', 'error'); return; }
-            const bad = findings.find((f) => !f || typeof f !== 'object' || typeof f.id !== 'string' || !/^F[1-9][0-9]*$/.test(f.id) || typeof f.path !== 'string' || !f.path || f.in_scope !== true || !['defect', 'improvement'].includes(f.kind) || (f.kind === 'defect' && !['h', 'high', 'm', 'medium'].includes(String(f.severity || '').toLowerCase())));
-            if (bad) { notice('Each finding needs an F-number id, kind defect/improvement, severity (defect: high or medium), in_scope: true and a path from the item allowlist.', 'error'); return; }
+            // review-contract.mjs: defects are numbered F1.., improvements I1..
+            const bad = findings.find((f) => !f || typeof f !== 'object' || typeof f.id !== 'string' || !(f.kind === 'improvement' ? /^I[1-9][0-9]*$/ : /^F[1-9][0-9]*$/).test(f.id) || typeof f.path !== 'string' || !f.path || f.in_scope !== true || !['defect', 'improvement'].includes(f.kind) || (f.kind === 'defect' && !['h', 'high', 'm', 'medium'].includes(String(f.severity || '').toLowerCase())));
+            if (bad) { notice('Each finding needs an id (F1.. for a defect, I1.. for an improvement), kind defect/improvement, severity (defect: high or medium), in_scope: true and a path from the item allowlist.', 'error'); return; }
             const d = await ask({ title: 'Request changes via override?', text: 'Sends the item back for a correction round with the noted findings.', reasonRequired: true, confirmLabel: 'Request changes' });
             if (d.ok) await act('Changes requested.', async () => {
               const res = await api(`/api/items/${encodeURIComponent(id)}/review/override-changes`, { method: 'POST', body: { version: overrideVersion, reason: d.reason, findings } });
@@ -1795,14 +1796,17 @@ async function boot() {
     }
   });
 
+  // A failed config read keeps the last known answer instead of claiming "no password"
+  // (which would hide Sign out and disable owner controls until a reload).
+  let authKnown = null;
   const loadAuthConfig = async () => {
     try {
       const cfg = await api('/api/auth/config');
-      state.authHasPassword = Boolean(cfg.password);
+      authKnown = Boolean(cfg.password);
+      state.authHasPassword = authKnown;
       return cfg.password;
     } catch {
-      state.authHasPassword = false;
-      return null;
+      return authKnown;
     }
   };
   let authConfigured = await loadAuthConfig();
@@ -1813,7 +1817,9 @@ async function boot() {
     try {
       const res = await api('/api/auth/login', { method: 'POST', body: { password: $('password').value } });
       $('password').value = '';
-      authConfigured = await loadAuthConfig();
+      // A successful password sign-in proves a password is configured, even if the
+      // config read fails right now.
+      authConfigured = (await loadAuthConfig()) ?? true;
       await enterApp(res.csrf_token || '', authConfigured);
     } catch (err) {
       $('login-error').textContent = err.message || 'Sign in failed';

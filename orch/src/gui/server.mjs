@@ -12,6 +12,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
+import { StringDecoder } from 'node:string_decoder';
 import { loadConfig } from '../config.mjs';
 import { loadRoster } from '../models.mjs';
 import { OrchError } from '../errors.mjs';
@@ -87,10 +88,58 @@ async function readJsonBoundedAsync(file, limit = 1024 * 1024, label = 'record')
 }
 
 /**
+ * Stream a JSON document and return the string values of the wanted TOP-LEVEL keys.
+ * Reads in 1 MiB chunks to end of file (so a record replaced while it is read cannot be
+ * cut short by a stale size), tracks nesting and string state, and never matches a key of
+ * the same name inside a nested object. Values are capped at 1 KiB.
+ * @param {import('node:fs/promises').FileHandle} fh
+ * @param {string[]} wanted
+ */
+async function readTopLevelStrings(fh, wanted) {
+  /** @type {Record<string, string>} */
+  const out = {};
+  const dec = new StringDecoder('utf8');
+  const buf = Buffer.alloc(1024 * 1024);
+  let depth = 0, inStr = false, esc = false, phase = null, key = null, cap = null, raw = '';
+  const decode = (r) => { try { return JSON.parse(`"${r}"`); } catch { return null; } };
+  for (let pos = 0; ;) {
+    const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
+    if (!bytesRead) break;
+    pos += bytesRead;
+    for (const ch of dec.write(buf.subarray(0, bytesRead))) {
+      if (inStr) {
+        if (esc) { esc = false; if (cap && raw.length < 1024) raw += ch; continue; }
+        if (ch === '\\') { esc = true; if (cap && raw.length < 1024) raw += ch; continue; }
+        if (ch !== '"') { if (cap && raw.length < 1024) raw += ch; continue; }
+        inStr = false;
+        if (cap === 'key') { key = decode(raw); phase = 'colon'; }
+        else if (cap === 'value') { const v = decode(raw); if (v !== null && key !== null) out[key] = v; phase = 'comma'; }
+        else if (depth === 1 && phase === 'value') phase = 'comma';
+        if (wanted.every((k) => k in out)) return out;
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true; raw = '';
+        cap = depth === 1 && phase === 'key' ? 'key' : depth === 1 && phase === 'value' && wanted.includes(key) ? 'value' : null;
+      } else if (ch === '{' || ch === '[') {
+        depth++;
+        if (depth === 1) phase = 'key';
+      } else if (ch === '}' || ch === ']') {
+        depth--;
+        if (depth === 1) phase = 'comma';
+        if (depth <= 0) return out;
+      } else if (depth === 1 && ch === ':' && phase === 'colon') phase = 'value';
+      else if (depth === 1 && ch === ',') phase = 'key';
+    }
+  }
+  return out;
+}
+
+/**
  * A resource record that exceeds the JSON read limit is a valid removal snapshot (one
  * sha256 + identity per removed file). Read only the summary fields the worktree table
- * needs: `state` lives near the top of the record, `removed_at` is assigned last, so a
- * bounded head chunk covers the first and a bounded tail chunk the second.
+ * needs, as top-level keys: a removed file or directory named `removed_at` inside the
+ * snapshot must never be taken for the record's own timestamp.
  */
 async function readResourceSummaryAsync(file) {
   let st;
@@ -102,20 +151,11 @@ async function readResourceSummaryAsync(file) {
   }
   if (!st.isFile()) throw new OrchError(`unreadable resource ${file}`, 'record-unreadable');
   if (st.size <= 1024 * 1024) return readJsonBoundedAsync(file, 1024 * 1024, 'resource');
-  const chunk = 1024 * 1024;
   const fh = await fsp.open(file, 'r');
   try {
-    const head = Buffer.alloc(chunk);
-    const headRead = await fh.read(head, 0, chunk, 0);
-    const state = /"state"\s*:\s*"([A-Za-z-]+)"/.exec(head.slice(0, headRead.bytesRead).toString('utf8'))?.[1] ?? null;
-    let removedAt = null;
-    if (state === 'removed') {
-      const tailLen = Math.min(chunk, st.size);
-      const tail = Buffer.alloc(tailLen);
-      const tailRead = await fh.read(tail, 0, tailLen, Math.max(0, st.size - tailLen));
-      removedAt = /"removed_at"\s*:\s*"([^"]*)"/.exec(tail.slice(0, tailRead.bytesRead).toString('utf8'))?.[1] ?? null;
-    }
-    return { state, removed_at: removedAt };
+    const top = await readTopLevelStrings(fh, ['state', 'removed_at']);
+    const state = typeof top.state === 'string' && /^[A-Za-z-]+$/.test(top.state) ? top.state : null;
+    return { state, removed_at: state === 'removed' ? (top.removed_at ?? null) : null };
   } finally {
     await fh.close();
   }
