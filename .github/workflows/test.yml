@@ -55,7 +55,8 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # Windows already needs 25-30 minutes for the commit stage; leave headroom for slow runners.
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: orch
