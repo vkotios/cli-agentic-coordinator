@@ -200,7 +200,9 @@ function checkTokens(toks, depth, vars, rawSeg = null) {
       const r = envArgs(values, i + 1);
       if (r.unknown) return deny('Blocked: an env option the guard cannot inspect. Run the command without that option.', 'env-option');
       if (r.split !== null) {
-        const combined = [...tokenize(r.split).map((t) => t.value), ...values.slice(r.next)];
+        // GNU env parses the split words as its own arguments again (options included),
+        // so re-read them as `env ...` rather than taking the first word as the program.
+        const combined = ['env', ...tokenize(r.split).map((t) => t.value), ...values.slice(r.next)];
         const d = checkTokens(combined.map((value) => ({ value, start: 0, end: 0 })), depth + 1, vars);
         if (d.block) return d;
         return ok;
@@ -626,7 +628,8 @@ function checkDestructiveArgv(argv, cwd, depth = 0) {
       const r = envArgs(parts, i + 1);
       if (r.unknown) return deny('Blocked: an env option the guard cannot inspect. Run the command without that option.', 'env-option');
       if (r.split !== null) {
-        return checkDestructiveArgv([...tokenize(r.split).map((t) => t.value), ...parts.slice(r.next)], cwd, depth + 1);
+        // the split words are env arguments again (options included), as GNU env reads them
+        return checkDestructiveArgv(['env', ...tokenize(r.split).map((t) => t.value), ...parts.slice(r.next)], cwd, depth + 1);
       }
       i = r.next;
       continue;

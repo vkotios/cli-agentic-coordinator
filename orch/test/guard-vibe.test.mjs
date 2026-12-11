@@ -158,8 +158,21 @@ test('vibe guard: env-wrapped and option-shadowed destructive argv is denied', (
     { command: 'env', args: ['--split-string=rm', '-rf', 'victim', 'x'] },
     { command: '/usr/bin/env', args: ['rm', '-rf', 'victim'] },
     { command: 'C:\\Program Files\\env.exe', args: ['rm', '-rf', 'victim'] },
+    // GNU env re-reads the split words as its own arguments, options included
+    { command: 'env', args: ['-S', '-i git reset --hard HEAD'] },
+    { command: 'env', args: ['--split-string=-u FOO rm -rf victim'] },
+    { command: 'env', args: ['-S', '-S rm -rf victim'] },
   ]) {
     assert.equal(hook(pre('process_start', input)).decision?.decision, 'deny', JSON.stringify(input));
+  }
+});
+
+test('vibe guard: env -S with harmless split words is still allowed', () => {
+  for (const input of [
+    { command: 'env', args: ['-S', 'node --version'] },
+    { command: 'env', args: ['-S', '-i node --version'] },
+  ]) {
+    assert.equal(hook(pre('process_start', input)).stdout, '', JSON.stringify(input));
   }
 });
 

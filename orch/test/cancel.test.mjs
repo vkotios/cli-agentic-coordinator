@@ -27,7 +27,12 @@ function runArgs(c, extra = []) {
   return ['run', '--cli', 'fake', '--dir', c.work, '--handoff', c.handoffPath, '--lane', 'local', '--no-window', ...extra];
 }
 
-async function launch(c, holdS = 40, extra = []) {
+// The hold is only the worker's upper lifetime (every test cancels it). It must outlast
+// the keeper's Windows identity retry (3 x 15 s queries + 2 x 2 s, about 49 s), or the
+// worker can exit before its identity is recorded.
+const HOLD_S = 90;
+
+async function launch(c, holdS = HOLD_S, extra = []) {
   const r = await orch(runArgs(c, ['--flag', '--alive-marker', '--flag', '--hold', '--flag', String(holdS), ...extra]), c.env);
   assert.equal(r.code, 0, r.stdout + r.stderr);
   const id = idFrom(r.stdout);
@@ -79,7 +84,7 @@ test(`G5/TE: cancel at ${REPS} randomised offsets -> never 'cancelled' without a
   const dist = { cancelled: 0, unconfirmed: 0, offsets: [], laneFreed: 0 };
 
   for (let rep = 0; rep < REPS; rep++) {
-    const { id, workerPid, workerCreatedAt } = await launch(c, 40);
+    const { id, workerPid, workerCreatedAt } = await launch(c, HOLD_S);
     const offset = Math.round(Math.random() * 1500);
     dist.offsets.push(offset);
     await new Promise((r) => setTimeout(r, offset));
@@ -126,7 +131,7 @@ test(`G5/TE: cancel at ${REPS} randomised offsets -> never 'cancelled' without a
 test('G5: PID-REUSE simulation -> no kill at all, `unconfirmed`, and the worker is still alive', { timeout: 180000 }, async (t) => {
   const c = makeCase('g5-pidreuse');
   t.after(() => c.cleanup());
-  const { id, workerPid, workerCreatedAt } = await launch(c, 40);
+  const { id, workerPid, workerCreatedAt } = await launch(c, HOLD_S);
 
   // Simulate a stale record: the pid is right, the recorded OS creation time is not.
   // (Exactly what a recycled pid looks like from the outside.)
@@ -167,7 +172,7 @@ test('G5: PID-REUSE simulation -> no kill at all, `unconfirmed`, and the worker 
 test('G5: concurrent cancels are serialised by `wx`; the loser prints the standing request and changes nothing', { timeout: 180000 }, async (t) => {
   const c = makeCase('g5-concurrent');
   t.after(() => c.cleanup());
-  const { id, workerPid, workerCreatedAt } = await launch(c, 30);
+  const { id, workerPid, workerCreatedAt } = await launch(c, HOLD_S);
   const [a, b] = await Promise.all([orch(['cancel', id, '--json'], c.env), orch(['cancel', id, '--json'], c.env)]);
   const outs = [JSON.parse(a.stdout), JSON.parse(b.stdout)];
   assert.equal(outs.filter((o) => o.first_requester === true).length, 1, 'exactly one cancel process may create cancel.json');
@@ -206,7 +211,7 @@ test('G5/T4: cancel leaves no non-detached descendant behind, and says that /T r
     c.cleanup();
   });
   const spawnReceipt = path.join(c.base, 'worker-spawn.json');
-  const { id, workerPid, workerCreatedAt } = await launch(c, 40, ['--flag', '--grandchild', '--flag', '--spawn-receipt', '--flag', spawnReceipt]);
+  const { id, workerPid, workerCreatedAt } = await launch(c, HOLD_S, ['--flag', '--grandchild', '--flag', '--spawn-receipt', '--flag', spawnReceipt]);
   const fixture = await waitFor(() => { try { const r=JSON.parse(fs.readFileSync(spawnReceipt,'utf8'));return Number.isSafeInteger(r.worker_pid)&&r.worker_pid>0&&Number.isSafeInteger(r.parent_pid)&&r.parent_pid>0?r:null; } catch { return null; } }, {timeoutMs:5000,what:'the explicit fake worker launch receipt'});
   const fakePid = fixture.worker_pid;
   if (process.platform !== 'win32') assert.equal(fixture.parent_pid, workerPid, 'the fixture must be the recorded supervisor\'s own child');
