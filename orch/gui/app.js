@@ -1284,7 +1284,7 @@ async function renderItemDetail(id, signal) {
         className: 'primary sm',
         type: 'button',
         onclick: async () => {
-          const d = await ask({ title: `Accept ${it.id}?`, text: 'Marks this item done once you have verified the changes.', reasonRequired: false, confirmLabel: 'Accept', danger: false });
+          const d = await ask({ title: `Accept ${it.id}?`, text: 'Use this after you have reviewed and merged the work yourself. The Foreman does not merge. Its worktree is kept until you clean it up.', reasonRequired: false, confirmLabel: 'Accept', danger: false });
           if (d.ok) await act(`Accepted ${it.id}.`, () => post('accept', {}));
         },
       }, 'Accept'),
