@@ -44,13 +44,19 @@ test('gate fails when any step failed and names every failed step', () => {
 
 test('findOnPath finds an executable through PATH and PATHEXT, and returns null otherwise', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-gate-'));
+  const later = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-gate-'));
+  t.after(() => fs.rmSync(later, { recursive: true, force: true }));
   try {
     fs.writeFileSync(path.join(dir, 'tool.CMD'), '');
+    fs.writeFileSync(path.join(dir, 'shim.BAT'), '');
+    fs.writeFileSync(path.join(later, 'tool.EXE'), '');
     fs.writeFileSync(path.join(dir, 'other'), '', { mode: 0o755 });
     fs.chmodSync(path.join(dir, 'other'), 0o755);
     fs.writeFileSync(path.join(dir, 'plain'), '', { mode: 0o644 });
     fs.chmodSync(path.join(dir, 'plain'), 0o644);
-    assert.equal(findOnPath('tool', { PATH: dir, PATHEXT: '.EXE;.CMD' }, 'win32'), path.join(dir, 'tool.CMD'));
+    // a .cmd/.bat shim cannot be started without a shell: skip it and keep searching
+    assert.equal(findOnPath('tool', { PATH: [dir, later].join(path.delimiter), PATHEXT: '.CMD;.EXE' }, 'win32'), path.join(later, 'tool.EXE'));
+    assert.equal(findOnPath('shim', { PATH: dir, PATHEXT: '.EXE;.BAT;.CMD' }, 'win32'), null);
     assert.equal(findOnPath('other', { PATH: dir }, 'linux'), path.join(dir, 'other'));
     assert.equal(findOnPath('absent', { PATH: dir }, 'linux'), null);
     if (process.platform === 'win32') t.diagnostic('execute-bit check runs on POSIX hosts only');

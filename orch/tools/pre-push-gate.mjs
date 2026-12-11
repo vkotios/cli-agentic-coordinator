@@ -22,7 +22,12 @@ import { fileURLToPath } from 'node:url';
 const ORCH = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
 const ROOT = path.dirname(ORCH);
 
-/** Find an executable on PATH (honours PATHEXT on Windows; needs the execute bit elsewhere). Returns its path or null. */
+/**
+ * Find an executable on PATH. Returns its path or null. The gate starts tools without a
+ * shell, so on Windows only PATHEXT entries that run that way (.exe, .com) count: a
+ * .cmd/.bat shim is skipped and the search goes on to later PATH directories. Elsewhere
+ * the file needs its execute bit.
+ */
 export function findOnPath(name, env = process.env, platform = process.platform) {
   const runnable = (p) => {
     if (!fs.statSync(p).isFile()) return false;
@@ -30,7 +35,9 @@ export function findOnPath(name, env = process.env, platform = process.platform)
     try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; }
   };
   const dirs = String(env.PATH ?? env.Path ?? '').split(path.delimiter).filter(Boolean);
-  const exts = platform === 'win32' ? ['', ...String(env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)] : [''];
+  const exts = platform === 'win32'
+    ? String(env.PATHEXT ?? '.COM;.EXE').split(';').filter((e) => /^\.(exe|com)$/i.test(e))
+    : [''];
   for (const dir of dirs)
     for (const ext of exts) {
       const candidate = path.join(dir, name + ext);
