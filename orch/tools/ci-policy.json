@@ -37,7 +37,10 @@
   "ignored": [
     "README.md",
     "LICENSE",
-    "docs/**"
+    "docs/**",
+    ".coderabbit.yaml",
+    ".gitleaks.toml",
+    "orch/eslint.config.mjs"
   ],
   "stress": [
     "orch/test/lane.test.mjs",
@@ -88,7 +91,8 @@
         "orch/test/foreman-drill.test.mjs",
         "orch/test/foreman-plan-review.test.mjs",
         "orch/test/foreman-pr-feedback.test.mjs",
-        "orch/test/foreman-pr-provider.test.mjs"
+        "orch/test/foreman-pr-provider.test.mjs",
+        "orch/test/pre-push-gate.test.mjs"
       ],
       "inputs": []
     },

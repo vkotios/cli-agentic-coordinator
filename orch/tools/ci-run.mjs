@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readPolicy, testInventory, validatePolicy, sourceInventory, createPlan } from './ci-plan.mjs';
 const ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
-export function checkRequiredJobs(results, required) { const names = required.full ? ['full'] : ['plan', 'commit', ...(required.integration ? ['integration'] : []), ...(required.stress ? ['stress'] : [])]; for (const name of names)
+export function checkRequiredJobs(results, required) { const names = [...(required.full ? ['full'] : ['plan', 'commit', ...(required.integration ? ['integration'] : []), ...(required.stress ? ['stress'] : [])]), ...(required.security ? ['security'] : [])]; for (const name of names)
     if (results[name] !== 'success')
         throw Error(`Required ${name} job did not succeed: ${results[name] ?? 'missing'}`); return true; }
 function runTests(root, files, concurrency, stress, quiet) {
@@ -82,7 +82,7 @@ async function main() {
     const args = process.argv.slice(2), value = k => { const i = args.indexOf(k); return i < 0 ? undefined : args[i + 1]; };
     if (args.includes('--gate')) {
         const full = process.env.CI_FULL_REQUIRED === 'true', raw = JSON.parse(process.env.CI_JOB_RESULTS ?? '{}'), results = Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, typeof v === 'string' ? v : v.result]));
-        checkRequiredJobs(results, { full, integration: process.env.CI_INTEGRATION_REQUIRED === 'true', stress: process.env.CI_STRESS_REQUIRED === 'true' });
+        checkRequiredJobs(results, { full, integration: process.env.CI_INTEGRATION_REQUIRED === 'true', stress: process.env.CI_STRESS_REQUIRED === 'true', security: process.env.CI_SECURITY_REQUIRED === 'true' });
         console.log('All required CI jobs succeeded');
         return;
     }

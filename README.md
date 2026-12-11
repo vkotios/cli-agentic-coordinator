@@ -521,6 +521,12 @@ Before a release, run `node orch/tools/release-scan.mjs`: it scans exactly the f
 `orch/.state/` are not scanned) for personal data, machine-specific paths, private ids and secret
 patterns (exit 0 = clean). Outside a git work tree it falls back to walking the whole directory and says so.
 
+`npm run lint` runs ESLint (`orch/eslint.config.mjs`) over `orch/` and `hooks/`. Before a push,
+`npm run gate` runs typecheck, lint, `npm test` and the release scan, then Semgrep, OSV-Scanner,
+Gitleaks (with `.gitleaks.toml`) and, on Windows, PSScriptAnalyzer when they are installed; it reports a
+missing scanner as skipped, never as passed. CI runs the same scanners in its `security` job, which the
+`CI` check requires.
+
 ## License
 
 MIT, see `LICENSE`. Third-party notices: `orch/THIRD_PARTY.md`.

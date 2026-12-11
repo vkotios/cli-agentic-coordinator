@@ -1,0 +1,24 @@
+title = "cli-agentic-coordinator gitleaks configuration"
+
+# Keep every default gitleaks rule.
+[extend]
+useDefault = true
+
+# Two known false positives, each allowed only in its own file and only for its exact text.
+[[allowlists]]
+description = "OpenRouter public API endpoint URLs (no credential) in the advice client"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^orch/src/adviser\.mjs$''']
+regexes = ['''https://openrouter\.ai/api/(v1/key|alpha/decisions)''']
+
+[[allowlists]]
+description = "Synthetic canary string the test suite uses to prove prompts are not leaked"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^orch/test/helpers\.mjs$''']
+regexes = ['''CANARY_TOKEN''']
+
+[[allowlists]]
+description = "This configuration file names the allowed strings"
+paths = ['''^\.gitleaks\.toml$''']
