@@ -341,7 +341,7 @@ test('locateWorktree finds a record by wp+slice case-insensitively, falls back t
 /** A plan item whose worker run finished and whose review is attached and finishable. */
 function reviewedPlanItem(t, name, foremanSettings) {
   const fx = baseSetup(t, name);
-  const { planId, ids } = makePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem({ allowlist: ['file.txt'], acceptance: [{ kind: 'command', argv: ['node', '-v'] }] }) }], 'g1');
+  const { ids } = makePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem({ allowlist: ['file.txt'], acceptance: [{ kind: 'command', argv: ['node', '-v'] }] }) }], 'g1');
   const itemId = ids.a;
   // A real baseline and snapshot in the repo.
   fs.writeFileSync(path.join(fx.repo, 'file.txt'), 'baseline\n');

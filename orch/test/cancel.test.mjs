@@ -15,7 +15,6 @@ import {
   waitFor,
   waitForStatus,
   keeperLines,
-  readRunRecord,
   identityOf,
   killOwnedChecked, testReps } from './helpers.mjs';
 import { probeFree } from '../src/lanepipe.mjs';

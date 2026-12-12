@@ -109,7 +109,7 @@ async function completeSubscription(t,harness){
   }};
 
   const rows=[];for(const step of p.steps)rows.push(await controllerStep(c.session,{offerHash:o.offerHash,approve:true,step},seams));
-  const ended=new Date().toISOString(),startedMs=Date.parse(started),endedMs=Date.parse(ended);
+  const ended=new Date().toISOString();
   write(path.join(dir,'launch-attempt.json'),{offerHash:o.offerHash,approve:true,at:started,runnerHash:sha(fs.readFileSync(new URL('../src/controller-native.mjs',import.meta.url)))});
   write(path.join(dir,'runner-started.json'),{offerHash:o.offerHash,runnerPid:888888});
   write(path.join(dir,'launch.json'),{offerHash:o.offerHash,exe:process.execPath,pid:999999,createdAt:started,runnerPid:888888,runnerCreatedAt:started,workdir:p.workdir,profile:p.profile,instructionsHash:p.instructionsHash,authSource:harness==='copilot'?'copilot-api-overrides-cleared':'muse-device-subscription',apiOverridesRemoved:true,intervened:false,startedAt:started});write(path.join(dir,'exit.json'),{code:0,signal:null,endedAt:ended});

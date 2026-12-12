@@ -121,7 +121,7 @@ test('snapshot mismatch: wrong tree, two parents, wrong parent and non-commits r
   const M1 = commitAll(repo, 'm1');
   g(repo, 'checkout', '-q', '-b', 'm2', B);
   fs.writeFileSync(path.join(repo, 'm2.txt'), 'm2\n');
-  const M2 = commitAll(repo, 'm2');
+  commitAll(repo, 'm2');
   g(repo, 'checkout', '-q', 'm1');
   g(repo, 'merge', '--no-ff', '-q', 'm2', '-m', 'merge m2');
   const M = g(repo, 'rev-parse', 'HEAD').trim();
