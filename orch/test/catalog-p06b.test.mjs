@@ -1,5 +1,5 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';
-import {makeCase,orch,ORCH_BIN} from './helpers.mjs';import {callTool} from '../src/mcp.mjs';import {OrchError} from '../src/errors.mjs';
+import {makeCase,orch} from './helpers.mjs';import {callTool} from '../src/mcp.mjs';import {OrchError} from '../src/errors.mjs';
 import {fileURLToPath} from 'node:url';
 import {pathKey} from '../src/git.mjs';
 /** @type {any} */ const store=await import('../src/catalog-store.mjs').catch(()=>({}));
