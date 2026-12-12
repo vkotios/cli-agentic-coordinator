@@ -15,7 +15,7 @@ import { Store } from '../src/foreman/store.mjs';
 
 const TOOL_NAMES = [
   'run', 'status', 'result', 'log_tail', 'cancel', 'wait_lane', 'claim', 'release', 'claims', 'session_brief', 'worktree_create', 'worktree_list',
-  'scope', 'review', 'review_finish', 'gate_record', 'gate_status', 'record', 'pick', 'cleanup', 'finish', 'maintain', 'usage', 'quota',
+  'scope', 'review', 'review_finish', 'gate_record', 'gate_status', 'gate_mode', 'record', 'pick', 'cleanup', 'finish', 'maintain', 'usage', 'quota',
   'modelrouter_catalog', 'modelrouter_update',
   'modelrouter_history','modelrouter_rollback','modelrouter_recover',
   'setup_start','setup_status','setup_answer','setup_proposal',
@@ -418,6 +418,7 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   assert.equal(gr.isError, false, text(gr));
   assert.equal(gr.structuredContent.output.gate.decision, 'converged', text(gr));
   await equalCli('gate_status', await srv.call('gate_status', { wp: 'WP-M', slice: 's1' }), ['gate', 'status', '--wp', 'WP-M', '--slice', 's1']);
+  await equalCli('gate_mode', await srv.call('gate_mode', { wp: 'WP-M' }), ['gate-mode', 'WP-M']);
 
   // record
   const rec = await srv.call('record', { run_id: id, disposition: 'accepted', attempt: 1, notes: 't3 via mcp' });

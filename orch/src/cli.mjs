@@ -15,7 +15,7 @@ import {
 } from './commands.mjs';
 import { OrchError } from './errors.mjs';
 import { loadConfig } from './config.mjs';
-import { cmdClaim, cmdRelease, cmdClaims } from './claims.mjs';
+import { cmdClaim, cmdRelease, cmdClaims, cmdGateMode } from './claims.mjs';
 import { cmdWorktree, cmdScope } from './worktrees.mjs';
 import { cmdReview } from './review.mjs';
 import { cmdGate } from './gate.mjs';
@@ -77,7 +77,7 @@ export function parseArgs(argv) {
 /** Commands `runCommand` knows. `mcp` is not one of them: it is a server, started by bin/orch.mjs. */
 export const COMMANDS = [
   'run', 'status', 'result', 'log', 'cancel', 'list', 'wait-lane', 'monitor', 'gc',
-  'claim', 'release', 'claims', 'worktree', 'scope', 'review', 'gate', 'record', 'pick', 'adopt', 'cleanup', 'finish', 'maintain', 'usage', 'quota', 'modelrouter', 'setup', 'enqueue', 'foreman', 'gui', 'eval', 'session-brief',
+  'claim', 'release', 'claims', 'worktree', 'scope', 'review', 'gate', 'gate-mode', 'record', 'pick', 'adopt', 'cleanup', 'finish', 'maintain', 'usage', 'quota', 'modelrouter', 'setup', 'enqueue', 'foreman', 'gui', 'eval', 'session-brief',
 ];
 
 /**
@@ -122,6 +122,8 @@ export async function runCommand(cmd, args, io) {
       return cmdReview(args, io);
     case 'gate':
       return cmdGate(loadConfig(args['state-root']), args, io);
+    case 'gate-mode':
+      return cmdGateMode(loadConfig(args['state-root']), args, io);
     case 'record':
       return cmdRecord(loadConfig(args['state-root']), args, io);
     case 'pick':
