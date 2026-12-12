@@ -9,7 +9,8 @@ import { makeCase, orch } from './helpers.mjs';
 import { craftFinishedRun } from './wf-helpers.mjs';
 import { computeGate, normalizeFindings } from '../src/gate.mjs';
 import { loadConfig } from '../src/config.mjs';
-import { readClaim, readGateMode } from '../src/claims.mjs';
+import { parseArgs } from '../src/cli.mjs';
+import { readClaim, readGateMode, cmdGateMode } from '../src/claims.mjs';
 import { dependencies } from '../src/retention.mjs';
 
 const F = (severity, area, { in_scope = 'yes', status = 'confirmed', id = null, reraised_of = null } = {}) => ({ severity, area, in_scope, status, id, reraised_of });
@@ -191,6 +192,33 @@ test('G1: claim --gates and the acceptance.gates config default; refusals write 
   assert.match(badClaim.stderr, /acceptance\.gates/);
 });
 
+test('G1: a refused claim reports the holder mode, not the configured default', async (t) => {
+  const c = makeCase('g1-refused-holder');
+  t.after(() => c.cleanup());
+  assert.equal((await orch(['claim', 'WP-H', '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
+  const refused = await orch(['claim', 'WP-H', '--by', 'codex', '--gates', 'package', '--json'], c.env);
+  assert.equal(refused.code, 3, refused.stderr);
+  assert.equal(j(refused).claim, 'refused');
+  // `package` differs from the default (`per-slice`, acceptance.gates unset): the refusal
+  // reports what the holder fixed at claim time, not the default.
+  assert.deepEqual([j(refused).gates_mode, j(refused).gates_source], ['package', 'claim'], 'the refusal reports the holder mode and its source');
+  assert.equal(readClaim(loadConfig(c.stateRoot), 'WP-H').value.by, 'owner', 'the refused claim left the holder alone');
+});
+
+test('G1: a refused claim against a holder with no gates_mode reports the configured default', async (t) => {
+  const c = makeCase('g1-refused-legacy');
+  t.after(() => c.cleanup());
+  assert.equal((await orch(['claim', 'WP-L', '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
+  const file = path.join(c.stateRoot, 'claims', 'wp-l.json');
+  const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete rec.gates_mode;
+  delete rec.gates_source;
+  fs.writeFileSync(file, JSON.stringify(rec));
+  const refused = await orch(['claim', 'WP-L', '--by', 'codex', '--json'], c.env);
+  assert.equal(refused.code, 3, refused.stderr);
+  assert.deepEqual([j(refused).gates_mode, j(refused).gates_source], ['per-slice', 'default'], 'a holder written before the mode existed falls back to the configured default');
+});
+
 test('G1: gate-mode is read-only; --set, --reason and --by are refused', async (t) => {
   const c = makeCase('g1-gate-mode');
   t.after(() => c.cleanup());
@@ -207,6 +235,11 @@ test('G1: gate-mode is read-only; --set, --reason and --by are refused', async (
     const r = await orch(['gate-mode', 'WP-G', ...extra, '--json'], c.env);
     assert.equal(r.code, 2, JSON.stringify(extra));
     assert.match(r.stderr, re, JSON.stringify(extra));
+    await assert.rejects(
+      () => cmdGateMode(loadConfig(c.stateRoot), { ...parseArgs(extra), _: ['WP-G'], json: true }, { log() {} }),
+      (e) => /** @type {any} */ (e).code === 'bad-gates',
+      JSON.stringify(extra),
+    );
   }
   assert.deepEqual(j(await orch(['gate-mode', 'WP-G', '--json'], c.env)), { wp: 'WP-G', mode: 'per-slice', source: 'default' }, 'the refusals changed nothing');
   assert.equal(fs.existsSync(modeDir(c)), false, 'gate-mode never writes a mode file');
@@ -331,6 +364,31 @@ test('G2: an unreadable claim record fails the gate mode closed (gate-mode, fini
   const fin = await orch(['finish', 'WP-X', '--by', 'owner', '--json'], c.env);
   assert.notEqual(fin.code, 0);
   assert.match(fin.stderr, /claim record of WP-X is unreadable/);
+});
+
+test('G2: a claim record that is not an object fails the gate mode closed', async (t) => {
+  const c = makeCase('g2-null-record');
+  t.after(() => c.cleanup());
+  assert.equal((await orch(['claim', 'WP-N9', '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
+  fs.writeFileSync(path.join(c.stateRoot, 'claims', 'wp-n9.json'), 'null');
+  assert.throws(() => readGateMode(loadConfig(c.stateRoot), 'WP-N9'), (e) => /** @type {any} */ (e).code === 'gate-mode-unreadable' && /claim record of WP-N9 is unreadable or belongs to another work package/.test(String(/** @type {any} */ (e).message)));
+  const gm = await orch(['gate-mode', 'WP-N9', '--json'], c.env);
+  assert.notEqual(gm.code, 0, 'never a silent default');
+  assert.match(gm.stderr, /claim record of WP-N9 is unreadable or belongs to another work package/);
+});
+
+test('G2: a claim record of another work package fails the gate mode closed', async (t) => {
+  const c = makeCase('g2-foreign-record');
+  t.after(() => c.cleanup());
+  assert.equal((await orch(['claim', 'WP-F9', '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
+  const file = path.join(c.stateRoot, 'claims', 'wp-f9.json');
+  const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+  rec.wp_key = 'wp-somebody-else';
+  fs.writeFileSync(file, JSON.stringify(rec));
+  assert.throws(() => readGateMode(loadConfig(c.stateRoot), 'WP-F9'), (e) => /** @type {any} */ (e).code === 'gate-mode-unreadable' && /claim record of WP-F9 is unreadable or belongs to another work package/.test(String(/** @type {any} */ (e).message)));
+  const gm = await orch(['gate-mode', 'WP-F9', '--json'], c.env);
+  assert.notEqual(gm.code, 0, 'never a silent default');
+  assert.match(gm.stderr, /claim record of WP-F9 is unreadable or belongs to another work package/);
 });
 
 test('G2: package-mode run retirement accepts only this package\'s reviewed evidence', async (t) => {

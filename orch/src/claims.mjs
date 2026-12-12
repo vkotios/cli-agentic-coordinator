@@ -55,12 +55,22 @@ function configuredGateMode() {
   return { mode: configured, source: 'config' };
 }
 
+const isClaimRecord = (rec) => rec !== null && typeof rec === 'object' && !Array.isArray(rec);
+
+/** The mode a claim record carries: `{ mode, source }`, or null when it carries none. */
+function modeOfClaimRecord(rec) {
+  if (!isClaimRecord(rec) || !GATE_MODES.includes(rec.gates_mode)) return null;
+  const source = rec.gates_source === 'config' || rec.gates_source === 'default' ? rec.gates_source : 'claim';
+  return { mode: rec.gates_mode, source };
+}
+
 /**
  * The mode in force for a WP: `{ mode, source }`, source 'claim' | 'config' | 'default'.
  * The claim record is the only place the mode is kept, so the two can never disagree. A
  * claim without a valid `gates_mode` (written before this feature) falls back to the
  * configured default, and so does a WP with no claim (a later slice adds the finish
- * receipt). An unreadable claim record fails closed - never a silent default.
+ * receipt). An unreadable claim record - or one that is not a claim of this WP - fails
+ * closed: never a silent default.
  */
 export function readGateMode(cfg, wp) {
   const claim = readClaim(cfg, wp);
@@ -69,10 +79,11 @@ export function readGateMode(cfg, wp) {
   }
   if (claim.state === 'ok') {
     const rec = claim.value;
-    if (GATE_MODES.includes(rec.gates_mode)) {
-      const source = rec.gates_source === 'config' || rec.gates_source === 'default' ? rec.gates_source : 'claim';
-      return { mode: rec.gates_mode, source };
+    if (!isClaimRecord(rec) || (typeof rec.wp_key === 'string' && rec.wp_key !== wpKey(wp))) {
+      throw new OrchError(`the claim record of ${wp} is unreadable or belongs to another work package, so its gate mode cannot be established`, 'gate-mode-unreadable');
     }
+    const resolved = modeOfClaimRecord(rec);
+    if (resolved) return resolved;
   }
   return configuredGateMode();
 }
@@ -169,7 +180,10 @@ export async function cmdClaim(cfg, args, io) {
     cur = readClaim(cfg, wp);
   }
   const holder = cur.state === 'ok' ? cur.value : null;
-  const gm = configuredGateMode();
+  // The refusal reports the mode the holder actually fixed at claim time; only a holder
+  // that carries none (unreadable, or written before the mode existed) falls back to the
+  // configured default.
+  const gm = modeOfClaimRecord(holder) ?? configuredGateMode();
   const out = {
     wp,
     claim: 'refused',
