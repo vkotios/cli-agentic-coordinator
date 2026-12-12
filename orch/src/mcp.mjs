@@ -320,9 +320,9 @@ export const TOOLS = {
   },
   gate_mode: {
     cmd: 'gate-mode',
-    description: 'orch gate-mode <WP>: read the acceptance-gate granularity in force for a work package (mode per-slice|package and its source: claim, config or default). With --set, --reason and --by it changes the mode (needs the claim and an open package; every change is recorded in the mode history).',
+    description: 'orch gate-mode <WP>: read the acceptance-gate granularity in force for a work package (mode per-slice|package and its source: claim, config or default). Read-only: the mode is fixed at claim time and can only be changed when finishing, with orch finish <WP> --gates <mode> --reason <text>.',
     pos: [{ key: 'wp', desc: 'work package id', required: true }],
-    opts: { set: S('--set per-slice|package'), reason: S('--reason <text> (required with --set)'), by: S('--by <x> (required with --set)') },
+    opts: {},
   },
   record: {
     cmd: 'record',
