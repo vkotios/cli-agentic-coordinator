@@ -14,7 +14,7 @@ import { computeGate } from './gate.mjs';
 import { dependencies, quiescent, inspectQuiescence, timestamp, transcriptEvidence, retentionFile } from './retention.mjs';
 import { reconcileHelpers } from './helper-reconciliation.mjs';
 import { readProcessTable, verifyIdentity } from './procs.mjs';
-import { ARCHIVE_LIMIT, DOCUMENT_LIMIT, digest, identity, stamp, safe, evidencePath, evidenceIds, readDocument, readEvidence, readArchived, listReviewEvidence, listRunEvidence, checkedId, readReviewDocument } from './archive.mjs';
+import { ARCHIVE_LIMIT, digest, identity, stamp, safe, evidencePath, evidenceIds, readDocument, readEvidence, readArchived, listReviewEvidence, listRunEvidence, checkedId, readReviewDocument } from './archive.mjs';
 import { stampsMatch } from './stamp.mjs';
 
 const DAY = 86400000;

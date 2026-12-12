@@ -265,7 +265,7 @@ export async function defaultToast(payload, { timeoutMs = NOTIFY_TIMEOUT_MS, pla
   try {
     await run(spec.argv, { timeoutMs });
   } catch (error) {
-    if (error && error.code === 'ENOENT') throw new Error('notify-send is not installed');
+    if (error && error.code === 'ENOENT') throw new Error('notify-send is not installed', { cause: error });
     throw error;
   }
 }

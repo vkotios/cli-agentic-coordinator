@@ -282,7 +282,7 @@ export async function integrateItem(input) {
     // The ref may still have moved (a crash mid-update, a partial write): only a read-back
     // proving it is still at the tip fails the row; anything else stays `preparing` so
     // reconcileIntegrations decides against the actual ref.
-    let now = null;
+    let now;
     try { now = git.resolveCommit(repo, ref); } catch { now = null; }
     if (now === tip) {
       let finishError = null;
@@ -361,7 +361,7 @@ function reconcileOne({ store, repo, plan, ref, row, actor, git }) {
     const error = finish('failed', { ref: row.data?.ref ?? null, expected: ref, reason: 'the delivery row names another ref' });
     return finished('failed-unexpected-ref', error);
   }
-  let actual = null;
+  let actual;
   try { actual = git.resolveCommit(repo, ref); } catch { actual = null; }
   if (target !== null && actual === target) {
     // The ref moved before the crash.

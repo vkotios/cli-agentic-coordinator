@@ -356,7 +356,7 @@ async function seamBody(ctx) {
   const scratch = { ...intent, state: 'creating', claimToken: token, item: itemRow.id };
   let worktreeId = null;
   let worktreePath = null;
-  let outcome = null;
+  let outcome;
   /** Release the claim bound to the token; true when the claim is no longer held by it. */
   const releaseClaim = async () => {
     try {

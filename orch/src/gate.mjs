@@ -130,7 +130,7 @@ const gateDir = (cfg, wp, slice) => path.join(cfg.stateRoot, 'gates', wpKey(wp),
 
 export function readRounds(cfg, wp, slice) {
   const dir = gateDir(cfg, wp, slice);
-  let files = [];
+  let files;
   try {
     files = fs.readdirSync(dir).filter((f) => /^round-\d+\.json$/.test(f));
   } catch {
@@ -145,7 +145,7 @@ function parseFindingsArg(v) {
   let text = s;
   if (!(s.startsWith('[') || s.startsWith('{'))) {
     if (!fs.existsSync(s)) throw new OrchError(`--findings is neither JSON nor an existing file: ${s}`, 'bad-findings');
-    text = fs.readFileSync(s, 'utf8').replace(/^﻿/, '');
+    text = fs.readFileSync(s, 'utf8').replace(/^\uFEFF/, '');
   }
   try {
     return JSON.parse(text);
