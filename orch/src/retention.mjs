@@ -8,7 +8,7 @@ import { paths, readRun, TERMINAL, keeperFacts } from './store.mjs';
 import { getAdapter } from './adapters/index.mjs';
 import { readLedger, ledgerPath } from './ledger.mjs';
 import { computeGate } from './gate.mjs';
-import { readClaim, wpKey } from './claims.mjs';
+import { readClaim, wpKey, GATE_MODES } from './claims.mjs';
 import { resolvedPath, recordsIn, readClosure, listResources, withOperationLock, withWpOperation } from './resources.mjs';
 import { samePath } from './git.mjs';
 import { readProcessTable, verifyIdentity } from './procs.mjs';
@@ -232,6 +232,32 @@ export async function inspectQuiescence(cfg, rec, deadline) {
 export async function quiescent(cfg, rec, deadline) {
   return (await inspectQuiescence(cfg, rec, deadline)).reason;
 }
+/**
+ * The acceptance-gate mode recorded on a package's finish receipt, validated against the
+ * package it is read for. Pure: `closure` is the already-parsed receipt (or null), no file
+ * access. null (no receipt) -> null. A receipt that is not a plain object, that belongs to
+ * another package (`wp` is not a string folding to this WP's key), or whose `gates_mode` is
+ * present (the key exists, even as undefined/null) but is not a known mode, is damaged: throw
+ * 'gate-mode-unreadable' so callers fail closed rather than guess. A legacy receipt with no
+ * `gates_mode` key is judged per-slice; a valid one reports its mode and its source.
+ * @param {any} closure the parsed finish receipt, or null when there is none
+ * @param {string} wp the work package the receipt is read for
+ * @returns {{mode: string, source: string} | null}
+ */
+export function receiptGateMode(closure, wp) {
+  if (closure === null) return null;
+  const damaged = () => new OrchError(`the finish receipt of ${wp} is unreadable or belongs to another work package, so its gate mode cannot be established`, 'gate-mode-unreadable');
+  if (typeof closure !== 'object' || Array.isArray(closure)) throw damaged();
+  let key = null;
+  if (typeof closure.wp === 'string') { try { key = wpKey(closure.wp); } catch { key = null; } }
+  if (key === null || key !== wpKey(wp)) throw damaged();
+  if ('gates_mode' in closure) {
+    if (!GATE_MODES.includes(closure.gates_mode)) throw damaged();
+    return { mode: closure.gates_mode, source: closure.gates_source || 'claim' };
+  }
+  return { mode: 'per-slice', source: 'legacy-receipt' };
+}
+
 export function dependencies(cfg, rec, authority) {
   if (pin(cfg, rec.id)) return { reason: 'investigation pin' };
   const ledger = readLedger(ledgerPath(cfg));
@@ -250,7 +276,8 @@ export function dependencies(cfg, rec, authority) {
     // The finish receipt is the ONLY source of the mode: it records the mode the package was
     // actually finished in. A legacy receipt without it is judged per-slice. Package mode
     // requires only the 'package' gate to converge, exactly like package-mode finish.
-    const mode = closure.gates_mode === 'package' ? 'package' : 'per-slice';
+    let gm; try { gm = receiptGateMode(closure, rec.wp); } catch { return { reason: 'finish receipt gate mode unreadable' }; }
+    const mode = gm.mode;
     const gates = safe(path.join(cfg.stateRoot, 'gates', wpKey(rec.wp)));
     // Inspect every recorded slice, including reopened/overridden gates.
     if (fs.existsSync(gates)) for (const e of fs.readdirSync(gates, { withFileTypes: true })) {

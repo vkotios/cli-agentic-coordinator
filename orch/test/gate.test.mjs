@@ -10,8 +10,11 @@ import { craftFinishedRun } from './wf-helpers.mjs';
 import { computeGate, normalizeFindings } from '../src/gate.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { parseArgs } from '../src/cli.mjs';
-import { readClaim, readGateMode, cmdGateMode } from '../src/claims.mjs';
+import { readClaim, readGateMode } from '../src/claims.mjs';
+import { cmdGateMode } from '../src/cleanup.mjs';
 import { dependencies } from '../src/retention.mjs';
+
+const EMPTY_CONFIG = process.env.ORCH_CONFIG; // the empty fixture config helpers.mjs installs
 
 const F = (severity, area, { in_scope = 'yes', status = 'confirmed', id = null, reraised_of = null } = {}) => ({ severity, area, in_scope, status, id, reraised_of });
 const R = (round, findings, verification = 'pass', scope = 'pass') => ({ round, findings: normalizeFindings(findings), verification, scope });
@@ -617,13 +620,16 @@ test('H2: resume of an interrupted finish keeps the receipt mode and refuses a d
   assert.deepEqual([receipt.gates_mode, receipt.gates_source, receipt.gates_changed_from, receipt.gates_reason], ['package', 'finish', 'per-slice', 'x'], 'the receipt is unchanged by the resume');
 });
 
-test('H2: with no claim left, gate-mode reports the finish receipt mode', async (t) => {
+test('H2: with no claim left, gate-mode reports the finish receipt mode (legacy receipts too)', async (t) => {
   const c = makeCase('h2-gate-mode-receipt');
   t.after(() => c.cleanup());
+  const cfgFile = path.join(c.base, 'orch.config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({ acceptance: { gates: 'package' } }));
+  const env = { ...c.env, ORCH_CONFIG: cfgFile };
   closureWrite(c, 'WP-GM', { wp: 'WP-GM', state: 'finished', closed_at: new Date().toISOString(), gates_mode: 'package', gates_source: 'finish' });
-  assert.deepEqual(j(await orch(['gate-mode', 'WP-GM', '--json'], c.env)), { wp: 'WP-GM', mode: 'package', source: 'finish' }, 'the receipt mode and source are reported');
+  assert.deepEqual(j(await orch(['gate-mode', 'WP-GM', '--json'], env)), { wp: 'WP-GM', mode: 'package', source: 'finish' }, 'the receipt mode and source are reported');
   closureWrite(c, 'WP-GM2', { wp: 'WP-GM2', state: 'finished', closed_at: new Date().toISOString() });
-  assert.deepEqual(j(await orch(['gate-mode', 'WP-GM2', '--json'], c.env)), { wp: 'WP-GM2', mode: 'per-slice', source: 'default' }, 'a receipt without a mode falls back to the configured default');
+  assert.deepEqual(j(await orch(['gate-mode', 'WP-GM2', '--json'], env)), { wp: 'WP-GM2', mode: 'per-slice', source: 'legacy-receipt' }, 'a legacy receipt is per-slice/legacy-receipt, never the configured package default');
 });
 
 test('H2: retention judges a legacy receipt per-slice and a foreign run-less review does not satisfy per-slice', async (t) => {
@@ -657,4 +663,91 @@ test('H2: a refused claim against a malformed holder (array, no wp_key, foreign 
     assert.equal(refused.code, 3, refused.stderr);
     assert.deepEqual([j(refused).gates_mode, j(refused).gates_source], [null, 'unknown'], name);
   }
+});
+
+test('H2: retirement fails closed on a damaged or foreign finish receipt', async (t) => {
+  const cases = /** @type {Array<[string, any]>} */ ([
+    ['bogus-mode', { gates_mode: 'packag' }],
+    ['null-mode', { gates_mode: null }],
+    ['number-mode', { gates_mode: 3 }],
+    ['foreign-wp', { wp: 'WP-OTHER' }],
+  ]);
+  for (const [i, [name, extra]] of cases.entries()) {
+    const c = makeCase('h2-retire-damaged-' + name);
+    t.after(() => c.cleanup());
+    const { cfg, rec, authority } = retireFixture(c, 'WP-DM', `20260101-000000-h2dm0${i}`, extra);
+    assert.equal(dependencies(cfg, rec, authority).reason, 'finish receipt gate mode unreadable', name);
+  }
+});
+
+test('H2: a legacy receipt retires per-slice even when the configured default is package', async (t) => {
+  const c = makeCase('h2-retire-legacy-default');
+  t.after(() => { process.env.ORCH_CONFIG = EMPTY_CONFIG; c.cleanup(); });
+  const cfgFile = path.join(c.base, 'orch.config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({ acceptance: { gates: 'package' } }));
+  process.env.ORCH_CONFIG = cfgFile; // the in-process default is package: retirement must NOT consult it
+  const { cfg, rec, authority } = retireFixture(c, 'WP-LG', '20260101-000000-h2lg01', {}); // legacy receipt: no gates_mode
+  gateRound(c, 'WP-LG', 's1');
+  craftReview(c, { id: 'rv-lg', wp: 'WP-LG', slice: 's1', finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
+  assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'a legacy receipt is judged per-slice, never by the configured package default');
+});
+
+test('H2: gate-mode fails closed on a foreign or damaged finish receipt', async (t) => {
+  const cases = /** @type {Array<[string, any]>} */ ([
+    ['foreign', { wp: 'WP-OTHER', state: 'finished', closed_at: new Date().toISOString() }],
+    ['bad-mode', { wp: 'WP-GD', state: 'finished', closed_at: new Date().toISOString(), gates_mode: 'packag' }],
+  ]);
+  for (const [name, receipt] of cases) {
+    const c = makeCase('h2-gate-mode-damaged-' + name);
+    t.after(() => c.cleanup());
+    closureWrite(c, 'WP-GD', receipt);
+    await assert.rejects(
+      () => cmdGateMode(loadConfig(c.stateRoot), { _: ['WP-GD'], json: true }, { log() {} }),
+      (e) => /** @type {any} */ (e).code === 'gate-mode-unreadable',
+      name,
+    );
+  }
+});
+
+test('H2: resume of an interrupted finish ignores a later-invalid configured default', async (t) => {
+  const c = makeCase('h2-finish-resume-badcfg');
+  t.after(() => c.cleanup());
+  assert.equal((await orch(['claim', 'WP-RB', '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
+  const token = readClaim(loadConfig(c.stateRoot), 'WP-RB').value.token;
+  // An interrupted finish: the receipt was written, then the claim was released.
+  closureWrite(c, 'WP-RB', { wp: 'WP-RB', by: 'owner', claim_token: token, closed_at: new Date().toISOString(), state: 'finished', gates_mode: 'package', gates_source: 'claim', run_ids: [], resources: [] });
+  assert.equal((await orch(['release', 'WP-RB', '--by', 'owner', '--json'], c.env)).code, 0);
+  // The configured default is now invalid; the resume path must never read it.
+  const cfgFile = path.join(c.base, 'orch.config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({ acceptance: { gates: 'bogus' } }));
+  const env = { ...c.env, ORCH_CONFIG: cfgFile };
+  const r = await orch(['finish', 'WP-RB', '--by', 'owner', '--gates', 'package', '--json'], env);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(j(r).state, 'finished');
+});
+
+test('H2: a --gates change with a whitespace-only --reason is refused', async (t) => {
+  const c = makeCase('h2-finish-ws-reason');
+  t.after(() => c.cleanup());
+  assert.equal((await orch(['claim', 'WP-WS', '--by', 'owner', '--json'], c.env)).code, 0); // per-slice
+  const r = await orch(['finish', 'WP-WS', '--by', 'owner', '--gates', 'package', '--reason', '   ', '--json'], c.env);
+  assert.equal(r.code, 2, r.stderr);
+  assert.match(r.stderr, /non-empty --reason/);
+  assert.equal(readClaim(loadConfig(c.stateRoot), 'WP-WS').value.by, 'owner', 'the refusal changed nothing');
+});
+
+test('H2: finish --gates per-slice --reason on a package claim records the reverse change', async (t) => {
+  const c = makeCase('h2-finish-gates-per-slice');
+  t.after(() => c.cleanup());
+  assert.equal((await orch(['claim', 'WP-RV', '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
+  const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: '0'.repeat(40), allow: ['a.txt'], wp: 'WP-RV', slice: 's1' });
+  assert.equal((await orch(['record', id, '--disposition', 'accepted', '--json'], c.env)).code, 0);
+  assert.equal((await gateRecord(c, 'WP-RV', 's1')).code, 0); // per-slice rules after the change
+  craftReview(c, { id: 'rv-rv', wp: 'WP-RV', slice: 's1', finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
+  const r = await orch(['finish', 'WP-RV', '--by', 'owner', '--gates', 'per-slice', '--reason', 'x', '--json'], c.env);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  const out = j(r);
+  assert.equal(out.state, 'finished');
+  assert.deepEqual([out.gates_mode, out.gates_source, out.gates_changed_from, out.gates_reason], ['per-slice', 'finish', 'package', 'x']);
+  assert.equal(receiptOf(c, 'WP-RV').gates_changed_from, 'package', 'the receipt records the reverse change');
 });

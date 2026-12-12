@@ -8,7 +8,7 @@ import { nowIso, writeJsonAtomic } from './util.mjs';
 import { ledgerPath, readLedger } from './ledger.mjs';
 import { readRounds, computeGate } from './gate.mjs';
 import { listResources, recordsIn, readResource, saveResource, withWpOperation, withResourceLock, inspectRemoval, inspectReverification, removeResource, dependentRunBlock, processBlock, claimIdentityBlock, cleanupAuthority, readClosure, closureFile } from './resources.mjs';
-import { maintainOnUse } from './retention.mjs';
+import { maintainOnUse, receiptGateMode } from './retention.mjs';
 import { runInventory, listReviewEvidence } from './archive.mjs';
 
 const emit = (args, io, out) => io.log(args.json ? JSON.stringify(out, null, 2) : [
@@ -115,15 +115,28 @@ export async function cmdCleanup(cfg, args, io) {
   return args.apply ? withWpOperation(cfg, args.wp, perform) : perform();
 }
 
-/**
- * The acceptance-gate mode recorded on a package's finish receipt, or null when there is no
- * receipt or it carries no valid mode. This is the mode of record once the claim is gone:
- * `gate-mode` and `finish` consult it when the claim is absent.
- */
-export function readClosedGateMode(cfg, wp) {
-  const closure = readClosure(cfg, wp);
-  if (closure && GATE_MODES.includes(closure.gates_mode)) return { mode: closure.gates_mode, source: closure.gates_source || 'claim' };
-  return null;
+/** `orch gate-mode <WP>`: read the mode in force. Read-only: the mode is fixed at claim time and changes only when finishing. */
+export async function cmdGateMode(cfg, args, io) {
+  const wp = (args._ || [])[0];
+  if (!wp) throw new OrchError('usage: orch gate-mode <WP>', 'missing-arg');
+  wpKey(wp);
+  if (args.set !== undefined || args.reason !== undefined || args.by !== undefined) {
+    throw new OrchError('the gate mode is fixed at claim time and can only be changed when finishing: orch finish <WP> --gates <mode> --reason <text>', 'bad-gates');
+  }
+  // With a claim present (or unreadable) the claim decides; with none, the finish receipt is
+  // the mode of record, and only when there is no receipt either does the configured default
+  // apply. A damaged or foreign receipt fails closed, never a silent default.
+  const claim = readClaim(cfg, wp);
+  let gm;
+  if (claim.state === 'absent') {
+    const closure = readClosure(cfg, wp);
+    gm = closure ? receiptGateMode(closure, wp) : readGateMode(cfg, wp);
+  } else {
+    gm = readGateMode(cfg, wp);
+  }
+  const out = { wp, mode: gm.mode, source: gm.source };
+  io.log(args.json ? JSON.stringify(out, null, 2) : `${wp}: gates ${gm.mode} (${gm.source})`);
+  return { ...out, exitCode: 0 };
 }
 
 export async function cmdFinish(cfg, args, io) {
@@ -137,17 +150,21 @@ export async function cmdFinish(cfg, args, io) {
   const outputIo = io;
   if (args.json) io = { log() {} }; // emit one JSON result after optional maintenance
   const result = await withWpOperation(cfg, wp, async () => {
-    const gm = readGateMode(cfg, wp);
     const previous = readClosure(cfg, wp);
-    const authority = cleanupAuthority(cfg, wp, args.by);
     const current = readClaim(cfg, wp);
+    // A resume is a prior receipt whose claim token is the current authority's; it reads the
+    // mode from the receipt and never the configured default. An unreadable claim can never be
+    // a resume, so it must fail on the claim record (readGateMode) before the authority check.
+    const mayResume = previous && previous.closed_at && current.state !== 'unreadable';
+    let gm = mayResume ? null : readGateMode(cfg, wp);
+    const authority = cleanupAuthority(cfg, wp, args.by);
     if (previous && previous.closed_at && previous.claim_token === authority.token) {
       // Resume after interrupted claim release or failed directory removal. The mode is the
-      // one already recorded on the receipt; a --gates that disagrees with it is refused, and
-      // the receipt's gates_mode/gates_source/gates_changed_from/gates_reason are kept as-is.
-      const closed = readClosedGateMode(cfg, wp);
-      const resumedMode = closed ? closed.mode : previous.gates_mode;
-      if (gates !== null && gates !== resumedMode) throw new OrchError(`finish resume: --gates must match the mode on the finish receipt${resumedMode ? ` (${resumedMode})` : ''}`, 'bad-gates');
+      // one already recorded on the receipt (the configured default is never read here); a
+      // --gates that disagrees with it is refused, and the receipt's gates_mode/gates_source/
+      // gates_changed_from/gates_reason are kept as-is. A damaged receipt stops the resume.
+      const resumedMode = receiptGateMode(previous, wp).mode;
+      if (gates !== null && gates !== resumedMode) throw new OrchError(`finish resume: --gates must match the mode on the finish receipt (${resumedMode})`, 'bad-gates');
       const cleanup = await cleanupLocked(cfg, { ...args, wp, apply: true });
       const unresolved = needsRetention(cleanup.resources);
       const { blocked_by: _previousBlocker, ...priorClosure } = previous;
@@ -160,8 +177,10 @@ export async function cmdFinish(cfg, args, io) {
       emit(args, io, out);
       return { ...out, exitCode: out.state === 'finished' ? 0 : 3 };
     }
-    // First finish: --gates may change the claim's mode, but only with a reason. The mode the
-    // checks use is --gates when given, else the claim's mode; the receipt records the choice.
+    // First finish: the claim decides the mode (never read on the resume path above). --gates
+    // may change it, but only with a reason. The mode the checks use is --gates when given,
+    // else the claim's mode; the receipt records the choice.
+    if (gm === null) gm = readGateMode(cfg, wp); // a reclaimed package: read the new claim's mode now
     if (gates !== null && gates !== gm.mode && !(reason && reason.trim())) throw new OrchError('--gates that changes the claim mode requires a non-empty --reason', 'missing-arg');
     requireClaim(cfg, wp, args.by);
     const mode = gates ?? gm.mode;

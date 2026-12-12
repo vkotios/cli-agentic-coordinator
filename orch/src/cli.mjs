@@ -15,13 +15,13 @@ import {
 } from './commands.mjs';
 import { OrchError } from './errors.mjs';
 import { loadConfig } from './config.mjs';
-import { cmdClaim, cmdRelease, cmdClaims, cmdGateMode } from './claims.mjs';
+import { cmdClaim, cmdRelease, cmdClaims } from './claims.mjs';
 import { cmdWorktree, cmdScope } from './worktrees.mjs';
 import { cmdReview } from './review.mjs';
 import { cmdGate } from './gate.mjs';
 import { cmdRecord, cmdPick } from './ledger.mjs';
 import { cmdAdopt } from './adopt.mjs';
-import { cmdCleanup, cmdFinish } from './cleanup.mjs';
+import { cmdCleanup, cmdFinish, cmdGateMode } from './cleanup.mjs';
 import { withWpOperation } from './resources.mjs';
 import { cmdMaintain } from './retention.mjs';
 import { cmdUsage } from './usage.mjs';

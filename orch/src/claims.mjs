@@ -18,10 +18,6 @@ import { OrchError } from './errors.mjs';
 import { nowIso, readJson } from './util.mjs';
 import { publishExclusive, readRecord } from './exclusive.mjs';
 import { setting } from './config.mjs';
-// The finish receipt (written by cleanup.mjs) is the mode of record once the claim is gone.
-// cleanup.mjs already imports this module; the cycle is safe because both sides only call
-// the other's functions at runtime, never during module evaluation.
-import { readClosedGateMode } from './cleanup.mjs';
 
 export const CLAIMANTS = ['claude-code', 'codex', 'opencode', 'vibe', 'copilot', 'muse', 'owner', 'foreman'];
 
@@ -321,23 +317,6 @@ export async function cmdClaims(cfg, args, io) {
     io.log('note: a claim is never reclaimed automatically; an old one is released by its holder or with --force (recorded).');
   }
   return { claims: rows, exitCode: 0 };
-}
-
-/** `orch gate-mode <WP>`: read the mode in force. Read-only: the mode is fixed at claim time and changes only when finishing. */
-export async function cmdGateMode(cfg, args, io) {
-  const wp = (args._ || [])[0];
-  if (!wp) throw new OrchError('usage: orch gate-mode <WP>', 'missing-arg');
-  wpKey(wp);
-  if (args.set !== undefined || args.reason !== undefined || args.by !== undefined) {
-    throw new OrchError('the gate mode is fixed at claim time and can only be changed when finishing: orch finish <WP> --gates <mode> --reason <text>', 'bad-gates');
-  }
-  // With no claim left, the finish receipt is the mode of record; only when there is no
-  // receipt either does the configured default apply (readGateMode's absent case).
-  const claim = readClaim(cfg, wp);
-  const gm = claim.state === 'absent' ? readClosedGateMode(cfg, wp) ?? readGateMode(cfg, wp) : readGateMode(cfg, wp);
-  const out = { wp, mode: gm.mode, source: gm.source };
-  emit(args, io, out, `${wp}: gates ${gm.mode} (${gm.source})`);
-  return { ...out, exitCode: 0 };
 }
 
 function emit(args, io, obj, text) {
