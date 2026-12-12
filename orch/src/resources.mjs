@@ -8,7 +8,7 @@ import { publishExclusive } from './exclusive.mjs';
 import { git, worktreeList, samePath, isInside, pathKey } from './git.mjs';
 import { wpKey, readClaim, requireClaim } from './claims.mjs';
 import { paths, readRun, TERMINAL, keeperFacts } from './store.mjs';
-import { readProcessTable, verifyIdentity } from './procs.mjs';
+import { readProcessTable, verifyIdentity, processGone } from './procs.mjs';
 import { sha256File } from './scope.mjs';
 import { hardenedGitPrefix, hardenedGitEnv } from './foreman/git.mjs';
 import { listRunEvidence, readArchived } from './archive.mjs';
@@ -255,7 +255,7 @@ export async function dependentRunBlock(cfg, r) {
     runs = listRunEvidence(cfg);
   } catch { return 'run inventory unreadable'; }
   for (const run of runs) {
-    let depends = isInside(run.dir_real || run.dir, r.path) || (run.scope && run.scope.worktree_id === r.id);
+    let depends = isInside(run.dir_real || run.dir, r.path) || (r.id != null && run.scope && run.scope.worktree_id != null && run.scope.worktree_id === r.id);
     if (!depends && run.dir) {
       try { depends = isInside(resolvedPath(run.dir), r.path); }
       catch { return `run ${run.id} directory identity unreadable`; }
@@ -288,7 +288,7 @@ export async function dependentRunBlock(cfg, r) {
       const table = await readProcessTable({ deadlineMs: 4000, pids: checks.map(([pid]) => pid) });
       for (const [pid, at] of checks) {
         const identity = verifyIdentity(pid, at, table);
-        if (identity.verdict !== 'gone' && !(identity.verdict === 'mismatch' && identity.reason === 'boot-changed')) return `run ${run.id} process ${pid} still live or uncertain`;
+        if (!processGone(identity)) return `run ${run.id} process ${pid} still live or uncertain`;
       }
     }
   }

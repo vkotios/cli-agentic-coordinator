@@ -21,6 +21,9 @@ const PS = 'powershell.exe';
 // runner was observed to need more than 5 s just to start powershell.exe; a timed-out
 // read leaves identity `unknown` for good, since it is never adopted later.
 export const IDENTITY_QUERY_MS = 15000;
+// A pid holder born at least this much after the recorded creation time cannot be
+// the recorded process; a smaller or unreadable difference stays a plain mismatch.
+const REUSE_MIN_MS = 5000;
 const PS_BASE = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command'];
 
 /** Normalise whatever CIM hands back into a stable comparable string. */
@@ -309,7 +312,7 @@ export function classifyObservedHelpers(map, table) {
  * @param {number|null} pid
  * @param {string|null} recordedCreatedAt
  * @param {Array|null} table  `null` = could not be read
- * @returns {{verdict:string, reason?:string, found?:any}}
+ * @returns {{verdict:string, reason?:string, found?:any, reuse_confirmed?:true}}
  */
 export function verifyIdentity(pid, recordedCreatedAt, table) {
   if (!Number.isFinite(Number(pid)) || Number(pid) <= 0) return { verdict: 'unknown', reason: 'no-pid' };
@@ -329,9 +332,20 @@ export function verifyIdentity(pid, recordedCreatedAt, table) {
   if (!hit) return { verdict: 'gone', reason: 'pid-not-present' };
   if (!recordedCreatedAt) return { verdict: 'unknown', reason: 'no-creation-time-recorded', found: hit };
   if (!hit.createdAt) return { verdict: 'unknown', reason: 'creation-time-unreadable', found: hit };
-  return recorded === normalizeCreationTime(hit.createdAt)
-    ? { verdict: 'match', found: hit }
-    : { verdict: 'mismatch', reason: 'pid-reused', found: hit };
+  if (recorded === normalizeCreationTime(hit.createdAt)) return { verdict: 'match', found: hit };
+  // A holder created clearly AFTER the recorded process cannot be that process: the pid was recycled. Only the wall-clock (ms:) scope is judged; a small or negative difference stays uncertain.
+  const heldAt = creationPoint(normalizeCreationTime(hit.createdAt));
+  const reuseConfirmed = point?.kind === 'wall' && heldAt?.kind === 'wall' && heldAt.value - point.value >= REUSE_MIN_MS;
+  return { verdict: 'mismatch', reason: 'pid-reused', found: hit, ...(reuseConfirmed ? { reuse_confirmed: true } : {}) };
+}
+
+/**
+ * True only when the identity evidence proves the recorded process is gone; `unknown` and `match` are never gone.
+ * @param {{verdict:string, reason?:string, found?:any, reuse_confirmed?:boolean}} identity
+ * @returns {boolean}
+ */
+export function processGone(identity) {
+  return identity.verdict === 'gone' || (identity.verdict === 'mismatch' && (identity.reason === 'boot-changed' || identity.reuse_confirmed === true));
 }
 
 /** Creation times for a set of pids, as `{pid: createdAt|null}`; `null` table => `{}`. */

@@ -11,7 +11,7 @@ import { computeGate } from './gate.mjs';
 import { readClaim, wpKey } from './claims.mjs';
 import { resolvedPath, recordsIn, readClosure, listResources, withOperationLock, withWpOperation } from './resources.mjs';
 import { samePath } from './git.mjs';
-import { readProcessTable, verifyIdentity } from './procs.mjs';
+import { readProcessTable, verifyIdentity, processGone } from './procs.mjs';
 import { writeJsonAtomic, nowIso, readTailLines } from './util.mjs';
 import { publishExclusive } from './exclusive.mjs';
 import { readArchived, readArchivedAsync, assertLive, listReviewEvidence, readEvidence } from './archive.mjs';
@@ -225,7 +225,7 @@ export async function inspectQuiescence(cfg, rec, deadline) {
     const left = deadline - Date.now();
     if (left <= 0) return result('maintenance time budget reached');
     const table = await readProcessTable({ deadlineMs: Math.min(1000, left), pids: checks.map(([pid]) => pid) });
-    if (checks.some(([pid, at]) => verifyIdentity(pid, at, table).verdict !== 'gone')) return result('monitor or keeper process live or uncertain');
+    if (checks.some(([pid, at]) => !processGone(verifyIdentity(pid, at, table)))) return result('monitor or keeper process live or uncertain');
   }
   return result(null);
 }
