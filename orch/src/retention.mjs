@@ -247,14 +247,18 @@ export function dependencies(cfg, rec, authority) {
     if (claim.state !== 'absent') return { reason: 'package claim active or unreadable' };
     const closure = readClosure(cfg, rec.wp);
     if (!closure || closure.state !== 'finished' || !Array.isArray(closure.run_ids) || !closure.run_ids.includes(rec.id)) return { reason: 'package closure missing or pending' };
+    // The closure receipt records the mode the package was finished in; it wins over any
+    // later mode file. Package mode requires only the 'package' gate to converge, exactly
+    // like package-mode finish ignores per-slice gates.
+    const gm = closure.gates_mode === 'package' || closure.gates_mode === 'per-slice' ? { mode: closure.gates_mode } : readGateMode(cfg, rec.wp);
     const gates = safe(path.join(cfg.stateRoot, 'gates', wpKey(rec.wp)));
     // Inspect every recorded slice, including reopened/overridden gates.
     if (fs.existsSync(gates)) for (const e of fs.readdirSync(gates, { withFileTypes: true })) {
       if (!e.isDirectory()) return { reason: 'gate inventory unreadable' };
+      if (gm.mode === 'package' && e.name !== 'package') continue;
       const rounds = recordsIn(safe(path.join(gates, e.name)));
       if (computeGate(rounds.sort((a, b) => a.round - b.round)).decision !== 'converged') return { reason: 'unresolved acceptance gate' };
     }
-    const gm = readGateMode(cfg, rec.wp);
     if (rows[0].disposition.startsWith('accepted')) {
       if (gm.mode === 'package') {
         // Every gate directory above already converged; package mode needs the 'package' one plus a clean review.
