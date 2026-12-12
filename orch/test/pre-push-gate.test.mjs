@@ -13,7 +13,8 @@ test('gate always plans the required steps and marks missing scanners as skipped
   const { lines, code } = summarize(optional.map((s) => ({ name: s.name, status: 'skipped (not installed)', detail: s.missing })));
   assert.equal(code, 0);
   assert.match(lines.at(-1), /skipped steps .* were not checked/);
-  assert.deepEqual(steps.filter((s) => s.advisory).map((s) => s.name), ['lint (orch)', 'lint (hooks)'], 'lint is advisory until its existing findings are fixed');
+  assert.deepEqual(steps.filter((s) => s.advisory).map((s) => s.name), [], 'no step is advisory: lint fails the gate as it does in CI');
+  for (const s of steps.filter((x) => x.name.startsWith('lint'))) assert.ok(s.args.includes('--max-warnings') && s.args[s.args.indexOf('--max-warnings') + 1] === '0', `${s.name} fails on warnings`);
 });
 
 test('advisory lint findings are shown but do not fail the gate; a real failure still does', () => {

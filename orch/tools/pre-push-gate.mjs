@@ -5,8 +5,7 @@
 //
 // Runs every step and prints one summary, so one failure does not hide the others.
 // Required steps: typecheck, lint (orch and ../hooks), commit-stage tests, release scan.
-// Lint is advisory for now: it runs and its findings are shown, but they do not fail the
-// gate until the existing findings are fixed and lint joins CI.
+// Lint fails the gate on any finding or warning, as it does in CI (--max-warnings 0).
 // Optional scanners run only when installed on PATH: Semgrep (p/security-audit and
 // p/javascript, metrics off, never --config auto), OSV-Scanner (orch/package-lock.json),
 // Gitleaks (commits from <base> to HEAD, with ../.gitleaks.toml) and PSScriptAnalyzer
@@ -69,8 +68,8 @@ export function planSteps({ has, base = 'origin/main', platform = process.platfo
   /** @type {Step[]} */
   const steps = [
     { name: 'typecheck', required: true, cmd: node, args: [path.join(ORCH, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', 'tsconfig.json'], cwd: ORCH },
-    { name: 'lint (orch)', required: true, advisory: true, cmd: node, args: [eslint, '.'], cwd: ORCH },
-    { name: 'lint (hooks)', required: true, advisory: true, cmd: node, args: [eslint, '--config', 'orch/eslint.config.mjs', 'hooks'], cwd: ROOT },
+    { name: 'lint (orch)', required: true, cmd: node, args: [eslint, '--max-warnings', '0', '.'], cwd: ORCH },
+    { name: 'lint (hooks)', required: true, cmd: node, args: [eslint, '--config', 'orch/eslint.config.mjs', '--max-warnings', '0', 'hooks'], cwd: ROOT },
     { name: 'tests (commit stage)', required: true, cmd: node, args: ['tools/ci-run.mjs', '--mode', 'commit'], cwd: ORCH },
     { name: 'release scan', required: true, cmd: node, args: ['tools/release-scan.mjs'], cwd: ORCH },
   ];
