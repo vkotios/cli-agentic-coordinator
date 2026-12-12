@@ -69,8 +69,8 @@ function modeOfClaimRecord(rec) {
  * The claim record is the only place the mode is kept, so the two can never disagree. A
  * claim without a valid `gates_mode` (written before this feature) falls back to the
  * configured default, and so does a WP with no claim (a later slice adds the finish
- * receipt). An unreadable claim record - or one that is not a claim of this WP - fails
- * closed: never a silent default.
+ * receipt). An unreadable claim record - or one that does not carry this WP's own
+ * `wp_key` (every claim orch has ever written does) - fails closed: never a silent default.
  */
 export function readGateMode(cfg, wp) {
   const claim = readClaim(cfg, wp);
@@ -79,7 +79,7 @@ export function readGateMode(cfg, wp) {
   }
   if (claim.state === 'ok') {
     const rec = claim.value;
-    if (!isClaimRecord(rec) || (typeof rec.wp_key === 'string' && rec.wp_key !== wpKey(wp))) {
+    if (!isClaimRecord(rec) || typeof rec.wp_key !== 'string' || rec.wp_key !== wpKey(wp)) {
       throw new OrchError(`the claim record of ${wp} is unreadable or belongs to another work package, so its gate mode cannot be established`, 'gate-mode-unreadable');
     }
     const resolved = modeOfClaimRecord(rec);
@@ -180,10 +180,11 @@ export async function cmdClaim(cfg, args, io) {
     cur = readClaim(cfg, wp);
   }
   const holder = cur.state === 'ok' ? cur.value : null;
-  // The refusal reports the mode the holder actually fixed at claim time; only a holder
-  // that carries none (unreadable, or written before the mode existed) falls back to the
-  // configured default.
-  const gm = modeOfClaimRecord(holder) ?? configuredGateMode();
+  // The refusal reports the mode the holder actually fixed at claim time. An unreadable
+  // holder carries no mode that can be reported, so the refusal says so (`null`/`unknown`)
+  // rather than dressing the configured default up as the holder's. Only a readable holder
+  // that carries no valid mode (written before the mode existed) falls back to the default.
+  const gm = holder ? modeOfClaimRecord(holder) ?? configuredGateMode() : { mode: /** @type {null} */ (null), source: 'unknown' };
   const out = {
     wp,
     claim: 'refused',
@@ -192,7 +193,7 @@ export async function cmdClaim(cfg, args, io) {
     gates_mode: gm.mode,
     gates_source: gm.source,
   };
-  emit(args, io, out, `claim refused: ${wp} is held by ${holder ? holderText(holder) : `an unreadable claim (${cur.state})`}\ngates: ${gm.mode} (${gm.source})`);
+  emit(args, io, out, `claim refused: ${wp} is held by ${holder ? holderText(holder) : `an unreadable claim (${cur.state})`}\ngates: ${gm.mode === null ? 'unknown' : `${gm.mode} (${gm.source})`}`);
   return { ...out, exitCode: 3 };
 }
 
