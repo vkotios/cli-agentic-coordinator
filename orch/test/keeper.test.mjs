@@ -115,7 +115,6 @@ test(`G4/TC: keeper killed mid-run, ${KEEPER_REPS}x -> worker reaped, pipe re-bi
     const mainWorkerPid = supervisedWorker?.pid ?? workerPid;
     const mainWorkerCreatedAt = supervisedWorker?.createdAt ?? workerCreatedAt;
     const at2 = await identityOf(mainWorkerPid, mainWorkerCreatedAt);
-    if (process.platform !== 'win32') await identityOf(workerPid, workerCreatedAt);
     if (at2 === 'gone' || at2 === 'mismatch') dist.workerGoneAt2s++;
     await new Promise((r) => setTimeout(r, 8000));
     const at10 = await identityOf(mainWorkerPid, mainWorkerCreatedAt);

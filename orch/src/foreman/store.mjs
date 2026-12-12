@@ -652,7 +652,6 @@ export class Store {
           const status = goal.status === 'approved' ? 'proposed' : goal.status;
           this.q('UPDATE goals SET text = ?, text_sha256 = ?, status = ?, updated_at = ? WHERE project = ? AND id = ?').run(plan.goal.text, newHash, status, nowIso(), plan.project, plan.goal.id);
           this.event(status === 'approved' ? 'goal-proposed' : 'goal-text-changed', { actor, data: { id: plan.goal.id, project: plan.project, status, text_sha256: newHash } });
-          this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal.id);
         }
       }
       // A new plan supersedes prior approved plans, and if goal text changed also proposed ones.
