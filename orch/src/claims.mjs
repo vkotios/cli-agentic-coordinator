@@ -57,6 +57,18 @@ function configuredGateMode() {
 
 const isClaimRecord = (rec) => rec !== null && typeof rec === 'object' && !Array.isArray(rec);
 
+/**
+ * The ONE shared check of a claim record against its WP: null when `rec` is a plain object
+ * whose string `wp_key` equals this WP's key, else a short reason it cannot be trusted.
+ * `readGateMode` and the refused branch of `cmdClaim` both consult it, so a foreign, array
+ * or wp_key-less record is judged identically everywhere.
+ */
+export function claimRecordProblem(rec, wp) {
+  if (!isClaimRecord(rec)) return 'is not a plain object';
+  if (typeof rec.wp_key !== 'string' || rec.wp_key !== wpKey(wp)) return 'does not carry this work package\'s own wp_key';
+  return null;
+}
+
 /** The mode a claim record carries: `{ mode, source }`, or null when it carries none. */
 function modeOfClaimRecord(rec) {
   if (!isClaimRecord(rec) || !GATE_MODES.includes(rec.gates_mode)) return null;
@@ -79,7 +91,7 @@ export function readGateMode(cfg, wp) {
   }
   if (claim.state === 'ok') {
     const rec = claim.value;
-    if (!isClaimRecord(rec) || typeof rec.wp_key !== 'string' || rec.wp_key !== wpKey(wp)) {
+    if (claimRecordProblem(rec, wp)) {
       throw new OrchError(`the claim record of ${wp} is unreadable or belongs to another work package, so its gate mode cannot be established`, 'gate-mode-unreadable');
     }
     const resolved = modeOfClaimRecord(rec);
@@ -181,10 +193,11 @@ export async function cmdClaim(cfg, args, io) {
   }
   const holder = cur.state === 'ok' ? cur.value : null;
   // The refusal reports the mode the holder actually fixed at claim time. An unreadable
-  // holder carries no mode that can be reported, so the refusal says so (`null`/`unknown`)
-  // rather than dressing the configured default up as the holder's. Only a readable holder
-  // that carries no valid mode (written before the mode existed) falls back to the default.
-  const gm = holder ? modeOfClaimRecord(holder) ?? configuredGateMode() : { mode: /** @type {null} */ (null), source: 'unknown' };
+  // holder, or one that is not this WP's own claim record, carries no mode that can be
+  // reported, so the refusal says so (`null`/`unknown`) rather than dressing the configured
+  // default up as the holder's. Only a readable, matching holder that carries no valid mode
+  // (written before the mode existed) falls back to the default.
+  const gm = holder && !claimRecordProblem(holder, wp) ? modeOfClaimRecord(holder) ?? configuredGateMode() : { mode: /** @type {null} */ (null), source: 'unknown' };
   const out = {
     wp,
     claim: 'refused',
@@ -304,20 +317,6 @@ export async function cmdClaims(cfg, args, io) {
     io.log('note: a claim is never reclaimed automatically; an old one is released by its holder or with --force (recorded).');
   }
   return { claims: rows, exitCode: 0 };
-}
-
-/** `orch gate-mode <WP>`: read the mode in force. Read-only: the mode is fixed at claim time and changes only when finishing. */
-export async function cmdGateMode(cfg, args, io) {
-  const wp = (args._ || [])[0];
-  if (!wp) throw new OrchError('usage: orch gate-mode <WP>', 'missing-arg');
-  wpKey(wp);
-  if (args.set !== undefined || args.reason !== undefined || args.by !== undefined) {
-    throw new OrchError('the gate mode is fixed at claim time and can only be changed when finishing: orch finish <WP> --gates <mode> --reason <text>', 'bad-gates');
-  }
-  const gm = readGateMode(cfg, wp);
-  const out = { wp, mode: gm.mode, source: gm.source };
-  emit(args, io, out, `${wp}: gates ${gm.mode} (${gm.source})`);
-  return { ...out, exitCode: 0 };
 }
 
 function emit(args, io, obj, text) {
