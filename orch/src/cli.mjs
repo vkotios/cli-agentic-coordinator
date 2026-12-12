@@ -41,7 +41,7 @@ export const BOOLEANS = new Set([
   // foreman / gui
   'once', 'no-foreman', 'approve', 'reject', 'replace-delivery-urls',
 ]);
-export const REPEATABLE = new Set(['flag', 'allow', 'blind', 'harness', 'instruction-file']);
+export const REPEATABLE = new Set(['flag', 'allow', 'blind', 'harness', 'instruction-file', 'author-model']);
 
 export function parseArgs(argv) {
   const out = { _: [] };

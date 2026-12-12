@@ -11,7 +11,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFile, execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import {
   KIT,
   makeCase,
@@ -26,8 +25,10 @@ import {
   identityOf,
   spawnedIdentity,
 } from './helpers.mjs';
-import { readProcessTable, verifyIdentity } from '../src/procs.mjs';
+import { makeRepo } from './wf-helpers.mjs';
+import { readProcessTable } from '../src/procs.mjs';
 import { laneScope } from '../src/lanescope.mjs';
+import { cmdReview } from '../src/review.mjs';
 import { scanNewestMtime } from '../src/util.mjs';
 
 const FAKE_VIEWER = path.join(KIT, 'test', 'fake-viewer.mjs');
@@ -35,6 +36,84 @@ const STALL_CHILD = path.join(KIT, 'test', 'fixtures', 'stall-child.mjs');
 
 function runArgs(c, extra = []) {
   return ['run', '--cli', 'fake', '--dir', c.work, '--handoff', c.handoffPath, '--no-window', ...extra];
+}
+
+test('review requires one source and an explicit author choice for a directory', async (t) => {
+  const c = makeCase('review-args');
+  t.after(() => c.cleanup());
+  const dir = { dir: c.work };
+  const scope = { ...dir, wp: 'WP-R' };
+  const declared = { ...scope, 'author-model': 'qwen3-coder-30b' };
+  for (const [args, message] of [
+    [{}, /either --run .* or --dir/],
+    [{ ...dir, run: 'impl' }, /either --run .* or --dir/],
+    [dir, /--wp is required/],
+    [scope, /--dir requires either --author-model .* or --author unknown/],
+    [{ ...scope, author: 'human' }, /--author must be unknown/],
+    [{ ...declared, author: 'unknown' }, /one form only/],
+    [{ run: 'impl', 'author-model': 'qwen3-coder-30b' }, /cannot be used with --run/],
+    [{ run: 'impl', author: 'unknown' }, /cannot be used with --run/],
+    [declared, /--size is required/],
+  ]) {
+    await assert.rejects(cmdReview({ ...args, 'state-root': c.stateRoot }), { code: 'missing-arg', message });
+  }
+});
+
+test('directory review refuses a canonical match against any declared author model', async (t) => {
+  const c = makeCase('review-same-author');
+  t.after(() => c.cleanup());
+  const claim = await orch(['claim', 'WP-R', '--by', 'codex'], c.env);
+  assert.equal(claim.code, 0, claim.stderr);
+  await assert.rejects(cmdReview({
+    'state-root': c.stateRoot,
+    dir: c.work, wp: 'WP-R', size: 'S', by: 'codex',
+    'author-model': ['gemini-3.8-flash-high', 'localai/qwen3-coder-30b'],
+    reviewer: 'codex', model: 'qwen3-coder-30b', prompt: c.handoffPath, ref: 'HEAD',
+  }), { code: 'same-model' });
+});
+
+for (const author of ['declared', 'unknown', 'run']) {
+  test(`review records ${author} author provenance`, { timeout: 120000 }, async (t) => {
+    const c = makeCase(`review-author-${author}`);
+    t.after(() => c.cleanup());
+    makeRepo(c.work, { 'src/a.js': '1\n' });
+    const claim = await orch(['claim', 'WP-R', '--by', 'codex'], c.env);
+    assert.equal(claim.code, 0, claim.stderr);
+    const dir = path.join(c.work, 'src');
+    const models = ['localai/qwen3-coder-30b', 'gemini-3.8-flash-high'];
+    const slice = author === 'unknown' ? null : 'r1.2_a-b';
+    let implId = null;
+    let source = ['--dir', dir, '--wp', 'WP-R', '--size', 'S'];
+    if (author === 'declared') source.push('--slice', slice, ...models.flatMap((model) => ['--author-model', model]));
+    if (author === 'unknown') source.push('--author', 'unknown');
+    if (author === 'run') {
+      implId = '20260923-000000-author';
+      craftRun(c, implId, { keeperLinesText: '', spawned: null, extra: { status: 'completed', wp: 'WP-R', slice, model_requested: models[0] } });
+      source = ['--run', implId];
+    }
+    const result = await orch([
+      'review', ...source, '--ref', 'HEAD', '--reviewer', 'fake', '--model', 'qwen3.8-27b',
+      '--prompt', c.handoffPath, '--by', 'codex', '--review-root', path.join(c.base, 'reviews'),
+      '--no-window', '--json', '--flag', '--hold', '--flag', '5',
+    ], c.env);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    const { id } = JSON.parse(result.stdout);
+    const review = JSON.parse(fs.readFileSync(path.join(c.stateRoot, 'reviews', `${id}.json`), 'utf8'));
+    const run = readRunRecord(c.stateRoot, review.run_id);
+    assert.equal(review.containment, 'clean');
+    assert.equal(review.author, author);
+    assert.equal(review.implementer_run, implId);
+    assert.equal(review.implementer_dir, implId ? c.work : dir);
+    assert.deepEqual(review.implementer_models, { declared: models, unknown: [], run: models.slice(0, 1) }[author]);
+    assert.equal(review.slice, slice);
+    assert.equal(run.review_of, implId);
+    assert.equal(run.review_id, review.id);
+    assert.equal(run.wp, 'WP-R');
+    assert.equal(run.slice, slice);
+    assert.equal(run.by, 'codex');
+    if (author === 'unknown') assert.ok(review.warnings.includes('author unknown: reviewer independence is not enforced'));
+    if (author === 'declared') assert.ok(review.warnings.some((warning) => warning.includes('same model FAMILY')));
+  });
 }
 
 /** A long-lived decoy process this test owns: stands in for "an unrelated process". */
