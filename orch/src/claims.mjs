@@ -73,24 +73,40 @@ function readGateModeDoc(cfg, wp) {
   } catch {
     throw new OrchError(`the gate-mode record for ${wp} is unreadable or invalid`, 'gate-mode-unreadable');
   }
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc) || doc.wp !== key || !GATE_MODES.includes(doc.mode) || typeof doc.set_by !== 'string' || !doc.set_by || typeof doc.set_at !== 'string' || !doc.set_at) {
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc) || doc.wp !== key || !GATE_MODES.includes(doc.mode) || typeof doc.set_by !== 'string' || !doc.set_by || typeof doc.set_at !== 'string' || !doc.set_at || typeof doc.reason !== 'string' || !Array.isArray(doc.history)) {
     throw new OrchError(`the gate-mode record for ${wp} is unreadable or invalid`, 'gate-mode-unreadable');
   }
   return doc;
 }
 
-/** The mode in force for a WP: `{ mode, source }`, source 'claim' | 'config' | 'default'. */
+/**
+ * The mode in force for a WP: `{ mode, source }`, source 'claim' | 'config' | 'default'.
+ * The claim record is authoritative: the mode file only counts when it was written for
+ * the CURRENT claim (its `claim_token` matches), so a kill between the two publishes
+ * cannot leave a stale mode behind. A claim record without `gates_mode` (written before
+ * this feature) falls back to the configured default.
+ */
 export function readGateMode(cfg, wp) {
+  const claim = readClaim(cfg, wp);
+  if (claim.state === 'unreadable') {
+    throw new OrchError(`the claim record of ${wp} is unreadable, so its gate mode cannot be established`, 'gate-mode-unreadable');
+  }
   const doc = readGateModeDoc(cfg, wp);
+  if (claim.state === 'ok') {
+    if (doc !== null && doc.claim_token === claim.value.token) return { mode: doc.mode, source: gateModeSource(doc) };
+    const rec = claim.value;
+    if (GATE_MODES.includes(rec.gates_mode)) return { mode: rec.gates_mode, source: gateModeSource({ source: rec.gates_source }) };
+    return configuredGateMode();
+  }
   if (doc !== null) return { mode: doc.mode, source: gateModeSource(doc) };
   return configuredGateMode();
 }
 
-/** Write (atomically) the gate-mode record of a WP. */
-export function writeGateMode(cfg, wp, { mode, by, reason, history = [], source = 'claim' }) {
+/** Write (atomically) the gate-mode record of a WP. `claimToken` binds the record to a claim. */
+export function writeGateMode(cfg, wp, { mode, by, reason, history = [], source = 'claim', claimToken = undefined }) {
   if (!GATE_MODES.includes(mode)) throw new OrchError(`gate mode must be one of ${GATE_MODES.join(', ')} (got "${mode}")`, 'bad-gates');
   const key = wpKey(wp);
-  const doc = { wp: key, mode, source, set_by: by, set_at: nowIso(), reason, history };
+  const doc = { wp: key, mode, source, set_by: by, set_at: nowIso(), reason, history, ...(claimToken === undefined ? {} : { claim_token: claimToken }) };
   writeJsonAtomic(gateModeFile(cfg, key), doc);
   return doc;
 }
@@ -159,6 +175,10 @@ export async function cmdClaim(cfg, args, io) {
   if (gates !== null && !GATE_MODES.includes(gates)) throw new OrchError(`--gates must be per-slice or package (got "${gates}")`, 'bad-gates');
   const priorDoc = readGateModeDoc(cfg, wp);
   const gm = priorDoc ? { mode: priorDoc.mode, source: gateModeSource(priorDoc) } : configuredGateMode();
+  // The mode in force is fixed at claim time: --gates, else the configured default
+  // (computed without reading an existing mode file). It is published IN the claim
+  // record, so the claim and its mode are one atomic publish.
+  const inForce = gates !== null ? { mode: gates, source: 'claim' } : configuredGateMode();
   const rec = {
     wp,
     wp_key: key,
@@ -169,17 +189,18 @@ export async function cmdClaim(cfg, args, io) {
     claimed_at: nowIso(),
     claimed_by_pid: process.pid,
     host: os.hostname(),
+    gates_mode: inForce.mode,
+    gates_source: inForce.source,
   };
   const res = publishExclusive(claimFile(cfg, wp), JSON.stringify(rec, null, 2) + '\n');
   if (res.created) {
     appendLog(cfg, { event: 'claim', wp, by, session: rec.session, token: rec.token });
-    // The mode in force is fixed at claim time: --gates, else the configured default
-    // (computed without reading an existing mode file). A prior record's history is kept.
-    const inForce = gates !== null ? { mode: gates, source: 'claim' } : configuredGateMode();
+    // The mode file is still written after the claim (it carries history/audit) and is
+    // bound to this claim by its token; a prior record's history is kept.
     const history = priorDoc && Array.isArray(priorDoc.history) ? [...priorDoc.history] : [];
     if (priorDoc) history.push({ from: priorDoc.mode, to: inForce.mode, by, at: nowIso(), reason: 'new claim' });
     try {
-      writeGateMode(cfg, wp, { mode: inForce.mode, by, reason: args.note || (gates !== null ? `orch claim --gates ${gates}` : 'orch claim'), history, source: inForce.source });
+      writeGateMode(cfg, wp, { mode: inForce.mode, by, reason: args.note || (gates !== null ? `orch claim --gates ${gates}` : 'orch claim'), history, source: inForce.source, claimToken: rec.token });
     } catch (e) {
       // A claim never exists without its mode record: undo the publication and rethrow.
       try { fs.unlinkSync(claimFile(cfg, wp)); } catch { /* the write error is the one to report */ }
@@ -337,12 +358,12 @@ export async function cmdGateMode(cfg, args, io) {
   const reason = String(args.reason ?? '');
   if (!reason.trim()) throw new OrchError('--set needs a non-empty --reason <text>', 'missing-arg');
   return withWpOperation(cfg, wp, () => {
-    requireClaim(cfg, wp, by);
+    const claim = requireClaim(cfg, wp, by);
     assertPackageOpen(cfg, wp, by);
     const existing = readGateModeDoc(cfg, wp);
     const prev = existing ? { mode: existing.mode, source: gateModeSource(existing) } : configuredGateMode();
     const history = [...(existing && Array.isArray(existing.history) ? existing.history : []), { from: prev.mode, to: mode, by, at: nowIso(), reason }];
-    const doc = writeGateMode(cfg, wp, { mode, by, reason, history });
+    const doc = writeGateMode(cfg, wp, { mode, by, reason, history, claimToken: claim.token });
     const out = { wp, mode: doc.mode, source: 'claim', set_by: doc.set_by, set_at: doc.set_at, reason: doc.reason, history: doc.history };
     emit(args, io, out, `${wp}: gates set to ${mode} by ${by} (was ${prev.mode} from ${prev.source})`);
     return { ...out, exitCode: 0 };

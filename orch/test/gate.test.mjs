@@ -166,6 +166,9 @@ test('G1: claim --gates and the acceptance.gates config default; refusals write 
   assert.deepEqual([j(r).gates_mode, j(r).gates_source], ['package', 'claim']);
   const doc = JSON.parse(fs.readFileSync(modeFile(c, 'WP-B'), 'utf8'));
   assert.deepEqual([doc.wp, doc.mode, doc.source, doc.set_by, doc.history], ['wp-b', 'package', 'claim', 'owner', []]);
+  const recB = readClaim(loadConfig(c.stateRoot), 'WP-B').value;
+  assert.deepEqual([recB.gates_mode, recB.gates_source], ['package', 'claim'], 'the claim record carries the mode (one atomic publish)');
+  assert.equal(doc.claim_token, recB.token, 'the mode file is bound to the claim token');
   const text = await orch(['claim', 'WP-C', '--by', 'owner', '--gates', 'package'], c.env);
   assert.ok(text.stdout.includes('gates: package (claim)'), text.stdout);
   // The config key acceptance.gates is the default when no claim file exists; a bad value is bad-config.
@@ -213,6 +216,7 @@ test('G1: gate-mode read, set, history and refusals', async (t) => {
   assert.deepEqual([s1.mode, s1.source, s1.history.length], ['package', 'claim', 1]);
   assert.deepEqual([s1.history[0].from, s1.history[0].to, s1.history[0].by, s1.history[0].reason], ['per-slice', 'package', 'owner', 'one converged gate for the package']);
   assert.equal(JSON.parse(fs.readFileSync(modeFile(c, 'WP-G'), 'utf8')).mode, 'package');
+  assert.equal(JSON.parse(fs.readFileSync(modeFile(c, 'WP-G'), 'utf8')).claim_token, readClaim(cfg, 'WP-G').value.token, 'a --set rewrite stays bound to the current claim');
   const s2 = j(await orch(['gate-mode', 'WP-G', '--set', 'per-slice', '--reason', 'back', '--by', 'owner', '--json'], c.env));
   assert.deepEqual([s2.history.length, s2.history[1].from, s2.history[1].to], [2, 'package', 'per-slice']);
   const file = closureFile(cfg, 'WP-G');
@@ -398,4 +402,103 @@ test('G2: a claim whose mode write fails leaves no claim', async (t) => {
   assert.equal(fs.existsSync(path.join(c.stateRoot, 'claims', 'wp-w.json')), false, 'no claim file survives without its mode record');
   const claims = j(await orch(['claims', '--json'], c.env));
   assert.equal(claims.claims.some((row) => row.wp === 'WP-W'), false, 'orch claims shows no claim for WP-W');
+});
+
+/* ------------------------------------------------------------- G3 tests -- */
+// The claim record and its gate mode are one atomic publish: the mode file is bound to
+// the claim by `claim_token`, a missing/stale file falls back to the claim record, and
+// package-mode retirement requires only the 'package' gate to converge (like finish).
+
+const unconvergedRound = (c, wp, slice) => {
+  const dir = path.join(c.stateRoot, 'gates', wp.toLowerCase(), slice);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'round-1.json'), JSON.stringify({ round: 1, findings: [{ severity: 'M', area: 'parser', in_scope: 'yes', status: 'confirmed' }], verification: 'pass', scope: 'pass' }));
+};
+const retireFixture = (c, wp, id, closureExtra = {}) => {
+  const cfg = loadConfig(c.stateRoot);
+  const rec = { id, cli: 'fake', lane: 'cloud', status: 'completed', ended_at: '2026-01-01T00:00:00.000Z', created_at: '2026-01-01T00:00:00.000Z', dir: c.work, wp, slice: 's1' };
+  fs.writeFileSync(path.join(c.stateRoot, 'ledger.jsonl'), JSON.stringify({ run_id: id, disposition: 'accepted', recorded_at: '2026-01-01T00:00:00.000Z' }) + '\n');
+  fs.mkdirSync(path.join(c.stateRoot, 'finishes'), { recursive: true });
+  fs.writeFileSync(path.join(c.stateRoot, 'finishes', `${wp.toLowerCase()}.json`), JSON.stringify({ wp, state: 'finished', closed_at: '2026-01-01T00:00:00.000Z', run_ids: [id], claim_token: 'tok', ...closureExtra }));
+  return { cfg, rec, authority: { finalized_at: '2026-01-01T00:00:00.000Z' } };
+};
+const writeMode = (c, wp, doc) => {
+  fs.mkdirSync(path.join(c.stateRoot, 'gate-modes'), { recursive: true });
+  fs.writeFileSync(modeFile(c, wp), JSON.stringify(doc));
+};
+
+test('G3: the claim record alone establishes the mode when the mode file is gone', async (t) => {
+  const c = makeCase('g3-claim-bound');
+  t.after(() => c.cleanup());
+  const r = await orch(['claim', 'WP-M1', '--by', 'owner', '--gates', 'package', '--json'], c.env);
+  assert.equal(r.code, 0, r.stderr);
+  const rec = readClaim(loadConfig(c.stateRoot), 'WP-M1').value;
+  assert.deepEqual([rec.gates_mode, rec.gates_source], ['package', 'claim']);
+  assert.equal(JSON.parse(fs.readFileSync(modeFile(c, 'WP-M1'), 'utf8')).claim_token, rec.token);
+  fs.rmSync(modeFile(c, 'WP-M1'));
+  const gm = j(await orch(['gate-mode', 'WP-M1', '--json'], c.env));
+  assert.deepEqual([gm.mode, gm.source], ['package', 'claim'], 'a kill between the two publishes cannot lose the mode');
+});
+
+test('G3: a mode file belonging to an earlier claim is stale and ignored', async (t) => {
+  const c = makeCase('g3-stale-file');
+  t.after(() => c.cleanup());
+  assert.equal((await orch(['claim', 'WP-M2', '--by', 'owner', '--gates', 'per-slice', '--json'], c.env)).code, 0);
+  const rec = readClaim(loadConfig(c.stateRoot), 'WP-M2').value;
+  const base = { wp: 'wp-m2', source: 'claim', set_by: 'owner', set_at: '2026-01-01T00:00:00.000Z', reason: 'stale', history: [] };
+  writeMode(c, 'WP-M2', { ...base, mode: 'package', claim_token: '0123456789abcdef' });
+  const gm = j(await orch(['gate-mode', 'WP-M2', '--json'], c.env));
+  assert.deepEqual([gm.mode, gm.source], ['per-slice', 'claim'], 'the stale package file is ignored');
+  writeMode(c, 'WP-M2', { ...base, mode: 'package', claim_token: rec.token });
+  const gm2 = j(await orch(['gate-mode', 'WP-M2', '--json'], c.env));
+  assert.deepEqual([gm2.mode, gm2.source], ['package', 'claim'], 'a file bound to the current claim is used');
+});
+
+test('G3: a right-token mode file without reason, or with a non-array history, fails closed; an unreadable claim does too', async (t) => {
+  const c = makeCase('g3-strict-doc');
+  t.after(() => c.cleanup());
+  const cfg = loadConfig(c.stateRoot);
+  assert.equal((await orch(['claim', 'WP-M3', '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
+  const token = readClaim(cfg, 'WP-M3').value.token;
+  const base = { wp: 'wp-m3', mode: 'package', source: 'claim', set_by: 'owner', set_at: '2026-01-01T00:00:00.000Z', claim_token: token, history: [] };
+  writeMode(c, 'WP-M3', base); // no reason
+  assert.throws(() => readGateMode(cfg, 'WP-M3'), (e) => /** @type {any} */ (e).code === 'gate-mode-unreadable');
+  const r1 = await orch(['gate-mode', 'WP-M3', '--json'], c.env);
+  assert.notEqual(r1.code, 0);
+  assert.match(r1.stderr, /unreadable or invalid/);
+  writeMode(c, 'WP-M3', { ...base, reason: 'x', history: 'nope' });
+  assert.throws(() => readGateMode(cfg, 'WP-M3'), (e) => /** @type {any} */ (e).code === 'gate-mode-unreadable');
+  const r2 = await orch(['gate-mode', 'WP-M3', '--json'], c.env);
+  assert.notEqual(r2.code, 0);
+  assert.match(r2.stderr, /unreadable or invalid/);
+  // An unreadable claim record cannot establish a mode either.
+  fs.writeFileSync(path.join(c.stateRoot, 'claims', 'wp-m4.json'), '{ this is not json');
+  assert.throws(() => readGateMode(cfg, 'WP-M4'), (e) => /** @type {any} */ (e).code === 'gate-mode-unreadable' && /claim record of WP-M4 is unreadable/.test(String(/** @type {any} */ (e).message)));
+  const r3 = await orch(['gate-mode', 'WP-M4', '--json'], c.env);
+  assert.notEqual(r3.code, 0);
+  assert.match(r3.stderr, /claim record of WP-M4 is unreadable/);
+});
+
+test('G3: package-mode retirement needs only the package gate to converge; per-slice still blocks on another slice', async (t) => {
+  const c = makeCase('g3-retire-package');
+  t.after(() => c.cleanup());
+  const { cfg, rec, authority } = retireFixture(c, 'WP-D', '20260101-000000-g3d001');
+  writeMode(c, 'WP-D', { wp: 'wp-d', mode: 'package', source: 'claim', set_by: 'owner', set_at: '2026-01-01T00:00:00.000Z', reason: 'test', history: [] });
+  gateRound(c, 'WP-D', 'package');
+  unconvergedRound(c, 'WP-D', 's1');
+  craftReview(c, { id: 'rv-d', wp: 'WP-D', finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
+  assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'package mode: the unconverged s1 gate does not block retirement');
+  writeMode(c, 'WP-D', { wp: 'wp-d', mode: 'per-slice', source: 'claim', set_by: 'owner', set_at: '2026-01-01T00:00:00.000Z', reason: 'test', history: [] });
+  assert.match(dependencies(cfg, rec, authority).reason, /unresolved acceptance gate/, 'per-slice mode: the same gate blocks');
+});
+
+test('G3: retirement honours closure.gates_mode over the mode file', async (t) => {
+  const c = makeCase('g3-closure-mode');
+  t.after(() => c.cleanup());
+  const { cfg, rec, authority } = retireFixture(c, 'WP-E3', '20260101-000000-g3e001', { gates_mode: 'package' });
+  writeMode(c, 'WP-E3', { wp: 'wp-e3', mode: 'per-slice', source: 'claim', set_by: 'owner', set_at: '2026-01-01T00:00:00.000Z', reason: 'test', history: [] });
+  gateRound(c, 'WP-E3', 'package');
+  unconvergedRound(c, 'WP-E3', 's1');
+  craftReview(c, { id: 'rv-e', wp: 'WP-E3', finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
+  assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'the closure receipt says package, so the per-slice file does not apply');
 });
