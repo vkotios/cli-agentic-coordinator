@@ -66,7 +66,7 @@ export function userConfig() {
   }
   let values;
   try {
-    values = JSON.parse(raw.replace(/^﻿/, '') || '{}');
+    values = JSON.parse(raw.replace(/^\uFEFF/, '') || '{}');
   } catch (e) {
     throw new OrchError(`the orch config file ${file} is not valid JSON (${e.message})`, 'bad-config');
   }

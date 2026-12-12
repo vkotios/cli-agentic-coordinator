@@ -5,7 +5,7 @@ import { OrchError } from '../errors.mjs';
 import { openStore, addProject, setProjectSetup, enqueue, submitPlan, approvePlan, abandonPlan, showPlan, reviewPlan, addPlanFixItem, resolvePlanFeedback, closeGoal, parkItem, requeueItem, archiveItem, acceptItem, summary, answerCheck, requestCheckNow, showOperatorReview, startOperatorReview, validateOperatorReview, skipOperatorAdvice, readOperatorReviewDiff, publicForemanEvent, overrideOperatorReviewPass, overrideOperatorReviewChanges, addProjectLearning, listProjectLearnings, promoteProjectLearning, listSupersededAttempts, cleanupSupersededAttempt } from './api.mjs';
 import { runForeman } from './daemon.mjs';
 import { foremanHolder } from './lock.mjs';
-import { readSettings, saveSettings, stripUrlUserinfo, redactDeliverySettings, preserveRedactedDeliveryUrls } from './settings.mjs';
+import { readSettings, saveSettings, redactDeliverySettings, preserveRedactedDeliveryUrls } from './settings.mjs';
 import { loadConfig } from '../config.mjs';
 import { operatorRouteResolver } from './operator-route.mjs';
 import { compileSafePattern } from './task-routing.mjs';
@@ -531,7 +531,7 @@ export async function cmdForeman(args, io = console, options = {}) {
         throw new OrchError('usage: orch foreman plan list [--project <id>] [--goal <id>] | show <plan> | approve <plan> --sha <sha256> | review <plan> (--approve --receipt <sha256> | --reject --reason <r>) --head <sha> | fix-item <plan> --item <json> | --file <file> | feedback-resolve <plan> --head <sha> [--note <n>] | abandon <plan> [--reason <r>] [--force]', 'missing-arg');
       }
       case 'items': {
-        const items = store.listItems({ project: args.project, state: args.state }).map(({ spec, ...rest }) => rest);
+        const items = store.listItems({ project: args.project, state: args.state }).map(({ spec: _spec, ...rest }) => rest);
         out(args, io, { items }, items.map((i) => `${i.id}  ${i.state}${i.park_tag ? ':' + i.park_tag : ''}  ${i.priority}  ${i.title}`).join('\n') || 'no items');
         return { items, exitCode: 0 };
       }

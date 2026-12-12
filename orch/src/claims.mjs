@@ -180,7 +180,7 @@ export async function cmdRelease(cfg, args, io) {
   if (holder && (!taken || taken.token !== holder.token)) {
     // A different claim replaced the one we judged between our read and our rename.
     // Put it back; if that fails, say so loudly instead of guessing.
-    let restored = false;
+    let restored;
     try {
       fs.linkSync(aside, file);
       fs.unlinkSync(aside);
@@ -215,7 +215,7 @@ export async function cmdRelease(cfg, args, io) {
 
 export async function cmdClaims(cfg, args, io) {
   const dir = claimsDir(cfg);
-  let files = [];
+  let files;
   try {
     files = fs.readdirSync(dir).filter((f) => f.endsWith('.json') && !f.startsWith('.'));
   } catch {

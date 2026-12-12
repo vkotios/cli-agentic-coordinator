@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { OrchError } from './errors.mjs';
 import { wpKey, readClaim, requireClaim, cmdRelease } from './claims.mjs';
-import { listRuns, TERMINAL } from './store.mjs';
+import { TERMINAL } from './store.mjs';
 import { nowIso, writeJsonAtomic } from './util.mjs';
 import { ledgerPath, readLedger } from './ledger.mjs';
 import { readRounds, computeGate } from './gate.mjs';
@@ -128,7 +128,7 @@ export async function cmdFinish(cfg, args, io) {
       // Resume after interrupted claim release or failed directory removal.
       const cleanup = await cleanupLocked(cfg, { ...args, wp, apply: true });
       const unresolved = needsRetention(cleanup.resources);
-      const { blocked_by: previousBlocker, ...priorClosure } = previous;
+      const { blocked_by: _previousBlocker, ...priorClosure } = previous;
       const out = { ...priorClosure, state: unresolved ? 'retained' : cleanup.state === 'cleanup-pending' ? 'cleanup-pending' : 'finished', issues: unresolved ? ['explicit retained-resource decisions required'] : [], resources: cleanup.resources, ...(cleanup.blocked_by ? { blocked_by: cleanup.blocked_by } : {}), updated_at: nowIso() };
       writeJsonAtomic(closureFile(cfg, wp), out);
       if (current.state === 'ok') {
