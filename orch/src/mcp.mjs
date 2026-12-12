@@ -265,10 +265,16 @@ export const TOOLS = {
   review: {
     cmd: 'review',
     description:
-      'orch review --no-wait: launch a read-only reviewer (never the implementer\'s canonical model) in a detached throwaway ' +
-      'worktree. Returns at launch; call review_finish once the reviewer run has ended.',
+      'orch review --no-wait: launch a read-only reviewer in a detached throwaway worktree. Supply an implementer run or ' +
+      'a directory, work package, size, and author models or unknown author. The reviewer must differ from known author models. ' +
+      'Returns at launch; call review_finish once the reviewer run has ended.',
     opts: {
       run: S('--run <implementer run id>'),
+      dir: S('--dir <directory> (review without an implementer run)'),
+      wp: S('--wp <WP>'),
+      slice: S('--slice <id>'),
+      'author-model': A('--author-model <id>, repeatable'),
+      author: S('--author unknown'),
       ref: S('--ref <commit>'),
       reviewer: S('--reviewer <cli>'),
       model: S('--model <id>'),
@@ -278,7 +284,7 @@ export const TOOLS = {
       'review-root': S('--review-root <dir>'),
       ...LAUNCH_OPTS,
     },
-    required: ['run', 'ref', 'reviewer', 'model', 'prompt', 'by'],
+    required: ['ref', 'reviewer', 'model', 'prompt', 'by'],
     force: { 'no-wait': true },
     boundMs: 120000,
   },
