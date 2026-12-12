@@ -486,6 +486,17 @@ test('T3 (unit): tool input -> the CLI argv; wait_lane is capped; review is alwa
   assert.deepEqual(toArgv('log_tail', { id: 'x' }), ['x', '--tail', '200']);
   assert.throws(() => toArgv('claim', { wp: '-x', by: 'owner' }), /may not start with/);
   assert.deepEqual(TOOLS.review.force, { 'no-wait': true });
+  assert.deepEqual(toArgv('review', {
+    dir: 'd', wp: 'WP-R', size: 'S', 'author-model': ['m1', 'm2'], slice: 'r1',
+    ref: 'HEAD', reviewer: 'codex', model: 'm', prompt: 'p', by: 'x',
+  }), [
+    '--dir', 'd', '--wp', 'WP-R', '--slice', 'r1', '--author-model', 'm1', '--author-model', 'm2',
+    '--ref', 'HEAD', '--reviewer', 'codex', '--model', 'm', '--prompt', 'p', '--by', 'x', '--size', 'S',
+  ]);
+  assert.deepEqual(toArgv('review', {
+    dir: 'd', wp: 'WP-R', size: 'S', author: 'unknown', ref: 'HEAD', reviewer: 'codex', model: 'm', prompt: 'p', by: 'x',
+  }), ['--dir', 'd', '--wp', 'WP-R', '--author', 'unknown', '--ref', 'HEAD', '--reviewer', 'codex', '--model', 'm', '--prompt', 'p', '--by', 'x', '--size', 'S']);
+  assert.ok(!TOOLS.review.required.includes('run'), 'run must not be required: a directory review is valid without it');
   assert.equal(waitLaneSeconds(undefined), WAIT_LANE_DEFAULT_S);
   assert.equal(waitLaneSeconds('7'), 7);
   assert.equal(waitLaneSeconds(100000), WAIT_LANE_MAX_S);
