@@ -435,3 +435,17 @@ When an operator has independently inspected a resource whose stamp changed, `or
 `--by` is always required. Reverification applies only to resources in state `present`, excluding resources from an earlier claim. It cannot be combined with `--wp`, `--apply`, `--retain`, `--force` or `--delete-branch`. A failed check returns exit code 3 and state `refused`; a successful preview returns `verified`, and adoption returns `reverified`. The output includes `old_stamps`, `new_stamps`, `stamp_differences` and `failures`. Finish and cleanup output can include `blocked_by`, naming the check, resource or run, and operator action.
 
 Foreman review requests use `orch foreman review <action> <item> --request '<JSON>'`; `show` needs no request. Use the version returned by show, and reload stale requests. Start currently reports `qualification-required` because the production qualification provider is not installed. See [FOREMAN.md](FOREMAN.md) for the available actions, routing limitation and operator learning authority.
+
+## Gate granularity and review without an implementer run
+
+- `orch claim <WP> --gates per-slice|package` fixes the acceptance-gate granularity at claim time; without the flag the config key `acceptance.gates` applies, else `per-slice`.
+- `orch gate-mode <WP>` (MCP `gate_mode`) prints the mode in force and its source (claim, config, default).
+- `orch gate-mode <WP> --set per-slice|package --reason <text> --by <holder>` changes it: it needs the claim, a non-empty reason, an open package; history is kept.
+- `orch finish` prints the mode it applied (`gates_mode`).
+- Per slice (the default): every accepted slice needs a converged gate (`orch gate record --slice <slice>`) and a clean completed independent review.
+- Package: `orch finish` needs ONE converged gate recorded with `orch gate record --wp <WP> --slice package ...` and at least one clean completed review for the package, instead of one per slice. Everything else (run status, ledger dispositions, scope checks, review finalization) is unchanged.
+- `orch review` also works without an implementer run: `orch review --dir <directory> --wp <WP> --size <XS|S|M> --ref <commit> --reviewer <cli> --model <id> --prompt <file> --by <you>` plus `--author-model <id>` (repeatable) or `--author unknown`.
+- The reviewer model must differ from every declared author model (canonical id, refused otherwise).
+- `--author unknown` (for example human-written code) skips the model comparison, adds the warning `author unknown: reviewer independence is not enforced`, and is recorded in the review.
+- A run-less review counts for the per-run review requirement of the slice named with `--slice` in per-slice mode and for the package review in package mode.
+- Refusals of the `--dir` form: neither `--run` nor `--dir`, both, `--dir` without `--wp`, `--dir` without an author choice, `--author` with any value but `unknown`, `--author-model` together with `--author`, `--size` missing.
