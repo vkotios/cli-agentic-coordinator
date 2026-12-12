@@ -166,6 +166,28 @@ test('P03e: a monitor holder created only a second earlier stays an uncertain mi
   fs.writeFileSync(path.join(f.dir,'spawned.json'),JSON.stringify({monitor_pid:pid,monitor_created_at:'ms:'+(Date.parse('2026-06-01T00:00:00.000Z')-1000)}));
   assert.match(await dependentRunBlock(f.cfg,{id:null,path:f.c.work}),/still live or uncertain/);
 });
+test('P03e: retention quiescence treats a monitor holder created well after the recorded monitor as confirmed reuse', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-retention-monitor-reuse'),state=processFixture(t);state.mode='mismatch';
+  fs.writeFileSync(path.join(f.dir,'spawned.json'),JSON.stringify({monitor_pid:pid,monitor_created_at:'ms:'+(Date.parse('2026-06-01T00:00:00.000Z')-60000)}));
+  assert.equal(await quiescent(f.cfg,f.rec,Date.now()+4000),null);assert.ok(state.queries.length);
+});
+test('P03e: retention quiescence keeps a monitor holder created only a second earlier an uncertain mismatch', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-retention-monitor-uncertain'),state=processFixture(t);state.mode='mismatch';
+  fs.writeFileSync(path.join(f.dir,'spawned.json'),JSON.stringify({monitor_pid:pid,monitor_created_at:'ms:'+(Date.parse('2026-06-01T00:00:00.000Z')-1000)}));
+  assert.match(await quiescent(f.cfg,f.rec,Date.now()+4000),/monitor or keeper process live or uncertain/);assert.ok(state.queries.length);
+});
+test('P03e: retention quiescence treats a keeper holder created well after the recorded keeper as confirmed reuse', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-retention-keeper-reuse'),state=processFixture(t);state.mode='mismatch';
+  fs.writeFileSync(path.join(f.dir,'keeper.ndjson'),[{event:'worker-exit',at:old,code:0},{event:'streams-closed',at:old}].map(v=>JSON.stringify(v)).join('\n')+'\n');
+  fs.writeFileSync(path.join(f.dir,'spawned.json'),JSON.stringify({keeper_pid:pid,keeper_created_at:'ms:'+(Date.parse('2026-06-01T00:00:00.000Z')-60000)}));
+  assert.equal(await quiescent(f.cfg,f.rec,Date.now()+4000),null);assert.ok(state.queries.length);
+});
+test('P03e: retention quiescence keeps a keeper holder created only a second earlier an uncertain mismatch', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-retention-keeper-uncertain'),state=processFixture(t);state.mode='mismatch';
+  fs.writeFileSync(path.join(f.dir,'keeper.ndjson'),[{event:'worker-exit',at:old,code:0},{event:'streams-closed',at:old}].map(v=>JSON.stringify(v)).join('\n')+'\n');
+  fs.writeFileSync(path.join(f.dir,'spawned.json'),JSON.stringify({keeper_pid:pid,keeper_created_at:'ms:'+(Date.parse('2026-06-01T00:00:00.000Z')-1000)}));
+  assert.match(await quiescent(f.cfg,f.rec,Date.now()+4000),/monitor or keeper process live or uncertain/);assert.ok(state.queries.length);
+});
 test('P03e: a worktree id dependency needs the same non-null id on both sides',async t=>{
   const f=fixture(t,'p03e-id-sides'),outside=fs.mkdtempSync(path.join(os.tmpdir(),'p03e-idsides-'));
   t.after(()=>fs.rmSync(outside,{recursive:true,force:true}));
