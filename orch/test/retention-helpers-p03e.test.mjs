@@ -3,10 +3,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import cp from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
-import { makeCase, waitFor } from './helpers.mjs';
+import { makeCase } from './helpers.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { cmdMaintain, quiescent } from '../src/retention.mjs';
 import { dependentRunBlock } from '../src/resources.mjs';
@@ -127,7 +128,7 @@ test('P03e: an owned real helper stays protected until its exit is actually read
   };
   cp.execFile=/** @type {any} */((exe,args,opts,cb)=>original(exe,args,opts,(error,stdout,stderr)=>{
     if(process.platform==='darwin'&&String(exe).endsWith('/darwin-processes')&&args[0]===String(child.pid)){
-      let rows;try{rows=JSON.parse(String(stdout)).rows;}catch{}
+      let rows;try{rows=JSON.parse(String(stdout)).rows;}catch{/* rows stays undefined */}
       queries.push({unreadable:!!error||!Array.isArray(rows),pidPresent:Array.isArray(rows)&&rows.some(row=>row.pid===child.pid)});
     }
     if(exe==='powershell.exe'&&String(args.at(-1)).includes(`ProcessId=${child.pid}`)){
@@ -146,4 +147,12 @@ test('P03e: an owned real helper stays protected until its exit is actually read
     assert.ok(queries.some(q=>q.unreadable||q.pidPresent),'protection after exit requires actual unresolved query evidence');
   }
   assert.deepEqual(fs.readFileSync(path.join(f.dir,'run.json')),before);
+});
+test('P03e: a run with no worktree id on either side never blocks an unrelated resource',async t=>{
+  const f=fixture(t,'p03e-null-scope'),outside=fs.mkdtempSync(path.join(os.tmpdir(),'p03e-unrelated-'));
+  t.after(()=>fs.rmSync(outside,{recursive:true,force:true}));
+  fs.writeFileSync(path.join(f.dir,'run.json'),JSON.stringify({...f.rec,status:'running',scope:{worktree_id:null}}));
+  assert.equal(await dependentRunBlock(f.cfg,{id:null,path:outside}),null);
+  fs.writeFileSync(path.join(f.dir,'run.json'),JSON.stringify({...f.rec,status:'running',scope:{worktree_id:'wt-x'}}));
+  assert.match(await dependentRunBlock(f.cfg,{id:'wt-x',path:outside}),/active or starting/);
 });

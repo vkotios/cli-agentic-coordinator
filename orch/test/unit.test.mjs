@@ -7,7 +7,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { parseArgs } from '../bin/orch.mjs';
-import { verifyIdentity, normalizeCreationTime, descendantsOf } from '../src/procs.mjs';
+import { verifyIdentity, normalizeCreationTime, descendantsOf, processGone } from '../src/procs.mjs';
 import * as processEvidence from '../src/procs.mjs';
 import {quiescent} from '../src/retention.mjs';
 import { deriveStatus, protocolErrorText, WRONG_DIRECTORY_NOTE, DIRECTORY_UNVERIFIED_NOTE } from '../src/statusrules.mjs';
@@ -77,6 +77,26 @@ test('T-identity: verifyIdentity has four labels and never converts unknown to g
   assert.equal(verifyIdentity(11, 'ms:1000', table).verdict, 'unknown', 'null creation time => unknown');
   assert.equal(verifyIdentity(10, 'ms:1000', null).verdict, 'unknown', 'unreadable table => unknown, NEVER gone');
   assert.equal(verifyIdentity(null, 'ms:1', table).verdict, 'unknown', 'astra H2: no recorded pid is not evidence of death');
+});
+
+test('T-identity: a confirmed pid reuse is gone; small, negative or unknown differences are not', () => {
+  const table = [
+    { pid: 10, ppid: 1, name: 'a.exe', createdAt: 'ms:20000' },
+    { pid: 11, ppid: 10, name: 'b.exe', createdAt: 'ms:1001' },
+    { pid: 12, ppid: 10, name: 'c.exe', createdAt: 'ms:1000' },
+  ];
+  const reused = verifyIdentity(10, 'ms:1000', table);
+  assert.equal(reused.verdict, 'mismatch');
+  assert.equal(reused.reuse_confirmed, true, 'a holder created well after the recorded process is a confirmed reuse');
+  assert.equal(processGone(reused), true);
+  const fresh = verifyIdentity(11, 'ms:1000', table);
+  assert.equal(fresh.verdict, 'mismatch');
+  assert.equal(fresh.reuse_confirmed, undefined, 'a small difference stays a plain mismatch');
+  assert.equal(processGone(fresh), false);
+  assert.equal(processGone(verifyIdentity(12, 'ms:9999', table)), false, 'an older holder is never a confirmed reuse');
+  assert.equal(processGone(verifyIdentity(12, 'ms:1000', table)), false, 'a match is never gone');
+  assert.equal(processGone(verifyIdentity(99, 'ms:1000', table)), true, 'a pid absent from a readable table is gone');
+  assert.equal(processGone(verifyIdentity(12, null, table)), false, 'unknown is never gone');
 });
 
 test('normalizeCreationTime accepts the CIM /Date(n)/ form, ISO strings and numbers', () => {
