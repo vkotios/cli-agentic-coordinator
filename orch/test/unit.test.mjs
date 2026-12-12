@@ -99,6 +99,21 @@ test('T-identity: a confirmed pid reuse is gone; small, negative or unknown diff
   assert.equal(processGone(verifyIdentity(12, null, table)), false, 'unknown is never gone');
 });
 
+test('T-identity: the reuse confirmation boundary is exactly 5000 ms of wall-clock difference', () => {
+  const table = [
+    { pid: 10, ppid: 1, name: 'a.exe', createdAt: 'ms:5999' },
+    { pid: 11, ppid: 1, name: 'b.exe', createdAt: 'ms:6000' },
+  ];
+  const under = verifyIdentity(10, 'ms:1000', table);
+  assert.equal(under.verdict, 'mismatch');
+  assert.equal(under.reuse_confirmed, undefined, 'a holder 4999 ms later stays a plain mismatch');
+  assert.equal(processGone(under), false);
+  const at = verifyIdentity(11, 'ms:1000', table);
+  assert.equal(at.verdict, 'mismatch');
+  assert.equal(at.reuse_confirmed, true, 'a holder exactly 5000 ms later is a confirmed reuse');
+  assert.equal(processGone(at), true);
+});
+
 test('normalizeCreationTime accepts the CIM /Date(n)/ form, ISO strings and numbers', () => {
   assert.equal(normalizeCreationTime('/Date(1789766490459)/'), 'ms:1789766490459');
   assert.equal(normalizeCreationTime(1789766490459), 'ms:1789766490459');

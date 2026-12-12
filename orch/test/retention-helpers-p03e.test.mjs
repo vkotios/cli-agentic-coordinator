@@ -156,3 +156,21 @@ test('P03e: a run with no worktree id on either side never blocks an unrelated r
   fs.writeFileSync(path.join(f.dir,'run.json'),JSON.stringify({...f.rec,status:'running',scope:{worktree_id:'wt-x'}}));
   assert.match(await dependentRunBlock(f.cfg,{id:'wt-x',path:outside}),/active or starting/);
 });
+test('P03e: a monitor holder created well after the recorded monitor is a confirmed reuse and never blocks', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-monitor-reuse'),state=processFixture(t);state.mode='mismatch';
+  fs.writeFileSync(path.join(f.dir,'spawned.json'),JSON.stringify({monitor_pid:pid,monitor_created_at:'ms:'+(Date.parse('2026-06-01T00:00:00.000Z')-60000)}));
+  assert.equal(await dependentRunBlock(f.cfg,{id:null,path:f.c.work}),null);assert.ok(state.queries.length);
+});
+test('P03e: a monitor holder created only a second earlier stays an uncertain mismatch and blocks', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-monitor-uncertain'),state=processFixture(t);state.mode='mismatch';
+  fs.writeFileSync(path.join(f.dir,'spawned.json'),JSON.stringify({monitor_pid:pid,monitor_created_at:'ms:'+(Date.parse('2026-06-01T00:00:00.000Z')-1000)}));
+  assert.match(await dependentRunBlock(f.cfg,{id:null,path:f.c.work}),/still live or uncertain/);
+});
+test('P03e: a worktree id dependency needs the same non-null id on both sides',async t=>{
+  const f=fixture(t,'p03e-id-sides'),outside=fs.mkdtempSync(path.join(os.tmpdir(),'p03e-idsides-'));
+  t.after(()=>fs.rmSync(outside,{recursive:true,force:true}));
+  fs.writeFileSync(path.join(f.dir,'run.json'),JSON.stringify({...f.rec,status:'running',scope:{worktree_id:null}}));
+  assert.equal(await dependentRunBlock(f.cfg,{id:'wt-other',path:outside}),null);
+  fs.writeFileSync(path.join(f.dir,'run.json'),JSON.stringify({...f.rec,status:'running',scope:{worktree_id:'wt-x'}}));
+  assert.equal(await dependentRunBlock(f.cfg,{id:null,path:outside}),null);
+});
