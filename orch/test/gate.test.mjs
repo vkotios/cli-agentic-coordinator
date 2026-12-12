@@ -751,3 +751,44 @@ test('H2: finish --gates per-slice --reason on a package claim records the rever
   assert.deepEqual([out.gates_mode, out.gates_source, out.gates_changed_from, out.gates_reason], ['per-slice', 'finish', 'package', 'x']);
   assert.equal(receiptOf(c, 'WP-RV').gates_changed_from, 'package', 'the receipt records the reverse change');
 });
+
+test('H2: a resumed finish whose claim carries a foreign wp_key fails closed and keeps the claim', async (t) => {
+  const c = makeCase('h2-finish-resume-foreign-claim');
+  t.after(() => c.cleanup());
+  assert.equal((await orch(['claim', 'WP-RFC', '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
+  const token = readClaim(loadConfig(c.stateRoot), 'WP-RFC').value.token;
+  // An interrupted finish: the receipt was written but the claim was not released.
+  closureWrite(c, 'WP-RFC', { wp: 'WP-RFC', by: 'owner', claim_token: token, closed_at: new Date().toISOString(), state: 'finished', gates_mode: 'package', gates_source: 'claim', run_ids: [], resources: [] });
+  // The claim record now carries another package's wp_key: it cannot authorize the resume.
+  const file = path.join(c.stateRoot, 'claims', 'wp-rfc.json');
+  const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+  rec.wp_key = 'wp-somebody-else';
+  fs.writeFileSync(file, JSON.stringify(rec));
+  const fin = await orch(['finish', 'WP-RFC', '--by', 'owner', '--json'], c.env);
+  assert.notEqual(fin.code, 0, 'the resume fails closed on the foreign claim record');
+  assert.match(fin.stderr, /claim record of WP-RFC is unreadable or belongs to another work package, so the finish cannot resume/);
+  assert.ok(fs.existsSync(file), 'the claim was not released');
+});
+
+test('H2: gate-mode with no claim fails closed on a receipt file that parses to null/false/0/empty', async (t) => {
+  for (const [name, body] of /** @type {Array<[string, string]>} */ ([['null', 'null'], ['false', 'false'], ['zero', '0'], ['empty-string', '""']])) {
+    const c = makeCase('h2-gate-mode-falsy-receipt-' + name);
+    t.after(() => c.cleanup());
+    fs.mkdirSync(path.join(c.stateRoot, 'finishes'), { recursive: true });
+    fs.writeFileSync(path.join(c.stateRoot, 'finishes', 'wp-fr.json'), body);
+    await assert.rejects(
+      () => cmdGateMode(loadConfig(c.stateRoot), { _: ['WP-FR'], json: true }, { log() {} }),
+      (e) => /** @type {any} */ (e).code === 'gate-mode-unreadable',
+      name,
+    );
+  }
+});
+
+test('H2: gate-mode with no claim and no receipt file reports the configured default', async (t) => {
+  const c = makeCase('h2-gate-mode-no-receipt-default');
+  t.after(() => c.cleanup());
+  const cfgFile = path.join(c.base, 'orch.config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({ acceptance: { gates: 'package' } }));
+  const env = { ...c.env, ORCH_CONFIG: cfgFile };
+  assert.deepEqual(j(await orch(['gate-mode', 'WP-ND', '--json'], env)), { wp: 'WP-ND', mode: 'package', source: 'config' }, 'no claim and no receipt file: the configured default');
+});

@@ -63,7 +63,7 @@ const isClaimRecord = (rec) => rec !== null && typeof rec === 'object' && !Array
  * `readGateMode` and the refused branch of `cmdClaim` both consult it, so a foreign, array
  * or wp_key-less record is judged identically everywhere.
  */
-function claimRecordProblem(rec, wp) {
+export function claimRecordProblem(rec, wp) {
   if (!isClaimRecord(rec)) return 'is not a plain object';
   if (typeof rec.wp_key !== 'string' || rec.wp_key !== wpKey(wp)) return 'does not carry this work package\'s own wp_key';
   return null;

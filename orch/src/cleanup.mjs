@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { OrchError } from './errors.mjs';
-import { wpKey, readClaim, requireClaim, cmdRelease, readGateMode, GATE_MODES } from './claims.mjs';
+import { wpKey, readClaim, requireClaim, cmdRelease, readGateMode, claimRecordProblem, GATE_MODES } from './claims.mjs';
 import { TERMINAL } from './store.mjs';
 import { nowIso, writeJsonAtomic } from './util.mjs';
 import { ledgerPath, readLedger } from './ledger.mjs';
@@ -125,12 +125,18 @@ export async function cmdGateMode(cfg, args, io) {
   }
   // With a claim present (or unreadable) the claim decides; with none, the finish receipt is
   // the mode of record, and only when there is no receipt either does the configured default
-  // apply. A damaged or foreign receipt fails closed, never a silent default.
+  // apply. A damaged or foreign receipt fails closed, never a silent default. "There is a
+  // receipt" is decided by the FILE existing, not by the truthiness of its parsed value: a
+  // receipt that parses to null/false/0/"" is damaged, not absent, so it fails closed too.
   const claim = readClaim(cfg, wp);
   let gm;
   if (claim.state === 'absent') {
-    const closure = readClosure(cfg, wp);
-    gm = closure ? receiptGateMode(closure, wp) : readGateMode(cfg, wp);
+    if (fs.existsSync(closureFile(cfg, wp))) {
+      const closure = readClosure(cfg, wp);
+      gm = receiptGateMode(closure === null ? false : closure, wp);
+    } else {
+      gm = readGateMode(cfg, wp);
+    }
   } else {
     gm = readGateMode(cfg, wp);
   }
@@ -162,7 +168,12 @@ export async function cmdFinish(cfg, args, io) {
       // Resume after interrupted claim release or failed directory removal. The mode is the
       // one already recorded on the receipt (the configured default is never read here); a
       // --gates that disagrees with it is refused, and the receipt's gates_mode/gates_source/
-      // gates_changed_from/gates_reason are kept as-is. A damaged receipt stops the resume.
+      // gates_changed_from/gates_reason are kept as-is. A damaged receipt stops the resume, and
+      // so does a claim record that is not this package's own: it cannot authorize the resume,
+      // so it fails closed before any cleanup runs or the claim is released.
+      if (current.state === 'ok' && claimRecordProblem(current.value, wp)) {
+        throw new OrchError(`the claim record of ${wp} is unreadable or belongs to another work package, so the finish cannot resume`, 'gate-mode-unreadable');
+      }
       const resumedMode = receiptGateMode(previous, wp).mode;
       if (gates !== null && gates !== resumedMode) throw new OrchError(`finish resume: --gates must match the mode on the finish receipt (${resumedMode})`, 'bad-gates');
       const cleanup = await cleanupLocked(cfg, { ...args, wp, apply: true });
