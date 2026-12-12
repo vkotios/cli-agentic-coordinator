@@ -59,6 +59,33 @@ test('review requires one source and an explicit author choice for a directory',
   }
 });
 
+test('directory review refuses a bad size, author model, slice, directory or ref', async (t) => {
+  const c = makeCase('review-dir-refusals');
+  t.after(() => c.cleanup());
+  const claim = await orch(['claim', 'WP-R', '--by', 'codex'], c.env);
+  assert.equal(claim.code, 0, claim.stderr);
+  makeRepo(c.work, { 'src/a.js': '1\n' });
+  const notARepo = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-not-a-repo-'));
+  t.after(() => fs.rmSync(notARepo, { recursive: true, force: true }));
+  const base = {
+    'state-root': c.stateRoot,
+    dir: c.work, wp: 'WP-R', by: 'codex',
+    'author-model': ['gemini-3.8-flash-high', 'localai/qwen3-coder-30b'],
+    reviewer: 'codex', model: 'qwen3.8-27b', prompt: c.handoffPath, ref: 'HEAD',
+  };
+  for (const [args, code] of [
+    [base, 'missing-arg'], // --size missing: req() rejects before the size whitelist
+    [{ ...base, size: 'XL' }, 'bad-size'],
+    [{ ...base, size: 'S', 'author-model': '' }, 'missing-arg'],
+    [{ ...base, size: 'S', slice: 'bad slice!' }, 'bad-slice'],
+    [{ ...base, size: 'S', dir: path.join(c.base, 'no-such-dir') }, 'bad-dir'],
+    [{ ...base, size: 'S', dir: notARepo }, 'bad-repo'],
+    [{ ...base, size: 'S', ref: 'no-such-ref' }, 'bad-ref'],
+  ]) {
+    await assert.rejects(cmdReview(args), { code });
+  }
+});
+
 test('directory review refuses a canonical match against any declared author model', async (t) => {
   const c = makeCase('review-same-author');
   t.after(() => c.cleanup());
