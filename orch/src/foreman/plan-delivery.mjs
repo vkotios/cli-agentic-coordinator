@@ -36,8 +36,8 @@ export function cleanControlText(value, limit = 300) {
  */
 export function parseRepoFromDeliveryUrl(url) {
   if (typeof url !== 'string' || deliveryUrlProblem(url) !== null) return null;
-  let host = null;
-  let rawPath = null;
+  let host;
+  let rawPath;
   if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(url)) {
     let parsed;
     try { parsed = new URL(url); } catch { return null; }
@@ -473,7 +473,7 @@ function buildOfficialPrReceipt(store, plan, storedReceipt, approval) {
   });
 }
 
-async function runOrLoadPlanChecks({ store, plan, project, settings, runPlanChecks, actor, now }) {
+async function runOrLoadPlanChecks({ store, plan, project, settings, runPlanChecks, _actor, now }) {
   const cached = store.getPlanChecks(plan.id);
   if (cached && cached.headSha === plan.head_sha && typeof cached.ok === 'boolean') {
     return { ok: cached.ok, results: cached.results ?? [], fromCache: true };

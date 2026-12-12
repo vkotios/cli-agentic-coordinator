@@ -116,7 +116,7 @@ export function validateAttentionSettings(attention) {
   if (Object.hasOwn(attention, 'guiUrl')) {
     const guiUrl = attention.guiUrl;
     if (guiUrl !== null) {
-      let parsed = null;
+      let parsed;
       try {
         parsed = new URL(guiUrl);
       } catch {
@@ -162,7 +162,7 @@ export function deliveryUrlProblem(url) {
   if (url.startsWith('-')) return 'delivery.url must not start with "-"';
   if (/[\s\x00-\x1f\x7f]/.test(url)) return 'delivery.url must not contain whitespace or control characters';
   if (DELIVERY_URL_SCHEME.test(url)) {
-    let parsed = null;
+    let parsed;
     try { parsed = new URL(url); } catch { parsed = null; }
     if (!parsed || (parsed.protocol !== 'https:' && parsed.protocol !== 'ssh:')) {
       return 'delivery.url must be an https:// or ssh:// URL, an scp-like user@host:path, or null';

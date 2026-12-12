@@ -642,7 +642,7 @@ export class Store {
       let goal = this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal.id);
       let goalTextChanged = false;
       if (!goal) {
-        goal = this.ensureGoal(plan.project, plan.goal.id, actor, plan.goal.text);
+        this.ensureGoal(plan.project, plan.goal.id, actor, plan.goal.text);
       } else {
         if (goal.status === 'met') throw new OrchError(`goal ${plan.project}/${plan.goal.id} is already met; reopen it before adding items`, 'foreman-goal-met');
         const newHash = sha256Hex(plan.goal.text);
@@ -652,7 +652,7 @@ export class Store {
           const status = goal.status === 'approved' ? 'proposed' : goal.status;
           this.q('UPDATE goals SET text = ?, text_sha256 = ?, status = ?, updated_at = ? WHERE project = ? AND id = ?').run(plan.goal.text, newHash, status, nowIso(), plan.project, plan.goal.id);
           this.event(status === 'approved' ? 'goal-proposed' : 'goal-text-changed', { actor, data: { id: plan.goal.id, project: plan.project, status, text_sha256: newHash } });
-          goal = this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal.id);
+          this.q('SELECT * FROM goals WHERE project = ? AND id = ?').get(plan.project, plan.goal.id);
         }
       }
       // A new plan supersedes prior approved plans, and if goal text changed also proposed ones.
@@ -913,7 +913,7 @@ export class Store {
     // instead.
     const raw = this.kvGet(`accepted-restore:${item}`);
     if (raw !== null) {
-      let restored = null;
+      let restored;
       try { restored = JSON.parse(raw); } catch { restored = null; }
       const boundId = restored && (typeof restored.reviewId === 'string' || typeof restored.reviewId === 'number') ? restored.reviewId : null;
       const tupleOk = !!restored &&
@@ -1752,7 +1752,7 @@ export class Store {
         const saved = this.kvGet(`correction:${itemId}`);
         const review = this.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(itemId);
         const acceptance = correction.kind === 'acceptance' ? JSON.parse(this.kvGet(`acceptance-run:${correction.runId}`) || 'null') : null;
-        let restored = null;
+        let restored;
         try { restored = JSON.parse(this.kvGet(`accepted-restore:${itemId}`) || 'null'); } catch { restored = null; }
         // An advice revert binds the correction to the restored snapshot while the reviews
         // row keeps the pre-revert evidence; the restore record is the binding authority.

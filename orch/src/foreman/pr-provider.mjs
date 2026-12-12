@@ -88,8 +88,8 @@ function reposMatch(provider, a, b) {
     }
     return same;
   }
-  let pa = null;
-  let pb = null;
+  let pa;
+  let pb;
   try { pa = parseSafeRepo(a); } catch { pa = null; }
   try { pb = parseSafeRepo(b); } catch { pb = null; }
   if (pa && pb) {
@@ -203,7 +203,7 @@ function parseJsonOutput(raw, context) {
   try {
     return JSON.parse(raw);
   } catch (err) {
-    throw new Error(`${context}: invalid JSON output (${err instanceof Error ? err.message : String(err)})`);
+    throw new Error(`${context}: invalid JSON output (${err instanceof Error ? err.message : String(err)})`, { cause: err });
   }
 }
 
