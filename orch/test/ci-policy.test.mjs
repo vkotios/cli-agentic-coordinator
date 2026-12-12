@@ -33,6 +33,7 @@ test('runner propagates a real assertion failure and does not start later groups
 test('aggregate gate refuses missing, cancelled and skipped required jobs', () => { assert.equal(checkRequiredJobs({ plan: 'success', commit: 'success', integration: 'skipped', stress: 'skipped', full: 'skipped' }, { integration: false, stress: false, full: false }), true); for (const value of ['failure', 'cancelled', 'skipped', undefined])
     assert.throws(() => checkRequiredJobs({ plan: 'success', commit: value, integration: 'skipped', stress: 'skipped', full: 'skipped' }, { integration: false, stress: false, full: false }), /commit/); assert.throws(() => checkRequiredJobs({ plan: 'success', commit: 'success', integration: 'skipped', stress: 'skipped', full: 'skipped' }, { integration: true, stress: false, full: false }), /integration/); assert.throws(() => checkRequiredJobs({ full: 'skipped' }, { full: true }), /full/); });
 test('aggregate gate requires the security job when asked, on every event kind', () => { const ok = { plan: 'success', commit: 'success', integration: 'skipped', stress: 'skipped', full: 'skipped' }; assert.equal(checkRequiredJobs({ ...ok, security: 'success' }, { integration: false, stress: false, full: false, security: true }), true); assert.equal(checkRequiredJobs({ full: 'success', security: 'success' }, { full: true, security: true }), true); for (const value of ['failure', 'cancelled', 'skipped', undefined]) { assert.throws(() => checkRequiredJobs({ ...ok, security: value }, { integration: false, stress: false, full: false, security: true }), /security/); assert.throws(() => checkRequiredJobs({ full: 'success', security: value }, { full: true, security: true }), /security/); } });
+test('aggregate gate requires the lint job when asked, on every event kind', () => { const ok = { plan: 'success', commit: 'success', integration: 'skipped', stress: 'skipped', full: 'skipped' }; assert.equal(checkRequiredJobs({ ...ok, lint: 'success' }, { integration: false, stress: false, full: false, lint: true }), true); assert.equal(checkRequiredJobs({ full: 'success', lint: 'success' }, { full: true, lint: true }), true); for (const value of ['failure', 'cancelled', 'skipped', undefined]) { assert.throws(() => checkRequiredJobs({ ...ok, lint: value }, { integration: false, stress: false, full: false, lint: true }), /lint/); assert.throws(() => checkRequiredJobs({ full: 'success', lint: value }, { full: true, lint: true }), /lint/); } });
 
 test('uncertain dependency matches cannot hide an otherwise unknown input', () => {
     const out = selectPlan(policy(), { changedFiles: ['orch/src/unmapped.mjs'], dependencies: { review: ['**'] } });
@@ -187,6 +188,17 @@ test('the CI gate job waits for the security job and requires it to succeed', ()
   const needs = (gate[1].match(/^ {4}needs: \[(.+)\]$/m) || [])[1]?.split(',').map((s) => s.trim());
   assert.ok(needs?.includes('security'), 'CI gate needs security');
   assert.match(gate[1], /^ {10}CI_SECURITY_REQUIRED: true$/m);
+});
+test('the CI gate job waits for the lint job and requires it to succeed', () => {
+  const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
+  const lint = wf.match(/^ {2}lint:\n([\s\S]*?)(?=^ {2}\S)/m);
+  assert.ok(lint, 'lint job exists');
+  assert.doesNotMatch(lint[1], /^ {4}if:/m, 'lint runs on every event');
+  const gate = wf.match(/^ {2}ci:\n([\s\S]*?)(?=^ {2}\S|(?![\s\S]))/m);
+  assert.ok(gate, 'CI gate job exists');
+  const needs = (gate[1].match(/^ {4}needs: \[(.+)\]$/m) || [])[1]?.split(',').map((s) => s.trim());
+  assert.ok(needs?.includes('lint'), 'CI gate needs lint');
+  assert.match(gate[1], /^ {10}CI_LINT_REQUIRED: true$/m);
 });
 test('gitleaks allows exactly the two reviewed false positives, each in its own file', () => {
   const toml = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.gitleaks.toml'), 'utf8');
