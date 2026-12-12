@@ -361,7 +361,7 @@ test('schema: paths must stay inside the repository and commands must be argv ar
 });
 
 test('store: migrations are versioned, reopening keeps data, and a newer database is refused', () => {
-  const { root, store, done } = fresh('migrate');
+  const { root, store } = fresh('migrate');
   try {
     assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
     const item = enqueueLegacyFixture(store, good(), 'test');

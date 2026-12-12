@@ -8,7 +8,6 @@
 //  - Every fake process carries its own self-destruct timer (see fake-worker.mjs).
 //  - Nothing outside `<kit>/.state-test` and `<kit>/.lane/<test lane id>` is written.
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFile, execFileSync } from 'node:child_process';

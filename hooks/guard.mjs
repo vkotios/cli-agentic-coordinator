@@ -50,7 +50,7 @@ async function main() {
   for await (const chunk of process.stdin) raw += chunk;
   let input;
   try {
-    input = JSON.parse(raw.replace(/^﻿/, '') || '{}');
+    input = JSON.parse(raw.replace(/^\uFEFF/, '') || '{}');
   } catch {
     return; // unparseable input: no decision (as in the owner's guard)
   }
