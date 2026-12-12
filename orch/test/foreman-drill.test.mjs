@@ -313,7 +313,7 @@ test('orch foreman drill --json persists foreman:drill-receipt with matching sui
 test('tampered or failing injected drill fixture sets ok=false, exitCode=1, cleans temp dirs, and persists failing receipt', async (t) => {
   const stateRoot = tempStateRoot(t);
   const baseline = runLoopDrills();
-  const beforeTmp = drillTempEntries();
+  drillTempEntries();
 
   const failingCase = {
     id: 'tampered-injected-failure',

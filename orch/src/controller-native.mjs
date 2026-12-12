@@ -32,7 +32,7 @@ export async function nativeControllerIdentity(){
         }catch{finish(null);}
       });
     }catch{finish(null);return;}
-    if(!settled){timer=setTimeout(()=>{try{child.kill();}catch{}finish(null);},IDENTITY_QUERY_MS+250);timer.unref?.();}
+    if(!settled){timer=setTimeout(()=>{try{child.kill();}catch{/* best effort */}finish(null);},IDENTITY_QUERY_MS+250);timer.unref?.();}
   });
 }
 export function controllerFailureState(stage){const attempted=['spawn','controller-identity','completion','native-export'].includes(stage);return {state:attempted?'uncertain':'preflight-refused',controllerLaunchAttempted:attempted};}
@@ -83,7 +83,7 @@ try{
   stage='completion';const outcome=await closed;write('exit.json',{...outcome,endedAt:new Date().toISOString()});
   if(p.controller.harness==='opencode'&&outcome.code===0){stage='native-export';const events=fs.readFileSync(path.join(directory,'stdout.jsonl'),'utf8').trim().split(/\r?\n/).map(x=>JSON.parse(x)),ids=[...new Set(events.map(e=>e.sessionID).filter(Boolean))];if(ids.length!==1||typeof ids[0]!=='string')throw Error('unbound-session');const output=execFileSync(p.binding.exe,['export',ids[0]],{env,cwd:workdir,encoding:'utf8',windowsHide:true,timeout:30000,maxBuffer:16777216});fs.writeFileSync(path.join(directory,'native-export.json'),output,{flag:'wx',mode:0o600});}
 }catch{
-  if(directory){try{write('runner-error.json',{...controllerFailureState(stage),stage,reason:'native-launch-or-authentication-unverified',at:new Date().toISOString(),automaticRetries:0});}catch{}}
+  if(directory){try{write('runner-error.json',{...controllerFailureState(stage),stage,reason:'native-launch-or-authentication-unverified',at:new Date().toISOString(),automaticRetries:0});}catch{/* best effort */}}
   process.exitCode=1;
 }
 }

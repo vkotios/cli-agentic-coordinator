@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 const ORCH = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
 const eslint = path.join(ORCH, 'node_modules', 'eslint', 'bin', 'eslint.js');
 const scopes = [
-  { name: 'orch', cwd: ORCH, args: ['.'] },
-  { name: 'hooks', cwd: path.dirname(ORCH), args: ['--config', 'orch/eslint.config.mjs', 'hooks'] },
+  { name: 'orch', cwd: ORCH, args: ['--max-warnings', '0', '.'] },
+  { name: 'hooks', cwd: path.dirname(ORCH), args: ['--config', 'orch/eslint.config.mjs', '--max-warnings', '0', 'hooks'] },
 ];
 let code = 0;
 for (const s of scopes) {

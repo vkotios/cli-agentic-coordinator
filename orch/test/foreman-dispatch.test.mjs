@@ -339,7 +339,7 @@ test('override changes binds findings, claim and charged attempt to the reviewed
 test('validated advice binds one cloud intent to the current assessment and trusted route', async t => {
   const { store, call, make } = setup(t, 'fm-advice-cloud');
   const it = enqueueLegacyFixture(store, item({ review: 'full' }), 'test');
-  const d = make.review();
+  make.review();
   const config = store.getSetting('foreman').value;
   config.review.tiers.T1.implementers = [{ cli: 'fake', model: 'cloud' }];
   store.setSetting('foreman', config, 'test');
@@ -1332,7 +1332,7 @@ test('requeueItem prefers active review claim B over earlier worker claim A on t
   assert.notEqual(readClaim(cfg, it.id).value.token, reviewClaim.out.token);
 
   // A stale review claim from an earlier attempt never overrides the active attempt's worker claim.
-  const run2 = store.currentRun(it.id);
+  store.currentRun(it.id);
   const secondClaim = readClaim(cfg, it.id).value.token;
   store.transition(it.id, 'parked', { actor: 'foreman', parkTag: 'needs-input', reason: 'paused on attempt 2' });
   requeueItem(store, it.id, 'operator');

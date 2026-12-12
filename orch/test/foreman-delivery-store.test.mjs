@@ -658,7 +658,7 @@ test('delivery settings: every invalid patch is refused with a delivery. message
     [{ reviewAgents: ['same[bot]', 'same[bot]'] }, /delivery\.reviewAgents/],
     [{ reviewAgents: ['Bot[bot]', 'bot[bot]'] }, /delivery\.reviewAgents/],
     [{ reviewAgents: new Array(2) }, /delivery\.reviewAgents/],
-    [{ reviewAgents: [, 'a'] }, /delivery\.reviewAgents/],
+    [{ reviewAgents: Object.assign(new Array(2), { 1: 'a' }) }, /delivery\.reviewAgents/],
     [{ prFeedbackRounds: 0 }, /delivery\.prFeedbackRounds/],
     [{ prFeedbackRounds: 11 }, /delivery\.prFeedbackRounds/],
     [{ seniorReviewFiles: 0 }, /delivery\.seniorReviewFiles/],

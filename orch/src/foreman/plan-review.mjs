@@ -54,7 +54,7 @@ function assertValidSha256(value, label) {
 }
 
 function validateHttpUrl(value, label) {
-  let parsed = null;
+  let parsed;
   try {
     parsed = new URL(value);
   } catch {

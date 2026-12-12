@@ -74,7 +74,7 @@ function allowFileArgs(ctx, { stat }) {
     if (segs.some((s) => s === '' || s === '.' || s === '..' || /[. ]$/.test(s) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(s))) throw bad();
     if (stat && base) {
       for (let i = 1; i <= segs.length; i++) {
-        let st = null;
+        let st;
         try {
           st = fs.statSync(path.join(base, ...segs.slice(0, i)));
         } catch (e) {

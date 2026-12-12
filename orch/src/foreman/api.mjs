@@ -299,7 +299,7 @@ export function parkItem(store, id, reason, actor, tag = 'operator') {
 export function requeueItem(store, id, actor, reason = 'requeued') {
   return store.tx(() => {
     const prevRun = store.currentRun(id);
-    let prevCorrection = null;
+    let prevCorrection;
     try { prevCorrection = JSON.parse(store.kvGet(`correction:${id}`) || 'null'); } catch { prevCorrection = null; }
     const lastReview = store.q('SELECT attempt, run_row_id, claim_token, review_id FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(id);
     const item = store.transition(id, 'ready', { actor, reason, patch: { failed_reviews: 0, improvement_rounds: 0, phase: 'local', carry: null, waiting_for: null } });
@@ -372,7 +372,7 @@ function findingView(f) {
 
 export function publicForemanEvent(event) {
   if (!event.data || typeof event.data !== 'object') return event;
-  const { nonce, claim_token, claimToken, ...data } = event.data;
+  const { nonce: _nonce, claim_token: _claim_token, claimToken: _claimToken, ...data } = event.data;
   return { ...event, data };
 }
 
@@ -512,7 +512,7 @@ export function skipOperatorAdvice(store, id, version, actor) {
         store.q("SELECT 1 FROM reviews WHERE item = ? AND (containment = 'breached' OR state IN ('queued','deferred','preparing','running'))").get(id)) return { status: 'stale' };
     // Skipping forwards the reviewed work straight to needs-review, so refuse when the
     // assessment has no actionable items or leaves a reverted verdict unperformed.
-    let assessment = null, episode = null;
+    let assessment, episode = null;
     try {
       assessment = JSON.parse(store.kvGet(`advice-assessment:${row.id}`) || 'null');
       episode = assessment && JSON.parse(store.kvGet(`advice-episode:${assessment.episodeId}`) || 'null');

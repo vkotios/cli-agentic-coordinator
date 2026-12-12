@@ -797,7 +797,7 @@ test('integrateItem: a plan abandoned after the delivery row but before the ref 
   const S = side(repo, 'snap', A, { 'item.txt': 'x\n' });
   reviewPass(store, itemId, { snapshot: S, tree: treeOf(repo, S), baseline: A });
   store.transition(itemId, 'integration-pending', { actor: 'test' });
-  const wrapped = new Proxy(store, { get(target, prop, receiver) {
+  const wrapped = new Proxy(store, { get(target, prop, _receiver) {
     if (prop === 'beginDelivery') return (/** @type {any} */ input) => { const row = target.beginDelivery(input); target.abandonPlan(planId, 'op', 'abandoned right after the row', { force: true }); return row; };
     const value = Reflect.get(target, prop, target);
     return typeof value === 'function' ? value.bind(target) : value;

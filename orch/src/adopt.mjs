@@ -261,7 +261,7 @@ export async function planAdopt(repoArg, opts = {}) {
   let manifestBad = false;
   if (manRaw !== null) {
     try {
-      const m = JSON.parse(utf8Text(fs.readFileSync(manFile)).replace(/^﻿/, ''));
+      const m = JSON.parse(utf8Text(fs.readFileSync(manFile)).replace(/^\uFEFF/, ''));
       if (!isObj(m) || !isObj(m.files)) throw new Error('no "files" object');
       if (m.mcp_harnesses !== undefined && (!Array.isArray(m.mcp_harnesses) || m.mcp_harnesses.some(h => !['claude', 'copilot', 'muse'].includes(h)))) throw new Error('invalid MCP harness ownership');
       if (m.blocks !== undefined && !isObj(m.blocks)) throw new Error('invalid "blocks" object');
@@ -558,7 +558,7 @@ export async function cmdAdopt(args, io, opts = {}) {
           ? 'stale-unqualified' : dryRun ? 'planned-unqualified' : r.hooks })),
     wrote: written.length ? `${written.length} file(s)` : dryRun || blocked.length ? 'nothing' : '0 file(s)',
     written,
-    items: plan.items.map(({ content, before, record, blockRecord, tomlRecord, ...rest }) => rest),
+    items: plan.items.map(({ content: _content, before: _before, record: _record, blockRecord: _blockRecord, tomlRecord: _tomlRecord, ...rest }) => rest),
     blocked: blocked.map((b) => b.path),
     aborted_changed_since_plan: aborted,
     write_errors: writeErrors,

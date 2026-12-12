@@ -831,7 +831,7 @@ test('recoverSeamScratch leaves a record whose release fails and reports it', as
   assert.equal(fx.call.claims.size, 1, 'the claim is left held with it');
 });
 
-test('the claim is released exactly once on every path whose worktree removal succeeded (asserted via the fake call log)', async (t) => {
+test('the claim is released exactly once on every path whose worktree removal succeeded (asserted via the fake call log)', async (_t) => {
   const modifies = ['node', '-e', "require('fs').writeFileSync('a.txt', 'x\\n')"];
   const scenarios = {
     'worktree create fails': { fail: { create: true }, releases: 1, held: 0 },

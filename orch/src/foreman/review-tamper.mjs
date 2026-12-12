@@ -46,7 +46,7 @@ export function detectTamper(input) {
       `^\\s*(?:const|let|var)\\s+(?:${ident}|\\{\\s*${ident}(?:\\s*:\\s*${ident})?(?:\\s*,\\s*${ident}(?:\\s*:\\s*${ident})?)*\\s*,?\\s*\\})\\s*=\\s*require\\s*\\(\\s*['"][^'"]+['"]\\s*\\)\\s*;?\\s*(?://.*)?$`
     );
     const assertion = (l) => !moduleImport.test(l) &&
-      (/\b(?:assert[A-Za-z0-9_]*!?|expect|should|verify)\s*(?:[.(\[]|\b)/i.test(l) || /\brequire\s*\(/.test(l));
+      (/\b(?:assert[A-Za-z0-9_]*!?|expect|should|verify)\s*(?:[.([]|\b)/i.test(l) || /\brequire\s*\(/.test(l));
     const oldAssertions = removed.filter(assertion);
     let assertionChanged = oldAssertions.some(l => !added.includes(l));
     if (!assertionChanged && removed.length) {

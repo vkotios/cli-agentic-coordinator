@@ -271,10 +271,29 @@ jobs:
           SEMGREP_SEND_METRICS: "off"
         run: pipx run semgrep==1.189.0 scan --metrics=off --config p/security-audit --config p/javascript --error orch/src orch/bin orch/gui hooks
 
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: orch/package.json
+          cache: npm
+          cache-dependency-path: orch/package-lock.json
+      - run: npm ci
+        working-directory: orch
+      - run: npm run lint
+        working-directory: orch
+
   ci:
     name: CI
     if: always()
-    needs: [plan, commit, integration, stress, full, security]
+    needs: [plan, commit, integration, stress, full, security, lint]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -291,3 +310,4 @@ jobs:
           CI_INTEGRATION_REQUIRED: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && needs.plan.outputs.integration != '[]' }}
           CI_STRESS_REQUIRED: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && needs.plan.outputs.stress == 'true' }}
           CI_SECURITY_REQUIRED: true
+          CI_LINT_REQUIRED: true
