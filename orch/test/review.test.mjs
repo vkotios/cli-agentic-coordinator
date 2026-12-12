@@ -11,7 +11,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFile, execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import {
   KIT,
   makeCase,
@@ -26,7 +25,7 @@ import {
   identityOf,
   spawnedIdentity,
 } from './helpers.mjs';
-import { readProcessTable, verifyIdentity } from '../src/procs.mjs';
+import { readProcessTable } from '../src/procs.mjs';
 import { laneScope } from '../src/lanescope.mjs';
 import { scanNewestMtime } from '../src/util.mjs';
 

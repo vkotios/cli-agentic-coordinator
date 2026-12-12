@@ -10,6 +10,8 @@ const shared = {
   'no-eval': 'error',
   'no-implied-eval': 'error',
   'no-unused-vars': ['error', { argsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
+  // Control-character regexes are intentional here: they are the sanitizers and guards' filters.
+  'no-control-regex': 'off',
 };
 
 export default defineConfig([

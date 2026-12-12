@@ -6,7 +6,7 @@ import path from 'node:path';
 import cp from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
-import { makeCase, waitFor } from './helpers.mjs';
+import { makeCase } from './helpers.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { cmdMaintain, quiescent } from '../src/retention.mjs';
 import { dependentRunBlock } from '../src/resources.mjs';
@@ -127,7 +127,7 @@ test('P03e: an owned real helper stays protected until its exit is actually read
   };
   cp.execFile=/** @type {any} */((exe,args,opts,cb)=>original(exe,args,opts,(error,stdout,stderr)=>{
     if(process.platform==='darwin'&&String(exe).endsWith('/darwin-processes')&&args[0]===String(child.pid)){
-      let rows;try{rows=JSON.parse(String(stdout)).rows;}catch{}
+      let rows;try{rows=JSON.parse(String(stdout)).rows;}catch{/* best effort */}
       queries.push({unreadable:!!error||!Array.isArray(rows),pidPresent:Array.isArray(rows)&&rows.some(row=>row.pid===child.pid)});
     }
     if(exe==='powershell.exe'&&String(args.at(-1)).includes(`ProcessId=${child.pid}`)){
