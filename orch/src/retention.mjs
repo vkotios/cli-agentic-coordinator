@@ -8,7 +8,7 @@ import { paths, readRun, TERMINAL, keeperFacts } from './store.mjs';
 import { getAdapter } from './adapters/index.mjs';
 import { readLedger, ledgerPath } from './ledger.mjs';
 import { computeGate } from './gate.mjs';
-import { readClaim, wpKey } from './claims.mjs';
+import { readClaim, wpKey, readGateMode } from './claims.mjs';
 import { resolvedPath, recordsIn, readClosure, listResources, withOperationLock, withWpOperation } from './resources.mjs';
 import { samePath } from './git.mjs';
 import { readProcessTable, verifyIdentity } from './procs.mjs';
@@ -254,7 +254,13 @@ export function dependencies(cfg, rec, authority) {
       const rounds = recordsIn(safe(path.join(gates, e.name)));
       if (computeGate(rounds.sort((a, b) => a.round - b.round)).decision !== 'converged') return { reason: 'unresolved acceptance gate' };
     }
-    if (rows[0].disposition.startsWith('accepted') && (!validId(rec.slice) || !fs.existsSync(path.join(gates, rec.slice.toLowerCase())) || !reviews.some((r) => r.implementer_run === rec.id && r.finished_at && r.containment === 'clean'))) return { reason: 'accepted run lacks acceptance gate or independent review' };
+    const gm = readGateMode(cfg, rec.wp);
+    if (rows[0].disposition.startsWith('accepted')) {
+      if (gm.mode === 'package') {
+        // Every gate directory above already converged; package mode needs the 'package' one plus a clean review.
+        if (!fs.existsSync(path.join(gates, 'package')) || !reviews.some((r) => r.finished_at && r.containment === 'clean')) return { reason: 'accepted run lacks acceptance gate or independent review' };
+      } else if (!validId(rec.slice) || !fs.existsSync(path.join(gates, rec.slice.toLowerCase())) || !reviews.some((r) => (r.implementer_run === rec.id || (!r.implementer_run && r.slice === rec.slice)) && r.finished_at && r.containment === 'clean')) return { reason: 'accepted run lacks acceptance gate or independent review' };
+    }
     return { finalized_at: closure.closed_at };
   }
   return authority.finalized_at ? { finalized_at: authority.finalized_at } : { reason: 'standalone run needs explicit enrollment/finalization' };

@@ -2,8 +2,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { OrchError } from './errors.mjs';
-import { wpKey, readClaim, requireClaim, cmdRelease } from './claims.mjs';
-import { listRuns, TERMINAL } from './store.mjs';
+import { wpKey, readClaim, requireClaim, cmdRelease, readGateMode } from './claims.mjs';
+import { TERMINAL } from './store.mjs';
 import { nowIso, writeJsonAtomic } from './util.mjs';
 import { ledgerPath, readLedger } from './ledger.mjs';
 import { readRounds, computeGate } from './gate.mjs';
@@ -13,6 +13,7 @@ import { runInventory, listReviewEvidence } from './archive.mjs';
 
 const emit = (args, io, out) => io.log(args.json ? JSON.stringify(out, null, 2) : [
   `${out.wp}: ${out.state}`,
+  ...(out.gates_mode ? [`  gates_mode: ${out.gates_mode}`] : []),
   ...(out.issues || []).map((issue) => `  ${issue}`),
   ...(out.blocked_by ? [`  blocked by ${out.blocked_by.check}: ${out.blocked_by.detail}; ${out.blocked_by.operator_action}`] : []),
   ...(out.resources || []).flatMap((r) => [`  ${r.id}: ${r.state || r.action}${r.reason ? ` (${r.reason})` : ''}`, ...(r.blocked_by ? [`    blocked by ${r.blocked_by.check}: ${r.blocked_by.detail}; ${r.blocked_by.operator_action}`] : [])]),
@@ -121,6 +122,7 @@ export async function cmdFinish(cfg, args, io) {
   const outputIo = io;
   if (args.json) io = { log() {} }; // emit one JSON result after optional maintenance
   const result = await withWpOperation(cfg, wp, async () => {
+    const gm = readGateMode(cfg, wp);
     const previous = readClosure(cfg, wp);
     const authority = cleanupAuthority(cfg, wp, args.by);
     const current = readClaim(cfg, wp);
@@ -128,8 +130,8 @@ export async function cmdFinish(cfg, args, io) {
       // Resume after interrupted claim release or failed directory removal.
       const cleanup = await cleanupLocked(cfg, { ...args, wp, apply: true });
       const unresolved = needsRetention(cleanup.resources);
-      const { blocked_by: previousBlocker, ...priorClosure } = previous;
-      const out = { ...priorClosure, state: unresolved ? 'retained' : cleanup.state === 'cleanup-pending' ? 'cleanup-pending' : 'finished', issues: unresolved ? ['explicit retained-resource decisions required'] : [], resources: cleanup.resources, ...(cleanup.blocked_by ? { blocked_by: cleanup.blocked_by } : {}), updated_at: nowIso() };
+      const { blocked_by: _previousBlocker, ...priorClosure } = previous;
+      const out = { ...priorClosure, gates_mode: gm.mode, state: unresolved ? 'retained' : cleanup.state === 'cleanup-pending' ? 'cleanup-pending' : 'finished', issues: unresolved ? ['explicit retained-resource decisions required'] : [], resources: cleanup.resources, ...(cleanup.blocked_by ? { blocked_by: cleanup.blocked_by } : {}), updated_at: nowIso() };
       writeJsonAtomic(closureFile(cfg, wp), out);
       if (current.state === 'ok') {
         const release = await cmdRelease(cfg, { _: [wp], by: args.by }, { log() {} });
@@ -147,6 +149,7 @@ export async function cmdFinish(cfg, args, io) {
     const ledger = readLedger(ledgerPath(cfg));
     if (ledger.bad) issues.push('ledger has unreadable rows');
     const reviews = listReviewEvidence(cfg, { wp });
+    const acceptedRuns = [];
     for (const run of runs) {
       if (!TERMINAL.has(run.status)) issues.push(`run ${run.id} not terminal`);
       const active = await dependentRunBlock(cfg, { id: run.scope && run.scope.worktree_id, path: run.dir_real || run.dir });
@@ -154,25 +157,33 @@ export async function cmdFinish(cfg, args, io) {
       const row = ledger.rows.find((r) => r.run_id === run.id);
       if (!row) issues.push(`run ${run.id} has no recorded disposition`);
       else if (run.role !== 'review' && row.disposition.startsWith('accepted')) {
-        const gate = computeGate(readRounds(cfg, wp, run.slice));
-        if (gate.decision !== 'converged') issues.push(`slice ${run.slice} lacks a converged acceptance gate`);
-        if (!reviews.some((r) => r.implementer_run === run.id && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) issues.push(`run ${run.id} lacks a clean completed independent review`);
+        acceptedRuns.push(run);
+        if (gm.mode !== 'package') {
+          const gate = computeGate(readRounds(cfg, wp, run.slice));
+          if (gate.decision !== 'converged') issues.push(`slice ${run.slice} lacks a converged acceptance gate`);
+          // A run-less review of the same slice also satisfies the per-run requirement.
+          if (!reviews.some((r) => (r.implementer_run === run.id || (!r.implementer_run && r.slice === run.slice)) && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) issues.push(`run ${run.id} lacks a clean completed independent review`);
+        }
       }
+    }
+    if (gm.mode === 'package' && acceptedRuns.length) {
+      if (computeGate(readRounds(cfg, wp, 'package')).decision !== 'converged') issues.push('package lacks a converged acceptance gate (record it with: orch gate record --slice package)');
+      if (!reviews.some((r) => r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) issues.push('package lacks a clean completed independent review');
     }
     for (const review of reviews) if (!review.finished_at) issues.push(`review ${review.id} not finalized`);
     if (issues.length) {
-      const out = { wp, state: 'incomplete', issues, ...(blockedBy ? { blocked_by: blockedBy } : {}), exitCode: 3 };
+      const out = { wp, state: 'incomplete', gates_mode: gm.mode, issues, ...(blockedBy ? { blocked_by: blockedBy } : {}), exitCode: 3 };
       emit(args, io, out);
       return out;
     }
     const cleanup = await cleanupLocked(cfg, { ...args, wp, apply: true });
     // Failed removal is retryable; an unexplained retain decision is not closure.
     if (needsRetention(cleanup.resources)) {
-      const out = { ...cleanup, state: 'incomplete', issues: ['explicit retained-resource decisions required'], exitCode: 3 };
+      const out = { ...cleanup, state: 'incomplete', gates_mode: gm.mode, issues: ['explicit retained-resource decisions required'], exitCode: 3 };
       emit(args, io, out);
       return out;
     }
-    const out = { wp, by: args.by, claim_token: authority.token, closed_at: nowIso(), state: cleanup.state === 'cleanup-pending' ? 'cleanup-pending' : 'finished', run_ids: runs.map((r) => r.id), ...(orphanRuns.length ? { orphan_runs: orphanRuns.map((o) => o.id) } : {}), resources: cleanup.resources };
+    const out = { wp, by: args.by, claim_token: authority.token, closed_at: nowIso(), state: cleanup.state === 'cleanup-pending' ? 'cleanup-pending' : 'finished', gates_mode: gm.mode, run_ids: runs.map((r) => r.id), ...(orphanRuns.length ? { orphan_runs: orphanRuns.map((o) => o.id) } : {}), resources: cleanup.resources };
     writeJsonAtomic(closureFile(cfg, wp), out); // durable receipt BEFORE claim release
     const release = await cmdRelease(cfg, { _: [wp], by: args.by }, { log() {} });
     if (release.exitCode) { emit(args, io, { ...out, state: 'release-pending' }); return { ...out, state: 'release-pending', exitCode: 3 }; }

@@ -207,9 +207,9 @@ export const TOOLS = {
   },
   claim: {
     cmd: 'claim',
-    description: 'orch claim <WP>: take the exclusive work-package lock before any worktree or run (exit 3 = held by another).',
+    description: 'orch claim <WP>: take the exclusive work-package lock before any worktree or run (exit 3 = held by another). --gates optionally fixes the acceptance-gate granularity (per-slice|package) for the package.',
     pos: [{ key: 'wp', desc: 'work package id', required: true }],
-    opts: { by: S('--by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman>'), session: S('--session <s>'), note: S('--note <t>') },
+    opts: { by: S('--by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman>'), session: S('--session <s>'), note: S('--note <t>'), gates: S('--gates per-slice|package') },
     required: ['by'],
   },
   release: {
@@ -311,6 +311,12 @@ export const TOOLS = {
     description: 'orch gate status: the recorded rounds and the current decision. Read-only.',
     opts: { wp: S('--wp <WP>'), slice: S('--slice <id>') },
     required: ['wp', 'slice'],
+  },
+  gate_mode: {
+    cmd: 'gate-mode',
+    description: 'orch gate-mode <WP>: read the acceptance-gate granularity in force for a work package (mode per-slice|package and its source: claim, config or default). With --set, --reason and --by it changes the mode (needs the claim and an open package; every change is recorded in the mode history).',
+    pos: [{ key: 'wp', desc: 'work package id', required: true }],
+    opts: { set: S('--set per-slice|package'), reason: S('--reason <text> (required with --set)'), by: S('--by <x> (required with --set)') },
   },
   record: {
     cmd: 'record',
