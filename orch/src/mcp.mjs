@@ -237,9 +237,9 @@ export const TOOLS = {
   },
   finish: {
     cmd: 'finish',
-    description: 'Finalize a WP after all runs have dispositions and reviews/gates are finalized. Records cleanup decisions before releasing its claim; retries pending cleanup without rewriting review findings.',
+    description: 'Finalize a WP after all runs have dispositions and reviews/gates are finalized. Records cleanup decisions before releasing its claim; retries pending cleanup without rewriting review findings. Optionally choose the acceptance-gate mode at finish (--gates per-slice|package; --reason required when it changes the claim mode); the choice is recorded on the finish receipt, which retirement then reads.',
     pos: [{ key: 'wp', desc: 'work package id', required: true }],
-    opts: { by: S('--by <holder>'), retain: S('--retain <JSON decision file: id, reason, revisit>') },
+    opts: { by: S('--by <holder>'), gates: S('--gates per-slice|package: choose the gate mode at finish'), reason: S('--reason <text>: why the gate mode changes from the claim mode'), retain: S('--retain <JSON decision file: id, reason, revisit>') },
     required: ['by'],
     boundMs: 120000,
   },

@@ -8,7 +8,7 @@ import { paths, readRun, TERMINAL, keeperFacts } from './store.mjs';
 import { getAdapter } from './adapters/index.mjs';
 import { readLedger, ledgerPath } from './ledger.mjs';
 import { computeGate } from './gate.mjs';
-import { readClaim, wpKey, readGateMode } from './claims.mjs';
+import { readClaim, wpKey } from './claims.mjs';
 import { resolvedPath, recordsIn, readClosure, listResources, withOperationLock, withWpOperation } from './resources.mjs';
 import { samePath } from './git.mjs';
 import { readProcessTable, verifyIdentity } from './procs.mjs';
@@ -247,23 +247,23 @@ export function dependencies(cfg, rec, authority) {
     if (claim.state !== 'absent') return { reason: 'package claim active or unreadable' };
     const closure = readClosure(cfg, rec.wp);
     if (!closure || closure.state !== 'finished' || !Array.isArray(closure.run_ids) || !closure.run_ids.includes(rec.id)) return { reason: 'package closure missing or pending' };
-    // The closure receipt records the mode the package was finished in; it wins over any
-    // later mode file. Package mode requires only the 'package' gate to converge, exactly
-    // like package-mode finish ignores per-slice gates.
-    const gm = closure.gates_mode === 'package' || closure.gates_mode === 'per-slice' ? { mode: closure.gates_mode } : readGateMode(cfg, rec.wp);
+    // The finish receipt is the ONLY source of the mode: it records the mode the package was
+    // actually finished in. A legacy receipt without it is judged per-slice. Package mode
+    // requires only the 'package' gate to converge, exactly like package-mode finish.
+    const mode = closure.gates_mode === 'package' ? 'package' : 'per-slice';
     const gates = safe(path.join(cfg.stateRoot, 'gates', wpKey(rec.wp)));
     // Inspect every recorded slice, including reopened/overridden gates.
     if (fs.existsSync(gates)) for (const e of fs.readdirSync(gates, { withFileTypes: true })) {
       if (!e.isDirectory()) return { reason: 'gate inventory unreadable' };
-      if (gm.mode === 'package' && e.name !== 'package') continue;
+      if (mode === 'package' && e.name !== 'package') continue;
       const rounds = recordsIn(safe(path.join(gates, e.name)));
       if (computeGate(rounds.sort((a, b) => a.round - b.round)).decision !== 'converged') return { reason: 'unresolved acceptance gate' };
     }
     if (rows[0].disposition.startsWith('accepted')) {
-      if (gm.mode === 'package') {
+      if (mode === 'package') {
         // Every gate directory above already converged; package mode needs the 'package' one plus a clean review.
         if (!fs.existsSync(path.join(gates, 'package')) || !reviews.some((r) => samePackage(r.wp, rec.wp) && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) return { reason: 'accepted run lacks acceptance gate or independent review' };
-      } else if (!validId(rec.slice) || !fs.existsSync(path.join(gates, rec.slice.toLowerCase())) || !reviews.some((r) => (r.implementer_run === rec.id || (!r.implementer_run && r.slice === rec.slice)) && r.finished_at && r.containment === 'clean')) return { reason: 'accepted run lacks acceptance gate or independent review' };
+      } else if (!validId(rec.slice) || !fs.existsSync(path.join(gates, rec.slice.toLowerCase())) || !reviews.some((r) => (r.implementer_run === rec.id || (!r.implementer_run && r.slice === rec.slice && samePackage(r.wp, rec.wp))) && r.finished_at && r.containment === 'clean')) return { reason: 'accepted run lacks acceptance gate or independent review' };
     }
     return { finalized_at: closure.closed_at };
   }

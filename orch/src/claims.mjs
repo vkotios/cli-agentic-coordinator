@@ -18,6 +18,10 @@ import { OrchError } from './errors.mjs';
 import { nowIso, readJson } from './util.mjs';
 import { publishExclusive, readRecord } from './exclusive.mjs';
 import { setting } from './config.mjs';
+// The finish receipt (written by cleanup.mjs) is the mode of record once the claim is gone.
+// cleanup.mjs already imports this module; the cycle is safe because both sides only call
+// the other's functions at runtime, never during module evaluation.
+import { readClosedGateMode } from './cleanup.mjs';
 
 export const CLAIMANTS = ['claude-code', 'codex', 'opencode', 'vibe', 'copilot', 'muse', 'owner', 'foreman'];
 
@@ -57,6 +61,18 @@ function configuredGateMode() {
 
 const isClaimRecord = (rec) => rec !== null && typeof rec === 'object' && !Array.isArray(rec);
 
+/**
+ * The ONE shared check of a claim record against its WP: null when `rec` is a plain object
+ * whose string `wp_key` equals this WP's key, else a short reason it cannot be trusted.
+ * `readGateMode` and the refused branch of `cmdClaim` both consult it, so a foreign, array
+ * or wp_key-less record is judged identically everywhere.
+ */
+function claimRecordProblem(rec, wp) {
+  if (!isClaimRecord(rec)) return 'is not a plain object';
+  if (typeof rec.wp_key !== 'string' || rec.wp_key !== wpKey(wp)) return 'does not carry this work package\'s own wp_key';
+  return null;
+}
+
 /** The mode a claim record carries: `{ mode, source }`, or null when it carries none. */
 function modeOfClaimRecord(rec) {
   if (!isClaimRecord(rec) || !GATE_MODES.includes(rec.gates_mode)) return null;
@@ -79,7 +95,7 @@ export function readGateMode(cfg, wp) {
   }
   if (claim.state === 'ok') {
     const rec = claim.value;
-    if (!isClaimRecord(rec) || typeof rec.wp_key !== 'string' || rec.wp_key !== wpKey(wp)) {
+    if (claimRecordProblem(rec, wp)) {
       throw new OrchError(`the claim record of ${wp} is unreadable or belongs to another work package, so its gate mode cannot be established`, 'gate-mode-unreadable');
     }
     const resolved = modeOfClaimRecord(rec);
@@ -181,10 +197,11 @@ export async function cmdClaim(cfg, args, io) {
   }
   const holder = cur.state === 'ok' ? cur.value : null;
   // The refusal reports the mode the holder actually fixed at claim time. An unreadable
-  // holder carries no mode that can be reported, so the refusal says so (`null`/`unknown`)
-  // rather than dressing the configured default up as the holder's. Only a readable holder
-  // that carries no valid mode (written before the mode existed) falls back to the default.
-  const gm = holder ? modeOfClaimRecord(holder) ?? configuredGateMode() : { mode: /** @type {null} */ (null), source: 'unknown' };
+  // holder, or one that is not this WP's own claim record, carries no mode that can be
+  // reported, so the refusal says so (`null`/`unknown`) rather than dressing the configured
+  // default up as the holder's. Only a readable, matching holder that carries no valid mode
+  // (written before the mode existed) falls back to the default.
+  const gm = holder && !claimRecordProblem(holder, wp) ? modeOfClaimRecord(holder) ?? configuredGateMode() : { mode: /** @type {null} */ (null), source: 'unknown' };
   const out = {
     wp,
     claim: 'refused',
@@ -314,7 +331,10 @@ export async function cmdGateMode(cfg, args, io) {
   if (args.set !== undefined || args.reason !== undefined || args.by !== undefined) {
     throw new OrchError('the gate mode is fixed at claim time and can only be changed when finishing: orch finish <WP> --gates <mode> --reason <text>', 'bad-gates');
   }
-  const gm = readGateMode(cfg, wp);
+  // With no claim left, the finish receipt is the mode of record; only when there is no
+  // receipt either does the configured default apply (readGateMode's absent case).
+  const claim = readClaim(cfg, wp);
+  const gm = claim.state === 'absent' ? readClosedGateMode(cfg, wp) ?? readGateMode(cfg, wp) : readGateMode(cfg, wp);
   const out = { wp, mode: gm.mode, source: gm.source };
   emit(args, io, out, `${wp}: gates ${gm.mode} (${gm.source})`);
   return { ...out, exitCode: 0 };
