@@ -14,7 +14,6 @@ import path from 'node:path';
 
 /** `--print-logs` interleaves ANSI-coloured human lines with the structured ones (K1). */
 export function stripAnsi(s) {
-  // eslint-disable-next-line no-control-regex
   return String(s).replace(/\[[0-9;?]*[ -/]*[@-~]/g, '');
 }
 

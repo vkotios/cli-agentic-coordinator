@@ -473,7 +473,7 @@ function buildOfficialPrReceipt(store, plan, storedReceipt, approval) {
   });
 }
 
-async function runOrLoadPlanChecks({ store, plan, project, settings, runPlanChecks, _actor, now }) {
+async function runOrLoadPlanChecks({ store, plan, project, settings, runPlanChecks, actor: _actor, now }) {
   const cached = store.getPlanChecks(plan.id);
   if (cached && cached.headSha === plan.head_sha && typeof cached.ok === 'boolean') {
     return { ok: cached.ok, results: cached.results ?? [], fromCache: true };
