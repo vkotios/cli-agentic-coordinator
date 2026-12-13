@@ -32,7 +32,7 @@ export function sliceKey(slice) {
 }
 
 export function listWorktreeRecords(cfg) {
-  let files = [];
+  let files;
   try {
     files = fs.readdirSync(wtDir(cfg)).filter((f) => f.endsWith('.json') && !f.startsWith('.'));
   } catch {

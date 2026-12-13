@@ -120,7 +120,7 @@ function assertUntouched(store, repo, planId, itemId, ref, tip) {
 // ---- advanceRef ----------------------------------------------------------------------
 
 test('advanceRef: a linear step moves exactly that ref and no other; upper-case ids are lower-cased', (t) => {
-  const { repo, A, B } = gitSetup(t, 'adv-ok');
+  const { repo, B } = gitSetup(t, 'adv-ok');
   const ref = 'refs/heads/orch/plan/alpha-plan-0001';
   g(repo, 'update-ref', ref, B);
   const treeB = treeOf(repo, B);
@@ -155,10 +155,10 @@ test('advanceRef: every refusal is returned, not thrown, and leaves the ref unch
   // A merge commit with two parents.
   g(repo, 'checkout', '-q', '-b', 'm1', A);
   fs.writeFileSync(path.join(repo, 'm1.txt'), 'm1\n');
-  const M1 = commitAll(repo, 'm1');
+  commitAll(repo, 'm1');
   g(repo, 'checkout', '-q', '-b', 'm2', A);
   fs.writeFileSync(path.join(repo, 'm2.txt'), 'm2\n');
-  const M2 = commitAll(repo, 'm2');
+  commitAll(repo, 'm2');
   g(repo, 'checkout', '-q', 'm1');
   g(repo, 'merge', '--no-ff', '-q', 'm2', '-m', 'merge m2');
   const M = g(repo, 'rev-parse', 'HEAD').trim();

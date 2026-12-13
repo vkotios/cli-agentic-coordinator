@@ -11,7 +11,7 @@ export function controllerCommandDecision(input,policy){
   return {hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:allowed?'allow':'deny',permissionDecisionReason:allowed?'Exact approved controller step':'Only exact prepared controller step commands are permitted'}};
 }
 async function main(){
-  let decision=controllerCommandDecision({},null),raw='';
+  controllerCommandDecision({},null);let decision,raw='';
   try{
     for await(const chunk of process.stdin){raw+=chunk.toString('utf8');if(Buffer.byteLength(raw)>65536)throw Error('input-bound');}
     const file=process.env.ORCH_CONTROLLER_COMMAND_POLICY;checkedSetupPath(file);

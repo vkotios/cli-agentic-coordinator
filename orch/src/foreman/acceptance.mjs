@@ -223,7 +223,7 @@ function treeDigest(target, ctx, visited = new Set()) {
     }
     return false; // a socket, device or pipe: not something a baseline can vouch for
   };
-  let digest = null;
+  let digest;
   try {
     digest = walk(target, '') ? hash.digest('hex') : null;
   } catch {

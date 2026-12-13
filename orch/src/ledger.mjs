@@ -40,7 +40,7 @@ export function ledgerPath(cfg, args = {}) {
 
 /** Every well-formed line of the ledger; a torn or foreign line is skipped and counted. */
 export function readLedger(file, { strict = false } = {}) {
-  let text = '';
+  let text;
   try {
     text = fs.readFileSync(file, 'utf8');
   } catch (error) {

@@ -42,7 +42,7 @@ async function build(session,options){
     const configTargets=[{file,beforeHash:input.hash,afterHash:hash(encode(configMerge.next)),content:configMerge.next,changed:configMerge.changes.length>0},{file:stateFile,beforeHash:stateInput.hash,afterHash:hash(encode(stateMerge.next)),content:stateMerge.next,changed:stateMerge.changes.length>0}];
     // Existing equivalent configs stay byte-identical, including formatting.
     for(const x of configTargets)if(!x.changed)x.afterHash=x.beforeHash;
-    const binding={sessionHash:p.sessionHash,repo:p.repo,harness:p.harness,options,configTargets:configTargets.map(({content,...rest})=>rest),adoptionTargets,adoptionDiscovery:adoption?.discoverySignature??null};
+    const binding={sessionHash:p.sessionHash,repo:p.repo,harness:p.harness,options,configTargets:configTargets.map(({content:_content,...rest})=>rest),adoptionTargets,adoptionDiscovery:adoption?.discoverySignature??null};
     return {p,options,planHash:token(binding),configTargets,adoptionTargets,conflicts,configChanges:configMerge.changes,stateChanges:stateMerge.changes,adoption,readiness:roleReadiness(p,s.discovery),deferred:['Route capability profiles, authentication, model access and role qualification need explicit verification','Jev needs a complete pinned adviser policy, request/price reserves and finite provider-key checks; preferences do not enable advice'],environmentPrecedence:['ORCH_CONFIG selects this private config explicitly','Environment overrides take precedence; setup does not change them']};
 }
 function area(session,name){const root=path.join(path.resolve(session),'apply');checkedSetupPath(root,true);const dir=path.join(root,name);checkedSetupPath(dir,true);return dir;}

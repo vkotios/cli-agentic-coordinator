@@ -123,7 +123,7 @@ export function codexModelFromRollout({ events, dir, startedAtMs, sessionsDir = 
   }
   const hits = [];
   for (const f of folders) {
-    let names = [];
+    let names;
     try {
       names = fs.readdirSync(f);
     } catch {
@@ -133,7 +133,7 @@ export function codexModelFromRollout({ events, dir, startedAtMs, sessionsDir = 
   }
   if (hits.length !== 1) return none(hits.length ? `${hits.length} rollout files for thread ${id}` : `no rollout file for thread ${id} under ${sessionsDir}`);
   const file = hits[0];
-  let text = '';
+  let text;
   try {
     const st = fs.statSync(file);
     if (st.size > 64 * 1024 * 1024) return none('rollout file larger than 64 MB; not read', file);

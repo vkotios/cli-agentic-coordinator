@@ -62,7 +62,7 @@ export function canonicalJson(value) {
  * A `caseHash` property, when present (e.g. on a loaded case), is ignored, so
  * hashing a loaded case reproduces the hash it was stored with. */
 export function caseHashOf(caseObj) {
-  const { caseHash, ...rest } = caseObj || {};
+  const { caseHash: _caseHash, ...rest } = caseObj || {};
   return crypto.createHash('sha256').update(canonicalJson(rest), 'utf8').digest('hex');
 }
 
@@ -275,7 +275,7 @@ export function loadCase(id, { casesRoot } = {}) {
  */
 export function listCases({ casesRoot } = {}) {
   const root = path.resolve(casesRoot || defaultCasesRoot());
-  let entries = [];
+  let entries;
   try {
     entries = fs.readdirSync(root, { withFileTypes: true });
   } catch {

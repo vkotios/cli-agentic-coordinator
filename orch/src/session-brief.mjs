@@ -92,7 +92,7 @@ async function worktreesState(cfg, repo) {
   const deadline = Date.now() + DIRTY_BUDGET_MS;
   for (const r of listWorktreeRecords(cfg)) {
     if (!r || typeof r.repo !== 'string' || !samePath(r.repo, repo)) continue;
-    let resource = null;
+    let resource;
     try { resource = readResource(cfg, r.id); } catch { resource = null; }
     const removedAt = resource?.state === 'removed' ? resource.removed_at : r.removed_at;
     if (removedAt) continue;

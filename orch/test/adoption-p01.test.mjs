@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { cmdAdopt, GUARD_COMMAND } from '../src/adopt.mjs';
 import { parseArgs } from '../src/cli.mjs';
-import { makeCase, idFrom, orch, waitForStatus } from './helpers.mjs';
+import { makeCase, orch, waitForStatus } from './helpers.mjs';
 import { makeRepo } from './wf-helpers.mjs';
 
 const START = '<!-- orch:bootstrap:v1:start -->';

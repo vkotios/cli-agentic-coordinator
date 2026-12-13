@@ -4,7 +4,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {
@@ -209,7 +208,7 @@ test('TG: server.close() is limited to pre-worker admission/identity failure and
 
 test('TG: the keeper attaches a socket error handler INSIDE the connection callback (agy H3)', () => {
   const src = readCode('keeper.mjs');
-  const m = /server\.on\('connection', \(s\) => \{([\s\S]*?)\n  \}\);/.exec(src);
+  const m = /server\.on\('connection', \(s\) => \{([\s\S]*?)\n {2}\}\);/.exec(src);
   assert.ok(m, 'connection handler not found');
   assert.match(m[1], /s\.on\('error'/, "the socket's own error handler must be inside the callback");
   assert.match(m[1], /s\.end\(HELLO\)/, 'agy H2: `end(payload)` must be used, never write-then-destroy');

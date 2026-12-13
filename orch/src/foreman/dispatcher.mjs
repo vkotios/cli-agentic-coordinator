@@ -718,7 +718,7 @@ export class Dispatcher {
     if (pendingRepair?.state === 'started') { await park({ actor, parkTag: 'needs-input', reason: 'worker format repair launch is uncertain; inspect the original session' }, false); return; }
     if (pendingRepair?.state === 'running') {
       const recorded = readRun(this.cfg, pendingRepair.repairRun);
-      let view = null;
+      let view;
       try { view = (await this.call(['status', pendingRepair.repairRun, '--json']))?.out?.runs?.[0] ?? null; } catch { view = null; }
       if (!recorded && !view) { await park({ actor, parkTag: 'needs-input', reason: 'worker format repair run is unavailable; inspect before retry' }, false); return; }
       const status = TERMINAL_RUN.has(recorded?.status) ? recorded.status : (view?.derived_status || view?.status || recorded?.status);
@@ -995,7 +995,7 @@ export class Dispatcher {
     const check = item.spec.acceptance[failed.index - 1];
     if (!project || !check || JSON.stringify(check.argv) !== JSON.stringify(failed.argv)) return { status: 'error', error: 'failed command binding changed' };
     this.store.kvSet(key, JSON.stringify({ state: 'running', run: run.run_id, index: failed.index, argv: failed.argv }));
-    let result = { status: 'error', error: 'baseline worktree could not be created' }, wt;
+    let result, wt;
     try {
       wt = await this.call(['worktree', 'create', '--repo', project.repo, '--wp', item.id, '--slice', `baseline-${run.id}`, '--by', settings.actor, '--base', saved.identity.baseline], { expectedClaimToken: token });
       if (!wt.ok || !wt.out?.path || !wt.out?.id) throw new Error('baseline worktree creation failed');
@@ -1096,12 +1096,12 @@ export class Dispatcher {
     if (!item) return null;
     if (reviewRepoBusy(this, item)) return null;
     const actor = settings.actor;
-    let correction = null;
+    let correction;
     try { correction = JSON.parse(this.store.kvGet(`correction:${item.id}`) || 'null'); } catch { correction = { status: 'invalid' }; }
     // A manual requeue supersedes an attempt that may have retained its own claim token;
     // release only that exact recorded token so a newer replacement claim is never touched.
     if (!correction && this.store.kvGet(`manual-requeue:${item.id}`) === String(item.attempt)) {
-      let saved = null;
+      let saved;
       try { saved = JSON.parse(this.store.kvGet(`manual-requeue-claim:${item.id}`) || 'null'); } catch { saved = null; }
       if (saved?.attempt === item.attempt && typeof saved.token === 'string' && saved.token) {
         await this.releaseBoundClaim(item, settings, saved.token);
@@ -1258,7 +1258,7 @@ export class Dispatcher {
       const claim = readClaim(this.cfg, wp);
       const review = this.store.q('SELECT * FROM reviews WHERE item = ? ORDER BY round DESC LIMIT 1').get(item.id);
       const acceptance = correction?.kind === 'acceptance' ? JSON.parse(this.store.kvGet(`acceptance-run:${correction.runId}`) || 'null') : null;
-      let restored = null;
+      let restored;
       try { restored = JSON.parse(this.store.kvGet(`accepted-restore:${item.id}`) || 'null'); } catch { restored = null; }
       // An advice revert binds the correction to the restored snapshot while the reviews
       // row keeps the pre-revert evidence; the restore record is the binding authority.

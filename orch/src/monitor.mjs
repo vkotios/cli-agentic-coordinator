@@ -16,7 +16,6 @@
 //
 // Usage: node monitor.mjs --state-root <root> --id <runId> --run-dir <dir>
 import fs from 'node:fs';
-import path from 'node:path';
 import { loadConfig } from './config.mjs';
 import { paths, readRun, writeRun, appendMonitorEvent, TERMINAL, keeperFacts } from './store.mjs';
 import { getAdapter } from './adapters/index.mjs';

@@ -31,7 +31,7 @@ export async function collectSubscription(req,profile,credential,{fetchImpl=fetc
       if(response.status!==200 || !response.body)fail();
       const reader=response.body.getReader();let bytes=0;const chunks=[];
       try {for(;;){const r=await bounded(reader.read());if(r.done)break;bytes+=r.value.byteLength;if(bytes>1048576)fail();chunks.push(r.value);}}
-      finally {try {await bounded(reader.cancel());}catch{}reader.releaseLock();}
+      finally {try {await bounded(reader.cancel());}catch{/* best effort */}reader.releaseLock();}
       return object(JSON.parse(Buffer.concat(chunks).toString('utf8')));
     };
     let windows;

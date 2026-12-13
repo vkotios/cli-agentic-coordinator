@@ -151,7 +151,7 @@ async function api(url, { method = 'GET', body, signal } = {}) {
     staleErr.name = 'AbortError';
     throw staleErr;
   }
-  let data = null;
+  let data;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
   if (!res.ok) {
     const msg = (data && typeof data === 'object' && (data.error || data.message)) || `${res.status} ${res.statusText}`;
@@ -930,7 +930,7 @@ async function renderWorktrees(signal, { refreshGit = false } = {}) {
       clearTimeout(wtRefreshAfterCleanupTimer);
       wtRefreshAfterCleanupTimer = setTimeout(async () => {
         for (let i = 0; i < 30; i++) {
-          let j = null;
+          let j;
           try { j = await api(`/api/jobs/${encodeURIComponent(job.id)}`); } catch { break; }
           if (j && ['done', 'failed'].includes(j.state)) break;
           await new Promise((res) => setTimeout(res, 2000));

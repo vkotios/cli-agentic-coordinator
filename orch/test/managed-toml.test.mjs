@@ -40,7 +40,7 @@ test('managed toml: owner content is preserved byte for byte and the block is ap
 });
 
 test('managed toml: a BOM is kept and CRLF files get a CRLF block', () => {
-  const owner = `﻿${OTHER.replace(/\n/g, '\r\n')}\r\n`;
+  const owner = `\uFEFF${OTHER.replace(/\n/g, '\r\n')}\r\n`;
   const r = planManagedToml(owner, BODY);
   assert.ok(r.content.startsWith(owner));
   assert.ok(r.content.endsWith(block().replace(/\n/g, '\r\n')));

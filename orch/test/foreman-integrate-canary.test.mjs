@@ -350,7 +350,7 @@ test('canary 3c: an acceptance command that exceeds its explicit per-check timeo
 
 test('canary 4a: a crash after the ref moved and before the store recorded is reconciled from the actual ref and never re-applied', { timeout: 150000 }, async (t) => {
   const fx = baseSetup(t, 'crash-moved');
-  const { planId, ids, ref } = makePlan(fx, [
+  const { planId, ref } = makePlan(fx, [
     { id: 'a', ...baseItem({ allowlist: ['a.mjs'] }) },
   ], 'g1');
   const { itemId, S } = pendingItem(fx, 'a', 'snap-a', { 'a.txt': 'changed\n' });
@@ -376,7 +376,7 @@ test('canary 4a: a crash after the ref moved and before the store recorded is re
 
 test('canary 4b: a preparing row whose ref never moved is abandoned and the item is retried', { timeout: 150000 }, async (t) => {
   const fx = baseSetup(t, 'crash-still');
-  const { planId, ids, ref } = makePlan(fx, [
+  const { planId, ref } = makePlan(fx, [
     { id: 'a', ...baseItem({ allowlist: ['a.mjs'] }) },
   ], 'g1');
   const { itemId, S } = pendingItem(fx, 'a', 'snap-a', { 'a.txt': 'changed\n' });
@@ -463,7 +463,7 @@ test('canary 6: a claim held by another actor makes the seam unavailable - no pa
 
 test('canary 6b: a paused Foreman and integratePlanItems false leave pending items untouched while recovery still runs', { timeout: 150000 }, async (t) => {
   const fx = baseSetup(t, 'switches');
-  const { planId, ids } = makePlan(fx, [
+  const { planId } = makePlan(fx, [
     { id: 'a', ...baseItem({ allowlist: ['a.mjs'] }) },
   ], 'g1');
   const { itemId } = pendingItem(fx, 'a', 'snap-a', { 'a.txt': 'changed\n' });
@@ -530,7 +530,7 @@ test('canary 7: a stale seam scratch record with a real leftover worktree and cl
 
 test('canary 8: a plan abandoned while the seam runs - the ref never moves, no row is written, and the cleanup invariants hold', { timeout: 150000 }, async (t) => {
   const fx = baseSetup(t, 'abandon');
-  const { planId, ids, ref } = makePlan(fx, [
+  const { planId, ref } = makePlan(fx, [
     { id: 'a', ...baseItem({ allowlist: ['a.mjs'] }) },
   ], 'g1');
   const { itemId } = pendingItem(fx, 'a', 'snap-a', { 'a.txt': 'changed\n' });
