@@ -106,7 +106,7 @@ function reviewsOf(cfg, runId) {
  * (`implementer_run === run.id`) always does. A run-less review (`implementer_run` null)
  * covers the run only when it reviewed the SAME slice of the SAME work package IN THE SAME
  * REPOSITORY: the run's directory must live inside the repository the review was made of
- * (`source_repo`), so a same-named slice in a different checkout never counts. A review
+ * (a nonempty string `source_repo`), so a same-named slice in a different checkout never counts. A review
  * that names a DIFFERENT run never covers this one.
  * @param {any} review a review evidence record
  * @param {any} run a run record (`id`, `wp`, `slice`, `dir`, optional `dir_real`)
@@ -120,6 +120,8 @@ export function reviewCoversRun(review, run) {
     && review.slice.toLowerCase() === run.slice.toLowerCase()
     && !!review.wp && !!run.wp
     && wpKey(review.wp) === wpKey(run.wp)
+    && typeof review.source_repo === 'string' && review.source_repo !== ''
+    && typeof (run.dir_real || run.dir) === 'string'
     && isInside(run.dir_real || run.dir, review.source_repo);
 }
 

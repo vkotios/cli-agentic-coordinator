@@ -634,6 +634,11 @@ test('G3: retirement reads the mode off the finish receipt, not off any claim', 
   unconvergedRound(c, 'WP-E3', 's1');
   craftReview(c, { id: 'rv-e', wp: 'WP-E3', finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
   assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'the receipt says package, so the unconverged per-slice gate does not apply');
+  const staleDir = path.join(c.stateRoot, 'gate-modes');
+  fs.mkdirSync(staleDir, { recursive: true });
+  fs.writeFileSync(path.join(staleDir, 'wp-e3.json'), JSON.stringify({ mode: 'package' }));
+  closureWrite(c, 'WP-E3', { wp: 'WP-E3', state: 'finished', closed_at: '2026-01-01T00:00:00.000Z', run_ids: [rec.id], claim_token: 'tok', gates_mode: 'per-slice' });
+  assert.match(dependencies(cfg, rec, authority).reason, /unresolved acceptance gate/, 'the per-slice receipt overrides the stale package mode');
 });
 
 /* ------------------------------------------------------------- H2 tests -- */
@@ -907,6 +912,9 @@ test('H3: a run-less review covers a run only from the reviewed repository (fini
   craftReview(c, { id: 'rv-slice', ...clean, slice: 's2', source_repo: c.base });
   await lacks('a review of another slice does not cover the run');
   fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-slice.json'));
+  craftReview(c, { id: 'rv-array', ...clean, source_repo: [c.base] });
+  await lacks('an array source_repo does not cover the run');
+  fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-array.json'));
   // Same wp, same slice, source_repo containing the run's directory: covers.
   craftReview(c, { id: 'rv-ok', ...clean, source_repo: c.base });
   const r = await orch(['finish', 'WP-H3F', '--by', 'owner', '--json'], c.env);
@@ -946,6 +954,9 @@ test('H3: a run-less review covers a run only from the reviewed repository (reti
   craftReview(c, { id: 'rv-slice', ...clean, slice: 's2', source_repo: c.base });
   lacks('a review of another slice does not cover the run');
   fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-slice.json'));
+  craftReview(c, { id: 'rv-array', ...clean, source_repo: [c.base] });
+  lacks('an array source_repo does not cover the run');
+  fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-array.json'));
   // Same wp, same slice, source_repo containing the run's directory: covers.
   craftReview(c, { id: 'rv-ok', ...clean, source_repo: c.base });
   assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'a same-repository run-less review covers the run');
@@ -1026,9 +1037,11 @@ test('H3: a refused claim against a holder with an invalid gates_mode reports nu
     const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
     rec.gates_mode = value;
     fs.writeFileSync(file, JSON.stringify(rec));
+    const before = fs.readFileSync(file);
     const refused = await orch(['claim', 'WP-RBM', '--by', 'codex', '--json'], c.env);
     assert.equal(refused.code, 3, refused.stderr);
     assert.deepEqual([j(refused).gates_mode, j(refused).gates_source], [null, 'unknown'], name);
+    assert.deepEqual(fs.readFileSync(file), before, name);
   }
 });
 
