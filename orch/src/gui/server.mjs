@@ -20,7 +20,7 @@ import { laneOccupancy } from '../commands.mjs';
 import { paths } from '../store.mjs';
 import { evidenceIdsAsync, readArchivedAsync, readDocumentAsync } from '../archive.mjs';
 import { resourceFile } from '../resources.mjs';
-import { hardenedGitPrefix, hardenedGitEnv } from '../foreman/git.mjs';
+import { hardenedGitEnv } from '../foreman/git.mjs';
 import { git, splitZ } from '../git.mjs';
 import { Store } from '../foreman/store.mjs';
 import { makeCall } from '../foreman/engine.mjs';
@@ -451,7 +451,7 @@ export async function startGui(options = {}) {
     return job;
   }
 
-  const itemView = ({ spec, ...rest }) => rest;
+  const itemView = ({ spec: _spec, ...rest }) => rest;
 
   // ---- the API --------------------------------------------------------------------------------
 
@@ -953,7 +953,7 @@ export async function startGui(options = {}) {
       // A lockout that began while the body was arriving still applies.
       const waitNow = sessions.blocked(ip);
       if (waitNow) { sessions.endLogin(ip); return send(res, 429, { error: `too many attempts; try again in ${waitNow} s` }, { 'Retry-After': String(waitNow) }); }
-      let good = false;
+      let good;
       try {
         good = await verifyPassword(cfg.stateRoot, body.password);
       } finally {

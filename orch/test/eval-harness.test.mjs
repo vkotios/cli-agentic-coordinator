@@ -53,7 +53,7 @@ function makeGitRepo(t) {
 function writeCase(casesRoot, caseObj) {
   const dir = path.join(casesRoot, caseObj.id);
   fs.mkdirSync(dir, { recursive: true });
-  const { caseHash, ...raw } = caseObj;
+  const { caseHash: _caseHash, ...raw } = caseObj;
   fs.writeFileSync(path.join(dir, 'case.json'), JSON.stringify(raw, null, 2) + '\n');
   return dir;
 }

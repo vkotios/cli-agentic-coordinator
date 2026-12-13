@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { KIT, ORCH_BIN, makeCase, orch, idFrom, keeperLines, waitFor } from './helpers.mjs';
-import { makeRepo, g } from './wf-helpers.mjs';
+import { makeRepo } from './wf-helpers.mjs';
 
 const ROOT = path.resolve(KIT, '..');
 const GUARD = path.join(ROOT, 'hooks', 'guard.mjs');

@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, ensureDirs } from './config.mjs';
-import { paths, readRun, writeRun, listRuns, listRunIds, TERMINAL, keeperFacts } from './store.mjs';
+import { paths, readRun, writeRun, listRunIds, TERMINAL, keeperFacts } from './store.mjs';
 import { getAdapter, PUBLIC_ADAPTERS } from './adapters/index.mjs';
 import { assertModelPermitted } from './models.mjs';
 import { OrchError } from './errors.mjs';
@@ -204,7 +204,7 @@ async function runLocked(args, io, opts) {
   }
 
   // `dir_real` is resolved ONCE, here, and stored (v3 §5).
-  let dirReal = dir;
+  let dirReal;
   try {
     dirReal = String(fs.realpathSync.native(dir)).replace(/[\\/]+$/, '');
   } catch {
@@ -926,7 +926,7 @@ export async function cmdWaitLane(args, io = console) {
     return probes;
   };
   const holders = (ms) => Promise.all(scopes.map((s) => withDeadline(() => readJsonAsync(s.holderFile, null), ms, null)));
-  let last = null;
+  let last;
   for (;;) {
     dl.at('probe lane pipe');
     last = await probeAll();

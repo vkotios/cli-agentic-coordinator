@@ -31,7 +31,7 @@ import { readEvidence, listReviewEvidence } from './archive.mjs';
 import { beginReviewMetadata, confirmReviewMetadata } from './metadata.mjs';
 import { OrchError } from './errors.mjs';
 import { loadConfig, setting, localAppData } from './config.mjs';
-import { nowIso, readJson, writeJsonAtomic, readTailLines, sleep, newRunId } from './util.mjs';
+import { nowIso, writeJsonAtomic, readTailLines, sleep, newRunId } from './util.mjs';
 import { git, gitOk, splitZ, resolveCommit, worktreeList, samePath, isInside, topLevel } from './git.mjs';
 import { requireClaim } from './claims.mjs';
 import { paths, readRun, keeperFacts, TERMINAL } from './store.mjs';
@@ -163,7 +163,7 @@ async function adminFingerprint(source) {
     lines.push(`${rel.replace(/\\/g, '/')} ${sha256File(abs) ?? 'unreadable'}`);
   };
   const walk = (rel) => {
-    let entries = [];
+    let entries;
     try {
       entries = fs.readdirSync(path.join(common, rel), { withFileTypes: true });
     } catch {

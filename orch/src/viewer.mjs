@@ -71,7 +71,7 @@ export async function openViewer({ logPath, pidFile, title, timeoutMs = 10000 })
   const errors = [];
   for (const a of attempts) {
     let spawnError = null;
-    let child = null;
+    let child;
     try {
       child = spawn(a.file, a.args, { detached: true, stdio: 'ignore', shell: false, windowsHide: false });
       // MUST be attached before any await: an unhandled 'error' event kills the process.

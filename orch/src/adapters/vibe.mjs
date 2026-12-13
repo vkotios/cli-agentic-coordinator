@@ -221,10 +221,6 @@ export function mergeVibeConfig(existing, { alias, name, provider, thinking = nu
   return out.join('\n');
 }
 
-function escapeRe(s) {
-  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 /**
  * The model a vibe session actually used, from its meta.json.
  *

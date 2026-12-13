@@ -13,7 +13,6 @@
 // No tier re-ranking or ladder selection lives here: the owner sets the ladder.
 import fs from 'node:fs';
 import path from 'node:path';
-import { OrchError } from '../errors.mjs';
 import { loadConfig } from '../config.mjs';
 import { nowIso } from '../util.mjs';
 
@@ -51,7 +50,7 @@ function readRecord(file) {
 export function listEvalRuns(cfg, opts = {}) {
   const { caseId } = opts;
   const dir = evalRunsDir(cfg);
-  let files = [];
+  let files;
   try {
     files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
   } catch {

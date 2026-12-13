@@ -387,7 +387,7 @@ async function cancelAbandonedReviews(d, settings) {
     for (const { repairRun } of repairs) {
       if (!await cancel(repairRun)) continue sweep;
       const recorded = readRun(d.cfg, repairRun);
-      let view = null;
+      let view;
       try { view = (await d.call(['status', repairRun, '--json']))?.out?.runs?.[0] ?? null; } catch { view = null; }
       // A repair run that vanished or ignores cancellation would otherwise keep the
       // request pending forever: count a failure so the bounded give-up parks the item.
@@ -478,7 +478,7 @@ export async function reconcileReviews(d, settings) {
     }
     if (pendingRepair?.state === 'running') {
       const recorded = readRun(d.cfg, pendingRepair.repairRun);
-      let view = null;
+      let view;
       try { view = (await d.call(['status', pendingRepair.repairRun, '--json']))?.out?.runs?.[0] ?? null; } catch { view = null; }
       if (!recorded && !view) { d.store.transition(item.id, 'parked', { actor: settings.actor, parkTag: 'needs-input', reason: 'review format repair run is unavailable; inspect before cleanup' }); continue; }
       const status = TERMINAL.has(recorded?.status) ? recorded.status : (view?.derived_status || view?.status || recorded?.status);

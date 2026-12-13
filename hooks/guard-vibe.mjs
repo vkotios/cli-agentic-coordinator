@@ -52,7 +52,7 @@ async function main() {
   for await (const chunk of process.stdin) raw += chunk;
   let input;
   try {
-    input = JSON.parse(raw.replace(/^﻿/, ''));
+    input = JSON.parse(raw.replace(/^\uFEFF/, ''));
   } catch (e) {
     process.stderr.write(`guard-vibe: unreadable input: ${(e && e.message) || e}\n`);
     process.exitCode = 1;

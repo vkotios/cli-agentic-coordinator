@@ -99,7 +99,7 @@ export async function oneRequest({ gateway, model, maxTokens, timeoutS, fetchImp
     signal: AbortSignal.timeout(timeoutS * 1000),
   });
   const wall = (performance.now() - t0) / 1000;
-  let j = {};
+  let j;
   try {
     j = await res.json();
   } catch {

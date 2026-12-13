@@ -26,6 +26,6 @@ async function main(){
   if(!Number.isInteger(child.pid)){const outcome=await closed;if(!spawned&&outcome.error){stage='spawn-refused';throw Error('Native process refused before spawn');}throw Error('Native process identity uncertain');}
   stage='controller-identity';const createdAt=await ownChildCreationTime(child.pid);write('launch.json',{offerHash:id,exe:p.binding.exe,pid:child.pid,createdAt,runnerPid:process.pid,runnerCreatedAt,profile:p.profile,workdir:r.workdir,instructionsHash:r.instructionsHash,authSource:spec.authSource,apiOverridesRemoved:true,intervened:false,startedAt});
   stage='completion';write('exit.json',{...await closed,endedAt:new Date().toISOString()});
- }catch{if(dir)try{write('runner-error.json',{offerHash:id,runnerPid:process.pid,runnerCreatedAt:runnerCreatedAt??null,stage,state:['spawn','controller-identity','completion'].includes(stage)?'uncertain':'preflight-refused',automaticRetries:0,at:new Date().toISOString()});}catch{}process.exitCode=2;}
+ }catch{if(dir)try{write('runner-error.json',{offerHash:id,runnerPid:process.pid,runnerCreatedAt:runnerCreatedAt??null,stage,state:['spawn','controller-identity','completion'].includes(stage)?'uncertain':'preflight-refused',automaticRetries:0,at:new Date().toISOString()});}catch{/* best effort */}process.exitCode=2;}
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url))await main();
