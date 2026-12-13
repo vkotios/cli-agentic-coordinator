@@ -56,7 +56,7 @@ async function jsonResponse(url,options,fetchImpl,signal){
   const reader=response.body?.getReader();if(!reader)throw new Error('invalid-response');
   const chunks=[];let size=0;
   try{while(true){const item=await abortable(reader.read(),signal);if(item.done)break;size+=item.value.byteLength;if(size>MAX_BYTES)throw new Error('response-too-large');chunks.push(Buffer.from(item.value));}return JSON.parse(Buffer.concat(chunks).toString('utf8'));}
-  catch(e){void reader.cancel().catch(()=>{});if(e.message==='response-too-large')throw e;throw new Error('invalid-response');}
+  catch(e){void reader.cancel().catch(()=>{});if(e.message==='response-too-large')throw e;throw new Error('invalid-response',{cause:e});}
 }
 export function buildAdviceRequest(policy,decision,profiles){
   const criteria=Object.fromEntries(profiles.map((p,i)=>['c'+(i+1),{classes:p.supports.classes,risks:p.supports.risks,contextTokens:p.supports.contextTokens,toolCount:p.supports.tools.length,modalities:p.supports.modalities,costRank:p.costRank,latencyRank:p.latencyRank}]));

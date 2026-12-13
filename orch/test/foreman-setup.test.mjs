@@ -177,7 +177,7 @@ test('dispatcher: a failing, timing-out or unrunnable setup parks the item as se
   assert.equal(store.events({ item: failing.id }).find((e) => e.kind === 'setup').data.status, 'fail');
   // a claim left behind would block a retry
   const claims = await makeCall(c.stateRoot)(['claims']);
-  assert.equal((Array.isArray(claims.out) ? claims.out : claims.out?.claims).length, 0, 'the claim was released');
+  assert.equal((Array.isArray(claims.out) ? claims.out : claims.out.claims).length, 0, 'the claim was released');
 
   setProjectSetup(store, 'alpha', ['node', '-e', 'setTimeout(()=>{},20000)'], 2, 'test');
   const slow = enqueueLegacyFixture(store, item({ title: 'setup hangs' }), 'test');
@@ -302,7 +302,7 @@ test('acceptance: what cannot be hashed within the budget is refused when record
   fs.writeFileSync(path.join(dir, 'node_modules', 'big.bin'), Buffer.alloc(4096, 7));
   const refused = snapshotIgnored(dir, { maxBytes: 1024 });
   assert.equal(refused.ok, false);
-  assert.match(refused.error, /node_modules[\/]big\.bin.*cannot be recorded/);
+  assert.match(refused.error, /node_modules[/]big\.bin.*cannot be recorded/);
   const snap = snapshotIgnored(dir);
   assert.equal(snap.ok, true);
   // a verify-time budget smaller than what the baseline needs: nothing is hashed past it, and the rest is offending

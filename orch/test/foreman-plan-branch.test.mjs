@@ -315,7 +315,7 @@ test('ensurePlanBranch: a local-ahead base and a diverged base fail with no ref 
     const { repo, store, A, project, delivery } = pbSetup(t, 'local-ahead');
     const res = livePlan(store);
     fs.writeFileSync(path.join(repo, 'c.txt'), 'three\n');
-    const B = commitAll(repo, 'local'); // main = B, the remote tip is A
+    commitAll(repo, 'local'); // main = B, the remote tip is A
     const before = snapshotRefs(repo);
     const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test' });
     assert.equal(result.ok, false);
@@ -328,7 +328,7 @@ test('ensurePlanBranch: a local-ahead base and a diverged base fail with no ref 
     const { repo, store, A, project, delivery } = pbSetup(t, 'diverged');
     const res = livePlan(store);
     fs.writeFileSync(path.join(repo, 'c.txt'), 'three\n');
-    const B = commitAll(repo, 'local'); // main = B
+    commitAll(repo, 'local'); // main = B
     const treeA = g(repo, 'rev-parse', `${A}^{tree}`).trim();
     const C = g(repo, 'commit-tree', treeA, '-p', A, '-m', 'diverged').trim(); // a sibling of B
     const before = snapshotRefs(repo);
@@ -352,7 +352,7 @@ test('ensurePlanBranch: fetch failures, bad shas and an invalid remote each fail
     ['sha not present locally', async () => ({ ok: true, sha: 'c'.repeat(40) }), /not present/],
   ];
   for (const [name, fetchBase, pattern] of cases) {
-    const { repo, store, A, project, delivery } = pbSetup(t, `fetch-${name.replace(/\W+/g, '-')}`);
+    const { repo, store, project, delivery } = pbSetup(t, `fetch-${name.replace(/\W+/g, '-')}`);
     const res = livePlan(store);
     const before = snapshotRefs(repo);
     const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase, actor: 'test' });
@@ -365,7 +365,7 @@ test('ensurePlanBranch: fetch failures, bad shas and an invalid remote each fail
   }
   // An upper-case sha from the fetch is lower-cased and accepted when the object is present.
   {
-    const { repo, store, A, project, delivery } = pbSetup(t, 'fetch-uppercase');
+    const { store, A, project, delivery } = pbSetup(t, 'fetch-uppercase');
     const res = livePlan(store);
     const result = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A.toUpperCase()), actor: 'test' });
     assert.deepEqual(result, { ok: true, sha: A, created: true });
@@ -373,7 +373,7 @@ test('ensurePlanBranch: fetch failures, bad shas and an invalid remote each fail
   }
   // An invalid remote fails before the fetch is ever called.
   {
-    const { repo, store, A, project, delivery } = pbSetup(t, 'bad-remote');
+    const { store, A, project, delivery } = pbSetup(t, 'bad-remote');
     const res = livePlan(store);
     let called = 0;
     const fetchBase = async () => { called++; return { ok: true, sha: A }; };
@@ -660,7 +660,7 @@ test('ensurePlanBranch: a full refs/heads/... default branch works like the shor
 });
 
 test('ensurePlanBranch: a crash between recording the branch and finishing its delivery row is healed on the next call', async (t) => {
-  const { repo, store, A, project, delivery } = pbSetup(t, 'crash-heal');
+  const { store, A, project, delivery } = pbSetup(t, 'crash-heal');
   const res = livePlan(store);
   const ref = planBranchRef(res.plan.id);
   const first = await ensurePlanBranch({ store, planId: res.plan.id, project, delivery, fetchBase: fetchReturning(A), actor: 'test' });

@@ -949,7 +949,7 @@ test('a no-such-review with a stored reviewer run clears the request once the ca
 });
 
 test('a no-such-review without a stored reviewer run clears the request without a cancel', async (t) => {
-  const { c, store, item, row, options } = await setupRequeuedReview(t, 'review-cancel-no-such-review-no-run');
+  const { store, row, options } = await setupRequeuedReview(t, 'review-cancel-no-such-review-no-run');
   store.kvDelete(`review-run:${row.id}`);
   const calls = [];
   const dispatcher = new Dispatcher(options(async (argv, opts) => {
@@ -1019,7 +1019,7 @@ test('a reviewer that already ended is closed without a cancel, and an archived 
   second.store.transition(second.item.id, 'archived', { actor: 'foreman' });
   assert.equal(second.store.getItem(second.item.id).state, 'archived');
   const movedCalls = [];
-  const movedCall = async (argv, opts) => { movedCalls.push(argv.join(' ')); throw new Error(`unexpected call ${argv[0]}`); };
+  const movedCall = async (argv, _opts) => { movedCalls.push(argv.join(' ')); throw new Error(`unexpected call ${argv[0]}`); };
   const moved = new Dispatcher(second.options(movedCall));
   await reconcileReviews(moved, moved.settings);
   assert.deepEqual(movedCalls, []);

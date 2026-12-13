@@ -276,7 +276,7 @@ export async function cmdRelease(cfg, args, io) {
   if (holder && (!taken || taken.token !== holder.token)) {
     // A different claim replaced the one we judged between our read and our rename.
     // Put it back; if that fails, say so loudly instead of guessing.
-    let restored = false;
+    let restored;
     try {
       fs.linkSync(aside, file);
       fs.unlinkSync(aside);

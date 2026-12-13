@@ -217,9 +217,8 @@ async function createThrowawayWorktree(cfg, repo, baseSha, evalRunId) {
 }
 
 async function removeThrowawayWorktree(repo, dir) {
-  let removed = false;
-  const rm = await git(['worktree', 'remove', '--force', dir], { cwd: repo, timeoutMs: 120000 });
-  if (rm.ok) removed = true;
+  let removed;
+  await git(['worktree', 'remove', '--force', dir], { cwd: repo, timeoutMs: 120000 });
   await git(['worktree', 'prune'], { cwd: repo });
   if (fs.existsSync(dir)) {
     try {
@@ -411,7 +410,7 @@ export async function runReviewer(ctx, implRunId, reviewRef = ctx.baseSha) {
   if (!reviewerRunId) {
     return { completed: false, usage: makeUsage(), reviewId, error: 'orch review finished without a reviewer run id' };
   }
-  let reviewText = '';
+  let reviewText;
   try {
     reviewText = extractFinalMessage(ctx.reviewRoute.cli, fs.readFileSync(paths(ctx.cfg, reviewerRunId).stdout, 'utf8'));
   } catch {

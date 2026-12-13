@@ -91,7 +91,7 @@ test('P03c: re-enrollment validates sealed state identity across device changes'
   const f = fixture(t, 'p03c-reenroll-device'); await transcripts(f); await seal(f);
   const cfg = loadConfig(f.c.stateRoot), file = path.join(f.c.stateRoot, 'retention', 'sealed', 'run', f.id + '.json');
   const doc = JSON.parse(fs.readFileSync(file, 'utf8')), original = doc.state_identity;
-  const save = (part) => { doc.state_identity = incrementStamp(original, part); const { seal_sha256, ...body } = doc; doc.seal_sha256 = digest(JSON.stringify(body)); fs.writeFileSync(file, JSON.stringify(doc)); };
+  const save = (part) => { doc.state_identity = incrementStamp(original, part); const { seal_sha256: _seal_sha256, ...body } = doc; doc.seal_sha256 = digest(JSON.stringify(body)); fs.writeFileSync(file, JSON.stringify(doc)); };
   save(0); const before = fs.readFileSync(file);
   assert.deepEqual(await enrollMetadata(cfg, { enroll: f.id, by: 'another', reason: 'fixture' }), { id: f.id, kind: 'run', state: 'enrolled', by: 'owner' });
   assert.deepEqual(fs.readFileSync(file), before);
@@ -139,7 +139,7 @@ test('P03c: sealed device changes retire without rewriting seal; inode and birth
     doc.original.identity = incrementStamp(doc.original.identity, 0);
     for (const group of [doc.files, doc.controls, doc.data.source_files, doc.data.control_files]) for (const value of Object.values(group)) value.identity = incrementStamp(value.identity, 0);
     if (part) doc.files['run.json'].identity = incrementStamp(doc.files['run.json'].identity, part);
-    const { seal_sha256, ...body } = doc; doc.seal_sha256 = digest(JSON.stringify(body));
+    const { seal_sha256: _seal_sha256, ...body } = doc; doc.seal_sha256 = digest(JSON.stringify(body));
     fs.writeFileSync(file, JSON.stringify(doc)); const before = fs.readFileSync(file);
     const r = await collect(f);
     if (!part) { assert.equal(json(r).runs[0].state, 'collected', r.stdout); assert.equal(fs.existsSync(f.dir), false); }

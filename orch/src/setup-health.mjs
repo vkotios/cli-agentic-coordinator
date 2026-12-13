@@ -26,7 +26,6 @@ const fail=()=>{throw new OrchError('Use setup health with a complete session an
 const equal=isDeepStrictEqual;
 function input(file){const x=readSetupInput(file,{max:MAX}).raw;if(!x||typeof x!=='object'||Array.isArray(x))fail();return x;}
 function reference(value,repo,session){const file=path.resolve(localPath(value,repo));if(isInside(file,session))fail();return file;}
-function existing(file){try{checkedSetupPath(file);return true;}catch{return false;}}
 // Discovery only inspects executable files, never runs the harness or login commands.
 export function discoverExecutables(config,base){return Object.fromEntries(HARNESSES.map(h=>{
   const override=process.env[`ORCH_${h.toUpperCase()}_EXE`]||config.exe?.[h];
