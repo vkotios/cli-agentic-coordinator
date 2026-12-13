@@ -7,7 +7,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { parseArgs } from '../bin/orch.mjs';
-import { verifyIdentity, normalizeCreationTime, descendantsOf, processGone } from '../src/procs.mjs';
+import { verifyIdentity, normalizeCreationTime, descendantsOf, processGone, processGoneSince } from '../src/procs.mjs';
 import * as processEvidence from '../src/procs.mjs';
 import {quiescent} from '../src/retention.mjs';
 import { deriveStatus, protocolErrorText, WRONG_DIRECTORY_NOTE, DIRECTORY_UNVERIFIED_NOTE } from '../src/statusrules.mjs';
@@ -112,6 +112,24 @@ test('T-identity: the reuse confirmation boundary is exactly 5000 ms of wall-clo
   assert.equal(at.verdict, 'mismatch');
   assert.equal(at.reuse_confirmed, true, 'a holder exactly 5000 ms later is a confirmed reuse');
   assert.equal(processGone(at), true);
+});
+
+test('T-identity: processGoneSince adds a wall-clock-after-write rule to the gone test', () => {
+  const table = [
+    { pid: 10, ppid: 1, name: 'a.exe', createdAt: 'ms:6000' },
+    { pid: 11, ppid: 1, name: 'b.exe', createdAt: 'ms:5999' },
+    { pid: 12, ppid: 1, name: 'c.exe', createdAt: 'ms:1000' },
+    { pid: 13, ppid: 1, name: 'd.exe', createdAt: 'ms:1001' },
+  ];
+  assert.equal(processGoneSince(verifyIdentity(99, 'ms:1000', table), 0), true, 'a gone pid is gone regardless of the write time');
+  assert.equal(processGoneSince({ verdict: 'mismatch', reason: 'boot-changed' }, 0), true, 'a boot change is gone regardless of the write time');
+  assert.equal(processGoneSince(verifyIdentity(12, 'ms:1000', table), 0), false, 'a match is never gone');
+  assert.equal(processGoneSince(verifyIdentity(13, 'ms:1000', table), 0), false, 'an unconfirmed pid reuse is not gone even with a write time');
+  assert.equal(processGoneSince(verifyIdentity(10, null, table), 1000), true, 'a holder created 5000 ms after the file was written cannot be its author');
+  assert.equal(processGoneSince(verifyIdentity(11, null, table), 1000), false, 'a holder only 4999 ms after the write stays uncertain');
+  assert.equal(processGoneSince(verifyIdentity(10, null, table), NaN), false, 'an unknown write time cannot confirm the reuse');
+  const nativeTable = [{ pid: 20, ppid: 1, name: 'e.exe', createdAt: 'linux:00000000-0000-4000-8000-000000000001:123:6000' }];
+  assert.equal(processGoneSince(verifyIdentity(20, null, nativeTable), 1000), false, 'a non-wall-clock holder cannot be judged against a wall-clock write time');
 });
 
 test('normalizeCreationTime accepts the CIM /Date(n)/ form, ISO strings and numbers', () => {

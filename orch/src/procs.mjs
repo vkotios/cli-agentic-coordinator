@@ -348,6 +348,20 @@ export function processGone(identity) {
   return identity.verdict === 'gone' || (identity.verdict === 'mismatch' && (identity.reason === 'boot-changed' || identity.reuse_confirmed === true));
 }
 
+/**
+ * Like `processGone`, but a pid whose creation time was never recorded may still be judged gone when the
+ * process now holding it was created after the record was last written: a later birth cannot be its author.
+ * @param {{verdict:string, reason?:string, found?:any, reuse_confirmed?:boolean}} identity
+ * @param {number} writtenAtMs wall-clock last-write time of the record, or NaN when unknown
+ * @returns {boolean}
+ */
+export function processGoneSince(identity, writtenAtMs) {
+  if (processGone(identity)) return true;
+  if (identity.verdict !== 'unknown' || identity.reason !== 'no-creation-time-recorded' || !Number.isFinite(writtenAtMs)) return false;
+  const held = creationPoint(normalizeCreationTime(identity.found?.createdAt));
+  return held?.kind === 'wall' && held.value >= writtenAtMs + REUSE_MIN_MS;
+}
+
 /** Creation times for a set of pids, as `{pid: createdAt|null}`; `null` table => `{}`. */
 export async function creationTimesOf(pids, { deadlineMs = 5000 } = {}) {
   const table = await readProcessTable({ deadlineMs, pids });

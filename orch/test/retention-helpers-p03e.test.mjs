@@ -10,6 +10,7 @@ import { EventEmitter } from 'node:events';
 import { makeCase } from './helpers.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { cmdMaintain, quiescent } from '../src/retention.mjs';
+import { reconcileHelpers } from '../src/helper-reconciliation.mjs';
 import { dependentRunBlock } from '../src/resources.mjs';
 import { readArchived } from '../src/archive.mjs';
 import { ownChildCreationTime } from '../src/procs.mjs';
@@ -187,6 +188,29 @@ test('P03e: retention quiescence keeps a keeper holder created only a second ear
   fs.writeFileSync(path.join(f.dir,'keeper.ndjson'),[{event:'worker-exit',at:old,code:0},{event:'streams-closed',at:old}].map(v=>JSON.stringify(v)).join('\n')+'\n');
   fs.writeFileSync(path.join(f.dir,'spawned.json'),JSON.stringify({keeper_pid:pid,keeper_created_at:'ms:'+(Date.parse('2026-06-01T00:00:00.000Z')-1000)}));
   assert.match(await quiescent(f.cfg,f.rec,Date.now()+4000),/monitor or keeper process live or uncertain/);assert.ok(state.queries.length);
+});
+test('P03e: a stale monitor.alive with no created_at is retired once its pid is held by a later process', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-monitor-alive-reuse'),state=processFixture(t);state.mode='mismatch';
+  const holderMs=Date.parse('2026-06-01T00:00:00.000Z'),alive=path.join(f.dir,'monitor.alive');
+  fs.writeFileSync(alive,JSON.stringify({pid,at:'2026-05-31T00:00:00.000Z'}));
+  fs.utimesSync(alive,new Date(holderMs-3600000),new Date(holderMs-3600000));
+  assert.equal(await quiescent(f.cfg,f.rec,Date.now()+4000),null);assert.ok(state.queries.length);
+});
+test('P03e: a stale monitor.alive whose pid holder predates the file stays live or uncertain', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-monitor-alive-uncertain'),state=processFixture(t);state.mode='mismatch';
+  const holderMs=Date.parse('2026-06-01T00:00:00.000Z'),alive=path.join(f.dir,'monitor.alive');
+  fs.writeFileSync(alive,JSON.stringify({pid,at:'2026-05-31T00:00:00.000Z'}));
+  fs.utimesSync(alive,new Date(holderMs+3600000),new Date(holderMs+3600000));
+  assert.match(await quiescent(f.cfg,f.rec,Date.now()+4000),/monitor or keeper process live or uncertain/);assert.ok(state.queries.length);
+});
+test('P03e: a recycled helper pid stays protected until the wall-clock reuse is confirmed', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-helper-recycle'),state=processFixture(t);state.mode='mismatch';
+  const holderMs=Date.parse('2026-06-01T00:00:00.000Z');
+  const near={...f.rec,escaped_helpers:[{...f.rec.escaped_helpers[0],created_at:'ms:'+(holderMs-1000)}]};
+  assert.equal((await reconcileHelpers(near,Date.now()+4000)).state,'protected');
+  const far={...f.rec,escaped_helpers:[{...f.rec.escaped_helpers[0],created_at:'ms:'+(holderMs-10000)}]};
+  const result=await reconcileHelpers(far,Date.now()+4000);
+  assert.equal(result.state,'quiescent');assert.equal(result.identities[0].gone,true);
 });
 test('P03e: a worktree id dependency needs the same non-null id on both sides',async t=>{
   const f=fixture(t,'p03e-id-sides'),outside=fs.mkdtempSync(path.join(os.tmpdir(),'p03e-idsides-'));

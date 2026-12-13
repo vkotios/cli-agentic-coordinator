@@ -1,6 +1,6 @@
 // Current liveness is separate from the immutable monitor ancestry observation.
 // No names, kill operations, run writes or cached deletion authority.
-import { normalizeCreationTime, readProcessTable, verifyIdentity } from './procs.mjs';
+import { normalizeCreationTime, processGone, readProcessTable, verifyIdentity } from './procs.mjs';
 import { creationPoint } from './process-time.mjs';
 
 const readableBirth = value => {
@@ -31,9 +31,9 @@ export async function reconcileHelpers(record, deadline) {
     const current = tableValid ? table.find(p => p.pid === h.pid) : null;
     const v = !tableValid || current && !readableBirth(current.createdAt)
       ? { verdict: 'unknown', reason: 'helper process identity unreadable' } : verifyIdentity(h.pid, h.created_at, table);
-    return { pid: h.pid, created_at: h.created_at, verdict: v.verdict, ...(v.reason ? { reason: v.reason } : {}) };
+    return { pid: h.pid, created_at: h.created_at, verdict: v.verdict, ...(v.reason ? { reason: v.reason } : {}), gone: processGone(v) };
   });
   if (Date.now() >= deadline) return refuse('maintenance time budget reached');
-  if (out.identities.some(h => !['gone', 'mismatch'].includes(h.verdict))) return refuse('escaped helper live or uncertain');
+  if (out.identities.some((h) => !h.gone)) return refuse('escaped helper live or uncertain');
   return { ...out, state: 'quiescent' };
 }
