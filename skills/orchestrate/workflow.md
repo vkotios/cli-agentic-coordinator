@@ -33,7 +33,7 @@ is not a sandbox - the rule above is yours to keep, not the guard's.
    (b) one interactive work package (`orch run`) or the Foreman queue/plan;
    (c) review gate, plan integration and delivery merge mode (owner-only settings: the owner changes them);
    (d) existing claims and worktrees: resume, clean up, or leave untouched.
-   (e) acceptance gates: per slice (each accepted slice has its own converged gate and clean review) or per package (one converged gate on the slice `package` and one clean review for the whole package, at the end). The owner chooses before the first claim; claim with `orch claim <WP> --gates per-slice|package`. The owner may change the mode once, when finishing: `orch finish <WP> --gates <mode> --reason <text>`.
+   (e) acceptance gates: per slice (each accepted slice has its own converged gate and clean review) or per package (one converged gate on the slice `package` and one clean review for the whole package, at the end). The owner chooses before the first claim; claim with `orch claim <WP> --gates per-slice|package`. The owner may change the mode once, when finishing: `orch finish <WP> --by <holder> --gates <mode> --reason <text>`.
    An unconfigured repository goes through `orch setup start` / `preview` / `apply` (ORCHESTRATOR.md);
    the brief does not replace it.
 3. **Confirm the plan** with the owner before changing the queue or settings or launching runs.
