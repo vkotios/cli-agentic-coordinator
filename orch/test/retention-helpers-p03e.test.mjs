@@ -216,6 +216,24 @@ test('P03e: a monitor.alive holder born after the file but before the run ended 
   const rec={...f.rec,ended_at:new Date(holderMs+3600000).toISOString()};
   assert.match(await quiescent(f.cfg,rec,Date.now()+4000),/monitor or keeper process live or uncertain/);assert.ok(state.queries.length);
 });
+test('P03e: a spawned monitor with no recorded creation time is gone once its pid is held by a later-born process', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-spawned-monitor-reuse'),state=processFixture(t);state.mode='mismatch';
+  const holderMs=Date.parse('2026-06-01T00:00:00.000Z'),spawned=path.join(f.dir,'spawned.json');
+  fs.writeFileSync(spawned,JSON.stringify({monitor_pid:pid,monitor_created_at:null}));
+  fs.utimesSync(spawned,new Date(holderMs-3600000),new Date(holderMs-3600000));
+  assert.equal(await dependentRunBlock(f.cfg,f.resource),null);assert.ok(state.queries.length);
+  assert.equal(await quiescent(f.cfg,f.rec,Date.now()+4000),null);
+});
+test('P03e: a spawned monitor whose pid holder predates the run end stays live or uncertain', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-spawned-monitor-clockstep'),state=processFixture(t);state.mode='mismatch';
+  const holderMs=Date.parse('2026-06-01T00:00:00.000Z'),spawned=path.join(f.dir,'spawned.json');
+  fs.writeFileSync(spawned,JSON.stringify({monitor_pid:pid,monitor_created_at:null}));
+  fs.utimesSync(spawned,new Date(holderMs-3600000),new Date(holderMs-3600000));
+  const rec={...f.rec,ended_at:new Date(holderMs+3600000).toISOString()};
+  fs.writeFileSync(path.join(f.dir,'run.json'),JSON.stringify(rec));
+  assert.match(await dependentRunBlock(f.cfg,f.resource),/still live or uncertain/);
+  assert.match(await quiescent(f.cfg,rec,Date.now()+4000),/monitor or keeper process live or uncertain/);
+});
 test('P03e: a recycled helper pid stays protected until the wall-clock reuse is confirmed', { skip: process.platform !== 'win32' },async t=>{
   const f=fixture(t,'p03e-helper-recycle'),state=processFixture(t);state.mode='mismatch';
   const holderMs=Date.parse('2026-06-01T00:00:00.000Z');

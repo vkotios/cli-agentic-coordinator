@@ -8,7 +8,7 @@ import { publishExclusive } from './exclusive.mjs';
 import { git, worktreeList, samePath, isInside, pathKey } from './git.mjs';
 import { wpKey, readClaim, requireClaim } from './claims.mjs';
 import { paths, readRun, TERMINAL, keeperFacts } from './store.mjs';
-import { readProcessTable, verifyIdentity, processGone } from './procs.mjs';
+import { readProcessTable, verifyIdentity, processGone, processGoneSince } from './procs.mjs';
 import { sha256File } from './scope.mjs';
 import { hardenedGitPrefix, hardenedGitEnv } from './foreman/git.mjs';
 import { listRunEvidence, readArchived } from './archive.mjs';
@@ -283,12 +283,19 @@ export async function dependentRunBlock(cfg, r) {
       if (!spawned.keeper_pid || !spawned.keeper_created_at) return `run ${run.id} keeper liveness unknown`;
       checks.push([spawned.keeper_pid, spawned.keeper_created_at]);
     }
-    if (spawned.monitor_pid) checks.push([spawned.monitor_pid, spawned.monitor_created_at]);
+    let monitorIndex = -1;
+    if (spawned.monitor_pid) { monitorIndex = checks.length; checks.push([spawned.monitor_pid, spawned.monitor_created_at]); }
     if (checks.length) {
       const table = await readProcessTable({ deadlineMs: 4000, pids: checks.map(([pid]) => pid) });
-      for (const [pid, at] of checks) {
+      // A spawned monitor record without a recorded creation time can still be judged gone when
+      // the pid's current holder was born after the record was last written and after the run ended.
+      let spawnedWrittenAt = NaN;
+      if (monitorIndex >= 0) { try { spawnedWrittenAt = fs.statSync(P.spawned).mtimeMs; } catch { /* an unreadable write time stays conservative */ } }
+      const runEndedAt = Date.parse(run.ended_at);
+      for (const [i, [pid, at]] of checks.entries()) {
         const identity = verifyIdentity(pid, at, table);
-        if (!processGone(identity)) return `run ${run.id} process ${pid} still live or uncertain`;
+        const gone = i === monitorIndex ? processGoneSince(identity, spawnedWrittenAt, runEndedAt) : processGone(identity);
+        if (!gone) return `run ${run.id} process ${pid} still live or uncertain`;
       }
     }
   }

@@ -220,18 +220,22 @@ export async function inspectQuiescence(cfg, rec, deadline) {
     if (!s.keeper_pid || !s.keeper_created_at) return result('keeper liveness unknown');
     checks.push([s.keeper_pid, s.keeper_created_at]);
   }
-  if (s.monitor_pid) checks.push([s.monitor_pid, s.monitor_created_at]);
+  let spawnedMonitorIndex = -1;
+  if (s.monitor_pid) { spawnedMonitorIndex = checks.length; checks.push([s.monitor_pid, s.monitor_created_at]); }
   if (m && m.pid) { monitorIndex = checks.length; checks.push([m.pid, m.created_at]); }
   if (checks.length) {
     const left = deadline - Date.now();
     if (left <= 0) return result('maintenance time budget reached');
     const table = await readProcessTable({ deadlineMs: Math.min(1000, left), pids: checks.map(([pid]) => pid) });
-    let monitorWrittenAt = NaN;
+    let monitorWrittenAt = NaN, spawnedWrittenAt = NaN;
     if (monitorIndex >= 0) { try { monitorWrittenAt = fs.statSync(safe(P.monitorAlive)).mtimeMs; } catch { /* a failed stat leaves the write time unknown */ } }
+    if (spawnedMonitorIndex >= 0) { try { spawnedWrittenAt = fs.statSync(safe(P.spawned)).mtimeMs; } catch { /* a failed stat leaves the write time unknown */ } }
     const monitorEndedAt = Date.parse(rec.ended_at);
     if (checks.some(([pid, at], i) => {
       const identity = verifyIdentity(pid, at, table);
-      return i === monitorIndex ? !processGoneSince(identity, monitorWrittenAt, monitorEndedAt) : !processGone(identity);
+      if (i === monitorIndex) return !processGoneSince(identity, monitorWrittenAt, monitorEndedAt);
+      if (i === spawnedMonitorIndex) return !processGoneSince(identity, spawnedWrittenAt, monitorEndedAt);
+      return !processGone(identity);
     })) return result('monitor or keeper process live or uncertain');
   }
   return result(null);
