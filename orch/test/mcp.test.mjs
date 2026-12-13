@@ -456,6 +456,18 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   // cleanup preview is read-only; finish refuses the unrecorded reviewer run.
   await equalCli('cleanup', await srv.call('cleanup', { wp: 'WP-M', 'dry-run': true }), ['cleanup', '--wp', 'WP-M', '--dry-run']);
   await equalCli('maintain', await srv.call('maintain', { 'dry-run': true }), ['maintain', '--dry-run']);
+  const claimFile = path.join(c.stateRoot, 'claims', 'wp-m.json');
+  const claimBefore = fs.readFileSync(claimFile);
+  for (const key of ['reason', 'gates']) {
+    const invalidFinish = await srv.call('finish', { wp: 'WP-M', by: 'claude-code', [key]: true });
+    assert.equal(invalidFinish.isError, true);
+    assert.equal(invalidFinish.structuredContent.error, 'invalid-arguments');
+    assert.match(text(invalidFinish), new RegExp(`${key} must be a string`));
+    assert.deepEqual(fs.readFileSync(claimFile), claimBefore);
+    assert.equal(fs.existsSync(path.join(c.stateRoot, 'finishes', 'wp-m.json')), false);
+  }
+  const stringFinish = await srv.call('finish', { wp: 'WP-M', by: 'claude-code', gates: 'per-slice', reason: 'same mode' });
+  assert.equal(stringFinish.structuredContent.output.state, 'incomplete', text(stringFinish));
   const incomplete = await srv.call('finish', { wp: 'WP-M', by: 'claude-code' });
   assert.equal(incomplete.structuredContent.exit_code, 3, text(incomplete));
   assert.equal(incomplete.structuredContent.output.state, 'incomplete');
