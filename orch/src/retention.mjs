@@ -228,9 +228,10 @@ export async function inspectQuiescence(cfg, rec, deadline) {
     const table = await readProcessTable({ deadlineMs: Math.min(1000, left), pids: checks.map(([pid]) => pid) });
     let monitorWrittenAt = NaN;
     if (monitorIndex >= 0) { try { monitorWrittenAt = fs.statSync(safe(P.monitorAlive)).mtimeMs; } catch { /* a failed stat leaves the write time unknown */ } }
+    const monitorEndedAt = Date.parse(rec.ended_at);
     if (checks.some(([pid, at], i) => {
       const identity = verifyIdentity(pid, at, table);
-      return i === monitorIndex ? !processGoneSince(identity, monitorWrittenAt) : !processGone(identity);
+      return i === monitorIndex ? !processGoneSince(identity, monitorWrittenAt, monitorEndedAt) : !processGone(identity);
     })) return result('monitor or keeper process live or uncertain');
   }
   return result(null);
