@@ -330,7 +330,7 @@ test('G1: run retirement honors the gate mode of the finish receipt', async (t) 
   closureWrite(c, 'WP-R', closure('per-slice'));
   fs.rmSync(path.join(c.stateRoot, 'gates', 'wp-r', 'package'), { recursive: true });
   fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-1.json'));
-  craftReview(c, { id: 'rv-2', wp: 'WP-R', slice: 's1', source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', containment: 'clean' });
+  craftReview(c, { id: 'rv-2', wp: 'WP-R', slice: 's1', source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
   gateRound(c, 'WP-R', 's1');
   assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'a run-less review of the same slice satisfies per-slice mode');
 });
@@ -866,6 +866,52 @@ test('H3: a run-less review covers a run only from the reviewed repository (reti
   // Naming the run covers it regardless of source_repo.
   craftReview(c, { id: 'rv-named', wp: 'WP-H3R', implementer_run: id, source_repo: path.join(c.base, 'elsewhere'), finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
   assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'a review naming the run covers it regardless of source_repo');
+});
+
+test('H3: a never-launched review is not the independent review (retirement)', async (t) => {
+  const c = makeCase('h3-retire-notlaunched');
+  t.after(() => c.cleanup());
+  const id = '20260101-000000-h3nl01';
+  const { cfg, rec, authority } = retireFixture(c, 'WP-NL', id, { gates_mode: 'per-slice' });
+  gateRound(c, 'WP-NL', 's1');
+  const review = { wp: 'WP-NL', slice: 's1', source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', containment: 'clean' };
+  craftReview(c, { id: 'rv-nl', ...review, outcome: 'not-launched' });
+  assert.match(dependencies(cfg, rec, authority).reason, /accepted run lacks acceptance gate or independent review/, 'a never-launched review is not an independent review');
+  fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-nl.json'));
+  craftReview(c, { id: 'rv-ok', ...review, outcome: 'reviewed' });
+  assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'a completed review is the independent review');
+});
+
+test('H3: a run-less review matches the slice case-insensitively (finish)', async (t) => {
+  const c = makeCase('h3-finish-slicecase');
+  t.after(() => c.cleanup());
+  assert.equal((await orch(['claim', 'WP-H3C', '--by', 'owner', '--json'], c.env)).code, 0);
+  const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: '0'.repeat(40), allow: ['a.txt'], wp: 'WP-H3C', slice: 's1' });
+  assert.equal((await orch(['record', id, '--disposition', 'accepted', '--json'], c.env)).code, 0);
+  assert.equal((await gateRecord(c, 'WP-H3C', 's1')).code, 0);
+  const clean = { wp: 'WP-H3C', finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' };
+  const lacks = async (msg) => assert.ok(j(await orch(['finish', 'WP-H3C', '--by', 'owner', '--json'], c.env)).issues.includes(`run ${id} lacks a clean completed independent review`), msg);
+  craftReview(c, { id: 'rv-other', ...clean, slice: 's2', source_repo: c.base });
+  await lacks('a review of another slice does not cover the run');
+  fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-other.json'));
+  craftReview(c, { id: 'rv-upper', ...clean, slice: 'S1', source_repo: c.base });
+  const r = await orch(['finish', 'WP-H3C', '--by', 'owner', '--json'], c.env);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(j(r).state, 'finished');
+});
+
+test('H3: a run-less review matches the slice case-insensitively (retirement)', async (t) => {
+  const c = makeCase('h3-retire-slicecase');
+  t.after(() => c.cleanup());
+  const id = '20260101-000000-h3rc01';
+  const { cfg, rec, authority } = retireFixture(c, 'WP-H3RC', id, { gates_mode: 'per-slice' });
+  gateRound(c, 'WP-H3RC', 's1');
+  const clean = { wp: 'WP-H3RC', source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' };
+  craftReview(c, { id: 'rv-other', ...clean, slice: 's2' });
+  assert.match(dependencies(cfg, rec, authority).reason, /accepted run lacks acceptance gate or independent review/, 'a review of another slice does not cover the run');
+  fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-other.json'));
+  craftReview(c, { id: 'rv-upper', ...clean, slice: 'S1' });
+  assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'a review whose slice differs only in case covers the run');
 });
 
 test('H3: a claim record carrying an invalid gates_mode fails the gate mode closed', async (t) => {

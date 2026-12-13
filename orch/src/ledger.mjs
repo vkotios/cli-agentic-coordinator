@@ -115,7 +115,9 @@ function reviewsOf(cfg, runId) {
 export function reviewCoversRun(review, run) {
   if (review.implementer_run === run.id) return true;
   return !review.implementer_run
-    && review.slice === run.slice
+    && typeof review.slice === 'string' && review.slice !== ''
+    && typeof run.slice === 'string' && run.slice !== ''
+    && review.slice.toLowerCase() === run.slice.toLowerCase()
     && !!review.wp && !!run.wp
     && wpKey(review.wp) === wpKey(run.wp)
     && isInside(run.dir_real || run.dir, review.source_repo);
