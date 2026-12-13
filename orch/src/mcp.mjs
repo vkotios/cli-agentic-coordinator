@@ -209,7 +209,7 @@ export const TOOLS = {
     cmd: 'claim',
     description: 'orch claim <WP>: take the exclusive work-package lock before any worktree or run (exit 3 = held by another). --gates optionally fixes the acceptance-gate granularity (per-slice|package) for the package.',
     pos: [{ key: 'wp', desc: 'work package id', required: true }],
-    opts: { by: S('--by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman>'), session: S('--session <s>'), note: S('--note <t>'), gates: S('--gates per-slice|package') },
+    opts: { by: S('--by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman>'), session: S('--session <s>'), note: S('--note <t>'), gates: { ...S('--gates per-slice|package'), strict: true } },
     required: ['by'],
   },
   release: {
@@ -516,7 +516,13 @@ export function toArgv(name, input) {
   }
   for (const [k, spec] of Object.entries(t.opts)) {
     const v = given[k];
-    if (v == null) continue;
+    if (v == null) {
+      // An explicit JSON null is not an omitted option: non-boolean arguments reject it.
+      if (v === null && Object.hasOwn(input || {}, k) && spec.type !== 'boolean') {
+        throw new ToolInputError(spec.type === 'array' ? `${k} must be an array of strings` : `${k} must be a string`);
+      }
+      continue;
+    }
     if (spec.type === 'boolean') {
       if (typeof v !== 'boolean') throw new ToolInputError(`${k} must be a boolean`);
       if (v) argv.push(`--${k}`);

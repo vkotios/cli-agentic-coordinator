@@ -11,7 +11,7 @@ import { wpKey, readClaim } from './claims.mjs';
 import { listResources, readClosure, recordsIn, withOperationLock } from './resources.mjs';
 import { readLedger, ledgerPath } from './ledger.mjs';
 import { computeGate } from './gate.mjs';
-import { dependencies, quiescent, inspectQuiescence, timestamp, transcriptEvidence, retentionFile } from './retention.mjs';
+import { dependencies, quiescent, inspectQuiescence, timestamp, transcriptEvidence, retentionFile, receiptGateMode } from './retention.mjs';
 import { reconcileHelpers } from './helper-reconciliation.mjs';
 import { readProcessTable, verifyIdentity } from './procs.mjs';
 import { ARCHIVE_LIMIT, digest, identity, stamp, safe, evidencePath, evidenceIds, readDocument, readEvidence, readArchived, listReviewEvidence, listRunEvidence, checkedId, readReviewDocument } from './archive.mjs';
@@ -121,8 +121,13 @@ function dependencyCheck(cfg, kind, record, seal) {
     if (readClaim(cfg, record.wp).state !== 'absent') return { reason: 'package active or unreadable' };
     const closure = readClosure(cfg, record.wp);
     if (!closure || closure.state !== 'finished') return { reason: 'package closure pending' };
+    // The receipt's gate mode decides which gates must have converged, as in finish/retention:
+    // package mode requires only the 'package' gate, not every slice gate.
+    let mode = 'per-slice';
+    try { const gm = receiptGateMode(closure, record.wp); if (gm) mode = gm.mode; } catch { return { reason: 'finish receipt gate mode unreadable' }; }
     const gates = path.join(cfg.stateRoot, 'gates', wpKey(record.wp));
     if (fs.existsSync(safe(gates))) for (const e of fs.readdirSync(gates, { withFileTypes: true })) {
+      if (mode === 'package' && e.name !== 'package') continue;
       if (!e.isDirectory() || computeGate(recordsIn(safe(path.join(gates, e.name))).sort((a, b) => a.round - b.round)).decision !== 'converged') return { reason: 'gate unresolved' };
     }
     return { finalized_at: closure.closed_at };

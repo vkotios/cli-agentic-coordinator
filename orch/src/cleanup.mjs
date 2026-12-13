@@ -161,6 +161,11 @@ export async function cmdFinish(cfg, args, io) {
   if (args.json) io = { log() {} }; // emit one JSON result after optional maintenance
   const result = await withWpOperation(cfg, wp, async () => {
     const previous = readClosure(cfg, wp);
+    // A receipt file that exists but is not a plain object (e.g. JSON null) is damaged, not
+    // missing: refuse to overwrite it instead of silently taking the first-finish path.
+    if (fs.existsSync(closureFile(cfg, wp)) && (previous === null || typeof previous !== 'object' || Array.isArray(previous))) {
+      throw new OrchError(`the finish receipt of ${wp} is unreadable, so the finish cannot proceed`, 'gate-mode-unreadable');
+    }
     const current = readClaim(cfg, wp);
     if (current.state === 'ok') {
       const problem = claimRecordUnreadable(current.value, wp);
@@ -213,7 +218,6 @@ export async function cmdFinish(cfg, args, io) {
     const ledger = readLedger(ledgerPath(cfg));
     if (ledger.bad) issues.push('ledger has unreadable rows');
     const reviews = listReviewEvidence(cfg, { wp });
-    const acceptedRuns = [];
     for (const run of runs) {
       if (!TERMINAL.has(run.status)) issues.push(`run ${run.id} not terminal`);
       const active = await dependentRunBlock(cfg, { id: run.scope && run.scope.worktree_id, path: run.dir_real || run.dir });
@@ -221,7 +225,6 @@ export async function cmdFinish(cfg, args, io) {
       const row = ledger.rows.find((r) => r.run_id === run.id);
       if (!row) issues.push(`run ${run.id} has no recorded disposition`);
       else if (run.role !== 'review' && row.disposition.startsWith('accepted')) {
-        acceptedRuns.push(run);
         if (mode !== 'package') {
           const gate = computeGate(readRounds(cfg, wp, run.slice));
           if (gate.decision !== 'converged') issues.push(`slice ${run.slice} lacks a converged acceptance gate`);
@@ -230,9 +233,11 @@ export async function cmdFinish(cfg, args, io) {
         }
       }
     }
-    if (mode === 'package' && acceptedRuns.length) {
+    // Package mode always needs one converged package gate and one clean run-less package
+    // review, whether or not the package has accepted implementer runs (ORCHESTRATOR.md §6).
+    if (mode === 'package') {
       if (computeGate(readRounds(cfg, wp, 'package')).decision !== 'converged') issues.push('package lacks a converged acceptance gate (record it with: orch gate record --slice package)');
-      if (!reviews.some((r) => r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) issues.push('package lacks a clean completed independent review');
+      if (!reviews.some((r) => r.implementer_run == null && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) issues.push('package lacks a clean completed independent review');
     }
     for (const review of reviews) if (!review.finished_at) issues.push(`review ${review.id} not finalized`);
     if (issues.length) {

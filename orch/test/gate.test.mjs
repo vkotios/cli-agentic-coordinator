@@ -13,6 +13,7 @@ import { parseArgs } from '../src/cli.mjs';
 import { readClaim, readGateMode } from '../src/claims.mjs';
 import { cmdFinish, cmdGateMode } from '../src/cleanup.mjs';
 import { dependencies, receiptGateMode } from '../src/retention.mjs';
+import { reviewCoversRun } from '../src/ledger.mjs';
 
 const EMPTY_CONFIG = process.env.ORCH_CONFIG; // the empty fixture config helpers.mjs installs
 
@@ -49,7 +50,7 @@ test('H4: finish-time change receipts are validated as a unit', (t) => {
   const valid = { wp, gates_mode: 'package', gates_source: 'finish', gates_changed_from: 'per-slice', gates_reason: 'approved' };
   const { gates_reason: _reason, ...noReason } = valid;
   const { gates_mode: _mode, ...noMode } = valid;
-  for (const receipt of [noReason, { ...valid, gates_reason: '  ' }, { ...valid, gates_changed_from: 'package' }, noMode, { ...valid, gates_source: 'claim' }]) {
+  for (const receipt of [noReason, { ...valid, gates_reason: '  ' }, { ...valid, gates_changed_from: 'package' }, noMode, { ...valid, gates_source: 'claim' }, { wp, gates_mode: 'package', gates_source: 'bogus' }]) {
     assert.throws(() => receiptGateMode(receipt, wp), (e) => /** @type {any} */ (e).code === 'gate-mode-unreadable');
   }
   assert.deepEqual(receiptGateMode(valid, wp), { mode: 'package', source: 'finish' });
@@ -280,6 +281,11 @@ test('G1: claim --gates and the acceptance.gates config default; refusals write 
   const badClaim = await orch(['claim', 'WP-F', '--by', 'owner', '--json'], env);
   assert.equal(badClaim.code, 2);
   assert.match(badClaim.stderr, /acceptance\.gates/);
+  // An explicitly empty value is malformed too: it fails closed instead of reading as unset.
+  fs.writeFileSync(cfgFile, JSON.stringify({ acceptance: { gates: '' } }));
+  const emptyCfg = await orch(['gate-mode', 'WP-E3', '--json'], env);
+  assert.equal(emptyCfg.code, 2);
+  assert.match(emptyCfg.stderr, /acceptance\.gates/);
 });
 
 test('G1: a refused claim reports the holder mode, not the configured default', async (t) => {
@@ -370,6 +376,61 @@ test('G1: finish in package mode needs one converged package gate and one clean 
   out = j(r);
   assert.equal(out.state, 'finished');
   assert.equal(out.gates_mode, 'package');
+});
+
+test('G1: package mode requires the package gate and a clean run-less review even with no accepted runs; a run-attached review does not count', async (t) => {
+  const c = makeCase('g1-finish-package-runless');
+  t.after(() => c.cleanup());
+  assert.equal((await orch(['claim', 'WP-RL', '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
+  // No implementer run at all: only a run-less review exists.
+  craftReview(c, { id: 'rv-rl', wp: 'WP-RL', finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
+  let r = await orch(['finish', 'WP-RL', '--by', 'owner', '--json'], c.env);
+  assert.equal(r.code, 3, r.stderr);
+  assert.ok(j(r).issues.includes('package lacks a converged acceptance gate (record it with: orch gate record --slice package)'), JSON.stringify(j(r).issues));
+  assert.equal((await gateRecord(c, 'WP-RL', 'package')).code, 0);
+  r = await orch(['finish', 'WP-RL', '--by', 'owner', '--json'], c.env);
+  assert.equal(r.code, 0, r.stdout + r.stderr + ' (the run-less review satisfies the package review)');
+  assert.equal(j(r).state, 'finished');
+
+  // A package whose only clean review is attached to one implementer run does not count it as the package review.
+  assert.equal((await orch(['claim', 'WP-RA', '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
+  const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: '0'.repeat(40), allow: ['a.txt'], wp: 'WP-RA', slice: 's1' });
+  assert.equal((await orch(['record', id, '--disposition', 'accepted', '--json'], c.env)).code, 0);
+  craftReview(c, { id: 'rv-ra', wp: 'WP-RA', implementer_run: id, finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
+  assert.equal((await gateRecord(c, 'WP-RA', 'package')).code, 0);
+  r = await orch(['finish', 'WP-RA', '--by', 'owner', '--json'], c.env);
+  assert.equal(r.code, 3, r.stderr);
+  assert.deepEqual(j(r).issues, ['package lacks a clean completed independent review'], 'a run-attached review is not the package review');
+  craftReview(c, { id: 'rv-rl2', wp: 'WP-RA', finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
+  r = await orch(['finish', 'WP-RA', '--by', 'owner', '--json'], c.env);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(j(r).state, 'finished');
+});
+
+test('H2: finish refuses to overwrite a receipt file that parses to JSON null', async (t) => {
+  const c = makeCase('h2-finish-null-receipt');
+  t.after(() => c.cleanup());
+  assert.equal((await orch(['claim', 'WP-NR', '--by', 'owner', '--json'], c.env)).code, 0);
+  fs.mkdirSync(path.join(c.stateRoot, 'finishes'), { recursive: true });
+  const receiptFile = path.join(c.stateRoot, 'finishes', 'wp-nr.json');
+  fs.writeFileSync(receiptFile, 'null');
+  const fin = await orch(['finish', 'WP-NR', '--by', 'owner', '--json'], c.env);
+  assert.notEqual(fin.code, 0);
+  assert.match(fin.stderr, /finish receipt of WP-NR is unreadable/);
+  assert.equal(fs.readFileSync(receiptFile, 'utf8'), 'null', 'the damaged receipt is not overwritten');
+  assert.ok(fs.existsSync(path.join(c.stateRoot, 'claims', 'wp-nr.json')), 'the claim was not released');
+});
+
+test('H3: reviewCoversRun treats only null/absent implementer_run as run-less', () => {
+  const root = path.resolve('fixture-repo');
+  const run = { id: 'r1', wp: 'WP-X', slice: 's1', dir: path.join(root, 'wt') };
+  const base = { wp: 'WP-X', slice: 's1', source_repo: root };
+  assert.equal(reviewCoversRun({ ...base, implementer_run: 'r1' }, run), true, 'a review naming the run covers it');
+  assert.equal(reviewCoversRun({ ...base, implementer_run: null }, run), true, 'null is run-less');
+  assert.equal(reviewCoversRun({ ...base }, run), true, 'absent is run-less');
+  assert.equal(reviewCoversRun({ ...base, implementer_run: '' }, run), false, 'empty string is malformed, not run-less');
+  assert.equal(reviewCoversRun({ ...base, implementer_run: 0 }, run), false, 'non-string values never cover');
+  assert.equal(reviewCoversRun({ ...base, implementer_run: 'other-run' }, run), false, 'a different run never covers');
 });
 
 test('G1: finish in per-slice mode still requires per-slice gates; a run-less same-slice review counts', async (t) => {

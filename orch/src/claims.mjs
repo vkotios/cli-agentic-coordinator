@@ -17,7 +17,7 @@ import crypto from 'node:crypto';
 import { OrchError } from './errors.mjs';
 import { nowIso, readJson } from './util.mjs';
 import { publishExclusive, readRecord } from './exclusive.mjs';
-import { setting } from './config.mjs';
+import { setting, userConfig } from './config.mjs';
 
 export const CLAIMANTS = ['claude-code', 'codex', 'opencode', 'vibe', 'copilot', 'muse', 'owner', 'foreman'];
 
@@ -49,6 +49,11 @@ export const GATE_MODES = ['per-slice', 'package'];
 
 /** The configured default mode (`acceptance.gates`, else per-slice). */
 function configuredGateMode() {
+  // Read the raw key too: the setting helper drops empty strings, but an explicitly empty
+  // acceptance.gates is a malformed value and must fail closed, not read as unset.
+  const raw = userConfig().values;
+  const rawGates = raw && typeof raw === 'object' && raw.acceptance && typeof raw.acceptance === 'object' ? raw.acceptance.gates : undefined;
+  if (rawGates === '') throw new OrchError('the orch config file: "acceptance.gates" must be "per-slice" or "package" (got "")', 'bad-config');
   const configured = setting(null, 'acceptance.gates', null);
   if (configured == null) return { mode: 'per-slice', source: 'default' };
   if (!GATE_MODES.includes(configured)) throw new OrchError(`the orch config file: "acceptance.gates" must be "per-slice" or "package" (got ${JSON.stringify(configured)})`, 'bad-config');
@@ -276,7 +281,7 @@ export async function cmdRelease(cfg, args, io) {
   if (holder && (!taken || taken.token !== holder.token)) {
     // A different claim replaced the one we judged between our read and our rename.
     // Put it back; if that fails, say so loudly instead of guessing.
-    let restored;
+    let restored = false;
     try {
       fs.linkSync(aside, file);
       fs.unlinkSync(aside);

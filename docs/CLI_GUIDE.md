@@ -442,7 +442,7 @@ Foreman review requests use `orch foreman review <action> <item> --request '<JSO
 - `orch gate-mode <WP>` (MCP `gate_mode`) is read-only: it prints the mode in force and its source (claim, config, default, finish or legacy-receipt); with a claim it reads the claim record, with none it reads the finish receipt, else the configured default; `--set`, `--reason` and `--by` are refused.
 - The mode is fixed when the package is claimed and can be changed only when finishing: `orch finish <WP> --by <holder> --gates per-slice|package --reason <text>` (the reason is required when the mode changes), recorded on the finish receipt (`gates_mode`, `gates_source`, `gates_changed_from`, `gates_reason`); a resumed finish keeps the receipt's mode.
 - `orch finish` prints the mode it applied (`gates_mode`).
-- Per slice (the default): every accepted slice needs a converged gate (`orch gate record --slice <slice>`) and a clean completed independent review.
+- Per slice (the default): every accepted slice needs a converged gate (`orch gate record --wp <WP> --slice <slice>`) and a clean completed independent review.
 - Package: `orch finish` needs ONE converged gate recorded with `orch gate record --wp <WP> --slice package ...` and at least one clean completed review for the package, instead of one per slice. Everything else (run status, ledger dispositions, scope checks, review finalization) is unchanged.
 - `orch review` also works without an implementer run: `orch review --dir <directory> --wp <WP> --size <XS|S|M> --ref <commit> --reviewer <cli> --model <id> --prompt <file> --by <you>` plus `--author-model <id>` (repeatable) or `--author unknown`.
 - The reviewer model must differ from every declared author model (canonical id, refused otherwise).

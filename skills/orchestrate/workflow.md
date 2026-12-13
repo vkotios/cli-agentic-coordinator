@@ -95,11 +95,11 @@ silent model/harness substitution. Running jobs and claims continue. Read `docs/
    `orch review --finish <review-id> --by <you>`. MCP: `review` always returns at launch; call
    `review_finish` with `review_id=<review-id>` and `by=<you>` - `by` is required for a work package).
    The reviewer is never the implementer's model (orch refuses it).
-   With no implementer run (a whole-package review at the end, or code written by hand), use `orch review --dir <directory> --wp <WP> --size <s> --ref <commit> --reviewer <cli> --model <other model> --prompt <file> --by <you>` plus `--author-model <id>` (repeatable) or `--author unknown`; with an unknown author orch cannot enforce independence and records a warning.
+   With no implementer run (a whole-package review at the end, or code written by hand), use `orch review --dir <directory> --wp <WP> --size <s> --ref <commit> --reviewer <cli> --model <other model> --prompt <file> --by <you>` plus `--author-model <id>` (repeatable) or `--author unknown`; with an unknown author orch cannot enforce independence and records a warning. Add `--slice <s>` when the review must count for a specific slice in per-slice mode - without it the review records `slice: null` and counts only as the package review in package mode.
 10. **Grade + gate** - grade every finding High/Medium/Low, in-scope or not, confirmed/refuted/unverifiable
     (confirm every High against the code), write them as JSON and
     `orch gate record --wp <WP> --slice <s> --round <n> --findings <file> --verification pass|fail
-    --scope-run <id> --by <you>`. `orch gate status --wp <WP> --slice <s>` shows the decision. In package mode record the single gate with --slice package once the whole package is reviewed; `orch gate-mode <WP>` shows the mode in force.
+    --scope-run <id> --by <you>`. `orch gate status --wp <WP> --slice <s>` shows the decision. In package mode record the single gate with --slice package once the whole package is reviewed (with `--scope pass` when there is no implementer run to point `--scope-run` at, since `--scope-run <id>` needs one); `orch gate-mode <WP>` shows the mode in force.
 11. **Fix round or accept** - `another-round`: a corrected handoff to a worker (step 5), never your own
     edit. `stop-round-cap` / `escalate-design`: stop and go to the owner. `converged`: merge (you alone).
 12. **Record** - `orch record <run-id> --disposition accepted|accepted-with-fixes|rejected|blocked|inconclusive-timeout|failed-launch

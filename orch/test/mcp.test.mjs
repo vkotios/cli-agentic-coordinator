@@ -459,13 +459,18 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   const claimFile = path.join(c.stateRoot, 'claims', 'wp-m.json');
   const claimBefore = fs.readFileSync(claimFile);
   for (const key of ['reason', 'gates']) {
-    const invalidFinish = await srv.call('finish', { wp: 'WP-M', by: 'claude-code', [key]: true });
-    assert.equal(invalidFinish.isError, true);
-    assert.equal(invalidFinish.structuredContent.error, 'invalid-arguments');
-    assert.match(text(invalidFinish), new RegExp(`${key} must be a string`));
-    assert.deepEqual(fs.readFileSync(claimFile), claimBefore);
-    assert.equal(fs.existsSync(path.join(c.stateRoot, 'finishes', 'wp-m.json')), false);
+    for (const bad of [true, null]) { // an explicit JSON null is not an omitted option
+      const invalidFinish = await srv.call('finish', { wp: 'WP-M', by: 'claude-code', [key]: bad });
+      assert.equal(invalidFinish.isError, true, JSON.stringify(bad));
+      assert.equal(invalidFinish.structuredContent.error, 'invalid-arguments');
+      assert.match(text(invalidFinish), new RegExp(`${key} must be a string`));
+      assert.deepEqual(fs.readFileSync(claimFile), claimBefore);
+      assert.equal(fs.existsSync(path.join(c.stateRoot, 'finishes', 'wp-m.json')), false);
+    }
   }
+  const nullGatesClaim = await srv.call('claim', { wp: 'WP-NG', by: 'claude-code', gates: null });
+  assert.equal(nullGatesClaim.isError, true);
+  assert.match(text(nullGatesClaim), /gates must be a string/);
   const stringFinish = await srv.call('finish', { wp: 'WP-M', by: 'claude-code', gates: 'per-slice', reason: 'same mode' });
   assert.equal(stringFinish.structuredContent.output.state, 'incomplete', text(stringFinish));
   const incomplete = await srv.call('finish', { wp: 'WP-M', by: 'claude-code' });

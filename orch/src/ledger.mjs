@@ -114,8 +114,10 @@ function reviewsOf(cfg, runId) {
  */
 export function reviewCoversRun(review, run) {
   if (review.implementer_run === run.id) return true;
-  return !review.implementer_run
-    && typeof review.slice === 'string' && review.slice !== ''
+  // Only a null/absent implementer_run is a run-less review; any other value (including the
+  // empty string) names a run or is malformed, and never covers this one (fail closed).
+  if (review.implementer_run !== null && review.implementer_run !== undefined) return false;
+  return typeof review.slice === 'string' && review.slice !== ''
     && typeof run.slice === 'string' && run.slice !== ''
     && review.slice.toLowerCase() === run.slice.toLowerCase()
     && !!review.wp && !!run.wp

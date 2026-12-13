@@ -254,6 +254,7 @@ export function receiptGateMode(closure, wp) {
   if (key === null || key !== wpKey(wp)) throw damaged();
   if ('gates_mode' in closure) {
     if (!GATE_MODES.includes(closure.gates_mode)) throw damaged();
+    if ('gates_source' in closure && !['claim', 'config', 'default', 'finish'].includes(closure.gates_source)) throw damaged();
   }
   const changed = closure.gates_source === 'finish' || 'gates_changed_from' in closure || 'gates_reason' in closure;
   if (changed && (!('gates_mode' in closure) || closure.gates_source !== 'finish' || !GATE_MODES.includes(closure.gates_changed_from) || closure.gates_changed_from === closure.gates_mode || typeof closure.gates_reason !== 'string' || !closure.gates_reason.trim())) throw damaged();
@@ -292,7 +293,7 @@ export function dependencies(cfg, rec, authority) {
     if (rows[0].disposition.startsWith('accepted')) {
       if (mode === 'package') {
         // Every gate directory above already converged; package mode needs the 'package' one plus a clean review.
-        if (!fs.existsSync(path.join(gates, 'package')) || !reviews.some((r) => samePackage(r.wp, rec.wp) && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) return { reason: 'accepted run lacks acceptance gate or independent review' };
+        if (!fs.existsSync(path.join(gates, 'package')) || !reviews.some((r) => r.implementer_run == null && samePackage(r.wp, rec.wp) && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) return { reason: 'accepted run lacks acceptance gate or independent review' };
       } else if (!validId(rec.slice) || !fs.existsSync(path.join(gates, rec.slice.toLowerCase())) || !reviews.some((r) => reviewCoversRun(r, rec) && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) return { reason: 'accepted run lacks acceptance gate or independent review' };
     }
     return { finalized_at: closure.closed_at };
