@@ -5,7 +5,7 @@ import { OrchError } from './errors.mjs';
 import { wpKey, readClaim, requireClaim, cmdRelease, readGateMode, claimRecordProblem, GATE_MODES } from './claims.mjs';
 import { TERMINAL } from './store.mjs';
 import { nowIso, writeJsonAtomic } from './util.mjs';
-import { ledgerPath, readLedger } from './ledger.mjs';
+import { ledgerPath, readLedger, reviewCoversRun } from './ledger.mjs';
 import { readRounds, computeGate } from './gate.mjs';
 import { listResources, recordsIn, readResource, saveResource, withWpOperation, withResourceLock, inspectRemoval, inspectReverification, removeResource, dependentRunBlock, processBlock, claimIdentityBlock, cleanupAuthority, readClosure, closureFile } from './resources.mjs';
 import { maintainOnUse, receiptGateMode } from './retention.mjs';
@@ -218,7 +218,7 @@ export async function cmdFinish(cfg, args, io) {
           const gate = computeGate(readRounds(cfg, wp, run.slice));
           if (gate.decision !== 'converged') issues.push(`slice ${run.slice} lacks a converged acceptance gate`);
           // A run-less review of the same slice also satisfies the per-run requirement.
-          if (!reviews.some((r) => (r.implementer_run === run.id || (!r.implementer_run && r.slice === run.slice)) && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) issues.push(`run ${run.id} lacks a clean completed independent review`);
+          if (!reviews.some((r) => reviewCoversRun(r, run) && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) issues.push(`run ${run.id} lacks a clean completed independent review`);
         }
       }
     }

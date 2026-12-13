@@ -563,7 +563,7 @@ test('P03: successful and other-terminal policies use finalization age, not file
       const gates = path.join(f.c.stateRoot, 'gates', 'wp-retain', 's1'); fs.mkdirSync(gates, { recursive: true });
       fs.writeFileSync(path.join(gates, 'round-1.json'), JSON.stringify({ round: 1, findings: [], verification: 'pass', scope: 'pass' }));
       const reviews = path.join(f.c.stateRoot, 'reviews'); fs.mkdirSync(reviews);
-      fs.writeFileSync(path.join(reviews, 'rv-fixture.json'), JSON.stringify({ id: 'rv-fixture', implementer_run: f.id, finished_at: at, containment: 'clean' }));
+      fs.writeFileSync(path.join(reviews, 'rv-fixture.json'), JSON.stringify({ id: 'rv-fixture', implementer_run: f.id, finished_at: at, outcome: 'reviewed', containment: 'clean' }));
     }
     await enroll(f);
     const r = await collect(f);

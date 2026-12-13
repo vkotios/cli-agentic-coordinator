@@ -300,7 +300,7 @@ test('G1: finish in per-slice mode still requires per-slice gates; a run-less sa
   assert.equal((await gateRecord(c, 'WP-P', 's1')).code, 0);
   out = j(await orch(['finish', 'WP-P', '--by', 'owner', '--json'], c.env));
   assert.deepEqual(out.issues, [`run ${id} lacks a clean completed independent review`]);
-  craftReview(c, { id: 'rv-x', wp: 'WP-P', slice: 's1', finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
+  craftReview(c, { id: 'rv-x', wp: 'WP-P', slice: 's1', source_repo: c.base, finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
   r = await orch(['finish', 'WP-P', '--by', 'owner', '--json'], c.env);
   assert.equal(r.code, 0, r.stdout + r.stderr);
   out = j(r);
@@ -330,7 +330,7 @@ test('G1: run retirement honors the gate mode of the finish receipt', async (t) 
   closureWrite(c, 'WP-R', closure('per-slice'));
   fs.rmSync(path.join(c.stateRoot, 'gates', 'wp-r', 'package'), { recursive: true });
   fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-1.json'));
-  craftReview(c, { id: 'rv-2', wp: 'WP-R', slice: 's1', finished_at: '2026-01-01T00:00:00.000Z', containment: 'clean' });
+  craftReview(c, { id: 'rv-2', wp: 'WP-R', slice: 's1', source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
   gateRound(c, 'WP-R', 's1');
   assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'a run-less review of the same slice satisfies per-slice mode');
 });
@@ -512,12 +512,18 @@ test('G3: the claim record decides the source: config and default survive, anyth
   assert.equal((await orch(['claim', 'WP-M3', '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
   const file = path.join(c.stateRoot, 'claims', 'wp-m3.json');
   const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
-  const rows = [['package', 'config', 'package', 'config'], ['package', 'default', 'package', 'default'], ['package', 'bogus', 'package', 'claim'], ['bogus', 'claim', 'per-slice', 'default']];
+  const rows = [['package', 'config', 'package', 'config'], ['package', 'default', 'package', 'default'], ['package', 'bogus', 'package', 'claim']];
   for (const [mode, source, wantMode, wantSource] of rows) {
     rec.gates_mode = mode; rec.gates_source = source;
     fs.writeFileSync(file, JSON.stringify(rec));
     assert.deepEqual(j(await orch(['gate-mode', 'WP-M3', '--json'], c.env)), { wp: 'WP-M3', mode: wantMode, source: wantSource }, `${mode}/${source}`);
   }
+  // A claim that carries a gates_mode key with an invalid value is damaged, not legacy: it fails closed, never a silent default.
+  rec.gates_mode = 'bogus'; rec.gates_source = 'claim';
+  fs.writeFileSync(file, JSON.stringify(rec));
+  const damaged = await orch(['gate-mode', 'WP-M3', '--json'], c.env);
+  assert.notEqual(damaged.code, 0, 'an invalid gate mode is never silently defaulted');
+  assert.match(damaged.stderr, /claim record of WP-M3 carries an invalid gate mode/);
 });
 
 test('G3: package-mode retirement needs only the package gate to converge; per-slice still blocks on another slice', async (t) => {
@@ -590,7 +596,7 @@ test('H2: finish --gates equal to the claim mode needs no reason and records no 
   const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: '0'.repeat(40), allow: ['a.txt'], wp: 'WP-S', slice: 's1' });
   assert.equal((await orch(['record', id, '--disposition', 'accepted', '--json'], c.env)).code, 0);
   assert.equal((await gateRecord(c, 'WP-S', 's1')).code, 0);
-  craftReview(c, { id: 'rv-s', wp: 'WP-S', slice: 's1', finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
+  craftReview(c, { id: 'rv-s', wp: 'WP-S', slice: 's1', source_repo: c.base, finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
   const r = await orch(['finish', 'WP-S', '--by', 'owner', '--gates', 'per-slice', '--json'], c.env);
   assert.equal(r.code, 0, r.stdout + r.stderr);
   const out = j(r);
@@ -643,7 +649,7 @@ test('H2: retention judges a legacy receipt per-slice and a foreign run-less rev
   craftReview(c, { id: 'rv-foreign', wp: 'WP-OTHER', run_id: id, slice: 's1', finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
   assert.match(dependencies(cfg, rec, authority).reason, /acceptance gate or independent review/, 'a foreign run-less review does not satisfy per-slice');
   // A run-less review of the same slice from THIS package does.
-  craftReview(c, { id: 'rv-local', wp: 'WP-F2', slice: 's1', finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
+  craftReview(c, { id: 'rv-local', wp: 'WP-F2', slice: 's1', source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
   assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'a same-package run-less review satisfies per-slice');
 });
 
@@ -688,7 +694,7 @@ test('H2: a legacy receipt retires per-slice even when the configured default is
   process.env.ORCH_CONFIG = cfgFile; // the in-process default is package: retirement must NOT consult it
   const { cfg, rec, authority } = retireFixture(c, 'WP-LG', '20260101-000000-h2lg01', {}); // legacy receipt: no gates_mode
   gateRound(c, 'WP-LG', 's1');
-  craftReview(c, { id: 'rv-lg', wp: 'WP-LG', slice: 's1', finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
+  craftReview(c, { id: 'rv-lg', wp: 'WP-LG', slice: 's1', source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
   assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'a legacy receipt is judged per-slice, never by the configured package default');
 });
 
@@ -743,7 +749,7 @@ test('H2: finish --gates per-slice --reason on a package claim records the rever
   const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: '0'.repeat(40), allow: ['a.txt'], wp: 'WP-RV', slice: 's1' });
   assert.equal((await orch(['record', id, '--disposition', 'accepted', '--json'], c.env)).code, 0);
   assert.equal((await gateRecord(c, 'WP-RV', 's1')).code, 0); // per-slice rules after the change
-  craftReview(c, { id: 'rv-rv', wp: 'WP-RV', slice: 's1', finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
+  craftReview(c, { id: 'rv-rv', wp: 'WP-RV', slice: 's1', source_repo: c.base, finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
   const r = await orch(['finish', 'WP-RV', '--by', 'owner', '--gates', 'per-slice', '--reason', 'x', '--json'], c.env);
   assert.equal(r.code, 0, r.stdout + r.stderr);
   const out = j(r);
@@ -791,4 +797,165 @@ test('H2: gate-mode with no claim and no receipt file reports the configured def
   fs.writeFileSync(cfgFile, JSON.stringify({ acceptance: { gates: 'package' } }));
   const env = { ...c.env, ORCH_CONFIG: cfgFile };
   assert.deepEqual(j(await orch(['gate-mode', 'WP-ND', '--json'], env)), { wp: 'WP-ND', mode: 'package', source: 'config' }, 'no claim and no receipt file: the configured default');
+});
+
+/* ---------------------------------------------------------------- H3 ---- */
+// A run-less review stands in for a run's independent review only when it reviewed the same
+// slice of the same package IN THE SAME REPOSITORY (the run's directory inside source_repo).
+
+test('H3: a run-less review covers a run only from the reviewed repository (finish)', async (t) => {
+  const c = makeCase('h3-finish-repo');
+  t.after(() => c.cleanup());
+  assert.equal((await orch(['claim', 'WP-H3F', '--by', 'owner', '--json'], c.env)).code, 0);
+  const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: '0'.repeat(40), allow: ['a.txt'], wp: 'WP-H3F', slice: 's1' });
+  assert.equal((await orch(['record', id, '--disposition', 'accepted', '--json'], c.env)).code, 0);
+  assert.equal((await gateRecord(c, 'WP-H3F', 's1')).code, 0);
+  const clean = { wp: 'WP-H3F', slice: 's1', finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' };
+  const lacks = async (msg) => assert.ok(j(await orch(['finish', 'WP-H3F', '--by', 'owner', '--json'], c.env)).issues.includes(`run ${id} lacks a clean completed independent review`), msg);
+  // A source_repo that does NOT contain the run's directory: does not cover.
+  craftReview(c, { id: 'rv-out', ...clean, source_repo: path.join(c.base, 'elsewhere') });
+  await lacks('a review of another repository does not cover the run');
+  fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-out.json'));
+  // A different slice: does not cover.
+  craftReview(c, { id: 'rv-slice', ...clean, slice: 's2', source_repo: c.base });
+  await lacks('a review of another slice does not cover the run');
+  fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-slice.json'));
+  // Same wp, same slice, source_repo containing the run's directory: covers.
+  craftReview(c, { id: 'rv-ok', ...clean, source_repo: c.base });
+  const r = await orch(['finish', 'WP-H3F', '--by', 'owner', '--json'], c.env);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(j(r).state, 'finished');
+});
+
+test('H3: a review naming the run covers it regardless of source_repo (finish)', async (t) => {
+  const c = makeCase('h3-finish-named');
+  t.after(() => c.cleanup());
+  assert.equal((await orch(['claim', 'WP-H3N', '--by', 'owner', '--json'], c.env)).code, 0);
+  const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: '0'.repeat(40), allow: ['a.txt'], wp: 'WP-H3N', slice: 's1' });
+  assert.equal((await orch(['record', id, '--disposition', 'accepted', '--json'], c.env)).code, 0);
+  assert.equal((await gateRecord(c, 'WP-H3N', 's1')).code, 0);
+  craftReview(c, { id: 'rv-named', wp: 'WP-H3N', implementer_run: id, source_repo: path.join(c.base, 'elsewhere'), finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
+  const r = await orch(['finish', 'WP-H3N', '--by', 'owner', '--json'], c.env);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+});
+
+test('H3: a run-less review covers a run only from the reviewed repository (retirement)', async (t) => {
+  const c = makeCase('h3-retire-repo');
+  t.after(() => c.cleanup());
+  const id = '20260101-000000-h3r001';
+  const { cfg, rec, authority } = retireFixture(c, 'WP-H3R', id, { gates_mode: 'per-slice' });
+  gateRound(c, 'WP-H3R', 's1');
+  const clean = { wp: 'WP-H3R', slice: 's1', finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' };
+  const lacks = (msg) => assert.match(dependencies(cfg, rec, authority).reason, /accepted run lacks acceptance gate or independent review/, msg);
+  // A source_repo that does NOT contain the run's directory: does not cover.
+  craftReview(c, { id: 'rv-out', ...clean, source_repo: path.join(c.base, 'elsewhere') });
+  lacks('a review of another repository does not cover the run');
+  fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-out.json'));
+  // A different package (reaching the check via run_id): does not cover.
+  craftReview(c, { id: 'rv-wp', wp: 'WP-OTHER', run_id: id, slice: 's1', source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
+  lacks('a review of another package does not cover the run');
+  fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-wp.json'));
+  // A different slice: does not cover.
+  craftReview(c, { id: 'rv-slice', ...clean, slice: 's2', source_repo: c.base });
+  lacks('a review of another slice does not cover the run');
+  fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-slice.json'));
+  // Same wp, same slice, source_repo containing the run's directory: covers.
+  craftReview(c, { id: 'rv-ok', ...clean, source_repo: c.base });
+  assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'a same-repository run-less review covers the run');
+  fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-ok.json'));
+  // Naming the run covers it regardless of source_repo.
+  craftReview(c, { id: 'rv-named', wp: 'WP-H3R', implementer_run: id, source_repo: path.join(c.base, 'elsewhere'), finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
+  assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'a review naming the run covers it regardless of source_repo');
+});
+
+test('H3: a never-launched review is not the independent review (retirement)', async (t) => {
+  const c = makeCase('h3-retire-notlaunched');
+  t.after(() => c.cleanup());
+  const id = '20260101-000000-h3nl01';
+  const { cfg, rec, authority } = retireFixture(c, 'WP-NL', id, { gates_mode: 'per-slice' });
+  gateRound(c, 'WP-NL', 's1');
+  const review = { wp: 'WP-NL', slice: 's1', source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', containment: 'clean' };
+  craftReview(c, { id: 'rv-nl', ...review, outcome: 'not-launched' });
+  assert.match(dependencies(cfg, rec, authority).reason, /accepted run lacks acceptance gate or independent review/, 'a never-launched review is not an independent review');
+  fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-nl.json'));
+  craftReview(c, { id: 'rv-ok', ...review, outcome: 'reviewed' });
+  assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'a completed review is the independent review');
+});
+
+test('H3: a run-less review matches the slice case-insensitively (finish)', async (t) => {
+  const c = makeCase('h3-finish-slicecase');
+  t.after(() => c.cleanup());
+  assert.equal((await orch(['claim', 'WP-H3C', '--by', 'owner', '--json'], c.env)).code, 0);
+  const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: '0'.repeat(40), allow: ['a.txt'], wp: 'WP-H3C', slice: 's1' });
+  assert.equal((await orch(['record', id, '--disposition', 'accepted', '--json'], c.env)).code, 0);
+  assert.equal((await gateRecord(c, 'WP-H3C', 's1')).code, 0);
+  const clean = { wp: 'WP-H3C', finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' };
+  const lacks = async (msg) => assert.ok(j(await orch(['finish', 'WP-H3C', '--by', 'owner', '--json'], c.env)).issues.includes(`run ${id} lacks a clean completed independent review`), msg);
+  craftReview(c, { id: 'rv-other', ...clean, slice: 's2', source_repo: c.base });
+  await lacks('a review of another slice does not cover the run');
+  fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-other.json'));
+  craftReview(c, { id: 'rv-upper', ...clean, slice: 'S1', source_repo: c.base });
+  const r = await orch(['finish', 'WP-H3C', '--by', 'owner', '--json'], c.env);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(j(r).state, 'finished');
+});
+
+test('H3: a run-less review matches the slice case-insensitively (retirement)', async (t) => {
+  const c = makeCase('h3-retire-slicecase');
+  t.after(() => c.cleanup());
+  const id = '20260101-000000-h3rc01';
+  const { cfg, rec, authority } = retireFixture(c, 'WP-H3RC', id, { gates_mode: 'per-slice' });
+  gateRound(c, 'WP-H3RC', 's1');
+  const clean = { wp: 'WP-H3RC', source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' };
+  craftReview(c, { id: 'rv-other', ...clean, slice: 's2' });
+  assert.match(dependencies(cfg, rec, authority).reason, /accepted run lacks acceptance gate or independent review/, 'a review of another slice does not cover the run');
+  fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-other.json'));
+  craftReview(c, { id: 'rv-upper', ...clean, slice: 'S1' });
+  assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'a review whose slice differs only in case covers the run');
+});
+
+test('H3: a claim record carrying an invalid gates_mode fails the gate mode closed', async (t) => {
+  for (const [name, value] of /** @type {Array<[string, any]>} */ ([['string', 'packag'], ['null', null], ['number', 1]])) {
+    const c = makeCase('h3-claim-bad-mode-' + name);
+    t.after(() => c.cleanup());
+    assert.equal((await orch(['claim', 'WP-BM', '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
+    const file = path.join(c.stateRoot, 'claims', 'wp-bm.json');
+    const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+    rec.gates_mode = value;
+    fs.writeFileSync(file, JSON.stringify(rec));
+    assert.throws(() => readGateMode(loadConfig(c.stateRoot), 'WP-BM'), (e) => /** @type {any} */ (e).code === 'gate-mode-unreadable' && /claim record of WP-BM carries an invalid gate mode/.test(String(/** @type {any} */ (e).message)), name);
+    const gm = await orch(['gate-mode', 'WP-BM', '--json'], c.env);
+    assert.notEqual(gm.code, 0, name);
+    assert.match(gm.stderr, /claim record of WP-BM carries an invalid gate mode/, name);
+  }
+});
+
+test('H3: a refused claim against a holder with an invalid gates_mode reports null/unknown', async (t) => {
+  for (const [name, value] of /** @type {Array<[string, any]>} */ ([['string', 'packag'], ['null', null], ['number', 1]])) {
+    const c = makeCase('h3-refused-bad-mode-' + name);
+    t.after(() => c.cleanup());
+    assert.equal((await orch(['claim', 'WP-RBM', '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
+    const file = path.join(c.stateRoot, 'claims', 'wp-rbm.json');
+    const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+    rec.gates_mode = value;
+    fs.writeFileSync(file, JSON.stringify(rec));
+    const refused = await orch(['claim', 'WP-RBM', '--by', 'codex', '--json'], c.env);
+    assert.equal(refused.code, 3, refused.stderr);
+    assert.deepEqual([j(refused).gates_mode, j(refused).gates_source], [null, 'unknown'], name);
+  }
+});
+
+test('H3: a claim record with no gates_mode key still reads the configured default', async (t) => {
+  const c = makeCase('h3-claim-no-mode-key');
+  t.after(() => c.cleanup());
+  assert.equal((await orch(['claim', 'WP-NK', '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
+  const file = path.join(c.stateRoot, 'claims', 'wp-nk.json');
+  const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete rec.gates_mode;
+  delete rec.gates_source;
+  fs.writeFileSync(file, JSON.stringify(rec));
+  assert.deepEqual(readGateMode(loadConfig(c.stateRoot), 'WP-NK'), { mode: 'per-slice', source: 'default' }, 'no gates_mode key: the default, not a damaged-mode failure');
+  const refused = await orch(['claim', 'WP-NK', '--by', 'codex', '--json'], c.env);
+  assert.equal(refused.code, 3, refused.stderr);
+  assert.deepEqual([j(refused).gates_mode, j(refused).gates_source], ['per-slice', 'default'], 'a no-key holder falls back to the default');
 });
