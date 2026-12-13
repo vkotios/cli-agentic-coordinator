@@ -49,7 +49,8 @@ const USAGE = `orch - launch and supervise worker CLI runs, and record the work-
              cached subscription telemetry; --refresh invokes configured helpers with a cooldown
 
 Workflow (slice 2)
-  orch claim <WP> --by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman> [--session <s>] [--note <t>]
+  orch claim <WP> --by <x> [--gates per-slice|package] [--session <s>] [--note <t>]  --by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman>
+  orch gate-mode <WP> [--json]
   orch release <WP> --by <x> [--force --reason <t>]      only the holder, or --force (recorded)
   orch claims [--json]                                    every claim with its age; never auto-reclaimed
   orch session-brief [--repo <path>] [--json]             read-only session-start snapshot: adoption, claims (global),
@@ -72,7 +73,7 @@ Workflow (slice 2)
   orch pick --workload implement|review --size XS|S|M [--for-run <id>] [--json]
   orch cleanup --wp <WP> --dry-run [--json]
   orch cleanup --wp <WP> --apply --by <holder> [--retain <decisions.json>] [--json]
-  orch finish <WP> --by <holder> [--retain <decisions.json>] [--json]
+  orch finish <WP> --by <holder> [--gates per-slice|package --reason <text>] [--retain <file>] [--json]
   orch maintain --dry-run [--kind transcripts|metadata|all] [--after <id>] [--json]
   orch maintain --apply [--kind transcripts|metadata|all] [--run <id>] [--json]
   orch maintain --kind metadata --apply --review <id> [--json]

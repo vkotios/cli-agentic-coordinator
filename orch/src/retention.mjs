@@ -240,6 +240,7 @@ export async function quiescent(cfg, rec, deadline) {
  * present (the key exists, even as undefined/null) but is not a known mode, is damaged: throw
  * 'gate-mode-unreadable' so callers fail closed rather than guess. A legacy receipt with no
  * `gates_mode` key is judged per-slice; a valid one reports its mode and its source.
+ * Any finish-time change must include a valid, different previous mode and a non-blank reason.
  * @param {any} closure the parsed finish receipt, or null when there is none
  * @param {string} wp the work package the receipt is read for
  * @returns {{mode: string, source: string} | null}
@@ -253,8 +254,10 @@ export function receiptGateMode(closure, wp) {
   if (key === null || key !== wpKey(wp)) throw damaged();
   if ('gates_mode' in closure) {
     if (!GATE_MODES.includes(closure.gates_mode)) throw damaged();
-    return { mode: closure.gates_mode, source: closure.gates_source || 'claim' };
   }
+  const changed = closure.gates_source === 'finish' || 'gates_changed_from' in closure || 'gates_reason' in closure;
+  if (changed && (!('gates_mode' in closure) || closure.gates_source !== 'finish' || !GATE_MODES.includes(closure.gates_changed_from) || closure.gates_changed_from === closure.gates_mode || typeof closure.gates_reason !== 'string' || !closure.gates_reason.trim())) throw damaged();
+  if ('gates_mode' in closure) return { mode: closure.gates_mode, source: closure.gates_source || 'claim' };
   return { mode: 'per-slice', source: 'legacy-receipt' };
 }
 

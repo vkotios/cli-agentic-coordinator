@@ -11,10 +11,97 @@ import { computeGate, normalizeFindings } from '../src/gate.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { parseArgs } from '../src/cli.mjs';
 import { readClaim, readGateMode } from '../src/claims.mjs';
-import { cmdGateMode } from '../src/cleanup.mjs';
-import { dependencies } from '../src/retention.mjs';
+import { cmdFinish, cmdGateMode } from '../src/cleanup.mjs';
+import { dependencies, receiptGateMode } from '../src/retention.mjs';
 
 const EMPTY_CONFIG = process.env.ORCH_CONFIG; // the empty fixture config helpers.mjs installs
+
+test('H4: damaged claims and incomplete same-claim receipts cannot resume finish', async (t) => {
+  const c = makeCase('h4-damaged-resume');
+  t.after(() => c.cleanup());
+  const wp = 'WP-H4';
+  assert.equal((await orch(['claim', wp, '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
+  const cfg = loadConfig(c.stateRoot);
+  const claimFile = path.join(c.stateRoot, 'claims', 'wp-h4.json');
+  const claim = readClaim(cfg, wp).value;
+  const receipt = { wp, by: 'owner', claim_token: claim.token, closed_at: '2026-01-01T00:00:00.000Z', state: 'finished', gates_mode: 'package', gates_source: 'claim', run_ids: [], resources: [] };
+  const receiptFile = path.join(c.stateRoot, 'finishes', 'wp-h4.json');
+  closureWrite(c, wp, receipt);
+  const bytes = fs.readFileSync(receiptFile, 'utf8');
+  const finish = () => cmdFinish(cfg, { _: [wp], by: 'owner' }, { log() {} });
+  fs.writeFileSync(claimFile, JSON.stringify({ ...claim, gates_mode: null }));
+  await assert.rejects(finish, (e) => /** @type {any} */ (e).code === 'gate-mode-unreadable');
+  assert.ok(fs.existsSync(claimFile));
+  assert.equal(fs.readFileSync(receiptFile, 'utf8'), bytes);
+  fs.writeFileSync(claimFile, 'null');
+  await assert.rejects(finish, (e) => /** @type {any} */ (e).code === 'gate-mode-unreadable' && !(e instanceof TypeError));
+  fs.writeFileSync(claimFile, JSON.stringify(claim));
+  const { closed_at: _closed, ...incomplete } = receipt;
+  closureWrite(c, wp, incomplete);
+  const incompleteBytes = fs.readFileSync(receiptFile, 'utf8');
+  await assert.rejects(finish, (e) => /** @type {any} */ (e).code === 'gate-mode-unreadable' && /no closed_at/.test(String(/** @type {any} */ (e).message)));
+  assert.ok(fs.existsSync(claimFile));
+  assert.equal(fs.readFileSync(receiptFile, 'utf8'), incompleteBytes);
+});
+
+test('H4: finish-time change receipts are validated as a unit', (t) => {
+  const wp = 'WP-H4R';
+  const valid = { wp, gates_mode: 'package', gates_source: 'finish', gates_changed_from: 'per-slice', gates_reason: 'approved' };
+  const { gates_reason: _reason, ...noReason } = valid;
+  const { gates_mode: _mode, ...noMode } = valid;
+  for (const receipt of [noReason, { ...valid, gates_reason: '  ' }, { ...valid, gates_changed_from: 'package' }, noMode, { ...valid, gates_source: 'claim' }]) {
+    assert.throws(() => receiptGateMode(receipt, wp), (e) => /** @type {any} */ (e).code === 'gate-mode-unreadable');
+  }
+  assert.deepEqual(receiptGateMode(valid, wp), { mode: 'package', source: 'finish' });
+  assert.deepEqual(receiptGateMode({ wp, gates_mode: 'package', gates_source: 'claim' }, wp), { mode: 'package', source: 'claim' });
+  const c = makeCase('h4-retire-damaged');
+  t.after(() => c.cleanup());
+  const id = '20260101-000000-h4r001';
+  const { cfg, rec, authority } = retireFixture(c, wp, id, noReason);
+  assert.equal(dependencies(cfg, rec, authority).reason, 'finish receipt gate mode unreadable');
+});
+
+test('H4: legacy resumed finish reports its default without adding it to the receipt', async (t) => {
+  const c = makeCase('h4-legacy-resume');
+  t.after(() => c.cleanup());
+  const wp = 'WP-H4L';
+  assert.equal((await orch(['claim', wp, '--by', 'owner', '--json'], c.env)).code, 0);
+  const cfg = loadConfig(c.stateRoot);
+  const token = readClaim(cfg, wp).value.token;
+  closureWrite(c, wp, { wp, by: 'owner', claim_token: token, closed_at: '2026-01-01T00:00:00.000Z', state: 'finished', run_ids: [], resources: [] });
+  const logs = [];
+  const result = await cmdFinish(cfg, { _: [wp], by: 'owner' }, { log: (s) => logs.push(s) });
+  assert.deepEqual([result.gates_mode, result.gates_source], ['per-slice', 'legacy-receipt']);
+  assert.match(logs.join('\n'), /gates_mode: per-slice/);
+  assert.match(logs.join('\n'), /gates_source: legacy-receipt/);
+  assert.equal('gates_mode' in receiptOf(c, wp), false);
+  const json = await orch(['finish', wp, '--by', 'owner', '--json'], c.env);
+  assert.equal(json.code, 0, json.stderr);
+  assert.deepEqual([j(json).gates_mode, j(json).gates_source], ['per-slice', 'legacy-receipt']);
+  assert.equal('gates_mode' in receiptOf(c, wp), false);
+});
+
+test('H4: finish rejects missing option values before touching state', async (t) => {
+  const c = makeCase('h4-missing-values');
+  t.after(() => c.cleanup());
+  const wp = 'WP-H4V';
+  assert.equal((await orch(['claim', wp, '--by', 'owner', '--json'], c.env)).code, 0);
+  const file = path.join(c.stateRoot, 'claims', 'wp-h4v.json');
+  const before = fs.readFileSync(file, 'utf8');
+  for (const option of ['reason', 'gates']) for (const value of ['--json', true]) {
+    await assert.rejects(() => cmdFinish(loadConfig(c.stateRoot), { _: [wp], by: 'owner', [option]: value }, { log() {} }), (e) => /** @type {any} */ (e).code === 'missing-arg');
+    assert.equal(fs.readFileSync(file, 'utf8'), before);
+    assert.equal(fs.existsSync(path.join(c.stateRoot, 'finishes', 'wp-h4v.json')), false);
+  }
+});
+
+test('H4: readGateMode uses the supplied claim snapshot', (t) => {
+  const c = makeCase('h4-claim-snapshot');
+  t.after(() => c.cleanup());
+  const cfg = loadConfig(c.stateRoot);
+  const claim = { state: 'ok', value: { wp_key: 'wp-h4s', gates_mode: 'package' } };
+  assert.deepEqual(readGateMode(cfg, 'WP-H4S', claim), { mode: 'package', source: 'claim' });
+});
 
 const F = (severity, area, { in_scope = 'yes', status = 'confirmed', id = null, reraised_of = null } = {}) => ({ severity, area, in_scope, status, id, reraised_of });
 const R = (round, findings, verification = 'pass', scope = 'pass') => ({ round, findings: normalizeFindings(findings), verification, scope });
@@ -320,7 +407,7 @@ test('G1: run retirement honors the gate mode of the finish receipt', async (t) 
   const authority = { finalized_at: '2026-01-01T00:00:00.000Z' };
   assert.match(dependencies(cfg, rec, authority).reason, /acceptance gate or independent review/); // no receipt mode and no claim: the per-slice default
   gateRound(c, 'WP-R', 's1');
-  craftReview(c, { id: 'rv-1', wp: 'WP-R', implementer_run: id, finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
+  craftReview(c, { id: 'rv-1', wp: 'WP-R', slice: 's1', implementer_run: null, source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
   assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z');
   closureWrite(c, 'WP-R', closure('package'));
   fs.rmSync(path.join(c.stateRoot, 'gates', 'wp-r', 's1'), { recursive: true });
@@ -632,7 +719,7 @@ test('H2: with no claim left, gate-mode reports the finish receipt mode (legacy 
   const cfgFile = path.join(c.base, 'orch.config.json');
   fs.writeFileSync(cfgFile, JSON.stringify({ acceptance: { gates: 'package' } }));
   const env = { ...c.env, ORCH_CONFIG: cfgFile };
-  closureWrite(c, 'WP-GM', { wp: 'WP-GM', state: 'finished', closed_at: new Date().toISOString(), gates_mode: 'package', gates_source: 'finish' });
+  closureWrite(c, 'WP-GM', { wp: 'WP-GM', state: 'finished', closed_at: new Date().toISOString(), gates_mode: 'package', gates_source: 'finish', gates_changed_from: 'per-slice', gates_reason: 'approved' });
   assert.deepEqual(j(await orch(['gate-mode', 'WP-GM', '--json'], env)), { wp: 'WP-GM', mode: 'package', source: 'finish' }, 'the receipt mode and source are reported');
   closureWrite(c, 'WP-GM2', { wp: 'WP-GM2', state: 'finished', closed_at: new Date().toISOString() });
   assert.deepEqual(j(await orch(['gate-mode', 'WP-GM2', '--json'], env)), { wp: 'WP-GM2', mode: 'per-slice', source: 'legacy-receipt' }, 'a legacy receipt is per-slice/legacy-receipt, never the configured package default');
@@ -646,7 +733,7 @@ test('H2: retention judges a legacy receipt per-slice and a foreign run-less rev
   const { cfg, rec, authority } = retireFixture(c, 'WP-F2', id, {});
   gateRound(c, 'WP-F2', 's1');
   // A run-less review of the same slice that belongs to ANOTHER package does not satisfy per-slice.
-  craftReview(c, { id: 'rv-foreign', wp: 'WP-OTHER', run_id: id, slice: 's1', finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
+  craftReview(c, { id: 'rv-foreign', wp: 'WP-OTHER', run_id: id, slice: 's1', source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
   assert.match(dependencies(cfg, rec, authority).reason, /acceptance gate or independent review/, 'a foreign run-less review does not satisfy per-slice');
   // A run-less review of the same slice from THIS package does.
   craftReview(c, { id: 'rv-local', wp: 'WP-F2', slice: 's1', source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
@@ -772,7 +859,7 @@ test('H2: a resumed finish whose claim carries a foreign wp_key fails closed and
   fs.writeFileSync(file, JSON.stringify(rec));
   const fin = await orch(['finish', 'WP-RFC', '--by', 'owner', '--json'], c.env);
   assert.notEqual(fin.code, 0, 'the resume fails closed on the foreign claim record');
-  assert.match(fin.stderr, /claim record of WP-RFC is unreadable or belongs to another work package, so the finish cannot resume/);
+  assert.match(fin.stderr, /claim record of WP-RFC does not carry this work package's own wp_key, so the finish cannot proceed/);
   assert.ok(fs.existsSync(file), 'the claim was not released');
 });
 

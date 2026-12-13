@@ -86,6 +86,11 @@ function hasInvalidGateMode(rec) {
   return isClaimRecord(rec) && 'gates_mode' in rec && !GATE_MODES.includes(rec.gates_mode);
 }
 
+/** Return the reason a claim record cannot establish a gate mode, or null when readable. */
+export function claimRecordUnreadable(rec, wp) {
+  return claimRecordProblem(rec, wp) ?? (hasInvalidGateMode(rec) ? 'carries an invalid gate mode' : null);
+}
+
 /**
  * The mode in force for a WP: `{ mode, source }`, source 'claim' | 'config' | 'default'.
  * The claim record is the only place the mode is kept, so the two can never disagree. A
@@ -96,8 +101,7 @@ function hasInvalidGateMode(rec) {
  * An unreadable claim - or one that does not carry this WP's own `wp_key` (every claim orch
  * has ever written does) - likewise fails closed: never a silent default.
  */
-export function readGateMode(cfg, wp) {
-  const claim = readClaim(cfg, wp);
+export function readGateMode(cfg, wp, claim = readClaim(cfg, wp)) {
   if (claim.state === 'unreadable') {
     throw new OrchError(`the claim record of ${wp} is unreadable, so its gate mode cannot be established`, 'gate-mode-unreadable');
   }
