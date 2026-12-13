@@ -4,7 +4,7 @@ title = "cli-agentic-coordinator gitleaks configuration"
 [extend]
 useDefault = true
 
-# Known false positives, each allowed only in its own file and only on its exact line
+# Two known false positives, each allowed only in its own file and only on its exact line
 # (gitleaks tests the line with its line break, hence (?m) for the anchors). Needs gitleaks
 # 8.25 or newer for [[allowlists]].
 [[allowlists]]
@@ -20,10 +20,3 @@ condition = "AND"
 regexTarget = "line"
 paths = ['''^orch/test/helpers\.mjs$''']
 regexes = ['''(?m)^export const CANARY_TOKEN = '[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}';$''']
-
-[[allowlists]]
-description = "Synthetic 16-hex-char claim-token fixture in the gate tests (removed again at the PR head, but still present in a slice commit inside the PR range)"
-condition = "AND"
-regexTarget = "line"
-paths = ['''^orch/test/gate\.test\.mjs$''']
-regexes = ['''claim_token: '0123456789abcdef'''']
