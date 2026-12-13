@@ -77,12 +77,24 @@ function modeOfClaimRecord(rec) {
 }
 
 /**
+ * A claim record that carries a `gates_mode` KEY whose value is not a valid mode is damaged:
+ * it was written by a version that meant to fix a mode and got it wrong, so the mode cannot
+ * be trusted. A record WITHOUT the key (written before the mode existed) is not damaged - it
+ * legitimately carries no mode and falls back to the configured default.
+ */
+function hasInvalidGateMode(rec) {
+  return isClaimRecord(rec) && 'gates_mode' in rec && !GATE_MODES.includes(rec.gates_mode);
+}
+
+/**
  * The mode in force for a WP: `{ mode, source }`, source 'claim' | 'config' | 'default'.
  * The claim record is the only place the mode is kept, so the two can never disagree. A
- * claim without a valid `gates_mode` (written before this feature) falls back to the
+ * claim WITHOUT a `gates_mode` key (written before this feature) falls back to the
  * configured default, and so does a WP with no claim (a later slice adds the finish
- * receipt). An unreadable claim record - or one that does not carry this WP's own
- * `wp_key` (every claim orch has ever written does) - fails closed: never a silent default.
+ * receipt). A claim that carries a `gates_mode` key whose value is not a valid mode is
+ * damaged, not legacy: it fails closed like an unreadable record, never a silent default.
+ * An unreadable claim - or one that does not carry this WP's own `wp_key` (every claim orch
+ * has ever written does) - likewise fails closed: never a silent default.
  */
 export function readGateMode(cfg, wp) {
   const claim = readClaim(cfg, wp);
@@ -93,6 +105,9 @@ export function readGateMode(cfg, wp) {
     const rec = claim.value;
     if (claimRecordProblem(rec, wp)) {
       throw new OrchError(`the claim record of ${wp} is unreadable or belongs to another work package, so its gate mode cannot be established`, 'gate-mode-unreadable');
+    }
+    if (hasInvalidGateMode(rec)) {
+      throw new OrchError(`the claim record of ${wp} carries an invalid gate mode`, 'gate-mode-unreadable');
     }
     const resolved = modeOfClaimRecord(rec);
     if (resolved) return resolved;
@@ -193,11 +208,12 @@ export async function cmdClaim(cfg, args, io) {
   }
   const holder = cur.state === 'ok' ? cur.value : null;
   // The refusal reports the mode the holder actually fixed at claim time. An unreadable
-  // holder, or one that is not this WP's own claim record, carries no mode that can be
-  // reported, so the refusal says so (`null`/`unknown`) rather than dressing the configured
-  // default up as the holder's. Only a readable, matching holder that carries no valid mode
-  // (written before the mode existed) falls back to the default.
-  const gm = holder && !claimRecordProblem(holder, wp) ? modeOfClaimRecord(holder) ?? configuredGateMode() : { mode: /** @type {null} */ (null), source: 'unknown' };
+  // holder, one that is not this WP's own claim record, or one carrying an invalid gate mode
+  // carries no mode that can be reported, so the refusal says so (`null`/`unknown`) rather
+  // than dressing the configured default up as the holder's. Only a readable, matching holder
+  // that carries no `gates_mode` key at all (written before the mode existed) falls back to
+  // the default.
+  const gm = holder && !claimRecordProblem(holder, wp) && !hasInvalidGateMode(holder) ? modeOfClaimRecord(holder) ?? configuredGateMode() : { mode: /** @type {null} */ (null), source: 'unknown' };
   const out = {
     wp,
     claim: 'refused',

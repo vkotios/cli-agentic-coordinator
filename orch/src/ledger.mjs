@@ -16,7 +16,8 @@ import { nowIso, readJson, readTailLines, writeJsonAtomic } from './util.mjs';
 import { setting } from './config.mjs';
 import { paths, readRun, keeperFacts, TERMINAL } from './store.mjs';
 import { canonicalId, familyOf, loadRoster, modelIdentity } from './models.mjs';
-import { git, splitZ, topLevel, worktreeList } from './git.mjs';
+import { git, splitZ, topLevel, worktreeList, isInside } from './git.mjs';
+import { wpKey } from './claims.mjs';
 import { readRounds, computeGate } from './gate.mjs';
 import { publishExclusive } from './exclusive.mjs';
 import { withRunOperation } from './retention.mjs';
@@ -40,7 +41,7 @@ export function ledgerPath(cfg, args = {}) {
 
 /** Every well-formed line of the ledger; a torn or foreign line is skipped and counted. */
 export function readLedger(file, { strict = false } = {}) {
-  let text = '';
+  let text;
   try {
     text = fs.readFileSync(file, 'utf8');
   } catch (error) {
@@ -98,6 +99,26 @@ async function diffStats(rec, hardened = false) {
 
 function reviewsOf(cfg, runId) {
   return listReviewEvidence(cfg).filter((r) => r.implementer_run === runId);
+}
+
+/**
+ * Does `review` stand in for an independent review of `run`? A review that names the run
+ * (`implementer_run === run.id`) always does. A run-less review (`implementer_run` null)
+ * covers the run only when it reviewed the SAME slice of the SAME work package IN THE SAME
+ * REPOSITORY: the run's directory must live inside the repository the review was made of
+ * (`source_repo`), so a same-named slice in a different checkout never counts. A review
+ * that names a DIFFERENT run never covers this one.
+ * @param {any} review a review evidence record
+ * @param {any} run a run record (`id`, `wp`, `slice`, `dir`, optional `dir_real`)
+ * @returns {boolean}
+ */
+export function reviewCoversRun(review, run) {
+  if (review.implementer_run === run.id) return true;
+  return !review.implementer_run
+    && review.slice === run.slice
+    && !!review.wp && !!run.wp
+    && wpKey(review.wp) === wpKey(run.wp)
+    && isInside(run.dir_real || run.dir, review.source_repo);
 }
 
 export async function cmdRecord(cfg, args, io) {
