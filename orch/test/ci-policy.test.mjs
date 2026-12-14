@@ -226,5 +226,8 @@ test('gitleaks allows exactly the two reviewed false positives, each in its own 
   for (const b of blocks) assert.match(b, /^condition = "AND"$/m);
   // .gitleaksignore holds only reviewed history false positives, each one exact fingerprint
   const ignore = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.gitleaksignore'), 'utf8').split(/\r?\n/).filter((l) => l && !l.startsWith('#'));
-  assert.deepEqual(ignore, ['beb4ad274db4aac9f41529e91594f8434f314311:orch/test/ci-policy.test.mjs:generic-api-key:197']);
+  assert.deepEqual(ignore, [
+    'beb4ad274db4aac9f41529e91594f8434f314311:orch/test/ci-policy.test.mjs:generic-api-key:197',
+    '59a59aaae6939714d9509f4393b49fc8322b620b:orch/test/gate.test.mjs:generic-api-key:449',
+  ]);
 });

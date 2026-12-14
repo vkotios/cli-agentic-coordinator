@@ -15,7 +15,7 @@ import { Store } from '../src/foreman/store.mjs';
 
 const TOOL_NAMES = [
   'run', 'status', 'result', 'log_tail', 'cancel', 'wait_lane', 'claim', 'release', 'claims', 'session_brief', 'worktree_create', 'worktree_list',
-  'scope', 'review', 'review_finish', 'gate_record', 'gate_status', 'record', 'pick', 'cleanup', 'finish', 'maintain', 'usage', 'quota',
+  'scope', 'review', 'review_finish', 'gate_record', 'gate_status', 'gate_mode', 'record', 'pick', 'cleanup', 'finish', 'maintain', 'usage', 'quota',
   'modelrouter_catalog', 'modelrouter_update',
   'modelrouter_history','modelrouter_rollback','modelrouter_recover',
   'setup_start','setup_status','setup_answer','setup_proposal',
@@ -418,6 +418,7 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   assert.equal(gr.isError, false, text(gr));
   assert.equal(gr.structuredContent.output.gate.decision, 'converged', text(gr));
   await equalCli('gate_status', await srv.call('gate_status', { wp: 'WP-M', slice: 's1' }), ['gate', 'status', '--wp', 'WP-M', '--slice', 's1']);
+  await equalCli('gate_mode', await srv.call('gate_mode', { wp: 'WP-M' }), ['gate-mode', 'WP-M']);
 
   // record
   const rec = await srv.call('record', { run_id: id, disposition: 'accepted', attempt: 1, notes: 't3 via mcp' });
@@ -455,6 +456,23 @@ test('T3: every tool against fake workers and a temp git repo; each within its b
   // cleanup preview is read-only; finish refuses the unrecorded reviewer run.
   await equalCli('cleanup', await srv.call('cleanup', { wp: 'WP-M', 'dry-run': true }), ['cleanup', '--wp', 'WP-M', '--dry-run']);
   await equalCli('maintain', await srv.call('maintain', { 'dry-run': true }), ['maintain', '--dry-run']);
+  const claimFile = path.join(c.stateRoot, 'claims', 'wp-m.json');
+  const claimBefore = fs.readFileSync(claimFile);
+  for (const key of ['reason', 'gates']) {
+    for (const bad of [true, null]) { // an explicit JSON null is not an omitted option
+      const invalidFinish = await srv.call('finish', { wp: 'WP-M', by: 'claude-code', [key]: bad });
+      assert.equal(invalidFinish.isError, true, JSON.stringify(bad));
+      assert.equal(invalidFinish.structuredContent.error, 'invalid-arguments');
+      assert.match(text(invalidFinish), new RegExp(`${key} must be a string`));
+      assert.deepEqual(fs.readFileSync(claimFile), claimBefore);
+      assert.equal(fs.existsSync(path.join(c.stateRoot, 'finishes', 'wp-m.json')), false);
+    }
+  }
+  const nullGatesClaim = await srv.call('claim', { wp: 'WP-NG', by: 'claude-code', gates: null });
+  assert.equal(nullGatesClaim.isError, true);
+  assert.match(text(nullGatesClaim), /gates must be a string/);
+  const stringFinish = await srv.call('finish', { wp: 'WP-M', by: 'claude-code', gates: 'per-slice', reason: 'same mode' });
+  assert.equal(stringFinish.structuredContent.output.state, 'incomplete', text(stringFinish));
   const incomplete = await srv.call('finish', { wp: 'WP-M', by: 'claude-code' });
   assert.equal(incomplete.structuredContent.exit_code, 3, text(incomplete));
   assert.equal(incomplete.structuredContent.output.state, 'incomplete');
@@ -485,6 +503,17 @@ test('T3 (unit): tool input -> the CLI argv; wait_lane is capped; review is alwa
   assert.deepEqual(toArgv('log_tail', { id: 'x' }), ['x', '--tail', '200']);
   assert.throws(() => toArgv('claim', { wp: '-x', by: 'owner' }), /may not start with/);
   assert.deepEqual(TOOLS.review.force, { 'no-wait': true });
+  assert.deepEqual(toArgv('review', {
+    dir: 'd', wp: 'WP-R', size: 'S', 'author-model': ['m1', 'm2'], slice: 'r1',
+    ref: 'HEAD', reviewer: 'codex', model: 'm', prompt: 'p', by: 'x',
+  }), [
+    '--dir', 'd', '--wp', 'WP-R', '--slice', 'r1', '--author-model', 'm1', '--author-model', 'm2',
+    '--ref', 'HEAD', '--reviewer', 'codex', '--model', 'm', '--prompt', 'p', '--by', 'x', '--size', 'S',
+  ]);
+  assert.deepEqual(toArgv('review', {
+    dir: 'd', wp: 'WP-R', size: 'S', author: 'unknown', ref: 'HEAD', reviewer: 'codex', model: 'm', prompt: 'p', by: 'x',
+  }), ['--dir', 'd', '--wp', 'WP-R', '--author', 'unknown', '--ref', 'HEAD', '--reviewer', 'codex', '--model', 'm', '--prompt', 'p', '--by', 'x', '--size', 'S']);
+  assert.ok(!TOOLS.review.required.includes('run'), 'run must not be required: a directory review is valid without it');
   assert.equal(waitLaneSeconds(undefined), WAIT_LANE_DEFAULT_S);
   assert.equal(waitLaneSeconds('7'), 7);
   assert.equal(waitLaneSeconds(100000), WAIT_LANE_MAX_S);

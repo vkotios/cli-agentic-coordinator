@@ -16,7 +16,8 @@ import { nowIso, readJson, readTailLines, writeJsonAtomic } from './util.mjs';
 import { setting } from './config.mjs';
 import { paths, readRun, keeperFacts, TERMINAL } from './store.mjs';
 import { canonicalId, familyOf, loadRoster, modelIdentity } from './models.mjs';
-import { git, splitZ, topLevel, worktreeList } from './git.mjs';
+import { git, splitZ, topLevel, worktreeList, isInside } from './git.mjs';
+import { wpKey } from './claims.mjs';
 import { readRounds, computeGate } from './gate.mjs';
 import { publishExclusive } from './exclusive.mjs';
 import { withRunOperation } from './retention.mjs';
@@ -98,6 +99,57 @@ async function diffStats(rec, hardened = false) {
 
 function reviewsOf(cfg, runId) {
   return listReviewEvidence(cfg).filter((r) => r.implementer_run === runId);
+}
+
+/**
+ * Does `review` stand in for an independent review of `run`? A review that names the run
+ * (`implementer_run === run.id`) always does. A run-less review (`implementer_run` null)
+ * covers the run only when it reviewed the SAME slice of the SAME work package IN THE SAME
+ * REPOSITORY: the run's directory must live inside the repository the review was made of
+ * (a nonempty string `source_repo`), so a same-named slice in a different checkout never counts. A review
+ * that names a DIFFERENT run never covers this one.
+ * @param {any} review a review evidence record
+ * @param {any} run a run record (`id`, `wp`, `slice`, `dir`, optional `dir_real`)
+ * @returns {boolean}
+ */
+export function reviewCoversRun(review, run) {
+  if (review.implementer_run === run.id) return true;
+  // Only a null/absent implementer_run is a run-less review; any other value (including the
+  // empty string) names a run or is malformed, and never covers this one (fail closed).
+  if (review.implementer_run !== null && review.implementer_run !== undefined) return false;
+  // A run-less review with an unknown author is still credited to a real run only when the
+  // reviewer model differs from the run's implementer model: independence is enforced against
+  // every model the run recorded, even when the author declared none.
+  if (review.author === 'unknown' && review.reviewer_canonical) {
+    const runModels = [run.model_requested, run.model_actual].filter(Boolean).map(modelIdentity);
+    if (runModels.includes(modelIdentity(review.reviewer_canonical))) return false;
+  }
+  return typeof review.slice === 'string' && review.slice !== ''
+    && typeof run.slice === 'string' && run.slice !== ''
+    && review.slice.toLowerCase() === run.slice.toLowerCase()
+    && !!review.wp && !!run.wp
+    && wpKey(review.wp) === wpKey(run.wp)
+    && typeof review.source_repo === 'string' && review.source_repo !== ''
+    && typeof (run.dir_real || run.dir) === 'string'
+    && isInside(run.dir_real || run.dir, review.source_repo);
+}
+
+/**
+ * Does `review` stand in for the whole-package review in package mode? It must be run-less,
+ * package-scoped (no slice, or the reserved `package` slice), and made of a repository that
+ * contains at least one of the package's run directories when the package has any, so a review
+ * of an unrelated checkout can never satisfy the package gate. Same clean-review fields are
+ * checked by the caller (finalized, outcome, containment).
+ * @param {any} review a review evidence record
+ * @param {string[]} runDirs the package's run directories (`dir_real || dir`)
+ * @returns {boolean}
+ */
+export function reviewCoversPackage(review, runDirs) {
+  if (review.implementer_run !== null && review.implementer_run !== undefined) return false;
+  if (review.slice !== null && review.slice !== undefined && review.slice !== 'package') return false;
+  if (typeof review.source_repo !== 'string' || review.source_repo === '') return false;
+  if (runDirs.length && !runDirs.some((d) => typeof d === 'string' && isInside(d, review.source_repo))) return false;
+  return true;
 }
 
 export async function cmdRecord(cfg, args, io) {
