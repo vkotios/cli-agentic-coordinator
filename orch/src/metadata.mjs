@@ -126,6 +126,7 @@ function dependencyCheck(cfg, kind, record, seal) {
     let mode = 'per-slice';
     try { const gm = receiptGateMode(closure, record.wp); if (gm) mode = gm.mode; } catch { return { reason: 'finish receipt gate mode unreadable' }; }
     const gates = path.join(cfg.stateRoot, 'gates', wpKey(record.wp));
+    if (mode === 'package' && !fs.existsSync(safe(path.join(gates, 'package')))) return { reason: 'package gate missing' };
     if (fs.existsSync(safe(gates))) for (const e of fs.readdirSync(gates, { withFileTypes: true })) {
       if (mode === 'package' && e.name !== 'package') continue;
       if (!e.isDirectory() || computeGate(recordsIn(safe(path.join(gates, e.name))).sort((a, b) => a.round - b.round)).decision !== 'converged') return { reason: 'gate unresolved' };

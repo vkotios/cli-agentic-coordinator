@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import { OrchError } from './errors.mjs';
 import { paths, readRun, TERMINAL, keeperFacts } from './store.mjs';
 import { getAdapter } from './adapters/index.mjs';
-import { readLedger, ledgerPath, reviewCoversRun } from './ledger.mjs';
+import { readLedger, ledgerPath, reviewCoversRun, reviewCoversPackage } from './ledger.mjs';
 import { computeGate } from './gate.mjs';
 import { readClaim, wpKey, GATE_MODES } from './claims.mjs';
 import { resolvedPath, recordsIn, readClosure, listResources, withOperationLock, withWpOperation } from './resources.mjs';
@@ -252,6 +252,7 @@ export function receiptGateMode(closure, wp) {
   let key = null;
   if (typeof closure.wp === 'string') { try { key = wpKey(closure.wp); } catch { key = null; } }
   if (key === null || key !== wpKey(wp)) throw damaged();
+  if (typeof closure.closed_at !== 'string' || !Number.isFinite(Date.parse(closure.closed_at))) throw damaged();
   if ('gates_mode' in closure) {
     if (!GATE_MODES.includes(closure.gates_mode)) throw damaged();
     if ('gates_source' in closure && !['claim', 'config', 'default', 'finish'].includes(closure.gates_source)) throw damaged();
@@ -293,7 +294,7 @@ export function dependencies(cfg, rec, authority) {
     if (rows[0].disposition.startsWith('accepted')) {
       if (mode === 'package') {
         // Every gate directory above already converged; package mode needs the 'package' one plus a clean review.
-        if (!fs.existsSync(path.join(gates, 'package')) || !reviews.some((r) => r.implementer_run == null && samePackage(r.wp, rec.wp) && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) return { reason: 'accepted run lacks acceptance gate or independent review' };
+        if (!fs.existsSync(path.join(gates, 'package')) || !reviews.some((r) => reviewCoversPackage(r, [rec.dir_real || rec.dir]) && samePackage(r.wp, rec.wp) && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) return { reason: 'accepted run lacks acceptance gate or independent review' };
       } else if (!validId(rec.slice) || !fs.existsSync(path.join(gates, rec.slice.toLowerCase())) || !reviews.some((r) => reviewCoversRun(r, rec) && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) return { reason: 'accepted run lacks acceptance gate or independent review' };
     }
     return { finalized_at: closure.closed_at };

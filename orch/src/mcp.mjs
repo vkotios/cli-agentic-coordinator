@@ -517,10 +517,8 @@ export function toArgv(name, input) {
   for (const [k, spec] of Object.entries(t.opts)) {
     const v = given[k];
     if (v == null) {
-      // An explicit JSON null is not an omitted option: non-boolean arguments reject it.
-      if (v === null && Object.hasOwn(input || {}, k) && spec.type !== 'boolean') {
-        throw new ToolInputError(spec.type === 'array' ? `${k} must be an array of strings` : `${k} must be a string`);
-      }
+      // An explicit JSON null is not an omitted option for strict text arguments (gates/reason).
+      if (v === null && Object.hasOwn(input || {}, k) && spec.strict) throw new ToolInputError(`${k} must be a string`);
       continue;
     }
     if (spec.type === 'boolean') {

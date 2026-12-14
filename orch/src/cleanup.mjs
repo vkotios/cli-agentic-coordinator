@@ -5,7 +5,7 @@ import { OrchError } from './errors.mjs';
 import { wpKey, readClaim, requireClaim, cmdRelease, readGateMode, claimRecordUnreadable, GATE_MODES } from './claims.mjs';
 import { TERMINAL } from './store.mjs';
 import { nowIso, writeJsonAtomic } from './util.mjs';
-import { ledgerPath, readLedger, reviewCoversRun } from './ledger.mjs';
+import { ledgerPath, readLedger, reviewCoversRun, reviewCoversPackage } from './ledger.mjs';
 import { readRounds, computeGate } from './gate.mjs';
 import { listResources, recordsIn, readResource, saveResource, withWpOperation, withResourceLock, inspectRemoval, inspectReverification, removeResource, dependentRunBlock, processBlock, claimIdentityBlock, cleanupAuthority, readClosure, closureFile } from './resources.mjs';
 import { maintainOnUse, receiptGateMode } from './retention.mjs';
@@ -237,7 +237,7 @@ export async function cmdFinish(cfg, args, io) {
     // review, whether or not the package has accepted implementer runs (ORCHESTRATOR.md §6).
     if (mode === 'package') {
       if (computeGate(readRounds(cfg, wp, 'package')).decision !== 'converged') issues.push('package lacks a converged acceptance gate (record it with: orch gate record --slice package)');
-      if (!reviews.some((r) => r.implementer_run == null && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) issues.push('package lacks a clean completed independent review');
+      if (!reviews.some((r) => reviewCoversPackage(r, runs.map((run) => run.dir_real || run.dir)) && r.finished_at && r.outcome === 'reviewed' && r.containment === 'clean')) issues.push('package lacks a clean completed independent review');
     }
     for (const review of reviews) if (!review.finished_at) issues.push(`review ${review.id} not finalized`);
     if (issues.length) {

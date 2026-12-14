@@ -117,6 +117,13 @@ export function reviewCoversRun(review, run) {
   // Only a null/absent implementer_run is a run-less review; any other value (including the
   // empty string) names a run or is malformed, and never covers this one (fail closed).
   if (review.implementer_run !== null && review.implementer_run !== undefined) return false;
+  // A run-less review with an unknown author is still credited to a real run only when the
+  // reviewer model differs from the run's implementer model: independence is enforced against
+  // every model the run recorded, even when the author declared none.
+  if (review.author === 'unknown' && review.reviewer_canonical) {
+    const runModels = [run.model_requested, run.model_actual].filter(Boolean).map(modelIdentity);
+    if (runModels.includes(modelIdentity(review.reviewer_canonical))) return false;
+  }
   return typeof review.slice === 'string' && review.slice !== ''
     && typeof run.slice === 'string' && run.slice !== ''
     && review.slice.toLowerCase() === run.slice.toLowerCase()
@@ -125,6 +132,24 @@ export function reviewCoversRun(review, run) {
     && typeof review.source_repo === 'string' && review.source_repo !== ''
     && typeof (run.dir_real || run.dir) === 'string'
     && isInside(run.dir_real || run.dir, review.source_repo);
+}
+
+/**
+ * Does `review` stand in for the whole-package review in package mode? It must be run-less,
+ * package-scoped (no slice, or the reserved `package` slice), and made of a repository that
+ * contains at least one of the package's run directories when the package has any, so a review
+ * of an unrelated checkout can never satisfy the package gate. Same clean-review fields are
+ * checked by the caller (finalized, outcome, containment).
+ * @param {any} review a review evidence record
+ * @param {string[]} runDirs the package's run directories (`dir_real || dir`)
+ * @returns {boolean}
+ */
+export function reviewCoversPackage(review, runDirs) {
+  if (review.implementer_run !== null && review.implementer_run !== undefined) return false;
+  if (review.slice !== null && review.slice !== undefined && review.slice !== 'package') return false;
+  if (typeof review.source_repo !== 'string' || review.source_repo === '') return false;
+  if (runDirs.length && !runDirs.some((d) => typeof d === 'string' && isInside(d, review.source_repo))) return false;
+  return true;
 }
 
 export async function cmdRecord(cfg, args, io) {

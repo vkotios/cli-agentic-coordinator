@@ -13,7 +13,8 @@ import { parseArgs } from '../src/cli.mjs';
 import { readClaim, readGateMode } from '../src/claims.mjs';
 import { cmdFinish, cmdGateMode } from '../src/cleanup.mjs';
 import { dependencies, receiptGateMode } from '../src/retention.mjs';
-import { reviewCoversRun } from '../src/ledger.mjs';
+import { reviewCoversRun, reviewCoversPackage } from '../src/ledger.mjs';
+import { modelIdentity } from '../src/models.mjs';
 
 const EMPTY_CONFIG = process.env.ORCH_CONFIG; // the empty fixture config helpers.mjs installs
 
@@ -47,14 +48,15 @@ test('H4: damaged claims and incomplete same-claim receipts cannot resume finish
 
 test('H4: finish-time change receipts are validated as a unit', (t) => {
   const wp = 'WP-H4R';
-  const valid = { wp, gates_mode: 'package', gates_source: 'finish', gates_changed_from: 'per-slice', gates_reason: 'approved' };
+  const valid = { wp, closed_at: '2026-01-01T00:00:00.000Z', gates_mode: 'package', gates_source: 'finish', gates_changed_from: 'per-slice', gates_reason: 'approved' };
   const { gates_reason: _reason, ...noReason } = valid;
   const { gates_mode: _mode, ...noMode } = valid;
-  for (const receipt of [noReason, { ...valid, gates_reason: '  ' }, { ...valid, gates_changed_from: 'package' }, noMode, { ...valid, gates_source: 'claim' }, { wp, gates_mode: 'package', gates_source: 'bogus' }]) {
+  const { closed_at: _closed, ...noClosed } = valid;
+  for (const receipt of [noReason, { ...valid, gates_reason: '  ' }, { ...valid, gates_changed_from: 'package' }, noMode, { ...valid, gates_source: 'claim' }, { wp, gates_mode: 'package', gates_source: 'bogus' }, noClosed, { ...valid, closed_at: true }, { ...valid, closed_at: 'not-a-date' }]) {
     assert.throws(() => receiptGateMode(receipt, wp), (e) => /** @type {any} */ (e).code === 'gate-mode-unreadable');
   }
   assert.deepEqual(receiptGateMode(valid, wp), { mode: 'package', source: 'finish' });
-  assert.deepEqual(receiptGateMode({ wp, gates_mode: 'package', gates_source: 'claim' }, wp), { mode: 'package', source: 'claim' });
+  assert.deepEqual(receiptGateMode({ wp, closed_at: '2026-01-01T00:00:00.000Z', gates_mode: 'package', gates_source: 'claim' }, wp), { mode: 'package', source: 'claim' });
   const c = makeCase('h4-retire-damaged');
   t.after(() => c.cleanup());
   const id = '20260101-000000-h4r001';
@@ -370,7 +372,7 @@ test('G1: finish in package mode needs one converged package gate and one clean 
   r = await orch(['finish', 'WP-F', '--by', 'owner', '--json'], c.env);
   assert.equal(r.code, 3);
   assert.deepEqual(j(r).issues, ['package lacks a clean completed independent review']);
-  craftReview(c, { id: 'rv-a', wp: 'WP-F', finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
+  craftReview(c, { id: 'rv-a', wp: 'WP-F', source_repo: c.base, finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
   r = await orch(['finish', 'WP-F', '--by', 'owner', '--json'], c.env);
   assert.equal(r.code, 0, r.stdout + r.stderr);
   out = j(r);
@@ -383,7 +385,7 @@ test('G1: package mode requires the package gate and a clean run-less review eve
   t.after(() => c.cleanup());
   assert.equal((await orch(['claim', 'WP-RL', '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
   // No implementer run at all: only a run-less review exists.
-  craftReview(c, { id: 'rv-rl', wp: 'WP-RL', finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
+  craftReview(c, { id: 'rv-rl', wp: 'WP-RL', source_repo: c.base, finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
   let r = await orch(['finish', 'WP-RL', '--by', 'owner', '--json'], c.env);
   assert.equal(r.code, 3, r.stderr);
   assert.ok(j(r).issues.includes('package lacks a converged acceptance gate (record it with: orch gate record --slice package)'), JSON.stringify(j(r).issues));
@@ -392,16 +394,24 @@ test('G1: package mode requires the package gate and a clean run-less review eve
   assert.equal(r.code, 0, r.stdout + r.stderr + ' (the run-less review satisfies the package review)');
   assert.equal(j(r).state, 'finished');
 
-  // A package whose only clean review is attached to one implementer run does not count it as the package review.
+  // A package with runs: the package review must be run-less, package-scoped and of a repo containing a run dir.
   assert.equal((await orch(['claim', 'WP-RA', '--by', 'owner', '--gates', 'package', '--json'], c.env)).code, 0);
   const id = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: '0'.repeat(40), allow: ['a.txt'], wp: 'WP-RA', slice: 's1' });
   assert.equal((await orch(['record', id, '--disposition', 'accepted', '--json'], c.env)).code, 0);
-  craftReview(c, { id: 'rv-ra', wp: 'WP-RA', implementer_run: id, finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
   assert.equal((await gateRecord(c, 'WP-RA', 'package')).code, 0);
+  craftReview(c, { id: 'rv-ra', wp: 'WP-RA', implementer_run: id, source_repo: c.base, finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
   r = await orch(['finish', 'WP-RA', '--by', 'owner', '--json'], c.env);
   assert.equal(r.code, 3, r.stderr);
   assert.deepEqual(j(r).issues, ['package lacks a clean completed independent review'], 'a run-attached review is not the package review');
-  craftReview(c, { id: 'rv-rl2', wp: 'WP-RA', finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
+  craftReview(c, { id: 'rv-s1', wp: 'WP-RA', slice: 's1', source_repo: c.base, finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
+  r = await orch(['finish', 'WP-RA', '--by', 'owner', '--json'], c.env);
+  assert.equal(r.code, 3, r.stderr);
+  assert.deepEqual(j(r).issues, ['package lacks a clean completed independent review'], 'a slice-scoped run-less review is not the package review');
+  craftReview(c, { id: 'rv-foreign', wp: 'WP-RA', source_repo: path.resolve(c.base, '..', 'elsewhere'), finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
+  r = await orch(['finish', 'WP-RA', '--by', 'owner', '--json'], c.env);
+  assert.equal(r.code, 3, r.stderr);
+  assert.deepEqual(j(r).issues, ['package lacks a clean completed independent review'], 'a review of an unrelated checkout is not the package review');
+  craftReview(c, { id: 'rv-rl2', wp: 'WP-RA', source_repo: c.base, finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
   r = await orch(['finish', 'WP-RA', '--by', 'owner', '--json'], c.env);
   assert.equal(r.code, 0, r.stdout + r.stderr);
   assert.equal(j(r).state, 'finished');
@@ -431,6 +441,23 @@ test('H3: reviewCoversRun treats only null/absent implementer_run as run-less', 
   assert.equal(reviewCoversRun({ ...base, implementer_run: '' }, run), false, 'empty string is malformed, not run-less');
   assert.equal(reviewCoversRun({ ...base, implementer_run: 0 }, run), false, 'non-string values never cover');
   assert.equal(reviewCoversRun({ ...base, implementer_run: 'other-run' }, run), false, 'a different run never covers');
+  // An unknown-author run-less review is still not credited to a run whose implementer model matches the reviewer.
+  const authored = { ...base, author: 'unknown', reviewer_canonical: modelIdentity('some-impl-model') };
+  assert.equal(reviewCoversRun(authored, { ...run, model_requested: 'some-impl-model' }), false, 'author unknown does not defeat independence against the run model');
+  assert.equal(reviewCoversRun(authored, { ...run, model_requested: 'other-model' }), true, 'a different run model still counts');
+});
+
+test('H3: reviewCoversPackage requires a run-less, package-scoped review of a repo containing a package run', () => {
+  const root = path.resolve('fixture-repo');
+  const dirs = [path.join(root, 'wt')];
+  const base = { source_repo: root };
+  assert.equal(reviewCoversPackage({ ...base }, dirs), true, 'no slice is package-scoped');
+  assert.equal(reviewCoversPackage({ ...base, slice: 'package' }, dirs), true);
+  assert.equal(reviewCoversPackage({ ...base, slice: 's1' }, dirs), false, 'a slice-scoped review is not the package review');
+  assert.equal(reviewCoversPackage({ ...base, implementer_run: 'r1' }, dirs), false, 'run-attached is not run-less');
+  assert.equal(reviewCoversPackage({ ...base, source_repo: path.resolve('other-repo') }, dirs), false, 'a foreign repo does not cover the package runs');
+  assert.equal(reviewCoversPackage({ ...base, source_repo: '' }, dirs), false, 'an empty source_repo never counts');
+  assert.equal(reviewCoversPackage({ ...base }, []), true, 'a package without runs needs only a non-empty source_repo');
 });
 
 test('G1: finish in per-slice mode still requires per-slice gates; a run-less same-slice review counts', async (t) => {
@@ -474,7 +501,9 @@ test('G1: run retirement honors the gate mode of the finish receipt', async (t) 
   fs.rmSync(path.join(c.stateRoot, 'gates', 'wp-r', 's1'), { recursive: true });
   assert.match(dependencies(cfg, rec, authority).reason, /acceptance gate or independent review/);
   gateRound(c, 'WP-R', 'package');
-  assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'a clean review without an implementer run satisfies package mode');
+  assert.match(dependencies(cfg, rec, authority).reason, /acceptance gate or independent review/, 'a slice-scoped run-less review is not the package review');
+  craftReview(c, { id: 'rv-pkg', wp: 'WP-R', source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
+  assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'a clean run-less package-scoped review satisfies package mode');
   closureWrite(c, 'WP-R', closure('per-slice'));
   fs.rmSync(path.join(c.stateRoot, 'gates', 'wp-r', 'package'), { recursive: true });
   fs.rmSync(path.join(c.stateRoot, 'reviews', 'rv-1.json'));
@@ -602,7 +631,7 @@ test('G2: package-mode run retirement accepts only this package\'s reviewed evid
   craftReview(c, { id: 'rv-out', wp: 'WP-Q', finished_at: '2026-01-01T00:00:00.000Z', outcome: 'changes-requested', containment: 'clean' });
   assert.match(dependencies(cfg, rec, authority).reason, /acceptance gate or independent review/);
   // A reviewed, clean, finished review of this package does.
-  craftReview(c, { id: 'rv-ok', wp: 'WP-Q', finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
+  craftReview(c, { id: 'rv-ok', wp: 'WP-Q', source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
   assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z');
 });
 
@@ -681,7 +710,7 @@ test('G3: package-mode retirement needs only the package gate to converge; per-s
   const { cfg, rec, authority } = retireFixture(c, 'WP-D', id, { gates_mode: 'package' });
   gateRound(c, 'WP-D', 'package');
   unconvergedRound(c, 'WP-D', 's1');
-  craftReview(c, { id: 'rv-d', wp: 'WP-D', finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
+  craftReview(c, { id: 'rv-d', wp: 'WP-D', source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
   assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'package mode: the unconverged s1 gate does not block retirement');
   closureWrite(c, 'WP-D', { wp: 'WP-D', state: 'finished', closed_at: '2026-01-01T00:00:00.000Z', run_ids: [id], claim_token: 'tok', gates_mode: 'per-slice' });
   assert.match(dependencies(cfg, rec, authority).reason, /unresolved acceptance gate/, 'per-slice mode: the same gate blocks');
@@ -693,7 +722,7 @@ test('G3: retirement reads the mode off the finish receipt, not off any claim', 
   const { cfg, rec, authority } = retireFixture(c, 'WP-E3', '20260101-000000-g3e001', { gates_mode: 'package' });
   gateRound(c, 'WP-E3', 'package');
   unconvergedRound(c, 'WP-E3', 's1');
-  craftReview(c, { id: 'rv-e', wp: 'WP-E3', finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
+  craftReview(c, { id: 'rv-e', wp: 'WP-E3', source_repo: c.base, finished_at: '2026-01-01T00:00:00.000Z', outcome: 'reviewed', containment: 'clean' });
   assert.equal(dependencies(cfg, rec, authority).finalized_at, '2026-01-01T00:00:00.000Z', 'the receipt says package, so the unconverged per-slice gate does not apply');
   const staleDir = path.join(c.stateRoot, 'gate-modes');
   fs.mkdirSync(staleDir, { recursive: true });
@@ -716,7 +745,7 @@ test('H2: finish --gates package --reason on a per-slice claim uses package rule
   assert.equal((await orch(['record', id, '--disposition', 'accepted', '--json'], c.env)).code, 0);
   // Package rules: the package gate + one clean review, NOT the per-slice gate for s1.
   assert.equal((await gateRecord(c, 'WP-H', 'package')).code, 0);
-  craftReview(c, { id: 'rv-h', wp: 'WP-H', finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
+  craftReview(c, { id: 'rv-h', wp: 'WP-H', source_repo: c.base, finished_at: new Date().toISOString(), outcome: 'reviewed', containment: 'clean' });
   const r = await orch(['finish', 'WP-H', '--by', 'owner', '--gates', 'package', '--reason', 'x', '--json'], c.env);
   assert.equal(r.code, 0, r.stdout + r.stderr);
   const out = j(r);

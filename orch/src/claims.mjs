@@ -222,7 +222,14 @@ export async function cmdClaim(cfg, args, io) {
   // than dressing the configured default up as the holder's. Only a readable, matching holder
   // that carries no `gates_mode` key at all (written before the mode existed) falls back to
   // the default.
-  const gm = holder && !claimRecordProblem(holder, wp) && !hasInvalidGateMode(holder) ? modeOfClaimRecord(holder) ?? configuredGateMode() : { mode: /** @type {null} */ (null), source: 'unknown' };
+  // A malformed configured default must not turn the refusal into an error: degrade to
+  // null/unknown so the holder information is still reported with exit 3.
+  let gm = { mode: /** @type {null} */ (null), source: 'unknown' };
+  if (holder && !claimRecordProblem(holder, wp) && !hasInvalidGateMode(holder)) {
+    const recorded = modeOfClaimRecord(holder);
+    if (recorded) gm = recorded;
+    else { try { gm = configuredGateMode(); } catch { /* reported as unknown above */ } }
+  }
   const out = {
     wp,
     claim: 'refused',
