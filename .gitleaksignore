@@ -3,3 +3,4 @@
 # beb4ad2 repeated the OpenRouter allowlist pattern (public endpoint URLs) in a test; the
 # test no longer contains it.
 beb4ad274db4aac9f41529e91594f8434f314311:orch/test/ci-policy.test.mjs:generic-api-key:197
+59a59aaae6939714d9509f4393b49fc8322b620b:orch/test/gate.test.mjs:generic-api-key:449

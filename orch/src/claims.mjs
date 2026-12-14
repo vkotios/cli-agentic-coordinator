@@ -17,6 +17,7 @@ import crypto from 'node:crypto';
 import { OrchError } from './errors.mjs';
 import { nowIso, readJson } from './util.mjs';
 import { publishExclusive, readRecord } from './exclusive.mjs';
+import { setting, userConfig } from './config.mjs';
 
 export const CLAIMANTS = ['claude-code', 'codex', 'opencode', 'vibe', 'copilot', 'muse', 'owner', 'foreman'];
 
@@ -39,6 +40,89 @@ export function assertClaimant(by) {
 const claimsDir = (cfg) => path.join(cfg.stateRoot, 'claims');
 const claimFile = (cfg, wp) => path.join(claimsDir(cfg), `${wpKey(wp)}.json`);
 const logFile = (cfg) => path.join(claimsDir(cfg), 'claims-log.ndjson');
+
+/* ------------------------------------------------- acceptance gate mode -- */
+// The owner picks the acceptance-gate granularity at claim time: `per-slice` or `package`.
+// The mode lives ONLY in the claim record (`gates_mode`, `gates_source`), published with the
+// claim in one atomic write: nothing to race, lose, damage or inherit from an earlier claim.
+export const GATE_MODES = ['per-slice', 'package'];
+
+/** The configured default mode (`acceptance.gates`, else per-slice). */
+function configuredGateMode() {
+  // Read the raw key too: the setting helper drops empty strings, but an explicitly empty
+  // acceptance.gates is a malformed value and must fail closed, not read as unset.
+  const raw = userConfig().values;
+  const rawGates = raw && typeof raw === 'object' && raw.acceptance && typeof raw.acceptance === 'object' ? raw.acceptance.gates : undefined;
+  if (rawGates === '') throw new OrchError('the orch config file: "acceptance.gates" must be "per-slice" or "package" (got "")', 'bad-config');
+  const configured = setting(null, 'acceptance.gates', null);
+  if (configured == null) return { mode: 'per-slice', source: 'default' };
+  if (!GATE_MODES.includes(configured)) throw new OrchError(`the orch config file: "acceptance.gates" must be "per-slice" or "package" (got ${JSON.stringify(configured)})`, 'bad-config');
+  return { mode: configured, source: 'config' };
+}
+
+const isClaimRecord = (rec) => rec !== null && typeof rec === 'object' && !Array.isArray(rec);
+
+/**
+ * The ONE shared check of a claim record against its WP: null when `rec` is a plain object
+ * whose string `wp_key` equals this WP's key, else a short reason it cannot be trusted.
+ * `readGateMode` and the refused branch of `cmdClaim` both consult it, so a foreign, array
+ * or wp_key-less record is judged identically everywhere.
+ */
+export function claimRecordProblem(rec, wp) {
+  if (!isClaimRecord(rec)) return 'is not a plain object';
+  if (typeof rec.wp_key !== 'string' || rec.wp_key !== wpKey(wp)) return 'does not carry this work package\'s own wp_key';
+  return null;
+}
+
+/** The mode a claim record carries: `{ mode, source }`, or null when it carries none. */
+function modeOfClaimRecord(rec) {
+  if (!isClaimRecord(rec) || !GATE_MODES.includes(rec.gates_mode)) return null;
+  const source = rec.gates_source === 'config' || rec.gates_source === 'default' ? rec.gates_source : 'claim';
+  return { mode: rec.gates_mode, source };
+}
+
+/**
+ * A claim record that carries a `gates_mode` KEY whose value is not a valid mode is damaged:
+ * it was written by a version that meant to fix a mode and got it wrong, so the mode cannot
+ * be trusted. A record WITHOUT the key (written before the mode existed) is not damaged - it
+ * legitimately carries no mode and falls back to the configured default.
+ */
+function hasInvalidGateMode(rec) {
+  return isClaimRecord(rec) && 'gates_mode' in rec && !GATE_MODES.includes(rec.gates_mode);
+}
+
+/** Return the reason a claim record cannot establish a gate mode, or null when readable. */
+export function claimRecordUnreadable(rec, wp) {
+  return claimRecordProblem(rec, wp) ?? (hasInvalidGateMode(rec) ? 'carries an invalid gate mode' : null);
+}
+
+/**
+ * The mode in force for a WP: `{ mode, source }`, source 'claim' | 'config' | 'default'.
+ * The claim record is the only place the mode is kept, so the two can never disagree. A
+ * claim WITHOUT a `gates_mode` key (written before this feature) falls back to the
+ * configured default, and so does a WP with no claim (a later slice adds the finish
+ * receipt). A claim that carries a `gates_mode` key whose value is not a valid mode is
+ * damaged, not legacy: it fails closed like an unreadable record, never a silent default.
+ * An unreadable claim - or one that does not carry this WP's own `wp_key` (every claim orch
+ * has ever written does) - likewise fails closed: never a silent default.
+ */
+export function readGateMode(cfg, wp, claim = readClaim(cfg, wp)) {
+  if (claim.state === 'unreadable') {
+    throw new OrchError(`the claim record of ${wp} is unreadable, so its gate mode cannot be established`, 'gate-mode-unreadable');
+  }
+  if (claim.state === 'ok') {
+    const rec = claim.value;
+    if (claimRecordProblem(rec, wp)) {
+      throw new OrchError(`the claim record of ${wp} is unreadable or belongs to another work package, so its gate mode cannot be established`, 'gate-mode-unreadable');
+    }
+    if (hasInvalidGateMode(rec)) {
+      throw new OrchError(`the claim record of ${wp} carries an invalid gate mode`, 'gate-mode-unreadable');
+    }
+    const resolved = modeOfClaimRecord(rec);
+    if (resolved) return resolved;
+  }
+  return configuredGateMode();
+}
 
 function appendLog(cfg, obj) {
   fs.mkdirSync(claimsDir(cfg), { recursive: true });
@@ -95,9 +179,15 @@ export function requireClaim(cfg, wp, by, expectedToken = undefined) {
 
 export async function cmdClaim(cfg, args, io) {
   const wp = (args._ || [])[0];
-  if (!wp) throw new OrchError('usage: orch claim <WP> --by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman> [--session <label>] [--note <text>]', 'missing-arg');
+  if (!wp) throw new OrchError('usage: orch claim <WP> --by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman> [--session <label>] [--note <text>] [--gates per-slice|package]', 'missing-arg');
   const key = wpKey(wp);
   const by = assertClaimant(args.by);
+  const gates = args.gates === undefined ? null : String(args.gates);
+  // The mode in force is fixed at claim time: --gates, else the configured default (so a
+  // bad config fails the claim now, before anything is published). It goes IN the claim
+  // record: one atomic publish, and no second file that could disagree with the claim.
+  if (gates !== null && !GATE_MODES.includes(gates)) throw new OrchError(`--gates must be per-slice or package (got "${gates}")`, 'bad-gates');
+  const inForce = gates !== null ? { mode: gates, source: 'claim' } : configuredGateMode();
   const rec = {
     wp,
     wp_key: key,
@@ -108,12 +198,14 @@ export async function cmdClaim(cfg, args, io) {
     claimed_at: nowIso(),
     claimed_by_pid: process.pid,
     host: os.hostname(),
+    gates_mode: inForce.mode,
+    gates_source: inForce.source,
   };
   const res = publishExclusive(claimFile(cfg, wp), JSON.stringify(rec, null, 2) + '\n');
   if (res.created) {
     appendLog(cfg, { event: 'claim', wp, by, session: rec.session, token: rec.token });
-    const out = { wp, claim: 'acquired', by, token: rec.token, claimed_at: rec.claimed_at };
-    emit(args, io, out, `claimed ${wp} for ${by}`);
+    const out = { wp, claim: 'acquired', by, token: rec.token, claimed_at: rec.claimed_at, gates_mode: inForce.mode, gates_source: inForce.source };
+    emit(args, io, out, `claimed ${wp} for ${by}\ngates: ${inForce.mode} (${inForce.source})`);
     return { ...out, exitCode: 0 };
   }
   // Refused: name the current holder. A hard-linked record is complete when visible; the
@@ -124,13 +216,29 @@ export async function cmdClaim(cfg, args, io) {
     cur = readClaim(cfg, wp);
   }
   const holder = cur.state === 'ok' ? cur.value : null;
+  // The refusal reports the mode the holder actually fixed at claim time. An unreadable
+  // holder, one that is not this WP's own claim record, or one carrying an invalid gate mode
+  // carries no mode that can be reported, so the refusal says so (`null`/`unknown`) rather
+  // than dressing the configured default up as the holder's. Only a readable, matching holder
+  // that carries no `gates_mode` key at all (written before the mode existed) falls back to
+  // the default.
+  // A malformed configured default must not turn the refusal into an error: degrade to
+  // null/unknown so the holder information is still reported with exit 3.
+  let gm = { mode: /** @type {null} */ (null), source: 'unknown' };
+  if (holder && !claimRecordProblem(holder, wp) && !hasInvalidGateMode(holder)) {
+    const recorded = modeOfClaimRecord(holder);
+    if (recorded) gm = recorded;
+    else { try { gm = configuredGateMode(); } catch { /* reported as unknown above */ } }
+  }
   const out = {
     wp,
     claim: 'refused',
     holder: holder ? { by: holder.by, session: holder.session, claimed_at: holder.claimed_at, age: ageText(holder.claimed_at), token: holder.token } : null,
     holder_state: cur.state,
+    gates_mode: gm.mode,
+    gates_source: gm.source,
   };
-  emit(args, io, out, `claim refused: ${wp} is held by ${holder ? holderText(holder) : `an unreadable claim (${cur.state})`}`);
+  emit(args, io, out, `claim refused: ${wp} is held by ${holder ? holderText(holder) : `an unreadable claim (${cur.state})`}\ngates: ${gm.mode === null ? 'unknown' : `${gm.mode} (${gm.source})`}`);
   return { ...out, exitCode: 3 };
 }
 
@@ -180,13 +288,13 @@ export async function cmdRelease(cfg, args, io) {
   if (holder && (!taken || taken.token !== holder.token)) {
     // A different claim replaced the one we judged between our read and our rename.
     // Put it back; if that fails, say so loudly instead of guessing.
-    let restored;
+    let restored = false;
     try {
       fs.linkSync(aside, file);
       fs.unlinkSync(aside);
       restored = true;
     } catch {
-      restored = false;
+      // restored stays false: say so loudly instead of guessing.
     }
     const out = { wp, release: 'refused', reason: 'the claim changed during release', restored, aside: restored ? null : aside };
     emit(args, io, out, `release refused: the claim on ${wp} changed while releasing; ${restored ? 'it was put back untouched' : `COULD NOT RESTORE it - it is at ${aside}`}`);

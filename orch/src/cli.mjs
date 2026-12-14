@@ -21,7 +21,7 @@ import { cmdReview } from './review.mjs';
 import { cmdGate } from './gate.mjs';
 import { cmdRecord, cmdPick } from './ledger.mjs';
 import { cmdAdopt } from './adopt.mjs';
-import { cmdCleanup, cmdFinish } from './cleanup.mjs';
+import { cmdCleanup, cmdFinish, cmdGateMode } from './cleanup.mjs';
 import { withWpOperation } from './resources.mjs';
 import { cmdMaintain } from './retention.mjs';
 import { cmdUsage } from './usage.mjs';
@@ -41,7 +41,7 @@ export const BOOLEANS = new Set([
   // foreman / gui
   'once', 'no-foreman', 'approve', 'reject', 'replace-delivery-urls',
 ]);
-export const REPEATABLE = new Set(['flag', 'allow', 'blind', 'harness', 'instruction-file']);
+export const REPEATABLE = new Set(['flag', 'allow', 'blind', 'harness', 'instruction-file', 'author-model']);
 
 export function parseArgs(argv) {
   const out = { _: [] };
@@ -77,7 +77,7 @@ export function parseArgs(argv) {
 /** Commands `runCommand` knows. `mcp` is not one of them: it is a server, started by bin/orch.mjs. */
 export const COMMANDS = [
   'run', 'status', 'result', 'log', 'cancel', 'list', 'wait-lane', 'monitor', 'gc',
-  'claim', 'release', 'claims', 'worktree', 'scope', 'review', 'gate', 'record', 'pick', 'adopt', 'cleanup', 'finish', 'maintain', 'usage', 'quota', 'modelrouter', 'setup', 'enqueue', 'foreman', 'gui', 'eval', 'session-brief',
+  'claim', 'release', 'claims', 'worktree', 'scope', 'review', 'gate', 'gate-mode', 'record', 'pick', 'adopt', 'cleanup', 'finish', 'maintain', 'usage', 'quota', 'modelrouter', 'setup', 'enqueue', 'foreman', 'gui', 'eval', 'session-brief',
 ];
 
 /**
@@ -122,6 +122,8 @@ export async function runCommand(cmd, args, io) {
       return cmdReview(args, io);
     case 'gate':
       return cmdGate(loadConfig(args['state-root']), args, io);
+    case 'gate-mode':
+      return cmdGateMode(loadConfig(args['state-root']), args, io);
     case 'record':
       return cmdRecord(loadConfig(args['state-root']), args, io);
     case 'pick':

@@ -207,9 +207,9 @@ export const TOOLS = {
   },
   claim: {
     cmd: 'claim',
-    description: 'orch claim <WP>: take the exclusive work-package lock before any worktree or run (exit 3 = held by another).',
+    description: 'orch claim <WP>: take the exclusive work-package lock before any worktree or run (exit 3 = held by another). --gates optionally fixes the acceptance-gate granularity (per-slice|package) for the package.',
     pos: [{ key: 'wp', desc: 'work package id', required: true }],
-    opts: { by: S('--by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman>'), session: S('--session <s>'), note: S('--note <t>') },
+    opts: { by: S('--by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman>'), session: S('--session <s>'), note: S('--note <t>'), gates: { ...S('--gates per-slice|package'), strict: true } },
     required: ['by'],
   },
   release: {
@@ -237,9 +237,9 @@ export const TOOLS = {
   },
   finish: {
     cmd: 'finish',
-    description: 'Finalize a WP after all runs have dispositions and reviews/gates are finalized. Records cleanup decisions before releasing its claim; retries pending cleanup without rewriting review findings.',
+    description: 'Finalize a WP after all runs have dispositions and reviews/gates are finalized. Records cleanup decisions before releasing its claim; retries pending cleanup without rewriting review findings. Optionally choose the acceptance-gate mode at finish (--gates per-slice|package; --reason required when it changes the claim mode); the choice is recorded on the finish receipt, which retirement then reads.',
     pos: [{ key: 'wp', desc: 'work package id', required: true }],
-    opts: { by: S('--by <holder>'), retain: S('--retain <JSON decision file: id, reason, revisit>') },
+    opts: { by: S('--by <holder>'), gates: { ...S('--gates per-slice|package: choose the gate mode at finish'), strict: true }, reason: { ...S('--reason <text>: why the gate mode changes from the claim mode'), strict: true }, retain: S('--retain <JSON decision file: id, reason, revisit>') },
     required: ['by'],
     boundMs: 120000,
   },
@@ -265,10 +265,16 @@ export const TOOLS = {
   review: {
     cmd: 'review',
     description:
-      'orch review --no-wait: launch a read-only reviewer (never the implementer\'s canonical model) in a detached throwaway ' +
-      'worktree. Returns at launch; call review_finish once the reviewer run has ended.',
+      'orch review --no-wait: launch a read-only reviewer in a detached throwaway worktree. Supply an implementer run or ' +
+      'a directory, work package, size, and author models or unknown author. The reviewer must differ from known author models. ' +
+      'Returns at launch; call review_finish once the reviewer run has ended.',
     opts: {
       run: S('--run <implementer run id>'),
+      dir: S('--dir <directory> (review without an implementer run)'),
+      wp: S('--wp <WP>'),
+      slice: S('--slice <id>'),
+      'author-model': A('--author-model <id>, repeatable'),
+      author: S('--author unknown'),
       ref: S('--ref <commit>'),
       reviewer: S('--reviewer <cli>'),
       model: S('--model <id>'),
@@ -278,7 +284,7 @@ export const TOOLS = {
       'review-root': S('--review-root <dir>'),
       ...LAUNCH_OPTS,
     },
-    required: ['run', 'ref', 'reviewer', 'model', 'prompt', 'by'],
+    required: ['ref', 'reviewer', 'model', 'prompt', 'by'],
     force: { 'no-wait': true },
     boundMs: 120000,
   },
@@ -311,6 +317,12 @@ export const TOOLS = {
     description: 'orch gate status: the recorded rounds and the current decision. Read-only.',
     opts: { wp: S('--wp <WP>'), slice: S('--slice <id>') },
     required: ['wp', 'slice'],
+  },
+  gate_mode: {
+    cmd: 'gate-mode',
+    description: 'orch gate-mode <WP>: read the acceptance-gate granularity in force for a work package (mode per-slice|package and its source: claim, config, default, finish or legacy-receipt). Read-only: the mode is fixed at claim time and can only be changed when finishing, with orch finish <WP> --by <holder> --gates <mode> --reason <text>.',
+    pos: [{ key: 'wp', desc: 'work package id', required: true }],
+    opts: {},
   },
   record: {
     cmd: 'record',
@@ -504,7 +516,11 @@ export function toArgv(name, input) {
   }
   for (const [k, spec] of Object.entries(t.opts)) {
     const v = given[k];
-    if (v == null) continue;
+    if (v == null) {
+      // An explicit JSON null is not an omitted option for strict text arguments (gates/reason).
+      if (v === null && Object.hasOwn(input || {}, k) && spec.strict) throw new ToolInputError(`${k} must be a string`);
+      continue;
+    }
     if (spec.type === 'boolean') {
       if (typeof v !== 'boolean') throw new ToolInputError(`${k} must be a boolean`);
       if (v) argv.push(`--${k}`);
@@ -512,6 +528,7 @@ export function toArgv(name, input) {
       if (!Array.isArray(v)) throw new ToolInputError(`${k} must be an array of strings`);
       for (const x of v) argv.push(`--${k}`, String(x));
     } else {
+      if (spec.strict && typeof v !== 'string') throw new ToolInputError(`${k} must be a string`);
       if (typeof v === 'object') throw new ToolInputError(`${k} must be a string`);
       argv.push(`--${k}`, String(v));
     }

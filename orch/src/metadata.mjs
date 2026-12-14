@@ -11,7 +11,7 @@ import { wpKey, readClaim } from './claims.mjs';
 import { listResources, readClosure, recordsIn, withOperationLock } from './resources.mjs';
 import { readLedger, ledgerPath } from './ledger.mjs';
 import { computeGate } from './gate.mjs';
-import { dependencies, quiescent, inspectQuiescence, timestamp, transcriptEvidence, retentionFile } from './retention.mjs';
+import { dependencies, quiescent, inspectQuiescence, timestamp, transcriptEvidence, retentionFile, receiptGateMode } from './retention.mjs';
 import { reconcileHelpers } from './helper-reconciliation.mjs';
 import { readProcessTable, verifyIdentity } from './procs.mjs';
 import { ARCHIVE_LIMIT, digest, identity, stamp, safe, evidencePath, evidenceIds, readDocument, readEvidence, readArchived, listReviewEvidence, listRunEvidence, checkedId, readReviewDocument } from './archive.mjs';
@@ -121,8 +121,14 @@ function dependencyCheck(cfg, kind, record, seal) {
     if (readClaim(cfg, record.wp).state !== 'absent') return { reason: 'package active or unreadable' };
     const closure = readClosure(cfg, record.wp);
     if (!closure || closure.state !== 'finished') return { reason: 'package closure pending' };
+    // The receipt's gate mode decides which gates must have converged, as in finish/retention:
+    // package mode requires only the 'package' gate, not every slice gate.
+    let mode = 'per-slice';
+    try { const gm = receiptGateMode(closure, record.wp); if (gm) mode = gm.mode; } catch { return { reason: 'finish receipt gate mode unreadable' }; }
     const gates = path.join(cfg.stateRoot, 'gates', wpKey(record.wp));
+    if (mode === 'package' && !fs.existsSync(safe(path.join(gates, 'package')))) return { reason: 'package gate missing' };
     if (fs.existsSync(safe(gates))) for (const e of fs.readdirSync(gates, { withFileTypes: true })) {
+      if (mode === 'package' && e.name !== 'package') continue;
       if (!e.isDirectory() || computeGate(recordsIn(safe(path.join(gates, e.name))).sort((a, b) => a.round - b.round)).decision !== 'converged') return { reason: 'gate unresolved' };
     }
     return { finalized_at: closure.closed_at };
@@ -131,7 +137,7 @@ function dependencyCheck(cfg, kind, record, seal) {
 }
 async function completeSnapshot(cfg, kind, id, record, deadline) {
   const runFields = new Set(['id', 'cli', 'lane', 'status', 'reason', 'status_note', 'exit_code', 'created_at', 'started_at', 'ended_at', 'updated_at', 'dir', 'dir_real', 'dir_evidence', 'wp', 'slice', 'role', 'review_of', 'by', 'scope', 'orch_written', 'escaped_helpers', 'helper_audit', 'keeper_pid', 'keeper_created_at', 'worker_pid', 'last_activity_at', 'last_activity_signal', 'post_exit_warnings', 'routed_default_model', 'quota', 'routing']);
-  const reviewFields = new Set(['id', 'implementer_run', 'implementer_models', 'wp', 'slice', 'by', 'reviewer_cli', 'reviewer_model', 'reviewer_canonical', 'reviewer_model_actual', 'reviewer_run_status', 'reviewer_run_reason', 'warnings', 'ref', 'commit', 'source_repo', 'implementer_dir', 'worktree', 'worktree_created', 'worktree_removed', 'worktree_remove_error', 'blinded', 'blinding_verified', 'status', 'outcome', 'containment', 'finished_at', 'created_at', 'run_id', 'breaches', 'unknown', 'admission', 'launch_error', 'setup_error']);
+  const reviewFields = new Set(['id', 'implementer_run', 'implementer_models', 'author', 'wp', 'slice', 'by', 'reviewer_cli', 'reviewer_model', 'reviewer_canonical', 'reviewer_model_actual', 'reviewer_run_status', 'reviewer_run_reason', 'warnings', 'ref', 'commit', 'source_repo', 'implementer_dir', 'worktree', 'worktree_created', 'worktree_removed', 'worktree_remove_error', 'blinded', 'blinding_verified', 'status', 'outcome', 'containment', 'finished_at', 'created_at', 'run_id', 'breaches', 'unknown', 'admission', 'launch_error', 'setup_error']);
   const compactRecord = Object.fromEntries(Object.entries(record).filter(([k]) => (kind === 'run' ? runFields.has(k) || k.startsWith('model_') : reviewFields.has(k))));
   if (kind === 'review') return { record: compactRecord, record_sha256: digest(JSON.stringify(record)), captured_at: nowIso(), evidence_hashes: Object.fromEntries(Object.entries(record.evidence || {}).map(([k, v]) => [k, digest(JSON.stringify(v))])), cleanup: listResources(cfg).filter((r) => r.id === id).map((r) => ({ id: r.id, state: r.state, cleanup_error: r.cleanup_error || null })) };
   const transcripts = transcriptEvidence(cfg, id);
