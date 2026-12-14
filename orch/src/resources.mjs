@@ -283,18 +283,26 @@ export async function dependentRunBlock(cfg, r) {
       if (!spawned.keeper_pid || !spawned.keeper_created_at) return `run ${run.id} keeper liveness unknown`;
       checks.push([spawned.keeper_pid, spawned.keeper_created_at]);
     }
-    let monitorIndex = -1;
+    let alive = null;
+    try { alive = JSON.parse(fs.readFileSync(P.monitorAlive, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') return `run ${run.id} monitor record unreadable`; }
+    let monitorIndex = -1, aliveIndex = -1;
     if (spawned.monitor_pid) { monitorIndex = checks.length; checks.push([spawned.monitor_pid, spawned.monitor_created_at]); }
+    // A replacement monitor publishes its own pid in monitor.alive; check it too, so finish cannot
+    // clear the dependency while a replacement is still running even if the original pid was recycled.
+    if (alive && alive.pid) { aliveIndex = checks.length; checks.push([alive.pid, alive.created_at]); }
     if (checks.length) {
       const table = await readProcessTable({ deadlineMs: 4000, pids: checks.map(([pid]) => pid) });
-      // A spawned monitor record without a recorded creation time can still be judged gone when
+      // A monitor record without a recorded creation time can still be judged gone when
       // the pid's current holder was born after the record was last written and after the run ended.
-      let spawnedWrittenAt = NaN;
+      let spawnedWrittenAt = NaN, aliveWrittenAt = NaN;
       if (monitorIndex >= 0) { try { spawnedWrittenAt = fs.statSync(P.spawned).mtimeMs; } catch { /* an unreadable write time stays conservative */ } }
+      if (aliveIndex >= 0) { try { aliveWrittenAt = fs.statSync(P.monitorAlive).mtimeMs; } catch { /* an unreadable write time stays conservative */ } }
       const runEndedAt = Date.parse(run.ended_at);
       for (const [i, [pid, at]] of checks.entries()) {
         const identity = verifyIdentity(pid, at, table);
-        const gone = i === monitorIndex ? processGoneSince(identity, spawnedWrittenAt, runEndedAt) : processGone(identity);
+        let gone = processGone(identity);
+        if (i === monitorIndex) gone = processGoneSince(identity, spawnedWrittenAt, runEndedAt);
+        else if (i === aliveIndex) gone = processGoneSince(identity, aliveWrittenAt, runEndedAt);
         if (!gone) return `run ${run.id} process ${pid} still live or uncertain`;
       }
     }

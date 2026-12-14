@@ -333,9 +333,10 @@ export function verifyIdentity(pid, recordedCreatedAt, table) {
   if (!recordedCreatedAt) return { verdict: 'unknown', reason: 'no-creation-time-recorded', found: hit };
   if (!hit.createdAt) return { verdict: 'unknown', reason: 'creation-time-unreadable', found: hit };
   if (recorded === normalizeCreationTime(hit.createdAt)) return { verdict: 'match', found: hit };
-  // A holder created clearly AFTER the recorded process cannot be that process: the pid was recycled. Only the wall-clock (ms:) scope is judged; a small or negative difference stays uncertain.
+  // A holder created clearly AFTER the recorded process cannot be that process: the pid was recycled. Wall-clock (ms:) scope needs a clear margin; a small or negative difference stays uncertain. Linux start-time ticks are boot-relative and monotonic, and the boot/pid-namespace checks above already passed, so ANY tick difference within the same boot and namespace proves reuse.
   const heldAt = creationPoint(normalizeCreationTime(hit.createdAt));
-  const reuseConfirmed = point?.kind === 'wall' && heldAt?.kind === 'wall' && heldAt.value - point.value >= REUSE_MIN_MS;
+  const reuseConfirmed = (point?.kind === 'wall' && heldAt?.kind === 'wall' && heldAt.value - point.value >= REUSE_MIN_MS)
+    || (point?.kind === 'linux' && heldAt?.kind === 'linux' && heldAt.value !== point.value);
   return { verdict: 'mismatch', reason: 'pid-reused', found: hit, ...(reuseConfirmed ? { reuse_confirmed: true } : {}) };
 }
 

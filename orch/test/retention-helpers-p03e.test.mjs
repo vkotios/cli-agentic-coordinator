@@ -66,9 +66,10 @@ for(const mode of ['match','unknown','missing-birth','invalid-birth','invalid-pi
   assert.match(await quiescent(f.cfg,f.rec,Date.now()+4000),/helper.*live|helper.*uncertain/i);
   assert.match(await dependentRunBlock(f.cfg,f.resource),/helper/i);assert.deepEqual(state.unexpected,[]);assert.ok(fs.existsSync(path.join(f.dir,'stdout.log')));
 });
-test('P03e: an unconfirmed native-clock mismatch keeps the helper protected', { skip: process.platform === 'win32' },async t=>{
+test('P03e: a native-clock mismatch is a confirmed reuse on Linux (boot-relative ticks) but stays protected on macOS', { skip: process.platform === 'win32' },async t=>{
   const f=fixture(t,'p03e-helper-mismatch-protected'),state=processFixture(t);state.mode='mismatch';
-  assert.match(await quiescent(f.cfg,f.rec,Date.now()+4000),/helper.*live|helper.*uncertain/i);
+  if (process.platform === 'linux') assert.equal(await quiescent(f.cfg,f.rec,Date.now()+4000),null,'different ticks within one boot and pid namespace prove reuse');
+  else assert.match(await quiescent(f.cfg,f.rec,Date.now()+4000),/helper.*live|helper.*uncertain/i,'a darwin wall-clock mismatch without a clear margin stays protected');
 });
 test('P03e: unknown historical ancestry and malformed identities never become disposable from an empty table',async t=>{
   const f=fixture(t,'p03e-uncertain'),state=processFixture(t);
@@ -233,6 +234,14 @@ test('P03e: a spawned monitor whose pid holder predates the run end stays live o
   fs.writeFileSync(path.join(f.dir,'run.json'),JSON.stringify(rec));
   assert.match(await dependentRunBlock(f.cfg,f.resource),/still live or uncertain/);
   assert.match(await quiescent(f.cfg,rec,Date.now()+4000),/monitor or keeper process live or uncertain/);
+});
+test('P03e: a live replacement monitor in monitor.alive still blocks even when the spawned monitor pid was recycled', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-replacement-monitor-live'),state=processFixture(t);state.mode='mismatch';
+  const holderMs=Date.parse('2026-06-01T00:00:00.000Z'),spawned=path.join(f.dir,'spawned.json'),alive=path.join(f.dir,'monitor.alive');
+  fs.writeFileSync(spawned,JSON.stringify({monitor_pid:pid,monitor_created_at:null}));
+  fs.utimesSync(spawned,new Date(holderMs-3600000),new Date(holderMs-3600000));
+  fs.writeFileSync(alive,JSON.stringify({pid,at:old,created_at:'ms:'+holderMs}));
+  assert.match(await dependentRunBlock(f.cfg,f.resource),/still live or uncertain/);assert.ok(state.queries.length);
 });
 test('P03e: a recycled helper pid stays protected until the wall-clock reuse is confirmed', { skip: process.platform !== 'win32' },async t=>{
   const f=fixture(t,'p03e-helper-recycle'),state=processFixture(t);state.mode='mismatch';

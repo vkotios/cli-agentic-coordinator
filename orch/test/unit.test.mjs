@@ -133,6 +133,12 @@ test('T-identity: processGoneSince adds a wall-clock-after-write rule to the gon
   assert.equal(processGoneSince(verifyIdentity(10, null, table), 1000, undefined), false, 'a missing end time cannot confirm the reuse');
   const nativeTable = [{ pid: 20, ppid: 1, name: 'e.exe', createdAt: 'linux:00000000-0000-4000-8000-000000000001:123:6000' }];
   assert.equal(processGoneSince(verifyIdentity(20, null, nativeTable), 1000, 1000), false, 'a non-wall-clock holder cannot be judged against a wall-clock write time');
+  // Linux ticks are boot-relative and monotonic: within the same boot and pid namespace any tick difference is a confirmed reuse.
+  const linuxTable = [{ pid: 21, ppid: 1, name: 'e.exe', createdAt: 'linux:00000000-0000-4000-8000-000000000001:123:200' }];
+  const linuxReused = verifyIdentity(21, 'linux:00000000-0000-4000-8000-000000000001:123:100', linuxTable);
+  assert.equal(linuxReused.verdict, 'mismatch');
+  assert.equal(linuxReused.reuse_confirmed, true, 'different ticks within one boot and namespace prove pid reuse');
+  assert.equal(processGone(linuxReused), true);
 });
 
 test('normalizeCreationTime accepts the CIM /Date(n)/ form, ISO strings and numbers', () => {
