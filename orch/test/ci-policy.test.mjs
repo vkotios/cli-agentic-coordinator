@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { validatePolicy, selectPlan, changedSince, resolveBaseline, inputDependencies, readPolicy, testInventory, stressCallers } from '../tools/ci-plan.mjs';
+import { validatePolicy, selectPlan, changedSince, resolveBaseline, inputDependencies, readPolicy, testInventory, stressCallers, platformSkips } from '../tools/ci-plan.mjs';
 import { serialBatches, executeGroups, executeFiles, checkRequiredJobs } from '../tools/ci-run.mjs';
 import { profile, selection, jobsFor, identity, verifyReports, checkJobs } from '../tools/ci-hosted.mjs';
 import { verificationSteps, sourceDigest } from '../tools/ci-verify.mjs';
@@ -288,9 +288,38 @@ test('hosted selection matches local files across all OSs and rejects stale or p
   assert.throws(() => verifyReports(p, plan, reports.slice(1), env), /Missing/);
   assert.throws(() => verifyReports(p, plan, [...reports, reports[0]], env), /duplicate/);
   assert.throws(() => verifyReports(p, plan, reports, { ...env, GITHUB_RUN_ATTEMPT: '3' }), /identity/);
-  assert.throws(() => verifyReports(p, { ...plan, sha: 'other' }, reports, env), /identity/);
+  assert.throws(() => verifyReports(p, { ...plan, tested_sha: 'other' }, reports, env), /identity/);
   reports[0].result.phases[0].files = [];
   assert.throws(() => verifyReports(p, plan, reports, env), /Inventory/);
+});
+
+test('the gate rejects an entirely skipped suite and unexpected skip identities', () => {
+  const p = readPolicy();
+  const file = 'orch/test/linux-process-evidence.test.mjs';
+  const group = Object.keys(p.groups).find(id => p.groups[id].files.includes(file));
+  const plan = selection({ head: 'tested', base: 'base', integration: [], stress: false }, 'fast', undefined);
+  const env = { GITHUB_RUN_ID: '17', GITHUB_RUN_ATTEMPT: '2' };
+  const passing = { tests: 2, pass: 1, fail: 0, cancelled: 0, skipped: 1 };
+  const linuxSkip = 'Linux malformed procfs metadata remains unknown rather than proving a process gone';
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  // The declared platform skip is permitted where it skips (win32/darwin)...
+  assert.ok(platformSkips(root, [file], 'win32').has(linuxSkip));
+  assert.ok(!platformSkips(root, [file], 'linux').has(linuxSkip));
+  // ...but not on Linux, where the test must run.
+  const build = (os, counts, skips) => jobsFor(p, plan).commit.map(g => {
+    const phase = { groups: [g], files: p.groups[g].files, code: 0,
+      counts: g === group ? counts : { tests: 1, pass: 1, fail: 0, cancelled: 0, skipped: 0 },
+      skips: g === group ? skips : [] };
+    return { context: identity(p, plan, os, 'commit', env), group: g, result: { phases: [phase], stress: false, code: 0 } };
+  });
+  const all = os => [...build(os, { tests: 1, pass: 1, fail: 0, cancelled: 0, skipped: 0 }, []),
+    ...['linux', 'darwin', 'win32'].filter(o => o !== os).flatMap(o => build(o, { tests: 1, pass: 1, fail: 0, cancelled: 0, skipped: 0 }, []))];
+  const mutate = (os, counts, skips) => all(os).map(r => r.context.platform === os && r.group === group
+    ? { ...r, result: { ...r.result, phases: [{ ...r.result.phases[0], counts, skips }] } } : r);
+  verifyReports(p, plan, mutate('win32', passing, [linuxSkip]), env);
+  assert.throws(() => verifyReports(p, plan, mutate('linux', passing, [linuxSkip]), env), /Unexpected skip/);
+  // An entirely skipped suite has no executed cases and must fail.
+  assert.throws(() => verifyReports(p, plan, mutate('linux', { tests: 1, pass: 0, fail: 0, cancelled: 0, skipped: 1 }, []), env), /Invalid counts/);
 });
 
 test('workflow keeps the protected name in the caller and each OS waits only for its own commit', () => {
@@ -330,7 +359,7 @@ test('the CI gate job waits for the security job and requires it to succeed', ()
   const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
   const sec = wf.match(/^ {2}security:\n([\s\S]*?)(?=^ {2}\S)/m);
   assert.ok(sec, 'security job exists');
-  assert.doesNotMatch(sec[1], /^ {4}if:/m, 'security runs on every event');
+  assert.match(sec[1], /^ {4}if: \$\{\{ !\(github\.event_name == 'pull_request' && github\.event\.action == 'edited'/m, 'security skips only metadata-only PR edits');
   const gate = wf.match(/^ {2}ci:\n([\s\S]*?)(?=^ {2}\S|(?![\s\S]))/m);
   assert.ok(gate, 'CI gate job exists');
   const needs = (gate[1].match(/^ {4}needs: \[(.+)\]$/m) || [])[1]?.split(',').map((s) => s.trim());
@@ -341,7 +370,7 @@ test('the CI gate job waits for the lint job and requires it to succeed', () => 
   const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
   const lint = wf.match(/^ {2}lint:\n([\s\S]*?)(?=^ {2}\S)/m);
   assert.ok(lint, 'lint job exists');
-  assert.doesNotMatch(lint[1], /^ {4}if:/m, 'lint runs on every event');
+  assert.match(lint[1], /^ {4}if: \$\{\{ !\(github\.event_name == 'pull_request' && github\.event\.action == 'edited'/m, 'lint skips only metadata-only PR edits');
   const gate = wf.match(/^ {2}ci:\n([\s\S]*?)(?=^ {2}\S|(?![\s\S]))/m);
   assert.ok(gate, 'CI gate job exists');
   const needs = (gate[1].match(/^ {4}needs: \[(.+)\]$/m) || [])[1]?.split(',').map((s) => s.trim());

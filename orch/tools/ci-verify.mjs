@@ -34,6 +34,10 @@ export function sourceDigest(dir) {
 
 async function main() {
     const args = process.argv.slice(2), delivery = args.includes('--delivery');
+    const valueFlags = new Set(['--base', '--head']), boolFlags = new Set(['--delivery', '--list']);
+    const unknown = args.filter((a, i) => !valueFlags.has(a) && !boolFlags.has(a) && !(i > 0 && valueFlags.has(args[i - 1])));
+    if (unknown.length)
+        throw Error('Unknown arguments: ' + unknown.join(' ') + ' (usage: node ci-verify.mjs [--delivery] [--list] [--base <ref>] [--head <ref>])');
     const value = key => {
         const index = args.indexOf(key);
         if (index === -1) return undefined;

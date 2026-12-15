@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createPlan, readPolicy, sourceInventory, testInventory, validatePolicy } from './ci-plan.mjs';
+import { createPlan, platformSkips, readPolicy, sourceInventory, testInventory, validatePolicy } from './ci-plan.mjs';
 import { executeGroups, runStressMode, saveResult } from './ci-run.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -26,7 +26,8 @@ export function profile(event, payload) {
 
 export function selection(plan, mode, pr) {
   return {
-    mode, sha: plan.head, baseline: plan.base, head: pr?.head.sha, base: pr?.base.sha,
+    mode, tested_sha: plan.head, baseline: plan.base,
+    head: pr?.head.sha, base: pr?.base.sha, baseRef: pr?.base.ref,
     integration: mode === 'affected' ? plan.integration : [],
     stress: mode === 'affected' && plan.stress,
   };
@@ -81,8 +82,11 @@ export function verifyReports(policy, plan, reports, env) {
     assert.deepEqual(phases.flatMap(p => p.files).sort(), [...files].sort(), 'Inventory mismatch ' + key);
     for (const p of phases) {
       const c = p.counts;
-      assert.ok(p.code === 0 && c.tests > 0 && c.fail === 0 && c.cancelled === 0 &&
+      assert.ok(p.code === 0 && c.tests > 0 && c.fail === 0 && c.cancelled === 0 && c.pass > 0 &&
         Number.isInteger(c.pass) && Number.isInteger(c.skipped) && c.tests === c.pass + c.skipped, 'Invalid counts ' + key);
+      const permitted = platformSkips(root, p.files, context.platform);
+      for (const name of p.skips ?? [])
+        assert.ok(permitted.has(name), 'Unexpected skip "' + name + '" in ' + key);
     }
   }
   if (pending.size) throw Error('Missing reports (rerun all jobs): ' + [...pending.keys()].join(', '));
@@ -95,11 +99,21 @@ async function runShard(policy, plan, env) {
   const context = identity(policy, plan, process.platform, shard, env);
   const dir = path.join(root, 'orch/.state-test/evidence');
   fs.mkdirSync(dir, { recursive: true });
+  // Bundled short shards keep the per-group deadline so one stalled group
+  // cannot consume the whole bundle budget before the others report.
+  const deadlineMs = shard.startsWith('short-') ? Number(env.ORCH_CI_GROUP_TIMEOUT_MS ?? 20 * 60 * 1000) : undefined;
   for (const group of groups) {
-    const result = group === 'stress' ? await runStressMode(root, policy)
-      : await executeGroups(root, policy, [group], { label: group });
-    saveResult(root, result);
-    fs.writeFileSync(path.join(dir, group + '.json'), JSON.stringify({ context, group, result }), { flag: 'wx' });
+    let result;
+    try {
+      result = group === 'stress' ? await runStressMode(root, policy)
+        : await executeGroups(root, policy, [group], { label: group, deadlineMs });
+      saveResult(root, result);
+    } catch (error) {
+      result = { scope: group, groups: [group], stress: group === 'stress', elapsedMs: 0, code: 1, phases: [], error: String(error?.message ?? error) };
+    }
+    try {
+      fs.writeFileSync(path.join(dir, group + '.json'), JSON.stringify({ context, group, result }), { flag: 'wx' });
+    } catch { /* a missing report fails the gate as incomplete evidence */ }
     if (result.code) process.exitCode = 1;
   }
 }
@@ -134,10 +148,11 @@ async function main(action, env) {
   }
   validatePolicy(policy, testInventory(root), sourceInventory(root));
   const plan = JSON.parse(env.CI_PLAN);
-  assert.equal(plan.sha, sha);
+  assert.equal(plan.tested_sha, sha);
   assert.equal(plan.mode, mode);
   assert.equal(plan.base, payload.pull_request?.base.sha);
   assert.equal(plan.head, payload.pull_request?.head.sha);
+  assert.equal(plan.baseRef, payload.pull_request?.base.ref);
   if (action === 'run') return runShard(policy, plan, env);
   assert.equal(action, 'gate');
   const needs = JSON.parse(env.CI_JOB_RESULTS);

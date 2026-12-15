@@ -7,7 +7,7 @@ const ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
 export function checkRequiredJobs(results, required) { const names = [...(required.full ? ['full'] : ['plan', 'commit', ...(required.integration ? ['integration'] : []), ...(required.stress ? ['stress'] : [])]), ...(required.security ? ['security'] : []), ...(required.lint ? ['lint'] : [])]; for (const name of names)
     if (results[name] !== 'success')
         throw Error(`Required ${name} job did not succeed: ${results[name] ?? 'missing'}`); return true; }
-function runTests(root, files, concurrency, stress, quiet) {
+function runTests(root, files, concurrency, stress, quiet, deadlineMs) {
     return new Promise(resolve => {
         /** @type {NodeJS.ProcessEnv} */
         const env = { ...process.env, FORCE_COLOR: '0', NODE_DISABLE_COLORS: '1', ORCH_TEST_REPS: stress ? 'stress' : '1' };
@@ -17,17 +17,20 @@ function runTests(root, files, concurrency, stress, quiet) {
         // A nested runner must start a new test process, not inherit Node's IPC test context.
         delete env.NODE_TEST_CONTEXT;
         const args = ['--test', `--test-concurrency=${concurrency}`, '--test-force-exit', '--test-timeout=1800000', '--test-reporter=spec', ...files.map(f => path.join(root, f))], started = Date.now();
-        let tail = '', launchError = null;
+        let tail = '', launchError = null, timedOut = false, timer = null;
         const child = spawn(process.execPath, args, { cwd: path.join(root, 'orch'), env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        if (deadlineMs)
+            timer = setTimeout(() => { timedOut = true; child.kill(); }, deadlineMs);
         const output = (chunk, stream) => { if (!quiet)
             stream.write(chunk); tail = (tail + chunk.toString()).slice(-2 * 1024 * 1024); };
         child.stdout.on('data', b => output(b, process.stdout));
         child.stderr.on('data', b => output(b, process.stderr));
         child.on('error', e => { launchError = e.message; });
-        child.on('close', (code, signal) => { const counts = {}; for (const key of ['tests', 'pass', 'fail', 'cancelled', 'skipped']) {
+        child.on('close', (code, signal) => { if (timer) clearTimeout(timer); const counts = {}; for (const key of ['tests', 'pass', 'fail', 'cancelled', 'skipped']) {
             const m = [...tail.matchAll(new RegExp(`(?:ℹ|#)\\s+${key}\\s+(\\d+)\\s*$`, 'gm'))];
             counts[key] = m.length ? Number(m.at(-1)[1]) : null;
-        } const valid = Object.values(counts).every(v => v !== null) && counts.tests > 0 && counts.fail === 0 && counts.cancelled === 0; resolve({ files, concurrency, elapsedMs: Date.now() - started, code: code === 0 && valid && !launchError ? 0 : code || 1, signal, counts, ...(launchError ? { error: launchError } : {}) }); });
+        } const skips = [...new Set([...tail.matchAll(/^\s*◌\s+(.+?)\s+\(\d+(?:\.\d+)?ms\)\s+# SKIP/gm)].map(m => m[1]))];
+        const valid = Object.values(counts).every(v => v !== null) && counts.tests > 0 && counts.fail === 0 && counts.cancelled === 0; resolve({ files, concurrency, elapsedMs: Date.now() - started, code: timedOut || code !== 0 || !valid || launchError ? (code || 1) : 0, signal, counts, skips, ...(timedOut ? { timedOut: true } : {}), ...(launchError ? { error: launchError } : {}) }); });
     });
 }
 // Each allowlisted file owns a temporary repository and state directory, uses
@@ -39,7 +42,9 @@ export function serialBatches(group, serialOnly = false) {
         { files: group.files.filter(f => !isolated.has(f)), concurrency: 1 },
     ].filter(batch => batch.files.length);
 }
-export async function executeGroups(root, policy, ids, { quiet = false, label = 'subset', stress = false } = {}) {
+/** @param {{quiet?: boolean, label?: string, stress?: boolean, deadlineMs?: number}} [options] */
+export async function executeGroups(root, policy, ids, options = {}) {
+    const { quiet = false, label = 'subset', stress = false, deadlineMs } = options;
     const unique = [...new Set(ids)];
     for (const id of unique)
         if (!policy.groups[id])
@@ -48,17 +53,18 @@ export async function executeGroups(root, policy, ids, { quiet = false, label = 
     if (parallel.length) {
         if (!quiet)
             console.log(`CI ${label}: isolated batch (${parallel.join(', ')}), at most 2 files at once`);
-        const r = await runTests(root, parallel.flatMap(id => policy.groups[id].files), 2, stress, quiet);
+        const r = await runTests(root, parallel.flatMap(id => policy.groups[id].files), 2, stress, quiet, deadlineMs);
         phases.push({ groups: parallel, ...r });
     }
     for (const id of serial) {
         if (phases.some(p => p.code !== 0)) break;
+        // Every batch of the group runs even after a failure, so one bad batch
+        // cannot hide the remaining files' results behind a later rerun.
         for (const { files, concurrency } of serialBatches(policy.groups[id], stress || process.env.ORCH_CI_SERIAL_NATIVE === '1')) {
             if (!quiet)
                 console.log(`CI ${label}: ${id}, ${files.length} files, concurrency ${concurrency}`);
-            const r = await runTests(root, files, concurrency, stress, quiet);
+            const r = await runTests(root, files, concurrency, stress, quiet, deadlineMs);
             phases.push({ groups: [id], ...r });
-            if (r.code !== 0) break;
         }
     }
     const result = { scope: label, groups: unique, stress, elapsedMs: Date.now() - started, code: phases.some(p => p.code !== 0) ? 1 : 0, phases };

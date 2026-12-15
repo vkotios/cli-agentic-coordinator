@@ -63,7 +63,7 @@ jobs:
 
   qualify:
     needs: [plan, security, lint]
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    if: ${{ !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null) && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     strategy:
       fail-fast: false
       matrix:
@@ -76,7 +76,9 @@ jobs:
       benchmark: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_benchmark == true }}
 
   security:
-    # Secret, dependency and static-analysis scans. Runs for every event; the CI gate requires it.
+    # Secret, dependency and static-analysis scans. Runs for every event except
+    # metadata-only PR edits; the CI gate requires it unless that edit skipped it.
+    if: ${{ !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -125,6 +127,7 @@ jobs:
         run: pipx run semgrep==1.189.0 scan --metrics=off --config p/security-audit --config p/javascript --error orch/src orch/bin orch/gui hooks
 
   lint:
+    if: ${{ !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -158,7 +161,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Reject cancellation or failed prerequisites
-        if: cancelled() || needs.security.result != 'success' || needs.lint.result != 'success' || (needs.plan.result != 'success' && !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null))
+        if: cancelled() || (needs.security.result != 'success' && !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null)) || (needs.lint.result != 'success' && !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null)) || (needs.plan.result != 'success' && !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null))
         run: exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

@@ -16,13 +16,13 @@ const errors = [];
 async function timed(key, fn) {
   const start = performance.now();
   try {
-    return await fn();
+    const value = await fn();
+    if (!samples.has(key)) samples.set(key, []);
+    samples.get(key).push(Math.round(performance.now() - start));
+    return value;
   } catch (e) {
     errors.push({ key, code: e.code ?? e.name });
     throw e;
-  } finally {
-    if (!samples.has(key)) samples.set(key, []);
-    samples.get(key).push(Math.round(performance.now() - start));
   }
 }
 const run = (cmd, args) => execFileSync(cmd, args, { cwd: KIT, timeout: 30000, encoding: 'utf8', windowsHide: true }).trim();
@@ -39,6 +39,7 @@ async function fixture() {
   const release = path.join(c.base, 'release');
   try {
     await timed('init', () => g(c.work, 'init', '-q', '-b', 'main'));
+    g(c.work, 'config', 'commit.gpgsign', 'false');
     fs.writeFileSync(path.join(c.work, 'a.txt'), 'fixture\n');
     await timed('commit', () => commitAll(c.work, 'fixture'));
     await timed('worktreeAdd', () => g(c.work, 'worktree', 'add', '--detach', '-q', wt, 'HEAD'));
@@ -65,8 +66,16 @@ async function fixture() {
     });
   } finally {
     fs.writeFileSync(release, '');
-    await timed('cleanup', () => c.cleanup());
-    assert.ok(!fs.existsSync(c.base) && !fs.existsSync(c.laneDirLocal), 'fixture cleanup incomplete');
+    let leak = null;
+    try {
+      await timed('cleanup', () => c.cleanup());
+      if (fs.existsSync(c.base) || fs.existsSync(c.laneDirLocal)) leak = 'fixture cleanup incomplete';
+    } catch (e) {
+      leak = 'fixture cleanup failed: ' + (e?.message ?? e);
+    }
+    if (leak) errors.push({ key: 'cleanup', code: leak });
+    // A leak is reported, never thrown from here: it must not replace the
+    // original fixture failure that brought us into the finally block.
   }
 }
 

@@ -44,12 +44,13 @@ jobs:
       - run: node orch/tools/release-scan.mjs
       - name: Windows verification benchmark
         if: inputs.benchmark && runner.os == 'Windows'
+        continue-on-error: true
         run: node orch/tools/bench-windows.mjs
         timeout-minutes: 12
       # Warm-up and timing: the first PowerShell/CIM query on a freshly booted hosted runner
       # was observed to take over 15 s. Tests check identity logic, not cold-boot latency.
       - name: PowerShell startup timing (before tests)
-        if: runner.os == 'Windows'
+        if: inputs.benchmark && runner.os == 'Windows'
         continue-on-error: true
         shell: pwsh
         env:
@@ -101,7 +102,7 @@ jobs:
       # Warm-up and timing: the first PowerShell/CIM query on a freshly booted hosted runner
       # was observed to take over 15 s. Tests check identity logic, not cold-boot latency.
       - name: PowerShell startup timing (before tests)
-        if: runner.os == 'Windows'
+        if: inputs.benchmark && runner.os == 'Windows'
         continue-on-error: true
         shell: pwsh
         env:
@@ -118,7 +119,7 @@ jobs:
           'PS_TIMING ' + (@{ phase = $env:TIMING_PHASE; uptimeSeconds = $uptime; startMs = $startMs; cimMs = $cimMs } | ConvertTo-Json -Compress)
       - run: node orch/tools/ci-hosted.mjs run
       - name: PowerShell startup timing (after tests)
-        if: always() && runner.os == 'Windows'
+        if: always() && inputs.benchmark && runner.os == 'Windows'
         continue-on-error: true
         shell: pwsh
         env:

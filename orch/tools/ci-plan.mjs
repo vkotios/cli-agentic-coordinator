@@ -219,6 +219,49 @@ export function inputDependencies(root, policy) {
     }
     return out;
 }
+/** Test names whose `test(name, { skip: ... })` declaration skips on the given
+ * platform. Only statically evaluable `process.platform` comparisons count;
+ * anything else is treated as not permitted, so an unexpected skip fails the gate. */
+export function platformSkips(root = ROOT, files = [], platform = process.platform) {
+    const value = (node) => {
+        if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
+        if (node.kind === ts.SyntaxKind.FalseKeyword || node.kind === ts.SyntaxKind.NullKeyword) return false;
+        if (ts.isStringLiteral(node) || ts.isNumericLiteral(node)) return node.text;
+        if (ts.isParenthesizedExpression(node)) return value(node.expression);
+        if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken)
+            return !value(node.operand);
+        if (ts.isBinaryExpression(node)) {
+            const l = value(node.left), r = value(node.right);
+            if (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken || node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken) return l === r;
+            if (node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken || node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken) return l !== r;
+            if (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return l ? value(node.right) : l;
+        }
+        if (ts.isConditionalExpression(node)) return value(node.condition) ? value(node.whenTrue) : value(node.whenFalse);
+        if (ts.isPropertyAccessExpression(node) && node.name.text === 'platform' && ts.isIdentifier(node.expression) && node.expression.text === 'process')
+            return platform;
+        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'includes' &&
+            ts.isArrayLiteralExpression(node.expression.expression) && node.arguments.length === 1)
+            return node.expression.expression.elements.some(e => value(e) === value(node.arguments[0]));
+        throw Error('unevaluable skip expression');
+    };
+    const permitted = new Set();
+    for (const file of files) {
+        const ast = ts.createSourceFile(file, fs.readFileSync(path.join(root, file), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+        const walk = (n) => {
+            if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && (n.expression.text === 'test' || n.expression.text === 'it') &&
+                n.arguments.length >= 2 && ts.isStringLiteral(n.arguments[0]) && ts.isObjectLiteralExpression(n.arguments[1])) {
+                for (const prop of n.arguments[1].properties)
+                    if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name) && prop.name.text === 'skip') {
+                        const skipped = (() => { try { return !!value(prop.initializer); } catch { return false; } })();
+                        if (skipped) permitted.add(n.arguments[0].text);
+                    }
+            }
+            ts.forEachChild(n, walk);
+        };
+        walk(ast);
+    }
+    return permitted;
+}
 /** @param {{root?:string,base?:string|null,head?:string,github?:boolean}} [options] */
 export async function createPlan({ root = ROOT, base, head = 'HEAD', github = false } = {}) {
     const policy = readPolicy(root);

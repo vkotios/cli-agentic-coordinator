@@ -35,14 +35,18 @@ function hookResult(r) {
 // Only the read-only launch matrix overlaps processes. Each input still goes
 // through a fresh hook, including stdin, JSON parsing, stdout and exit status.
 function launchHook(input) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = r => { if (!settled) { settled = true; resolve(r); } };
     const child = execFile(process.execPath, [GUARD], {
       cwd: KIT, encoding: 'utf8', windowsHide: true, timeout: 30000,
     }, (err, stdout, stderr) => {
-      if (err) reject(err);
-      else resolve({ status: 0, stdout, stderr });
+      // A non-zero exit is a result, not an exception: report the real status so
+      // assertDeny checks it and the case description survives in the failure.
+      const status = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
+      done({ status, stdout, stderr });
     });
-    child.stdin.on('error', reject);
+    child.stdin.on('error', e => done({ status: 1, stdout: '', stderr: String(e) }));
     child.stdin.end(JSON.stringify(input));
   });
 }
