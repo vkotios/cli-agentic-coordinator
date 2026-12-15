@@ -11,7 +11,7 @@ import { computeGate } from './gate.mjs';
 import { readClaim, wpKey, GATE_MODES } from './claims.mjs';
 import { resolvedPath, recordsIn, readClosure, listResources, withOperationLock, withWpOperation } from './resources.mjs';
 import { samePath } from './git.mjs';
-import { readProcessTable, verifyIdentity } from './procs.mjs';
+import { readProcessTable, verifyIdentity, processGone, processGoneSince } from './procs.mjs';
 import { writeJsonAtomic, nowIso, readTailLines } from './util.mjs';
 import { publishExclusive } from './exclusive.mjs';
 import { readArchived, readArchivedAsync, assertLive, listReviewEvidence, readEvidence } from './archive.mjs';
@@ -215,17 +215,28 @@ export async function inspectQuiescence(cfg, rec, deadline) {
   const s = readStrict(P.spawned) || {};
   const m = readStrict(P.monitorAlive);
   const checks = [];
+  let monitorIndex = -1;
   if (!f.keeperExit) {
     if (!s.keeper_pid || !s.keeper_created_at) return result('keeper liveness unknown');
     checks.push([s.keeper_pid, s.keeper_created_at]);
   }
-  if (s.monitor_pid) checks.push([s.monitor_pid, s.monitor_created_at]);
-  if (m && m.pid) checks.push([m.pid, m.created_at]);
+  let spawnedMonitorIndex = -1;
+  if (s.monitor_pid) { spawnedMonitorIndex = checks.length; checks.push([s.monitor_pid, s.monitor_created_at]); }
+  if (m && m.pid) { monitorIndex = checks.length; checks.push([m.pid, m.created_at]); }
   if (checks.length) {
     const left = deadline - Date.now();
     if (left <= 0) return result('maintenance time budget reached');
     const table = await readProcessTable({ deadlineMs: Math.min(1000, left), pids: checks.map(([pid]) => pid) });
-    if (checks.some(([pid, at]) => verifyIdentity(pid, at, table).verdict !== 'gone')) return result('monitor or keeper process live or uncertain');
+    let monitorWrittenAt = NaN, spawnedWrittenAt = NaN;
+    if (monitorIndex >= 0) { try { monitorWrittenAt = fs.statSync(safe(P.monitorAlive)).mtimeMs; } catch { /* a failed stat leaves the write time unknown */ } }
+    if (spawnedMonitorIndex >= 0) { try { spawnedWrittenAt = fs.statSync(safe(P.spawned)).mtimeMs; } catch { /* a failed stat leaves the write time unknown */ } }
+    const monitorEndedAt = Date.parse(rec.ended_at);
+    if (checks.some(([pid, at], i) => {
+      const identity = verifyIdentity(pid, at, table);
+      if (i === monitorIndex) return !processGoneSince(identity, monitorWrittenAt, monitorEndedAt);
+      if (i === spawnedMonitorIndex) return !processGoneSince(identity, spawnedWrittenAt, monitorEndedAt);
+      return !processGone(identity);
+    })) return result('monitor or keeper process live or uncertain');
   }
   return result(null);
 }

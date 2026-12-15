@@ -21,6 +21,9 @@ const PS = 'powershell.exe';
 // runner was observed to need more than 5 s just to start powershell.exe; a timed-out
 // read leaves identity `unknown` for good, since it is never adopted later.
 export const IDENTITY_QUERY_MS = 15000;
+// A pid holder born at least this much after the recorded creation time cannot be
+// the recorded process; a smaller or unreadable difference stays a plain mismatch.
+const REUSE_MIN_MS = 5000;
 const PS_BASE = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command'];
 
 /** Normalise whatever CIM hands back into a stable comparable string. */
@@ -309,7 +312,7 @@ export function classifyObservedHelpers(map, table) {
  * @param {number|null} pid
  * @param {string|null} recordedCreatedAt
  * @param {Array|null} table  `null` = could not be read
- * @returns {{verdict:string, reason?:string, found?:any}}
+ * @returns {{verdict:string, reason?:string, found?:any, reuse_confirmed?:true}}
  */
 export function verifyIdentity(pid, recordedCreatedAt, table) {
   if (!Number.isFinite(Number(pid)) || Number(pid) <= 0) return { verdict: 'unknown', reason: 'no-pid' };
@@ -329,9 +332,38 @@ export function verifyIdentity(pid, recordedCreatedAt, table) {
   if (!hit) return { verdict: 'gone', reason: 'pid-not-present' };
   if (!recordedCreatedAt) return { verdict: 'unknown', reason: 'no-creation-time-recorded', found: hit };
   if (!hit.createdAt) return { verdict: 'unknown', reason: 'creation-time-unreadable', found: hit };
-  return recorded === normalizeCreationTime(hit.createdAt)
-    ? { verdict: 'match', found: hit }
-    : { verdict: 'mismatch', reason: 'pid-reused', found: hit };
+  if (recorded === normalizeCreationTime(hit.createdAt)) return { verdict: 'match', found: hit };
+  // A holder created clearly AFTER the recorded process cannot be that process: the pid was recycled. Wall-clock (ms:) scope needs a clear margin; a small or negative difference stays uncertain. Linux start-time ticks are boot-relative and monotonic, and the boot/pid-namespace checks above already passed, so ANY tick difference within the same boot and namespace proves reuse.
+  const heldAt = creationPoint(normalizeCreationTime(hit.createdAt));
+  const reuseConfirmed = (point?.kind === 'wall' && heldAt?.kind === 'wall' && heldAt.value - point.value >= REUSE_MIN_MS)
+    || (point?.kind === 'linux' && heldAt?.kind === 'linux' && heldAt.value !== point.value);
+  return { verdict: 'mismatch', reason: 'pid-reused', found: hit, ...(reuseConfirmed ? { reuse_confirmed: true } : {}) };
+}
+
+/**
+ * True only when the identity evidence proves the recorded process is gone; `unknown` and `match` are never gone.
+ * @param {{verdict:string, reason?:string, found?:any, reuse_confirmed?:boolean}} identity
+ * @returns {boolean}
+ */
+export function processGone(identity) {
+  return identity.verdict === 'gone' || (identity.verdict === 'mismatch' && (identity.reason === 'boot-changed' || identity.reuse_confirmed === true));
+}
+
+/**
+ * Like `processGone`, but a pid whose creation time was never recorded may still be judged gone when the
+ * process now holding it was created after the record was last written: a later birth cannot be its author.
+ * The holder must also postdate the run's own end, so a monitor (started at launch, never born after its
+ * run ended) cannot be mistaken for a later process when the system clock is stepped backwards.
+ * @param {{verdict:string, reason?:string, found?:any, reuse_confirmed?:boolean}} identity
+ * @param {number} writtenAtMs wall-clock last-write time of the record, or NaN when unknown
+ * @param {number} endedAtMs wall-clock end time of the run, or NaN when unknown; the branch is false unless finite
+ * @returns {boolean}
+ */
+export function processGoneSince(identity, writtenAtMs, endedAtMs) {
+  if (processGone(identity)) return true;
+  if (identity.verdict !== 'unknown' || identity.reason !== 'no-creation-time-recorded' || !Number.isFinite(writtenAtMs) || !Number.isFinite(endedAtMs)) return false;
+  const held = creationPoint(normalizeCreationTime(identity.found?.createdAt));
+  return held?.kind === 'wall' && held.value >= Math.max(writtenAtMs, endedAtMs) + REUSE_MIN_MS;
 }
 
 /** Creation times for a set of pids, as `{pid: createdAt|null}`; `null` table => `{}`. */

@@ -3,12 +3,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import cp from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { makeCase } from './helpers.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { cmdMaintain, quiescent } from '../src/retention.mjs';
+import { reconcileHelpers } from '../src/helper-reconciliation.mjs';
 import { dependentRunBlock } from '../src/resources.mjs';
 import { readArchived } from '../src/archive.mjs';
 import { ownChildCreationTime } from '../src/procs.mjs';
@@ -17,6 +19,7 @@ import { DARWIN_FIXTURE_SCOPE, darwinFixtureSnapshot } from './fixtures/darwin-p
 
 const old='2026-01-01T00:00:00.000Z',pid=424242,boot='00000000-0000-4000-8000-000000000001';
 const recordedBirth=process.platform==='linux'?'linux:'+boot+':123:100':process.platform==='darwin'?DARWIN_FIXTURE_SCOPE+':100':old;
+const reusedMode=process.platform==='win32'?'mismatch':'gone';
 function fixture(t,name){
   const c=makeCase(name,{config:{retention:{mode:'manual',successDays:0,otherDays:0,maxMs:10000,metadata:{enabled:true,successDays:0,otherDays:0}}}});t.after(()=>c.cleanup());
   const id='20260101-000000-abc123',dir=path.join(c.stateRoot,'runs',id);fs.mkdirSync(dir,{recursive:true});
@@ -54,7 +57,7 @@ function processFixture(t){
 const maintain=(f,args)=>cmdMaintain(f.cfg,args,{log(){}});
 async function enroll(f){return maintain(f,{enroll:f.id,by:'fixture-owner',reason:'disposable fixture'});}
 
-for(const mode of ['gone','mismatch'])test(`P03e: ${mode} helper incarnation permits quiescence without rewriting original audit`,async t=>{
+for(const mode of [...new Set(['gone',reusedMode])])test(`P03e: ${mode} helper incarnation permits quiescence without rewriting original audit`,async t=>{
   const f=fixture(t,'p03e-'+mode),state=processFixture(t);state.mode=mode;const before=fs.readFileSync(path.join(f.dir,'run.json'));
   assert.equal(await quiescent(f.cfg,f.rec,Date.now()+4000),null);assert.ok(state.queries.length);assert.match(state.queries[0],process.platform==='linux'?new RegExp('424242/stat$'):process.platform==='darwin'?/darwin:424242/:/ProcessId=424242/);assert.deepEqual(state.unexpected,[]);assert.deepEqual(fs.readFileSync(path.join(f.dir,'run.json')),before);assert.equal(f.rec.escaped_helpers[0].state,'alive');
 });
@@ -62,6 +65,11 @@ for(const mode of ['match','unknown','missing-birth','invalid-birth','invalid-pi
   const f=fixture(t,'p03e-protect-'+mode),state=processFixture(t);state.mode=mode;
   assert.match(await quiescent(f.cfg,f.rec,Date.now()+4000),/helper.*live|helper.*uncertain/i);
   assert.match(await dependentRunBlock(f.cfg,f.resource),/helper/i);assert.deepEqual(state.unexpected,[]);assert.ok(fs.existsSync(path.join(f.dir,'stdout.log')));
+});
+test('P03e: a native-clock mismatch is a confirmed reuse on Linux (boot-relative ticks) but stays protected on macOS', { skip: process.platform === 'win32' },async t=>{
+  const f=fixture(t,'p03e-helper-mismatch-protected'),state=processFixture(t);state.mode='mismatch';
+  if (process.platform === 'linux') assert.equal(await quiescent(f.cfg,f.rec,Date.now()+4000),null,'different ticks within one boot and pid namespace prove reuse');
+  else assert.match(await quiescent(f.cfg,f.rec,Date.now()+4000),/helper.*live|helper.*uncertain/i,'a darwin wall-clock mismatch without a clear margin stays protected');
 });
 test('P03e: unknown historical ancestry and malformed identities never become disposable from an empty table',async t=>{
   const f=fixture(t,'p03e-uncertain'),state=processFixture(t);
@@ -88,12 +96,12 @@ test('P03e: preview is read-only and apply freshly protects a helper that is liv
   const before=fs.readFileSync(path.join(f.dir,'run.json')),names=fs.readdirSync(f.c.stateRoot,{recursive:true}).sort();
   const preview=await maintain(f,{'dry-run':true,run:f.id});assert.equal(preview.runs[0].state,'eligible');assert.equal(preview.runs[0].helper_reconciliation.state,'quiescent');assert.equal(preview.runs[0].helper_reconciliation.identities[0].verdict,'gone');assert.deepEqual(fs.readdirSync(f.c.stateRoot,{recursive:true}).sort(),names);
   for(const mode of ['match','unknown']){state.mode=mode;const result=await maintain(f,{apply:true,run:f.id});assert.equal(result.runs[0].state,'protected');assert.ok(fs.existsSync(path.join(f.dir,'stdout.log')));}
-  state.mode='mismatch';const result=await maintain(f,{apply:true,run:f.id});assert.equal(result.runs[0].state,'collected');const receipt=JSON.parse(fs.readFileSync(path.join(f.c.stateRoot,'retention','receipts',f.id+'.json'),'utf8'));assert.deepEqual(receipt.snapshot.run,f.rec);assert.deepEqual(fs.readFileSync(path.join(f.dir,'run.json')),before);
+  state.mode=reusedMode;const result=await maintain(f,{apply:true,run:f.id});assert.equal(result.runs[0].state,'collected');const receipt=JSON.parse(fs.readFileSync(path.join(f.c.stateRoot,'retention','receipts',f.id+'.json'),'utf8'));assert.deepEqual(receipt.snapshot.run,f.rec);assert.deepEqual(fs.readFileSync(path.join(f.dir,'run.json')),before);
 });
 test('P03e: metadata retirement preserves historical helper audit and separate current reconciliation',async t=>{
-  const f=fixture(t,'p03e-archive'),state=processFixture(t);state.mode='mismatch';await enroll(f);assert.equal((await maintain(f,{apply:true,run:f.id})).runs[0].state,'collected');
+  const f=fixture(t,'p03e-archive'),state=processFixture(t);state.mode=reusedMode;await enroll(f);assert.equal((await maintain(f,{apply:true,run:f.id})).runs[0].state,'collected');
   await maintain(f,{kind:'metadata',enroll:f.id,by:'fixture-owner',reason:'disposable fixture'});assert.equal((await maintain(f,{kind:'metadata',apply:true,run:f.id})).runs[0].state,'collected');
-  const archived=readArchived(f.cfg,'run',f.id);assert.deepEqual(archived.record.escaped_helpers,f.rec.escaped_helpers);assert.deepEqual(archived.record.helper_audit,f.rec.helper_audit);assert.equal(archived.helper_reconciliation.state,'quiescent');assert.equal(archived.helper_reconciliation.identities[0].verdict,'mismatch');
+  const archived=readArchived(f.cfg,'run',f.id);assert.deepEqual(archived.record.escaped_helpers,f.rec.escaped_helpers);assert.deepEqual(archived.record.helper_audit,f.rec.helper_audit);assert.equal(archived.helper_reconciliation.state,'quiescent');assert.equal(archived.helper_reconciliation.identities[0].verdict,reusedMode==='mismatch'?'mismatch':'gone');
   assert.equal(await dependentRunBlock(f.cfg,f.resource),null);state.mode='match';assert.match(await dependentRunBlock(f.cfg,f.resource),/helper/i);state.mode='unknown';assert.match(await dependentRunBlock(f.cfg,f.resource),/helper/i);
 });
 test('P03e: partial metadata retirement rechecks helpers after archive publication and on recovery',async t=>{
@@ -146,4 +154,109 @@ test('P03e: an owned real helper stays protected until its exit is actually read
     assert.ok(queries.some(q=>q.unreadable||q.pidPresent),'protection after exit requires actual unresolved query evidence');
   }
   assert.deepEqual(fs.readFileSync(path.join(f.dir,'run.json')),before);
+});
+test('P03e: a run with no worktree id on either side never blocks an unrelated resource',async t=>{
+  const f=fixture(t,'p03e-null-scope'),outside=fs.mkdtempSync(path.join(os.tmpdir(),'p03e-unrelated-'));
+  t.after(()=>fs.rmSync(outside,{recursive:true,force:true}));
+  fs.writeFileSync(path.join(f.dir,'run.json'),JSON.stringify({...f.rec,status:'running',scope:{worktree_id:null}}));
+  assert.equal(await dependentRunBlock(f.cfg,{id:null,path:outside}),null);
+  fs.writeFileSync(path.join(f.dir,'run.json'),JSON.stringify({...f.rec,status:'running',scope:{worktree_id:'wt-x'}}));
+  assert.match(await dependentRunBlock(f.cfg,{id:'wt-x',path:outside}),/active or starting/);
+});
+test('P03e: a monitor holder created well after the recorded monitor is a confirmed reuse and never blocks', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-monitor-reuse'),state=processFixture(t);state.mode='mismatch';
+  fs.writeFileSync(path.join(f.dir,'spawned.json'),JSON.stringify({monitor_pid:pid,monitor_created_at:'ms:'+(Date.parse('2026-06-01T00:00:00.000Z')-60000)}));
+  assert.equal(await dependentRunBlock(f.cfg,{id:null,path:f.c.work}),null);assert.ok(state.queries.length);
+});
+test('P03e: a monitor holder created only a second earlier stays an uncertain mismatch and blocks', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-monitor-uncertain'),state=processFixture(t);state.mode='mismatch';
+  fs.writeFileSync(path.join(f.dir,'spawned.json'),JSON.stringify({monitor_pid:pid,monitor_created_at:'ms:'+(Date.parse('2026-06-01T00:00:00.000Z')-1000)}));
+  assert.match(await dependentRunBlock(f.cfg,{id:null,path:f.c.work}),/still live or uncertain/);
+});
+test('P03e: retention quiescence treats a monitor holder created well after the recorded monitor as confirmed reuse', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-retention-monitor-reuse'),state=processFixture(t);state.mode='mismatch';
+  fs.writeFileSync(path.join(f.dir,'spawned.json'),JSON.stringify({monitor_pid:pid,monitor_created_at:'ms:'+(Date.parse('2026-06-01T00:00:00.000Z')-60000)}));
+  assert.equal(await quiescent(f.cfg,f.rec,Date.now()+4000),null);assert.ok(state.queries.length);
+});
+test('P03e: retention quiescence keeps a monitor holder created only a second earlier an uncertain mismatch', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-retention-monitor-uncertain'),state=processFixture(t);state.mode='mismatch';
+  fs.writeFileSync(path.join(f.dir,'spawned.json'),JSON.stringify({monitor_pid:pid,monitor_created_at:'ms:'+(Date.parse('2026-06-01T00:00:00.000Z')-1000)}));
+  assert.match(await quiescent(f.cfg,f.rec,Date.now()+4000),/monitor or keeper process live or uncertain/);assert.ok(state.queries.length);
+});
+test('P03e: retention quiescence treats a keeper holder created well after the recorded keeper as confirmed reuse', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-retention-keeper-reuse'),state=processFixture(t);state.mode='mismatch';
+  fs.writeFileSync(path.join(f.dir,'keeper.ndjson'),[{event:'worker-exit',at:old,code:0},{event:'streams-closed',at:old}].map(v=>JSON.stringify(v)).join('\n')+'\n');
+  fs.writeFileSync(path.join(f.dir,'spawned.json'),JSON.stringify({keeper_pid:pid,keeper_created_at:'ms:'+(Date.parse('2026-06-01T00:00:00.000Z')-60000)}));
+  assert.equal(await quiescent(f.cfg,f.rec,Date.now()+4000),null);assert.ok(state.queries.length);
+});
+test('P03e: retention quiescence keeps a keeper holder created only a second earlier an uncertain mismatch', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-retention-keeper-uncertain'),state=processFixture(t);state.mode='mismatch';
+  fs.writeFileSync(path.join(f.dir,'keeper.ndjson'),[{event:'worker-exit',at:old,code:0},{event:'streams-closed',at:old}].map(v=>JSON.stringify(v)).join('\n')+'\n');
+  fs.writeFileSync(path.join(f.dir,'spawned.json'),JSON.stringify({keeper_pid:pid,keeper_created_at:'ms:'+(Date.parse('2026-06-01T00:00:00.000Z')-1000)}));
+  assert.match(await quiescent(f.cfg,f.rec,Date.now()+4000),/monitor or keeper process live or uncertain/);assert.ok(state.queries.length);
+});
+test('P03e: a stale monitor.alive with no created_at is retired once its pid is held by a later process', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-monitor-alive-reuse'),state=processFixture(t);state.mode='mismatch';
+  const holderMs=Date.parse('2026-06-01T00:00:00.000Z'),alive=path.join(f.dir,'monitor.alive');
+  fs.writeFileSync(alive,JSON.stringify({pid,at:'2026-05-31T00:00:00.000Z'}));
+  fs.utimesSync(alive,new Date(holderMs-3600000),new Date(holderMs-3600000));
+  assert.equal(await quiescent(f.cfg,f.rec,Date.now()+4000),null);assert.ok(state.queries.length);
+});
+test('P03e: a stale monitor.alive whose pid holder predates the file stays live or uncertain', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-monitor-alive-uncertain'),state=processFixture(t);state.mode='mismatch';
+  const holderMs=Date.parse('2026-06-01T00:00:00.000Z'),alive=path.join(f.dir,'monitor.alive');
+  fs.writeFileSync(alive,JSON.stringify({pid,at:'2026-05-31T00:00:00.000Z'}));
+  fs.utimesSync(alive,new Date(holderMs+3600000),new Date(holderMs+3600000));
+  assert.match(await quiescent(f.cfg,f.rec,Date.now()+4000),/monitor or keeper process live or uncertain/);assert.ok(state.queries.length);
+});
+test('P03e: a monitor.alive holder born after the file but before the run ended stays live or uncertain', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-monitor-alive-clockstep'),state=processFixture(t);state.mode='mismatch';
+  const holderMs=Date.parse('2026-06-01T00:00:00.000Z'),alive=path.join(f.dir,'monitor.alive');
+  fs.writeFileSync(alive,JSON.stringify({pid,at:'2026-05-31T00:00:00.000Z'}));
+  fs.utimesSync(alive,new Date(holderMs-3600000),new Date(holderMs-3600000));
+  const rec={...f.rec,ended_at:new Date(holderMs+3600000).toISOString()};
+  assert.match(await quiescent(f.cfg,rec,Date.now()+4000),/monitor or keeper process live or uncertain/);assert.ok(state.queries.length);
+});
+test('P03e: a spawned monitor with no recorded creation time is gone once its pid is held by a later-born process', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-spawned-monitor-reuse'),state=processFixture(t);state.mode='mismatch';
+  const holderMs=Date.parse('2026-06-01T00:00:00.000Z'),spawned=path.join(f.dir,'spawned.json');
+  fs.writeFileSync(spawned,JSON.stringify({monitor_pid:pid,monitor_created_at:null}));
+  fs.utimesSync(spawned,new Date(holderMs-3600000),new Date(holderMs-3600000));
+  assert.equal(await dependentRunBlock(f.cfg,f.resource),null);assert.ok(state.queries.length);
+  assert.equal(await quiescent(f.cfg,f.rec,Date.now()+4000),null);
+});
+test('P03e: a spawned monitor whose pid holder predates the run end stays live or uncertain', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-spawned-monitor-clockstep'),state=processFixture(t);state.mode='mismatch';
+  const holderMs=Date.parse('2026-06-01T00:00:00.000Z'),spawned=path.join(f.dir,'spawned.json');
+  fs.writeFileSync(spawned,JSON.stringify({monitor_pid:pid,monitor_created_at:null}));
+  fs.utimesSync(spawned,new Date(holderMs-3600000),new Date(holderMs-3600000));
+  const rec={...f.rec,ended_at:new Date(holderMs+3600000).toISOString()};
+  fs.writeFileSync(path.join(f.dir,'run.json'),JSON.stringify(rec));
+  assert.match(await dependentRunBlock(f.cfg,f.resource),/still live or uncertain/);
+  assert.match(await quiescent(f.cfg,rec,Date.now()+4000),/monitor or keeper process live or uncertain/);
+});
+test('P03e: a live replacement monitor in monitor.alive still blocks even when the spawned monitor pid was recycled', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-replacement-monitor-live'),state=processFixture(t);state.mode='mismatch';
+  const holderMs=Date.parse('2026-06-01T00:00:00.000Z'),spawned=path.join(f.dir,'spawned.json'),alive=path.join(f.dir,'monitor.alive');
+  fs.writeFileSync(spawned,JSON.stringify({monitor_pid:pid,monitor_created_at:null}));
+  fs.utimesSync(spawned,new Date(holderMs-3600000),new Date(holderMs-3600000));
+  fs.writeFileSync(alive,JSON.stringify({pid,at:old,created_at:'ms:'+holderMs}));
+  assert.match(await dependentRunBlock(f.cfg,f.resource),/still live or uncertain/);assert.ok(state.queries.length);
+});
+test('P03e: a recycled helper pid stays protected until the wall-clock reuse is confirmed', { skip: process.platform !== 'win32' },async t=>{
+  const f=fixture(t,'p03e-helper-recycle'),state=processFixture(t);state.mode='mismatch';
+  const holderMs=Date.parse('2026-06-01T00:00:00.000Z');
+  const near={...f.rec,escaped_helpers:[{...f.rec.escaped_helpers[0],created_at:'ms:'+(holderMs-1000)}]};
+  assert.equal((await reconcileHelpers(near,Date.now()+4000)).state,'protected');
+  const far={...f.rec,escaped_helpers:[{...f.rec.escaped_helpers[0],created_at:'ms:'+(holderMs-10000)}]};
+  const result=await reconcileHelpers(far,Date.now()+4000);
+  assert.equal(result.state,'quiescent');assert.equal(result.identities[0].gone,true);
+});
+test('P03e: a worktree id dependency needs the same non-null id on both sides',async t=>{
+  const f=fixture(t,'p03e-id-sides'),outside=fs.mkdtempSync(path.join(os.tmpdir(),'p03e-idsides-'));
+  t.after(()=>fs.rmSync(outside,{recursive:true,force:true}));
+  fs.writeFileSync(path.join(f.dir,'run.json'),JSON.stringify({...f.rec,status:'running',scope:{worktree_id:null}}));
+  assert.equal(await dependentRunBlock(f.cfg,{id:'wt-other',path:outside}),null);
+  fs.writeFileSync(path.join(f.dir,'run.json'),JSON.stringify({...f.rec,status:'running',scope:{worktree_id:'wt-x'}}));
+  assert.equal(await dependentRunBlock(f.cfg,{id:null,path:outside}),null);
 });

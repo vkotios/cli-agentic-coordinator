@@ -8,7 +8,7 @@ import { publishExclusive } from './exclusive.mjs';
 import { git, worktreeList, samePath, isInside, pathKey } from './git.mjs';
 import { wpKey, readClaim, requireClaim } from './claims.mjs';
 import { paths, readRun, TERMINAL, keeperFacts } from './store.mjs';
-import { readProcessTable, verifyIdentity } from './procs.mjs';
+import { readProcessTable, verifyIdentity, processGone, processGoneSince } from './procs.mjs';
 import { sha256File } from './scope.mjs';
 import { hardenedGitPrefix, hardenedGitEnv } from './foreman/git.mjs';
 import { listRunEvidence, readArchived } from './archive.mjs';
@@ -255,7 +255,7 @@ export async function dependentRunBlock(cfg, r) {
     runs = listRunEvidence(cfg);
   } catch { return 'run inventory unreadable'; }
   for (const run of runs) {
-    let depends = isInside(run.dir_real || run.dir, r.path) || (run.scope && run.scope.worktree_id === r.id);
+    let depends = isInside(run.dir_real || run.dir, r.path) || (r.id != null && run.scope && run.scope.worktree_id != null && run.scope.worktree_id === r.id);
     if (!depends && run.dir) {
       try { depends = isInside(resolvedPath(run.dir), r.path); }
       catch { return `run ${run.id} directory identity unreadable`; }
@@ -283,12 +283,27 @@ export async function dependentRunBlock(cfg, r) {
       if (!spawned.keeper_pid || !spawned.keeper_created_at) return `run ${run.id} keeper liveness unknown`;
       checks.push([spawned.keeper_pid, spawned.keeper_created_at]);
     }
-    if (spawned.monitor_pid) checks.push([spawned.monitor_pid, spawned.monitor_created_at]);
+    let alive = null;
+    try { alive = JSON.parse(fs.readFileSync(P.monitorAlive, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') return `run ${run.id} monitor record unreadable`; }
+    let monitorIndex = -1, aliveIndex = -1;
+    if (spawned.monitor_pid) { monitorIndex = checks.length; checks.push([spawned.monitor_pid, spawned.monitor_created_at]); }
+    // A replacement monitor publishes its own pid in monitor.alive; check it too, so finish cannot
+    // clear the dependency while a replacement is still running even if the original pid was recycled.
+    if (alive && alive.pid) { aliveIndex = checks.length; checks.push([alive.pid, alive.created_at]); }
     if (checks.length) {
       const table = await readProcessTable({ deadlineMs: 4000, pids: checks.map(([pid]) => pid) });
-      for (const [pid, at] of checks) {
+      // A monitor record without a recorded creation time can still be judged gone when
+      // the pid's current holder was born after the record was last written and after the run ended.
+      let spawnedWrittenAt = NaN, aliveWrittenAt = NaN;
+      if (monitorIndex >= 0) { try { spawnedWrittenAt = fs.statSync(P.spawned).mtimeMs; } catch { /* an unreadable write time stays conservative */ } }
+      if (aliveIndex >= 0) { try { aliveWrittenAt = fs.statSync(P.monitorAlive).mtimeMs; } catch { /* an unreadable write time stays conservative */ } }
+      const runEndedAt = Date.parse(run.ended_at);
+      for (const [i, [pid, at]] of checks.entries()) {
         const identity = verifyIdentity(pid, at, table);
-        if (identity.verdict !== 'gone' && !(identity.verdict === 'mismatch' && identity.reason === 'boot-changed')) return `run ${run.id} process ${pid} still live or uncertain`;
+        let gone = processGone(identity);
+        if (i === monitorIndex) gone = processGoneSince(identity, spawnedWrittenAt, runEndedAt);
+        else if (i === aliveIndex) gone = processGoneSince(identity, aliveWrittenAt, runEndedAt);
+        if (!gone) return `run ${run.id} process ${pid} still live or uncertain`;
       }
     }
   }

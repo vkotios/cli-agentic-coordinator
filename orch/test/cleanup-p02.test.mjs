@@ -467,10 +467,14 @@ test('P02: finish handles old-boot and reused monitor identities', { skip: !['da
   parts[1] = parts[1] === '00000000-0000-4000-8000-000000000001' ? '00000000-0000-4000-8000-000000000002' : '00000000-0000-4000-8000-000000000001';
   const oldBoot = parts.join(':');
   const reused = current.replace(/\d+$/, (n) => String(BigInt(n) + 1n));
+  // Linux start-time ticks are boot-relative and monotonic, so a differing tick in the same
+  // boot and pid namespace is a confirmed reuse and the recorded monitor is gone; darwin keeps
+  // the conservative wall-clock rule and stays blocked.
+  const reusedFinishes = process.platform === 'linux';
   for (const [name, pid, stamp, finishes] of [
     ['absent-old-boot', 2147483647, oldBoot, true],
     ['present-old-boot', process.pid, oldBoot, true],
-    ['present-reused', process.pid, reused, false],
+    ['present-reused', process.pid, reused, reusedFinishes],
     ['present-live', process.pid, current, false],
   ]) {
     const { c, w } = await fixture(t, `p02-${name}`);

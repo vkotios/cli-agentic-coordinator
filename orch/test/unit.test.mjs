@@ -7,7 +7,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { parseArgs } from '../bin/orch.mjs';
-import { verifyIdentity, normalizeCreationTime, descendantsOf } from '../src/procs.mjs';
+import { verifyIdentity, normalizeCreationTime, descendantsOf, processGone, processGoneSince } from '../src/procs.mjs';
 import * as processEvidence from '../src/procs.mjs';
 import {quiescent} from '../src/retention.mjs';
 import { deriveStatus, protocolErrorText, WRONG_DIRECTORY_NOTE, DIRECTORY_UNVERIFIED_NOTE } from '../src/statusrules.mjs';
@@ -77,6 +77,68 @@ test('T-identity: verifyIdentity has four labels and never converts unknown to g
   assert.equal(verifyIdentity(11, 'ms:1000', table).verdict, 'unknown', 'null creation time => unknown');
   assert.equal(verifyIdentity(10, 'ms:1000', null).verdict, 'unknown', 'unreadable table => unknown, NEVER gone');
   assert.equal(verifyIdentity(null, 'ms:1', table).verdict, 'unknown', 'astra H2: no recorded pid is not evidence of death');
+});
+
+test('T-identity: a confirmed pid reuse is gone; small, negative or unknown differences are not', () => {
+  const table = [
+    { pid: 10, ppid: 1, name: 'a.exe', createdAt: 'ms:20000' },
+    { pid: 11, ppid: 10, name: 'b.exe', createdAt: 'ms:1001' },
+    { pid: 12, ppid: 10, name: 'c.exe', createdAt: 'ms:1000' },
+  ];
+  const reused = verifyIdentity(10, 'ms:1000', table);
+  assert.equal(reused.verdict, 'mismatch');
+  assert.equal(reused.reuse_confirmed, true, 'a holder created well after the recorded process is a confirmed reuse');
+  assert.equal(processGone(reused), true);
+  const fresh = verifyIdentity(11, 'ms:1000', table);
+  assert.equal(fresh.verdict, 'mismatch');
+  assert.equal(fresh.reuse_confirmed, undefined, 'a small difference stays a plain mismatch');
+  assert.equal(processGone(fresh), false);
+  assert.equal(processGone(verifyIdentity(12, 'ms:9999', table)), false, 'an older holder is never a confirmed reuse');
+  assert.equal(processGone(verifyIdentity(12, 'ms:1000', table)), false, 'a match is never gone');
+  assert.equal(processGone(verifyIdentity(99, 'ms:1000', table)), true, 'a pid absent from a readable table is gone');
+  assert.equal(processGone(verifyIdentity(12, null, table)), false, 'unknown is never gone');
+});
+
+test('T-identity: the reuse confirmation boundary is exactly 5000 ms of wall-clock difference', () => {
+  const table = [
+    { pid: 10, ppid: 1, name: 'a.exe', createdAt: 'ms:5999' },
+    { pid: 11, ppid: 1, name: 'b.exe', createdAt: 'ms:6000' },
+  ];
+  const under = verifyIdentity(10, 'ms:1000', table);
+  assert.equal(under.verdict, 'mismatch');
+  assert.equal(under.reuse_confirmed, undefined, 'a holder 4999 ms later stays a plain mismatch');
+  assert.equal(processGone(under), false);
+  const at = verifyIdentity(11, 'ms:1000', table);
+  assert.equal(at.verdict, 'mismatch');
+  assert.equal(at.reuse_confirmed, true, 'a holder exactly 5000 ms later is a confirmed reuse');
+  assert.equal(processGone(at), true);
+});
+
+test('T-identity: processGoneSince adds a wall-clock-after-write rule to the gone test', () => {
+  const table = [
+    { pid: 10, ppid: 1, name: 'a.exe', createdAt: 'ms:6000' },
+    { pid: 11, ppid: 1, name: 'b.exe', createdAt: 'ms:5999' },
+    { pid: 12, ppid: 1, name: 'c.exe', createdAt: 'ms:1000' },
+    { pid: 13, ppid: 1, name: 'd.exe', createdAt: 'ms:1001' },
+  ];
+  assert.equal(processGoneSince(verifyIdentity(99, 'ms:1000', table), 0, 0), true, 'a gone pid is gone regardless of the write time');
+  assert.equal(processGoneSince({ verdict: 'mismatch', reason: 'boot-changed' }, 0, 0), true, 'a boot change is gone regardless of the write time');
+  assert.equal(processGoneSince(verifyIdentity(12, 'ms:1000', table), 0, 0), false, 'a match is never gone');
+  assert.equal(processGoneSince(verifyIdentity(13, 'ms:1000', table), 0, 0), false, 'an unconfirmed pid reuse is not gone even with a write time');
+  assert.equal(processGoneSince(verifyIdentity(10, null, table), 1000, 1000), true, 'a holder created 5000 ms after both the write and the run end cannot be its author');
+  assert.equal(processGoneSince(verifyIdentity(11, null, table), 1000, 1000), false, 'a holder only 4999 ms after the write stays uncertain');
+  assert.equal(processGoneSince(verifyIdentity(10, null, table), NaN, 1000), false, 'an unknown write time cannot confirm the reuse');
+  assert.equal(processGoneSince(verifyIdentity(10, null, table), 1000, 7000), false, 'a holder born after the write but before the run ended cannot be a later process (clock stepped back)');
+  assert.equal(processGoneSince(verifyIdentity(10, null, table), 1000, NaN), false, 'an unknown end time cannot confirm the reuse');
+  assert.equal(processGoneSince(verifyIdentity(10, null, table), 1000, undefined), false, 'a missing end time cannot confirm the reuse');
+  const nativeTable = [{ pid: 20, ppid: 1, name: 'e.exe', createdAt: 'linux:00000000-0000-4000-8000-000000000001:123:6000' }];
+  assert.equal(processGoneSince(verifyIdentity(20, null, nativeTable), 1000, 1000), false, 'a non-wall-clock holder cannot be judged against a wall-clock write time');
+  // Linux ticks are boot-relative and monotonic: within the same boot and pid namespace any tick difference is a confirmed reuse.
+  const linuxTable = [{ pid: 21, ppid: 1, name: 'e.exe', createdAt: 'linux:00000000-0000-4000-8000-000000000001:123:200' }];
+  const linuxReused = verifyIdentity(21, 'linux:00000000-0000-4000-8000-000000000001:123:100', linuxTable);
+  assert.equal(linuxReused.verdict, 'mismatch');
+  assert.equal(linuxReused.reuse_confirmed, true, 'different ticks within one boot and namespace prove pid reuse');
+  assert.equal(processGone(linuxReused), true);
 });
 
 test('normalizeCreationTime accepts the CIM /Date(n)/ form, ISO strings and numbers', () => {
