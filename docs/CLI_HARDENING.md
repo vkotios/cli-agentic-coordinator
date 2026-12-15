@@ -1,6 +1,6 @@
 # CLI hardening
 
-Two independently mergeable changes. Change A is sections 1–6 and the tests in section 7. Change B is section 8. Change A does not add `orch resume` or change vendor session flags. Change B is not ready to implement until the rules in section 8 are the ones being built.
+Two independently mergeable changes. Change A is sections 1–6 and the tests in section 7. Change B is section 8. Change A does not add `orch resume` or change vendor session flags; Change B adds `orch resume` and changes vendor session flags as described in section 8.
 
 Admission of a direct `run` or `review` stays as it is: a managed harness still requires `--capability` and `--size`, an unmanaged harness still skips quota, and a refusal never changes the requested CLI or model.
 
@@ -120,7 +120,7 @@ JSON output mode is a property of the error, decided only from boolean `--json` 
 
 `parseArgs` puts that choice on the thrown `OrchError` as `json: true` or `json: false`. The process catch in section 5 reads `e.json` and does not scan argv again.
 
-Each command rejects options it does not accept, including options that are legal on another command. The accepted set for a command is the same definition its `--help` prints. Repeatable flags, positionals, and shared options (`--json`, `--state-root`, `--help`) are part of that definition. `orch resume` is specified in section 8. Change A does not add that command. Its check covers the commands that already exist, including the argv Foreman and MCP already pass through `parseArgs` and `runCommand`.
+Each command rejects options it does not accept, including options that are legal on another command. The accepted set for a command is the same definition its `--help` prints. Repeatable flags, positionals, and shared options (`--json`, `--state-root`, `--help`) are part of that definition. An option no command accepts exits 2 with `unknown-option`; an option that is legal somewhere but not on this command, and any extra positional, exit 2 with `unexpected-option`. `orch resume` is specified in section 8. Change A does not add that command. Its check covers the commands that already exist, including the argv Foreman and MCP already pass through `parseArgs` and `runCommand`.
 
 A table-driven test walks those definitions. Each row is one of: an accepted option, an unknown option, a repeatable flag, an unexpected positional, a shared option, a subcommand (`worktree`, `foreman`, `setup`, `eval`), and one internal Foreman or MCP invocation that must still parse. Help text and the rejection check are generated from the same table, so a flag cannot be documented and then refused, or accepted and then omitted from help.
 
@@ -244,7 +244,7 @@ The current monitor keeps a pre-seeded `session_identity` when `postExit` return
 
 `session_verified` is true only when `session_observed` is one id and, for a continuation, it equals `session_expected`. Missing evidence, ambiguous evidence, and a contradictory id each set `session_verified` false. A contradictory id also sets `resume_block` to `session-identity-changed`. Missing or ambiguous evidence sets `resume_block` to `session-unverified`. The process status may still be `completed`. Verification is a separate field.
 
-`model_verified` is a second field. On a continuation it is true only when `model_actual` is the one canonical id in `session_expected`'s launch binding and `model_mismatch` is not true. A matching session id does not make a mismatched model acceptable. This applies to every harness, not only Vibe. Format repair and a successful review verdict accept a continuation only when both `session_verified` and `model_verified` are true. They do not read `session_expected` as a substitute for either field.
+`model_verified` is a second field. On a continuation it is true only when `model_actual` is the one canonical id pinned by the run record's `launch_binding` (section 8.5, fields `model_actual` and `model_canonical` — `session_expected` itself carries no launch binding) and `model_mismatch` is not true. A matching session id does not make a mismatched model acceptable. This applies to every harness, not only Vibe. Format repair and a successful review verdict accept a continuation only when both `session_verified` and `model_verified` are true. They do not read `session_expected` as a substitute for either field.
 
 ```json
 {
@@ -273,10 +273,10 @@ When the table's id cannot be proved as exactly one value, `session_observed` is
 ### 8.3 Command and model
 
 ```text
-orch resume <run-id> --handoff <file> [--by <holder>] [--quota-purpose retry] [--json]
+orch resume <run-id> --handoff <file> [--by <holder>] [--quota-purpose retry] [--owner-approved-model] [--json]
 ```
 
-Accepted options are only those, plus `--state-root` and `--help`. The check is per command. A global `OPTIONS` set that includes `cli`, `model`, and `dir` does not make them legal here. `--cli`, `--model`, `--dir`, any repeatable flag, and any extra positional exit 2 with `unexpected-option` and:
+Accepted options are only those, plus `--state-root` and `--help`. The check is per command. A global `OPTIONS` set that includes `cli`, `model`, and `dir` does not make them legal here. `--cli`, `--model`, `--dir`, any repeatable flag, and any extra positional exit 2 with `unexpected-option` (section 3's per-command code) and:
 
 ```text
 usage: orch resume <run-id> --handoff <file>
@@ -288,7 +288,9 @@ The handoff file is the entire next turn. Orch does not prepend the original rol
 
 The new process uses the recorded launch binding from section 8.5. The caller cannot override CLI, model, directory, or permissions.
 
-A continuation requires an observed canonical model, a recorded session id, and a resume argv that pins that same model before spawn. Copilot Auto stays `model-unresolved`: repeating `--model auto` does not pin the model that served the first turn. The same refusal applies when `model_actual` is null, ambiguous, or a mismatch.
+A continuation requires an observed canonical model, a recorded session id, and a resume argv that pins that same model before spawn. Copilot Auto stays `model-unresolved`: repeating `--model auto` does not pin the model that served the first turn. The same refusal applies when `model_actual` is null, ambiguous, or a mismatch. `model-unresolved` is one of the `resume-unavailable` reasons of section 8.7, not a separate exit code.
+
+Owner approval of a restricted model (`requires_permission`) is per launch and never inherited: a continuation of a run that used one requires a fresh `--owner-approved-model` on this resume, and an automatic repair cannot supply that flag, so a repair of a restricted-model reviewer is refused instead of silently relaunched.
 
 | Adapter | Session evidence | Model evidence | How resume pins the model | Until that evidence exists |
 |---|---|---|---|---|
@@ -325,7 +327,7 @@ Before spawn, acquire an exclusive lock named by `session_key`. Under that lock:
 - If any of those runs is non-terminal, exit 2 with `resume-in-progress` and do not spawn.
 - Write the new run record with `continued_from`, `session_key`, and `session_expected` before releasing the lock.
 
-The lock is held only for the check and the insert. Two concurrent `orch resume` calls on the same run serialize on it. `orch resume` of a descendant, while any other run in the chain is non-terminal, hits the same lock and the same refusal. A completed continuation does not block a later one. Repeating `orch resume` after success starts another turn. It is not an idempotent no-op.
+The lock is held from the check through the registration insert and the keeper's admission answer: the record written under the lock is itself what a later resume sees, so the lock never guards a bare directory. Two concurrent `orch resume` calls on the same run serialize on it. `orch resume` of a descendant, while any other run in the chain is non-terminal, hits the same lock and the same refusal. A completed continuation does not block a later one. Repeating `orch resume` after success starts another turn. It is not an idempotent no-op.
 
 Tests required for this rule:
 
@@ -342,7 +344,7 @@ If the controller exits after the run record exists and before a keeper has star
 
 ### 8.5 Effective permissions and scope
 
-At the original launch, persist `launch_binding` on the run record. It contains the argv that was actually spawned, the resolved Muse sandbox mode (`enabled` or `disabled`), Claude tools and permission mode, Codex sandbox, the role, and the scope object already stored on the run: allowlist, baseline, baseline source, worktree id, and worktree realpath.
+At the original launch, persist `launch_binding` on the run record. It contains the argv that was actually spawned, the resolved Muse sandbox mode (`enabled` or `disabled`), Claude tools and permission mode, Codex sandbox, the role, and the scope object already stored on the run: allowlist, baseline, baseline source, worktree id, and worktree realpath. After the monitor verifies the run, `launch_binding` also carries `model_actual` and `model_canonical`: the canonical ids the section 8.2 model check reads.
 
 A continuation rebuilds argv from `launch_binding`. It does not re-read `muse.sandbox` or any other live setting. If the recorded binding is missing a field the adapter needs, resume exits `resume-unavailable` with `permission-drift` and does not spawn. A test changes `muse.sandbox` from `enabled` to `disabled` after the original run and asserts the continuation argv still disables neither the sandbox nor the recorded reviewer write/shell flags, matching the original binding.
 

@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, ensureDirs, setting } from './config.mjs';
 import { paths, readRun, writeRun, listRunIds, TERMINAL, keeperFacts } from './store.mjs';
 import { getAdapter, PUBLIC_ADAPTERS } from './adapters/index.mjs';
-import { assertModelPermitted } from './models.mjs';
+import { assertModelPermitted, canonicalId } from './models.mjs';
 import { OrchError } from './errors.mjs';
 import { laneScope, lanePermits, permitScopes, assertLaneOverrideAllowed } from './lanescope.mjs';
 import { connectHello, recoverLinuxSocket } from './lanepipe.mjs';
@@ -121,7 +121,7 @@ async function runLocked(args, io, opts) {
   if (publicResume) {
     const original = readRun(cfg, opts.resumeRun);
     if (!original || original.status !== 'completed' || original.cli !== cliName || original.role !== role ||
-        original.model_actual !== model || original.session_key !== opts.sessionKey ||
+        canonicalId(original.model_actual) !== canonicalId(model) || original.session_key !== opts.sessionKey ||
         original.wp !== (args.wp || opts.recordExtra?.wp || null) ||
         original.session_observed?.id !== opts.sessionExpected?.id || !opts.sessionExpected?.id) {
       throw new OrchError('original session binding is unavailable', 'resume-unavailable');
@@ -131,7 +131,20 @@ async function runLocked(args, io, opts) {
   const routing = await prepareRoutingLaunch({args,cfg,cli:cliName,model,role:role==='review'?'reviewer':'worker',implementerModels:opts.routingImplementerModels??[]});
   // Continuations reuse the original scope/baseline; do not re-expand allowlists from a new HEAD.
   const workflow = publicResume
-    ? {
+    ? (() => {
+      // The stored identifiers alone are not proof the directory still belongs to this
+      // run: a removed worktree can be replaced by another package's worktree at the
+      // same path. Verify the current record the way runWorkflowFields does.
+      const recordedWt = opts.launchBinding?.scope?.worktree_id || null;
+      const currentWt = worktreeRecordForDir(cfg, dir);
+      const resumeWp = args.wp || opts.recordExtra?.wp || null;
+      if (currentWt && resumeWp && wpKey(currentWt.wp) !== wpKey(resumeWp)) {
+        throw new OrchError(`--dir is the worktree of ${currentWt.wp}, not of ${resumeWp}`, 'wp-mismatch');
+      }
+      if (recordedWt && (!currentWt || currentWt.id !== recordedWt)) {
+        throw new OrchError('the worktree recorded for this run no longer occupies --dir; worktree identity changed', 'worktree-stale');
+      }
+      return {
       wp: args.wp || opts.recordExtra?.wp || null,
       slice: args.slice || opts.recordExtra?.slice || null,
       by: args.by || opts.recordExtra?.by || null,
@@ -143,7 +156,8 @@ async function runLocked(args, io, opts) {
         worktree_id: opts.launchBinding.scope.worktree_id,
         repo_top: opts.launchBinding.scope.repo_top,
       } : null,
-    }
+      };
+    })()
     : await runWorkflowFields(cfg, args, dir, handoff);
   const handoffBuf = fs.readFileSync(handoff);
   if (publicResume) assertNoScopeExpand(workflow.scope, handoffBuf);
@@ -347,15 +361,19 @@ async function runLocked(args, io, opts) {
   if (built.assignedSessionId || assignSessionId) rec.assigned_session_id = built.assignedSessionId || assignSessionId;
   if (quota) rec.quota = quota;
   if (routing) rec.routing = routing;
+  // Continuation pre-launch checks run BEFORE the record exists: a refusal here must
+  // not leave a `registered` record with a session_key and no terminal status.
+  if (publicResume) {
+    validateBinding(readRun(cfg, opts.resumeRun));
+    if (!evidenceExists(continuation)) throw new OrchError('session evidence missing\nusage: orch resume <run-id> --handoff <file>', 'resume-unavailable');
+    if (cliName === 'copilot') rec.session_offset = fs.statSync(continuation.evidence).size;
+  }
   writeJsonAtomic(P.record, rec);
   if (typeof opts.onRegistered === 'function') opts.onRegistered(id);
 
   /* ---- amendment A1: the keeper's bind result BEFORE `orch run` returns ---- */
 
   if (publicResume) {
-    validateBinding(readRun(cfg, opts.resumeRun));
-    if (!evidenceExists(continuation)) throw new OrchError('session evidence missing\nusage: orch resume <run-id> --handoff <file>', 'resume-unavailable');
-    if (cliName === 'copilot') rec.session_offset = fs.statSync(continuation.evidence).size;
     // Publish intent before the keeper can start. A crash beyond this point is uncertain.
     rec.launch_attempted_at = nowIso();
     writeRun(cfg, rec, { createDir: false });

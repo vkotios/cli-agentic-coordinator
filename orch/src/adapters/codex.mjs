@@ -107,12 +107,22 @@ function sameDir(a, b) {
  * Anything else is `unknown` with the reason. Read-only; the file is never modified.
  * @returns {{model:string|null, effort:string|null, source:string, reason:string, file:string|null}}
  */
-export function codexModelFromRollout({ events, dir, startedAtMs, sessionsDir = codexSessionsDir() }) {
+export function codexModelFromRollout({ events, dir, startedAtMs, sessionsDir = codexSessionsDir(), recordedFile = null }) {
   const none = (reason, file = null) => ({ model: null, effort: null, source: 'none', reason, file });
   const ids = [...new Set((events || []).filter((e) => e && e.type === 'thread.started' && e.thread_id).map((e) => String(e.thread_id)))];
   if (ids.length !== 1) return none(ids.length ? `several thread ids in stdout: ${ids.join(', ')}` : 'no thread.started event in stdout');
   const id = ids[0];
   if (!/^[0-9a-f-]{16,64}$/i.test(id)) return none(`unexpected thread id ${id}`);
+  const hits = [];
+  // A continuation can name the rollout the original run recorded; the date-folder
+  // scan around this launch would miss it for an older session.
+  if (typeof recordedFile === 'string' && recordedFile) {
+    const base = path.basename(recordedFile);
+    if (base.startsWith('rollout-') && base.endsWith(`-${id}.jsonl`)) {
+      try { if (fs.statSync(recordedFile).isFile()) hits.push(recordedFile); } catch { /* not there */ }
+    }
+  }
+  if (!hits.length) {
   const t = Number.isFinite(startedAtMs) ? startedAtMs : Date.now();
   const folders = new Set();
   for (const off of [-1, 0, 1]) {
@@ -121,7 +131,6 @@ export function codexModelFromRollout({ events, dir, startedAtMs, sessionsDir = 
     folders.add(path.join(sessionsDir, String(d.getFullYear()), p2(d.getMonth() + 1), p2(d.getDate())));
     folders.add(path.join(sessionsDir, String(d.getUTCFullYear()), p2(d.getUTCMonth() + 1), p2(d.getUTCDate())));
   }
-  const hits = [];
   for (const f of folders) {
     let names;
     try {
@@ -130,6 +139,7 @@ export function codexModelFromRollout({ events, dir, startedAtMs, sessionsDir = 
       continue;
     }
     for (const n of names) if (n.startsWith('rollout-') && n.endsWith(`-${id}.jsonl`)) hits.push(path.join(f, n));
+  }
   }
   if (hits.length !== 1) return none(hits.length ? `${hits.length} rollout files for thread ${id}` : `no rollout file for thread ${id} under ${sessionsDir}`);
   const file = hits[0];
@@ -273,7 +283,7 @@ export default {
     const events = ctx.stdoutPath ? parseJsonl(readSafe(ctx.stdoutPath)) : [];
     let got = extractCodexModel(stderr, events);
     const warnings = [];
-    const rolloutEvidence = codexModelFromRollout({ events, dir: ctx.dir, startedAtMs: ctx.startedAtMs });
+    const rolloutEvidence = codexModelFromRollout({ events, dir: ctx.dir, startedAtMs: ctx.startedAtMs, recordedFile: ctx.recordedRollout || null });
     const session = codexSessionFromRollout({ events, dir: ctx.dir, startedAtMs: ctx.startedAtMs }, rolloutEvidence);
     const rollout = !got.model ? rolloutEvidence : null;
     if (rollout?.model) got = { ...got, model: rollout.model, source: rollout.source, effort: got.effort || rollout.effort };

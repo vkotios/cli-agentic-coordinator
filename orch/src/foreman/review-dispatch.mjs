@@ -553,14 +553,17 @@ export async function reconcileReviews(d, settings) {
           let parsed = parseReviewReport(output.final_message, context);
           // A repair becomes the effective reviewer. Settle the original intent
           // before considering its output, even when that output is malformed.
-          const priorRepair = repairRows.map(r => JSON.parse(r.value)).find(r =>
-            r.identity?.attempt === row.attempt && r.identity?.snapshot === row.snapshot &&
+          const priorRepair = repairRows.map(r => { try { return JSON.parse(r.value); } catch { return null; } }).find(r =>
+            r?.identity?.attempt === row.attempt && r.identity?.snapshot === row.snapshot &&
             r.identity?.reviewId === row.id && r.identity?.round === row.round);
           if (priorRepair?.state === 'running' && priorRepair.repairRun === judgedRunId) {
             const completed = readRun(d.cfg, judgedRunId);
             if (completed?.continued_from !== priorRepair.identity.run || !completed.session_verified || !completed.model_verified) continue;
-            finishFormatRepair(d.store, priorRepair.identity, { run: judgedRunId, originalRun: completed.continued_from,
+            const settled = finishFormatRepair(d.store, priorRepair.identity, { run: judgedRunId, originalRun: completed.continued_from,
               session: priorRepair.identity.session, message: output.final_message });
+            // Only a settled receipt is judged: a rejected (> 64 KiB) or stale message must
+            // never pass as the reviewer's verdict while the durable repair stays `running`.
+            if (settled.status !== 'completed') parsed = { ...parsed, verdict: 'unparseable', repairFields: parsed.repairFields, reason: parsed.reason };
           }
           if (parsed.verdict === 'unparseable' && (!priorRepair || priorRepair.identity.run === judgedRunId)) {
             let repair;

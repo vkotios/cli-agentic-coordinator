@@ -21,23 +21,18 @@ test('Claude and Muse worker builds no longer discard the session', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-resume-flags-'));
   const prompt = path.join(dir, 'p.md');
   fs.writeFileSync(prompt, 'hi');
+  // Stub the executables so the argv assertions always run, installed or not.
+  const saved = {};
+  for (const key of ['ORCH_CLAUDE_EXE', 'ORCH_MUSE_EXE']) { saved[key] = process.env[key]; process.env[key] = process.execPath; }
   try {
-    // resolve exe may fail without install; only assert argv construction via build when possible
-    try {
-      const c = claude.build({ model: 'claude-opus-4-5', dir, promptPath: prompt, role: 'implement', flags: [], effort: null, maxTurns: null, maxPrice: null, agent: null, runDir: dir });
-      assert.ok(!c.args.includes('--no-session-persistence'));
-      assert.ok(c.args.includes('--output-format'));
-    } catch (e) {
-      if (!/not found|cli-not-found/i.test(String(e.message || e))) throw e;
-    }
-    try {
-      const m = muse.build({ model: 'muse-model', dir, promptPath: prompt, role: 'implement', flags: [], effort: 'medium', maxTurns: null, maxPrice: null, agent: null, runDir: dir });
-      assert.ok(!m.args.includes('--no-session-log'));
-      assert.ok(m.args.includes('--json'));
-    } catch (e) {
-      if (!/not found|cli-not-found/i.test(String(e.message || e))) throw e;
-    }
+    const c = claude.build({ model: 'claude-opus-4-5', dir, promptPath: prompt, role: 'implement', flags: [], effort: null, maxTurns: null, maxPrice: null, agent: null, runDir: dir });
+    assert.ok(!c.args.includes('--no-session-persistence'));
+    assert.ok(c.args.includes('--output-format'));
+    const m = muse.build({ model: 'muse-model', dir, promptPath: prompt, role: 'implement', flags: [], effort: 'medium', maxTurns: null, maxPrice: null, agent: null, runDir: dir });
+    assert.ok(!m.args.includes('--no-session-log'));
+    assert.ok(m.args.includes('--json'));
   } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

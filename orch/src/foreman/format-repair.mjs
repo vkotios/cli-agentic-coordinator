@@ -95,7 +95,7 @@ export async function runFormatRepair(d, { item, run, originalRun, review, snaps
     if (original.continuation_policy?.quotaPurpose) argv.push('--quota-purpose', String(original.continuation_policy.quotaPurpose));
     let launched;
     try { launched = await d.call(argv, { expectedClaimToken: claimToken }); } catch { return { status: 'uncertain' }; }
-    if (!launched.ok || !launched.out?.id || (launched.out.admission && launched.out.admission !== 'acquired') || !attachFormatRepairRun(d.store, identity, launched.out.id)) {
+    if (!launched.ok || launched.out?.admission !== 'acquired' || !launched.out?.id || !attachFormatRepairRun(d.store, identity, launched.out.id)) {
       return { status: 'uncertain' };
     }
     return { status: 'running' };

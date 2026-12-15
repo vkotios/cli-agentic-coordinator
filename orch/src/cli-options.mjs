@@ -282,7 +282,7 @@ export const COMMAND_SPECS = {
   resume: {
     summary: 'Continue a completed run in its recorded vendor session',
     usage: 'orch resume <run-id> --handoff <file>',
-    accepts: [...shared, 'handoff', 'by', 'quota-purpose'],
+    accepts: [...shared, 'handoff', 'by', 'quota-purpose', 'owner-approved-model'],
     positionals: '<run-id>',
     examples: [
       'orch resume <run-id> --handoff follow-up.md',

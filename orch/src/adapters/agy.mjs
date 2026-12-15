@@ -227,5 +227,14 @@ export default {
     };
   },
 
-  statusRules: [],
+  statusRules: [
+    {
+      // `--output-format json` means stdout is never empty, so rule 7 (empty-output)
+      // must look at the parsed envelope's message, not the raw bytes.
+      name: 'agy-empty-output',
+      test: (o) => o.exitCode === 0 && String(o.stdout || '').trim().length > 0 && !parseAgyJsonResult(o.stdout).message,
+      status: 'failed',
+      reason: 'empty-output',
+    },
+  ],
 };

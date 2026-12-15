@@ -238,7 +238,11 @@ export async function quotaSnapshot({policyFile=undefined,refresh=false,now=unde
 /** Atomic forecast hold precedes all launch side effects. Never reroutes a direct launch. */
 export async function withQuotaAdmission({args,cfg,cli,model,role,id},launch) {
   const policy=loadQuotaPolicy(args['quota-policy']);
-  if(!policy||(policy.managedHarnesses&&!policy.managedHarnesses.includes(cli)))return launch(null,()=>{});
+  // An unmanaged harness bypasses quota, but an explicit local route for it must still
+  // reach the local-route branch below: skipping it would drop the `billing: 'local'`
+  // result and the run-record provenance.
+  const matchesLocalRoute=()=>policy?.localRoutes?.some(r=>r.role===(role==='review'?'reviewer':'worker')&&r.cli===cli&&r.model===model&&r.capability===args.capability)===true;
+  if(!policy||(policy.managedHarnesses&&!policy.managedHarnesses.includes(cli)&&!matchesLocalRoute()))return launch(null,()=>{});
   if(!args.capability||!args.size)fail('Quota-managed launches require --capability and --size','bad-quota-selection');
   if(!['XS','S','M'].includes(args.size)||!['normal','retry'].includes(args['quota-purpose']??'normal'))fail('Invalid quota size or purpose','bad-quota-selection');
   if(policy.localRoutes.some(r=>r.role===(role==='review'?'reviewer':'worker')&&r.cli===cli&&r.model===model&&r.capability===args.capability))return launch({billing:'local',reserved:false,capability:args.capability,size:args.size},()=>{});

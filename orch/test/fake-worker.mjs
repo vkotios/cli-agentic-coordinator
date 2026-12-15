@@ -21,7 +21,7 @@
 //   --echo-env NAME     write `ENV NAME=<value>` to stdout (proves an env var reached the worker)
 //   --echo TEXT         write TEXT verbatim to stdout (proves free worker output can
 //                       never reclassify a run)
-//   --wait-for-file P   before doing anything else, wait until file P exists (bounded: 60 s,
+//   --wait-for-file P   before doing anything else, wait until file P exists (bounded: 110 s,
 //                       then carry on) - lets a test order the worker after another event
 //   --no-stdin          do not wait for stdin (used for the spawned descendants)
 //   --spawn-child       spawn one further descendant (internal)
@@ -145,7 +145,7 @@ function sessionLine(dir) {
 async function work(stdinBuf) {
   const waitFile = opt('--wait-for-file', null);
   if (waitFile && waitFile !== true) {
-    const until = Date.now() + 60000;
+    const until = Date.now() + 110000;
     while (!fs.existsSync(String(waitFile)) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
   }
   if (sessionDir) {

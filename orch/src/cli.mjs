@@ -44,7 +44,9 @@ export { BOOLEANS, REPEATABLE, OPTIONS, commandHelp, commandIndex, COMMAND_SPECS
 
 export function parseArgs(argv) {
   const out = { _: [] };
-  let jsonMode = false;
+  // Detect JSON mode up front: a trailing --json must not be lost when an earlier
+  // token makes the parser fail (`orch pick --bogus --json` still reports as JSON).
+  let jsonMode = argv.some((t) => t === '--json' || t === '--json=true');
   const fail = (message, code) => {
     throw new OrchError(message, code, { json: jsonMode });
   };

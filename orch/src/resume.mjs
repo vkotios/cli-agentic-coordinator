@@ -224,7 +224,7 @@ export async function withReviewLocks(cfg, rv, key, fn) {
         throw new OrchError('review changed while acquiring locks', 'review-stale');
       }
       return await fn(current);
-    } finally { fs.unlinkSync(lock); }
+    } finally { try { fs.unlinkSync(lock); } catch { /* already gone */ } }
   };
   const underRun = () => rv.run_id ? withRunOperation(cfg, rv.run_id, locked) : locked();
   return key ? withSessionKeyLock(cfg, key, underRun) : underRun();
@@ -279,17 +279,24 @@ export async function cmdResume(args, io = console, callOpts = {}) {
     if (!evaled.resumable) fail('run is not resumable (' + evaled.resume_block + ')');
     const binding = validateBinding(original);
     const { cmdRun } = await import('./commands.mjs');
+    // Vibe records the resolved model without its provider prefix; re-attach the
+    // qualified launch route so quota routing cannot reject the bare name and Vibe
+    // cannot fall back to its routing default. Only the pinned model may be re-qualified.
+    const actualModel = original.model_actual || original.model_canonical;
+    const requestedModel = original.model_requested;
+    const launchModel = requestedModel && String(requestedModel).includes('/') &&
+      canonicalId(requestedModel) === canonicalId(actualModel) ? requestedModel : actualModel;
     const resumeArgs = {
       _: [],
       cli: original.cli,
-      model: original.model_actual || original.model_canonical,
+      model: launchModel,
       dir: original.dir_real || original.dir,
       handoff,
       'no-window': true,
       // cmdResume owns stdout; suppress cmdRun's duplicate JSON / prose.
       json: false,
       'state-root': args['state-root'],
-      'quota-purpose': args['quota-purpose'] || 'normal',
+      'quota-purpose': args['quota-purpose'] || original.continuation_policy?.quotaPurpose || 'normal',
     };
     if (original.continuation_policy?.quotaPolicy) resumeArgs['quota-policy'] = original.continuation_policy.quotaPolicy;
     if (original.continuation_policy?.capability) resumeArgs.capability = original.continuation_policy.capability;
@@ -303,7 +310,10 @@ export async function cmdResume(args, io = console, callOpts = {}) {
     const policy = original.continuation_policy;
     if (policy?.ledger) resumeArgs.ledger = policy.ledger;
     if (policy?.printTimeout) resumeArgs['print-timeout'] = policy.printTimeout;
-    if (policy?.ownerApprovedModel) resumeArgs['owner-approved-model'] = true;
+    // Owner approval is per launch: a continuation never inherits it. A restricted
+    // model needs a fresh --owner-approved-model on this resume; automatic repairs
+    // cannot supply one and stay fail-closed.
+    if (args['owner-approved-model']) resumeArgs['owner-approved-model'] = true;
     if (original.lane) resumeArgs.lane = original.lane;
     if (binding.agent) resumeArgs.agent = binding.agent;
     if (binding.flags?.length) resumeArgs.flag = binding.flags.slice();

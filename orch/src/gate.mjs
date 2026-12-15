@@ -233,7 +233,7 @@ function gateText(g) {
 
 function req(args, name) {
   const v = args[name];
-  if (v === undefined || v === null || v === '' || v === true) throw new OrchError(`--${name} is required\nusage: orch gate ${args._[0] === 'status' ? 'status --wp <WP> --slice <id>' : 'record --wp <WP> --slice <id> --round 1 --findings [] --verification pass --scope-run <id>'}`, 'missing-arg');
+  if (v === undefined || v === null || v === '' || v === true) throw new OrchError(`--${name} is required\nusage: orch gate ${args._[0] === 'status' ? 'status --wp <WP> --slice <id>' : 'record --wp <WP> --slice <id> --round <1|2|3> --findings <json> --verification <pass|fail> [--scope-run <id>] [--override-reason <text>]'}`, 'missing-arg');
   return Array.isArray(v) ? v[v.length - 1] : v;
 }
 

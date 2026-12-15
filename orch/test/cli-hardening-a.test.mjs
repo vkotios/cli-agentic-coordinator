@@ -157,8 +157,13 @@ test('empty capability is refused for pick, run and review', async () => {
     { code: 'bad-quota-selection' },
   );
   const { cmdRun } = await import('../src/commands.mjs');
+  const { cmdReview } = await import('../src/review.mjs');
   await assert.rejects(
     cmdRun({ _: [], cli: 'fake', model: 'a', dir: '.', handoff: 'x', capability: '   ', size: 'S' }, { log() {} }),
+    { code: 'bad-quota-selection' },
+  );
+  await assert.rejects(
+    cmdReview({ _: [], run: 'r1', ref: 'HEAD', reviewer: 'fake', model: 'a', prompt: 'p.md', by: 'test', capability: '', size: 'S' }, { log() {} }),
     { code: 'bad-quota-selection' },
   );
 });

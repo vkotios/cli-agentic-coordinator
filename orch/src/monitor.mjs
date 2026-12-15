@@ -378,6 +378,9 @@ async function main() {
               stderrPath: P.stderr,
               assignedSessionId: next.assigned_session_id || null,
               sessionOffset: next.session_offset ?? 0,
+              // A continuation of an older session can name the rollout the parent
+              // recorded; the adapter's date-window scan would otherwise miss it.
+              recordedRollout: next.continued_from ? (next.session_expected?.evidence || next.session_observed?.evidence || next.session_identity?.rollout || null) : (next.session_observed?.evidence || next.session_identity?.rollout || null),
             }),
           'postExit',
         );

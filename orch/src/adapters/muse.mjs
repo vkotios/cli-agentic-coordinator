@@ -14,27 +14,33 @@ export function museAuthPath(){return process.env.MUSE_AUTH_PATH||path.join(proc
 export function museSessionsRoot(){return process.env.MUSE_SESSIONS_ROOT||path.join(process.env.XDG_DATA_HOME||path.join(os.homedir(),'.local','share'),'muse','sessions');}
 /** Locate session.jsonl for a Muse session id written during the run window. */
 export function findMuseSessionJsonl(sessionId,startedAtMs,endedAtMs){
-  if(typeof sessionId!=='string'||!sessionId)return null;
+  if(typeof sessionId!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId))return null;
   const root=museSessionsRoot();
-  try{
-    for(const y of fs.readdirSync(root)){
-      const yp=path.join(root,y);if(!fs.statSync(yp).isDirectory())continue;
-      for(const m of fs.readdirSync(yp)){
-        const mp=path.join(yp,m);if(!fs.statSync(mp).isDirectory())continue;
-        for(const d of fs.readdirSync(mp)){
-          const dp=path.join(mp,d,sessionId,'session.jsonl');
-          try{
-            const st=fs.statSync(dp);
-            if(!st.isFile()||st.size<=0)continue;
-            const t=st.mtimeMs;
-            if(Number.isFinite(startedAtMs)&&t+60000<startedAtMs)continue;
-            if(Number.isFinite(endedAtMs)&&t-60000>endedAtMs)continue;
-            return dp;
-          }catch{/* missing */}
-        }
+  let years;
+  try{years=fs.readdirSync(root);}catch{return null;}
+  for(const y of years){
+    const yp=path.join(root,y);
+    try{if(!fs.statSync(yp).isDirectory())continue;}catch{continue;}
+    let months;
+    try{months=fs.readdirSync(yp);}catch{continue;}
+    for(const m of months){
+      const mp=path.join(yp,m);
+      try{if(!fs.statSync(mp).isDirectory())continue;}catch{continue;}
+      let days;
+      try{days=fs.readdirSync(mp);}catch{continue;}
+      for(const d of days){
+        const dp=path.join(mp,d,sessionId,'session.jsonl');
+        try{
+          const st=fs.statSync(dp);
+          if(!st.isFile()||st.size<=0)continue;
+          const t=st.mtimeMs;
+          if(Number.isFinite(startedAtMs)&&t+60000<startedAtMs)continue;
+          if(Number.isFinite(endedAtMs)&&t-60000>endedAtMs)continue;
+          return dp;
+        }catch{/* missing */}
       }
     }
-  }catch{/* no sessions root */}
+  }
   return null;
 }
 // Credential proof is `dca:` device-code token in the file, or (macOS only) the native `storage:"keychain"` marker.
@@ -49,7 +55,7 @@ export default {
     validateRequest(ctx);const sandbox=ctx.museSandboxOverride??setting(null,'muse.sandbox','enabled');if(!['enabled','disabled'].includes(sandbox))throw new OrchError('muse.sandbox must be enabled or disabled','bad-config');const args=['exec','--provider','meta','--json','--workspace',ctx.dir,'--prompt-file',ctx.promptPath,'--model',ctx.model,'--reasoning-effort',ctx.effort||'medium','--worktree','off','--approval-mode','never','--approval-judge','off','--disable-reminders','--disable-web-tools','--no-foreign-personal-context'];
     args.push('--trust-workspace');if(ctx.role==='review')args.push('--disable-write','--disable-shell');else if(sandbox==='disabled')args.push('--disable-sandbox');
     if(ctx.maxTurns!=null){if(!Number.isSafeInteger(ctx.maxTurns)||ctx.maxTurns<1)throw new OrchError('Muse --max-turns must be a positive integer','bad-max-turns');args.push('--max-model-steps',String(ctx.maxTurns));}
-    if(ctx.resumeSession){if(typeof ctx.resumeSession!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ctx.resumeSession))throw new OrchError('resume needs an exact recorded Muse session UUID','bad-session');args.push('--session-id',ctx.resumeSession);}
+    if(ctx.resumeSession){if(typeof ctx.resumeSession!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ctx.resumeSession))throw new OrchError('resume needs an exact recorded Muse session UUID','bad-session');args.push(`--resume=${ctx.resumeSession}`);}
     else if(ctx.assignSessionId){if(typeof ctx.assignSessionId!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ctx.assignSessionId))throw new OrchError('assigned Muse session id must be a UUID','bad-session');args.push('--session-id',ctx.assignSessionId);}
     const empty=os.devNull;
     const file=resolveMuseExe();validateNativeArgv(file,args);

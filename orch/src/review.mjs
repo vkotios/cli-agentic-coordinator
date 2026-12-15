@@ -689,7 +689,7 @@ async function doFinish(cfg, rv, file, args, io, opts = {}) {
   // review, whatever the containment says - and the exit code says so.
   let outcome;
   if (rv.status === 'not-launched' || !rv.run_id) outcome = 'not-launched';
-  else if (!runRec && hadContinuation) outcome = 'not-launched'; // missing continuation record
+  else if (!runRec && hadContinuation) outcome = 'not-reviewed'; // missing continuation record: the reviewer did launch
   else if (!runRec || runRec.status !== 'completed') outcome = 'not-reviewed';
   else if (hadContinuation && (runRec.session_verified !== true || runRec.model_verified !== true)) outcome = 'not-reviewed';
   else outcome = 'reviewed';
@@ -786,7 +786,7 @@ function reviewText(rv) {
 
 function req(args, name) {
   const v = args[name];
-  if (v === undefined || v === null || v === '' || v === true) throw new OrchError(`--${name} is required\nusage: orch review --run <id> --ref <commit> --reviewer <cli> --model <id> --prompt <file> --by <holder>`, 'missing-arg');
+  if (v === undefined || v === null || v === '' || v === true) throw new OrchError(`--${name} is required\nusage: orch review (--run <id> | --dir <directory>) --ref <commit> --reviewer <cli> --model <id> --prompt <file> --by <holder>`, 'missing-arg');
   return Array.isArray(v) ? v[v.length - 1] : v;
 }
 

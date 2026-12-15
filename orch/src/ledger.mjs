@@ -334,7 +334,7 @@ function writeMarker(file, doc) {
  * Pure and deterministic: the pick for a workload, given the roster, the ledger rows and
  * (for a review) the implementer's models.
  */
-export function computePick({ roster, rows, workload, size, implementerModels = [] }) {
+export function computePick({ roster, rows, workload, size, implementerModels = [], excludeClis = [] }) {
   if (!WORKLOADS.includes(workload)) throw new OrchError('--workload must be implement or review', 'bad-workload');
   if (!SIZES.includes(size)) throw new OrchError('--size must be XS, S or M', 'bad-size');
   const implCanon = new Set(implementerModels.map(modelIdentity).filter(Boolean));
@@ -342,6 +342,10 @@ export function computePick({ roster, rows, workload, size, implementerModels = 
   const excluded = [];
   const cands = [];
   roster.forEach((m, idx) => {
+    // Excluded CLIs stay in the roster argument: familyOf must still read their
+    // configured family, so a managed implementer's family never degrades to a
+    // name-derived one when reviewer independence is computed.
+    if (excludeClis.includes(m.cli)) return;
     const c = canonicalId(m.model);
     const tag = `${m.cli} ${m.model}`;
     if (!(m.workloads || []).includes(workload)) return excluded.push({ model: tag, why: `not suited to ${workload}` });
@@ -404,14 +408,14 @@ export async function cmdPick(cfg, args, io) {
   } else if (snapshot.enabled && snapshot.policy.managedHarnesses && !Object.hasOwn(args, 'capability')) {
     const managed=snapshot.policy.managedHarnesses;
     const fullExcluded=res.excluded;
-    const ordinary=computePick({roster:roster.filter(m=>!managed.includes(m.cli)),rows,workload,size,implementerModels});
+    const ordinary=computePick({roster,rows,workload,size,implementerModels,excludeClis:managed});
     const managedCandidates=res.candidates.filter(c=>managed.includes(c.cli));
     const capabilityExcluded=managedCandidates.map(c=>({model:`${c.cli} ${c.model}`,why:'quota-managed route requires --capability'}));
     const reason=ordinary.pick
-      ? `quota-managed harnesses need --capability; ${ordinary.reason}`
+      ? `quota-managed harnesses need --capability; among unmanaged routes: ${ordinary.reason}`
       : capabilityExcluded.length
         ? `quota-managed routes require --capability; no unmanaged model is suited for ${workload} ${size}`
-        : ordinary.reason;
+        : `among unmanaged routes: ${ordinary.reason}`;
     res={...ordinary,excluded:[...fullExcluded,...capabilityExcluded],reason};
   } else if (snapshot.enabled) {
     quota = evaluateQuota({policy:snapshot.policy,usage:snapshot.usage,leases:snapshot.leases,stateError:snapshot.stateError,candidates:res.candidates,role:workload==='review'?'reviewer':'worker',size,capability:args.capability,purpose:args['quota-purpose']??'normal'});

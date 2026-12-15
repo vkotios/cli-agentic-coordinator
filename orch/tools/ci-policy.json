@@ -12,7 +12,8 @@
     "orch/src/exclusive.mjs",
     "orch/src/helper-reconciliation.mjs",
     "orch/src/darwin-processes.mjs",
-    "orch/native/**"
+    "orch/native/**",
+    "orch/src/resume.mjs"
   ],
   "shared": [
     ".github/**",
@@ -29,7 +30,6 @@
     "orch/src/commands.mjs",
     "orch/src/cli.mjs",
     "orch/src/cli-options.mjs",
-    "orch/src/resume.mjs",
     "orch/bin/**",
     "orch/src/config.mjs",
     "orch/src/errors.mjs",
