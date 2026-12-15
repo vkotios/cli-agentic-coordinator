@@ -263,8 +263,10 @@ test('progress and igm together: an operator abort triggers an immediate check',
 
 // ---- end to end with orch's fake worker ------------------------------------------------------
 
-function liveSetup(t, name, flags) {
+function liveSetup(t, name, flags, { waitForVerdict = false } = {}) {
   const c = makeCase(name);
+  const releaseFile = path.join(c.base, 'verdict-applied');
+  if (waitForVerdict) flags = [...flags, '--wait-for-file', releaseFile];
   const saved = {};
   for (const key of ['ORCH_STATE_ROOT', 'ORCH_LANE_ID', 'ORCH_ALLOW_FAKE', 'ORCH_FAKE_WORKER']) { saved[key] = process.env[key]; process.env[key] = c.env[key]; }
   const repo = path.join(c.base, 'repo');
@@ -279,7 +281,7 @@ function liveSetup(t, name, flags) {
     c.cleanup();
     for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   });
-  return { c, store, it, call: makeCall(c.stateRoot) };
+  return { c, store, it, releaseFile, call: makeCall(c.stateRoot) };
 }
 
 test('end to end: a long run raises a check, a looping verdict cancels it and parks the item with the reason', { timeout: 150000 }, async (t) => {
@@ -300,16 +302,22 @@ test('end to end: a long run raises a check, a looping verdict cancels it and pa
 });
 
 test('end to end: a pending check is answered from the CLI, a progressing verdict lets the run finish', { timeout: 150000 }, async (t) => {
-  const L = liveSetup(t, 'fm-e2e-progress', ['--write-file', 'out.txt', '--hold', '3']);
+  // A slow Windows status query can outlast a fixed hold before the first check.
+  const L = liveSetup(t, 'fm-e2e-progress', ['--write-file', 'out.txt'], { waitForVerdict: true });
   const progress = new Progress({ store: L.store, stateRoot: L.c.stateRoot, call: L.call, thresholds: { budgetMinutes: { XS: 0.03 } } });
   const d = new Dispatcher({ store: L.store, stateRoot: L.c.stateRoot, call: L.call, progress });
   await waitFor(async () => { await d.tick(); return L.store.listChecks({ status: 'pending' }).length > 0 || null; }, { timeoutMs: 60000, intervalMs: 400, what: 'a pending check' });
   const pending = L.store.listChecks({ status: 'pending' })[0];
-  const answer = await orch(['foreman', 'verdict', String(pending.id), '--verdict', 'progressing', '--reason', 'file is being written', '--by', 'claude-code', '--json'], { ...process.env, ORCH_STATE_ROOT: L.c.stateRoot });
-  assert.equal(answer.code, 0, answer.stdout + answer.stderr);
+  try {
+    const answer = await orch(['foreman', 'verdict', String(pending.id), '--verdict', 'progressing', '--reason', 'file is being written', '--by', 'claude-code', '--json'], { ...process.env, ORCH_STATE_ROOT: L.c.stateRoot });
+    assert.equal(answer.code, 0, answer.stdout + answer.stderr);
+    await d.tick();
+    assert.equal(L.store.getCheck(pending.id).applied, 1);
+  } finally {
+    fs.writeFileSync(L.releaseFile, 'ready');
+  }
   const done = await waitFor(async () => { await d.tick(); const i = L.store.getItem(L.it.id); return ['needs-review', 'parked'].includes(i.state) ? i : null; }, { timeoutMs: 90000, intervalMs: 500, what: 'the item to finish' });
   assert.equal(done.state, 'needs-review', done.park_reason);
-  assert.equal(L.store.getCheck(pending.id).applied, 1);
 });
 
 test('settings: the progress thresholds and gateway URL are stored live and the key is not a setting', () => {
