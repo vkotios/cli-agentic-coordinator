@@ -98,7 +98,7 @@ export function selectRouting({policy,task,role,candidates,roster=[],implementer
   if(!eligible.length)return {...out,status:out.profiles.some(p=>p.unknown)?'availability-unknown':'no-eligible-route',reason:'No execution profile satisfies the task, qualification and availability requirements'};
   let best=eligible[0];
   if(quota.enabled&&checkHeadroom){
-    out.quota=evaluateQuota({policy:quota.policy,usage:quota.usage,leases:quota.leases,stateError:quota.stateError,candidates:eligible.map(p=>({...p.candidate,same_family:p.same_family})),role,size:task.size,capability:task.capability,purpose,now});
+    out.quota=evaluateQuota({policy:quota.policy,usage:quota.usage,leases:quota.leases,stateError:quota.stateError,candidates:eligible.map(p=>({...p.candidate,same_family:p.same_family})),role,size:task.size,capability:task.capability,purpose,now,allowUnmanaged:true});
     if(!out.quota.pick)return {...out,status:'quota-deferred',reason:out.quota.reason};
     best=eligible.find(p=>p.cli===out.quota.pick.cli&&p.model===out.quota.pick.model);
   }
@@ -106,16 +106,21 @@ export function selectRouting({policy,task,role,candidates,roster=[],implementer
   return {...out,status:'selected',profile:p,pick:{cli:p.cli,model:p.model,profile:p.id},reason:'Qualified task-fit profile; '+(out.quota?.reason??policy.preference+' preference and existing rotation')};
 }
 
-/** Advice may break only the final rotation tie, never a family/pace/preference/exploration tier. */
+/** Advice may break only the final rotation tie, never a family/pace/preference/exploration/metered-ordinary tier. */
 export function adviceShortlist(decision, policy){
   if(decision.status!=='selected'||decision.mode!=='qualified')return [];
   const best=decision.profiles.find(p=>p.id===decision.profile.id);
   const quotaBest=decision.quota?.routes.find(r=>r.cli===best.cli&&r.model===best.model);
+  const bestOrdinary=!!quotaBest?.ordinaryKind;
   return decision.profiles.filter(p=>{
     if(!p.eligible||!!p.same_family!==!!best.same_family||(p.candidate.runs??0)!==(best.candidate.runs??0))return false;
     const profile=policy.profiles.find(x=>x.id===p.id),rank=policy.preference+'Rank';
     if(policy.preference!=='rotation'&&profile[rank]!==decision.profile[rank])return false;
-    if(decision.quota){const q=decision.quota.routes.find(r=>r.cli===p.cli&&r.model===p.model);if(!q?.eligible||(decision.quota.allocationMode==='reset-cycle'&&q.pacingDeficit!==quotaBest?.pacingDeficit))return false;}
+    if(decision.quota){
+      const q=decision.quota.routes.find(r=>r.cli===p.cli&&r.model===p.model);
+      if(!q?.eligible||!!q.ordinaryKind!==bestOrdinary)return false;
+      if(decision.quota.allocationMode==='reset-cycle'&&q.pacingDeficit!==quotaBest?.pacingDeficit)return false;
+    }
     return true;
   }).map(p=>policy.profiles.find(x=>x.id===p.id));
 }

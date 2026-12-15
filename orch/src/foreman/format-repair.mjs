@@ -1,9 +1,11 @@
 // One durable, identity-bound format repair. A pending launch is never repeated:
 // a crash after recording intent may have started the original session's next turn.
+// Continuations go through the public `orch resume` path (Change B), not a Codex-only resumeRun.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { readRun } from '../store.mjs';
+import { evaluateResumable } from '../resume.mjs';
 
 const fingerprint = text => crypto.createHash('sha256').update(text).digest('hex');
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -66,13 +68,20 @@ export function finishFormatRepair(store, identity, receipt) {
   });
 }
 
-/** Continue a proven original Codex session, or return an explicit operator outcome. */
+/** Continue a proven original session through `orch resume`, or return an explicit operator outcome. */
 export async function runFormatRepair(d, { item, run, originalRun, review, snapshot, claimToken, fields, message, settings }) {
   const original = readRun(d.cfg, originalRun);
-  if (!original || original.status !== 'completed' || original.cli !== 'codex' || !original.session_identity?.id ||
-      original.session_identity.provider !== 'codex' || !original.continuation_policy || original.wp !== (item.wp || item.id) || !claimToken || !snapshot) return { status: 'unsupported' };
+  const sessionId = original?.session_observed?.id || original?.session_identity?.id;
+  const provider = original?.session_observed?.provider || original?.session_identity?.provider;
+  if (!original || original.status !== 'completed' || !sessionId || !provider ||
+      !original.continuation_policy || original.wp !== (item.wp || item.id) || !claimToken || !snapshot) {
+    return { status: 'unsupported' };
+  }
+  const resumable = evaluateResumable(d.cfg, original);
+  if (!resumable.resumable) return { status: 'unsupported' };
+
   const identity = { kind: review ? 'reviewer' : 'worker', runRowId: run.id, run: originalRun, attempt: run.attempt,
-    ...(review ? { reviewId: review.id, round: review.round } : {}), snapshot, session: original.session_identity.id };
+    ...(review ? { reviewId: review.id, round: review.round } : {}), snapshot, session: sessionId };
   const prepared = prepareFormatRepair(d.store, identity, fields, message);
   if (['stale', 'unavailable', 'started', 'unchanged'].includes(prepared.status)) return { status: prepared.status };
   if (prepared.status === 'completed') return { status: 'completed', message: prepared.record.receipt.message };
@@ -82,24 +91,13 @@ export async function runFormatRepair(d, { item, run, originalRun, review, snaps
     const prompt = path.join(dir, `${crypto.randomUUID()}.txt`);
     fs.writeFileSync(prompt, `Your previous final report was malformed. This is the single format repair turn; do not change any files. Correct these exact missing or invalid fields: ${JSON.stringify(fields)}. Return the complete corrected report in the required format.`, { flag: 'wx' });
     if (!markFormatRepairStarted(d.store, identity)) return { status: 'stale' };
-    const policy = original.continuation_policy;
-    const argv = ['run', '--cli', original.cli, '--model', original.model_requested, '--dir', original.dir, '--handoff', prompt, '--no-window'];
-    for (const flag of policy.flags || []) argv.push('--flag', flag);
-    for (const [flag, value] of [['--effort', policy.effort], ['--profile', policy.profile], ['--max-turns', policy.maxTurns],
-      ['--max-price', policy.maxPrice], ['--print-timeout', policy.printTimeout], ['--routing-policy', policy.routingPolicy],
-      ['--routing-mode', policy.routingMode], ['--quota-policy', policy.quotaPolicy], ['--quota-purpose', policy.quotaPurpose], ['--roster', policy.roster],
-      ['--task', policy.task], ['--capability', policy.capability], ['--ledger', policy.ledger], ['--size', policy.size], ['--agent', policy.agent]]) if (value != null) argv.push(flag, String(value));
-    if (policy.ownerApprovedModel) argv.push('--owner-approved-model');
-    if (policy.allowNonAscii) argv.push('--allow-non-ascii');
-    const options = { expectedClaimToken: claimToken, resumeRun: originalRun, role: original.role, routingImplementerModels: policy.implementerModels || [],
-      ...(review ? { recordExtra: { wp: item.wp || item.id, by: settings.actor, slice: original.slice, review_id: original.review_id, review_of: original.review_of } } : {}) };
-    if (!review) {
-      argv.push('--wp', item.wp || item.id, '--slice', original.slice, '--by', settings.actor);
-      for (const allowed of item.spec.allowlist) argv.push('--allow', allowed);
-    }
+    const argv = ['resume', originalRun, '--handoff', prompt, '--by', settings.actor, '--json'];
+    if (original.continuation_policy?.quotaPurpose) argv.push('--quota-purpose', String(original.continuation_policy.quotaPurpose));
     let launched;
-    try { launched = await d.call(argv, options); } catch { return { status: 'uncertain' }; }
-    if (!launched.ok || launched.out?.admission !== 'acquired' || !launched.out?.id || !attachFormatRepairRun(d.store, identity, launched.out.id)) return { status: 'uncertain' };
+    try { launched = await d.call(argv, { expectedClaimToken: claimToken }); } catch { return { status: 'uncertain' }; }
+    if (!launched.ok || !launched.out?.id || (launched.out.admission && launched.out.admission !== 'acquired') || !attachFormatRepairRun(d.store, identity, launched.out.id)) {
+      return { status: 'uncertain' };
+    }
     return { status: 'running' };
   }
   if (prepared.status !== 'running') return { status: 'unavailable' };
@@ -111,9 +109,13 @@ export async function runFormatRepair(d, { item, run, originalRun, review, snaps
   if (!repair && !view) return { status: 'unavailable' };
   if (!terminalStatuses.has(effectiveStatus)) return { status: 'running' };
   if (effectiveStatus === 'completed' && repair?.status !== 'completed') return { status: 'running' };
-  if (!repair || effectiveStatus !== 'completed' || repair.status !== 'completed' || repair.continued_from !== originalRun || repair.session_identity?.id !== identity.session || repair.model_mismatch) return { status: 'unavailable' };
+  if (!repair || effectiveStatus !== 'completed' || repair.status !== 'completed' || repair.continued_from !== originalRun ||
+      repair.session_verified !== true || repair.model_verified !== true ||
+      (repair.session_observed?.id || repair.session_identity?.id) !== identity.session || repair.model_mismatch) {
+    return { status: 'unavailable' };
+  }
   const result = await d.call(['result', repair.id, '--json']);
   if (!result.ok || result.out?.id !== repair.id || result.out.status !== 'completed' || result.out.final_message_truncated || typeof result.out.final_message !== 'string') return { status: 'unavailable' };
-  const finished = finishFormatRepair(d.store, identity, { run: repair.id, originalRun, session: repair.session_identity.id, message: result.out.final_message });
+  const finished = finishFormatRepair(d.store, identity, { run: repair.id, originalRun, session: identity.session, message: result.out.final_message });
   return finished.status === 'completed' ? { status: 'completed', message: result.out.final_message } : finished;
 }

@@ -10,20 +10,55 @@ import { runFormatRepair } from '../src/foreman/format-repair.mjs';
 import { makeCall } from '../src/foreman/engine.mjs';
 import { cmdClaim } from '../src/claims.mjs';
 
+/** Fields Change B needs so evaluateResumable / format-repair accept a crafted Codex run. */
+function resumableCodexExtra(dir, session, { role = 'implement', review_id = null, continued_from = null, model = 'model', status = 'completed' } = {}) {
+  const evidence = path.join(dir, `rollout-${session}.jsonl`);
+  if (!fs.existsSync(evidence)) fs.writeFileSync(evidence, `${JSON.stringify({ type: 'session_meta', payload: { id: session, cwd: dir } })}\n`);
+  const observed = { provider: 'codex', id: session, cwd: dir, evidence };
+  return {
+    cli: 'codex',
+    model_requested: model,
+    model_canonical: model,
+    model_actual: model,
+    model_mismatch: false,
+    session_verified: true,
+    model_verified: true,
+    session_observed: observed,
+    session_identity: observed,
+    session_key: `codex\n${session}`,
+    continuation_policy: { flags: [] },
+    launch_binding: {
+      argv: ['exec'], exe: process.execPath, cwd: dir, role,
+      muse_sandbox: null, claude_tools: null, claude_permission_mode: null, codex_sandbox: 'workspace-write',
+      scope: null, agent: null, flags: [], effort: null, max_turns: null, max_price: null, allow_non_ascii: false,
+    },
+    role,
+    review_id,
+    ...(continued_from ? { continued_from } : {}),
+    ...(status ? { status } : {}),
+  };
+}
+
 for (const role of ['implement', 'review']) test(`same-session ${role} repair survives a dispatcher restart`, async t => {
   const c = makeCase('format-repair'); t.after(() => c.cleanup());
   let store = Store.open(c.stateRoot);
   const session = '00000000-0000-7000-8000-000000000003';
   const original = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: 'a'.repeat(40), allow: ['out.txt'], wp: 'WP-R', slice: 's1',
-    extra: { cli: 'codex', model_requested: 'model', role, review_id: role === 'review' ? 'rv-1' : null, continuation_policy: { flags: [] }, session_identity: { provider: 'codex', id: session } } });
+    extra: resumableCodexExtra(c.work, session, { role, review_id: role === 'review' ? 'rv-1' : null }) });
   const repaired = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: 'a'.repeat(40), allow: ['out.txt'], wp: 'WP-R', slice: 's1',
-    extra: { cli: 'codex', model_requested: 'model', role, continued_from: original, session_identity: { provider: 'codex', id: session } } });
+    extra: resumableCodexExtra(c.work, session, { role, continued_from: original }) });
   const item = { id: 'WP-R', wp: 'WP-R', size: 'S', spec: { allowlist: ['out.txt'] } };
   const input = { item, run: { id: 3, attempt: 1 }, originalRun: original, review: role === 'review' ? { id: 8, round: 2 } : null,
     snapshot: 'b'.repeat(40), claimToken: 'claim', fields: role === 'review' ? ['rubric:2'] : ['F1'], message: 'malformed', settings: { actor: 'foreman' } };
   let launches = 0;
   const call = async (argv, options) => {
-    if (argv[0] === 'run') { launches++; assert.equal(options.resumeRun, original); assert.equal(options.expectedClaimToken, 'claim'); return { ok: true, out: { admission: 'acquired', id: repaired } }; }
+    if (argv[0] === 'resume') {
+      launches++;
+      assert.equal(argv[1], original);
+      assert.ok(argv.includes('--handoff'));
+      assert.equal(options.expectedClaimToken, 'claim');
+      return { ok: true, out: { admission: 'acquired', id: repaired } };
+    }
     if (argv[0] === 'result') return { ok: true, out: { id: repaired, status: 'completed', final_message: 'corrected' } };
     throw new Error('unexpected call');
   };
@@ -47,7 +82,7 @@ test('unsupported adapter never launches a fresh session', async t => {
   assert.equal(result.status, 'unsupported'); assert.equal(launches, 0);
 });
 
-test('Codex continuation launches the recorded session through the real run machinery using a stand-in', { timeout: 120000 }, async t => {
+test('Codex continuation launches the recorded session through the public orch resume path using a stand-in', { timeout: 120000 }, async t => {
   const c = makeCase('format-codex');
   let store; t.after(() => { store?.close(); c.cleanup(); });
   const session = '00000000-0000-7000-8000-000000000003', repo = path.join(c.base, 'repo');
@@ -62,10 +97,15 @@ test('Codex continuation launches the recorded session through the real run mach
   const call = makeCall(c.stateRoot), token = claim.token;
   const wt = await call(['worktree', 'create', '--repo', repo, '--wp', 'WP-R', '--slice', 's1', '--by', 'foreman'], { expectedClaimToken: token });
   assert.equal(wt.ok, true, wt.error);
+  // Stand-in lives in the worktree as `exec` / `mcp` (node is ORCH_CODEX_EXE).
+  fs.copyFileSync(path.join(repo, 'exec'), path.join(wt.out.path, 'exec'));
+  fs.copyFileSync(path.join(repo, 'mcp'), path.join(wt.out.path, 'mcp'));
   const initial = await call(['run', '--cli', 'codex', '--model', 'gpt-5.6-terra', '--dir', wt.out.path, '--handoff', c.handoffPath, '--wp', 'WP-R', '--slice', 's1', '--by', 'foreman', '--size', 'S', '--allow', 'README.md', '--no-window'], { expectedClaimToken: token });
   assert.equal(initial.out?.admission, 'acquired', initial.error || initial.text);
   const original = await waitForStatus(c.stateRoot, initial.out.id, ['completed', 'failed', 'blocked'], { timeoutMs: 60000 });
-  assert.equal(original.status, 'completed', fs.readFileSync(path.join(c.stateRoot, 'runs', initial.out.id, 'stderr.log'), 'utf8')); assert.equal(original.session_identity?.id, session);
+  assert.equal(original.status, 'completed', fs.readFileSync(path.join(c.stateRoot, 'runs', initial.out.id, 'stderr.log'), 'utf8'));
+  assert.equal(original.session_identity?.id || original.session_observed?.id, session);
+  assert.equal(original.session_verified, true);
   store = Store.open(c.stateRoot);
   const dispatcher = { store, cfg, dir: path.join(c.stateRoot, 'foreman'), call };
   const input = { item: { id: 'WP-R', wp: 'WP-R', size: 'S', spec: { allowlist: ['README.md'] } }, run: { id: 4, attempt: 1 }, originalRun: original.id,
@@ -77,15 +117,16 @@ test('Codex continuation launches the recorded session through the real run mach
 });
 
 test('derived-terminal format repair stops waiting instead of stalling on stale run.json', async t => {
-  const c = makeCase('format-derived-terminal'); t.after(() => c.cleanup());
-  const store = Store.open(c.stateRoot); t.after(() => store.close());
+  const c = makeCase('format-derived-terminal');
+  const store = Store.open(c.stateRoot);
+  t.after(() => { store.close(); c.cleanup(); });
   const session = '00000000-0000-7000-8000-000000000003';
   const original = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: 'a'.repeat(40), allow: ['out.txt'], wp: 'WP-R', slice: 's1',
-    extra: { cli: 'codex', model_requested: 'model', role: 'review', review_id: 'rv-1', continuation_policy: { flags: [] }, session_identity: { provider: 'codex', id: session } } });
+    extra: resumableCodexExtra(c.work, session, { role: 'review', review_id: 'rv-1' }) });
   const deadRepair = craftFinishedRun(c.stateRoot, { dir: c.work, baseline: 'a'.repeat(40), allow: ['out.txt'], wp: 'WP-R', slice: 's1',
-    extra: { cli: 'codex', model_requested: 'model', role: 'review', status: 'running', continued_from: original, session_identity: { provider: 'codex', id: session } } });
+    extra: resumableCodexExtra(c.work, session, { role: 'review', continued_from: original, status: 'running' }) });
   const call = async (argv) => {
-    if (argv[0] === 'run') return { ok: true, out: { admission: 'acquired', id: deadRepair } };
+    if (argv[0] === 'resume') return { ok: true, out: { admission: 'acquired', id: deadRepair } };
     if (argv[0] === 'status') return { ok: true, out: { runs: [{ id: deadRepair, status: 'interrupted (derived, not written)', derived_status: 'interrupted' }] } };
     throw new Error(`unexpected ${argv[0]}`);
   };

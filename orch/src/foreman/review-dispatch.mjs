@@ -8,7 +8,7 @@ import { collectReviewEvidence } from './review-evidence.mjs';
 import { parseReviewReport } from './review-report.mjs';
 import { selectReviewRoute } from './review-routing.mjs';
 import { canonicalId } from '../models.mjs';
-import { runFormatRepair } from './format-repair.mjs';
+import { runFormatRepair, finishFormatRepair } from './format-repair.mjs';
 import { readRun, TERMINAL } from '../store.mjs';
 import { adviceFacts, parseAdviceAssessment } from './review-advice.mjs';
 import { detectTamper } from './review-tamper.mjs';
@@ -530,11 +530,14 @@ export async function reconcileReviews(d, settings) {
     /** @type {any} */
     let result = { outcome: 'park-failed', containment: 'clear', unresolved: false, verdict: 'unparseable' };
     if (attached && ['containment-breach', 'unknown'].includes(receipt.containment)) result = { outcome: 'park-breach', containment: 'breached', unresolved: false };
-    else if (matches && receipt.run_id && receipt.containment === 'clean' && receipt.outcome === 'reviewed') {
+    else if (matches && (receipt.effective_run_id || receipt.run_id) && receipt.containment === 'clean' && receipt.outcome === 'reviewed') {
+      const judgedRunId = receipt.effective_run_id || receipt.run_id;
+      const continuationTurn = !!(receipt.latest_run_id && receipt.latest_run_id !== receipt.run_id);
       let response;
-      try { response = await d.call(['result', receipt.run_id, '--json']); } catch { continue; }
+      try { response = await d.call(['result', judgedRunId, '--json']); } catch { continue; }
       const output = response.out;
-      if (response.ok && output?.id === receipt.run_id && output.status === 'completed' && output.model_requested === receipt.reviewer_model && !output.final_message_truncated) {
+      if (response.ok && output?.id === judgedRunId && output.status === 'completed' && output.model_requested === receipt.reviewer_model && !output.final_message_truncated &&
+          (!continuationTurn || output.session_verified === true)) {
         const run = d.store.currentRun(item.id);
         const ignoreCase = process.platform === 'win32';
         const evidence = collectReviewEvidence({ item: d.store.getItem(item.id), run, review: { ...row, review_id: recovery.reviewId }, events: d.store.events({ item: item.id, limit: 10000 }), message: output.final_message, ignoreCase });
@@ -548,12 +551,23 @@ export async function reconcileReviews(d, settings) {
           }
           const context = { ...evidence, nonce: row.nonce, allowlist: item.spec.allowlist, handoff: item.spec.handoff, rubricCount: item.spec.acceptance.filter(c => c.kind === 'rubric').length, ignoreCase };
           let parsed = parseReviewReport(output.final_message, context);
-          if (parsed.verdict === 'unparseable') {
+          // A repair becomes the effective reviewer. Settle the original intent
+          // before considering its output, even when that output is malformed.
+          const priorRepair = repairRows.map(r => JSON.parse(r.value)).find(r =>
+            r.identity?.attempt === row.attempt && r.identity?.snapshot === row.snapshot &&
+            r.identity?.reviewId === row.id && r.identity?.round === row.round);
+          if (priorRepair?.state === 'running' && priorRepair.repairRun === judgedRunId) {
+            const completed = readRun(d.cfg, judgedRunId);
+            if (completed?.continued_from !== priorRepair.identity.run || !completed.session_verified || !completed.model_verified) continue;
+            finishFormatRepair(d.store, priorRepair.identity, { run: judgedRunId, originalRun: completed.continued_from,
+              session: priorRepair.identity.session, message: output.final_message });
+          }
+          if (parsed.verdict === 'unparseable' && (!priorRepair || priorRepair.identity.run === judgedRunId)) {
             let repair;
             if (contextClosed) {
-              const completed = repairRows.map(r => { try { return JSON.parse(r.value); } catch { return null; } }).find(r => r?.state === 'completed' && r.identity?.run === receipt.run_id && r.identity?.snapshot === row.snapshot && r.identity?.reviewId === row.id && r.identity?.attempt === row.attempt && r.originalFingerprint === crypto.createHash('sha256').update(output.final_message).digest('hex') && JSON.stringify(r.fields) === JSON.stringify(parsed.repairFields || [parsed.reason]) && r.receipt?.session === r.identity.session && typeof r.receipt?.message === 'string');
+              const completed = repairRows.map(r => { try { return JSON.parse(r.value); } catch { return null; } }).find(r => r?.state === 'completed' && r.identity?.run === judgedRunId && r.identity?.snapshot === row.snapshot && r.identity?.reviewId === row.id && r.identity?.attempt === row.attempt && r.originalFingerprint === crypto.createHash('sha256').update(output.final_message).digest('hex') && JSON.stringify(r.fields) === JSON.stringify(parsed.repairFields || [parsed.reason]) && r.receipt?.session === r.identity.session && typeof r.receipt?.message === 'string');
               repair = completed ? { status: 'completed', message: completed.receipt.message } : { status: 'context-unavailable' };
-            } else repair = await runFormatRepair(d, { item, run, originalRun: receipt.run_id, review: row, snapshot: row.snapshot, claimToken: row.claim_token,
+            } else repair = await runFormatRepair(d, { item, run, originalRun: judgedRunId, review: row, snapshot: row.snapshot, claimToken: row.claim_token,
               fields: parsed.repairFields || [parsed.reason], message: output.final_message, settings });
             // An uncertain same-tick repair launch may still be starting a session against
             // the review worktree: park without finishing the review or releasing the claim.
@@ -599,10 +613,17 @@ export async function reconcileReviews(d, settings) {
       }
     }
     // Finalization rechecks containment after any repair and performs the usual cleanup.
+    // The final receipt's effective_run_id must still be the turn we judged; otherwise discard and reassess.
     let final = finished;
     if (!contextClosed) try { final = await d.call(['review', '--finish', recovery.reviewId, '--by', settings.actor, '--json'], { expectedClaimToken: row.claim_token }); } catch { continue; }
     const finalReceipt = final.out;
     if (!finalReceipt || finalReceipt.status !== 'finished' || finalReceipt.id !== recovery.reviewId || finalReceipt.implementer_run !== row.run_id || finalReceipt.commit !== row.snapshot || finalReceipt.ref !== row.snapshot) continue;
+    const judged = receipt.effective_run_id || receipt.run_id;
+    const finalEffective = finalReceipt.effective_run_id || finalReceipt.run_id;
+    if (judged && finalEffective && judged !== finalEffective) {
+      // A newer continuation appeared between parse and finish; do not store the earlier verdict.
+      continue;
+    }
     receipt = finalReceipt;
     if (['containment-breach', 'unknown'].includes(receipt.containment)) result = { outcome: 'park-breach', containment: 'breached', unresolved: false };
     else if (receipt.containment !== 'clean' || receipt.reviewer_cli !== route?.cli || receipt.reviewer_model !== route?.model || (receipt.reviewer_model_actual && canonicalId(receipt.reviewer_model_actual) !== canonicalId(route?.model))) result = { outcome: 'park-failed', containment: 'clear', unresolved: false, verdict: 'identity-mismatch' };

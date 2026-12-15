@@ -336,7 +336,7 @@ export async function cmdScope(cfg, args, io) {
 
 function req(args, name) {
   const v = args[name];
-  if (v === undefined || v === null || v === '' || v === true) throw new OrchError(`--${name} is required`, 'missing-arg');
+  if (v === undefined || v === null || v === '' || v === true) throw new OrchError(`--${name} is required\nusage: orch worktree create --repo <path> --wp <WP> --slice <id> --by <holder>`, 'missing-arg');
   return Array.isArray(v) ? v[v.length - 1] : v;
 }
 

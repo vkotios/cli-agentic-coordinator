@@ -115,10 +115,17 @@ test('an uncertain format repair launch parks the review without finishing it or
     reviewer: { cli: 'codex', model: 'model-a' },
   });
   const session = '00000000-0000-7000-8000-000000000003';
-  const original = craftFinishedRun(c.stateRoot, { dir: c.work, baseline, allow: ['file.txt'], wp: item.id, slice: 's1', extra: { cli: 'codex', model_requested: 'model-a', role: 'review', review_id: 'rv-1', continuation_policy: { flags: [] }, session_identity: { provider: 'codex', id: session } } });
+  const evidence = path.join(c.work, `rollout-${session}.jsonl`);
+  fs.writeFileSync(evidence, '{}\n');
+  const observed = { provider: 'codex', id: session, cwd: c.work, evidence };
+  const original = craftFinishedRun(c.stateRoot, { dir: c.work, baseline, allow: ['file.txt'], wp: item.id, slice: 's1', extra: {
+    cli: 'codex', model_requested: 'model-a', model_actual: 'model-a', model_mismatch: false, role: 'review', review_id: 'rv-1',
+    continuation_policy: { flags: [] }, session_verified: true, model_verified: true, session_observed: observed, session_identity: observed, session_key: `codex\n${session}`,
+    launch_binding: { argv: ['exec'], exe: 'x', cwd: c.work, role: 'review', muse_sandbox: null, claude_tools: null, claude_permission_mode: null, codex_sandbox: 'read-only', scope: null, agent: null, flags: [], effort: null, max_turns: null, max_price: null, allow_non_ascii: false },
+  } });
   let finishingCalls = 0;
   const call = async (argv) => {
-    if (argv[0] === 'run') throw new Error('repair launch exploded');
+    if (argv[0] === 'resume') throw new Error('repair launch exploded');
     if (argv[0] === 'review' && !argv.includes('--finish')) return { out: { review_id: 'rv-1', run_id: original, status: 'running' } };
     if (argv[0] === 'review') { finishingCalls++; return { out: { id: 'rv-1', status: 'finished', implementer_run: 'worker-1', ref: snapshot, commit: snapshot, run_id: original, reviewer_cli: 'codex', reviewer_model: 'model-a', containment: 'clean', outcome: 'reviewed' } }; }
     if (argv[0] === 'result') return { ok: true, out: { id: original, status: 'completed', model_requested: 'model-a', final_message: 'invalid' } };
@@ -140,7 +147,63 @@ test('an uncertain format repair launch parks the review without finishing it or
   assert.equal(store.getItem(item.id).state, 'ready');
 });
 
-for (const scenario of ['clean', 'first-finding', 'second-breach', 'mismatched-breach', 'second-failed', 'advice', 'unknown-advice', 'repair', 'no eligible route']) test(`queued review runtime: ${scenario}`, async (t) => {
+test('original pass + continuation changes-required stores changes-required via effective_run_id', async (t) => {
+  const { store, item, row, snapshot, options } = await setupReviewedItem(t, 'review-effective-cr', {
+    handoff: 'Review file',
+    acceptance: [{ kind: 'command', argv: ['node', '-v'] }],
+    baselineContent: 'baseline\n',
+    snapshotContent: 'changed\n',
+  });
+  const original = 'reviewer-pass';
+  const continued = 'reviewer-cr';
+  const call = async (argv) => {
+    if (argv[0] === 'review' && !argv.includes('--finish')) {
+      return { out: { review_id: 'rv-1', run_id: original, status: 'running' } };
+    }
+    if (argv[0] === 'review') {
+      return {
+        out: {
+          id: 'rv-1', status: 'finished', implementer_run: 'worker-1', ref: snapshot, commit: snapshot,
+          run_id: original, latest_run_id: continued, effective_run_id: continued,
+          reviewer_cli: 'fake', reviewer_model: 'model-a', containment: 'clean', outcome: 'reviewed',
+        },
+      };
+    }
+    if (argv[0] === 'result') {
+      assert.equal(argv[1], continued, 'Foreman must judge the effective continuation, not the original pass');
+      return {
+        ok: true,
+        out: {
+          id: continued, status: 'completed', model_requested: 'model-a', session_verified: true,
+          final_message: '```orch-review\n' + JSON.stringify({
+            nonce: row.nonce,
+            verdict: 'changes-required',
+            findings: [{
+              id: 'F1', kind: 'defect', severity: 'high', in_scope: true, path: 'file.txt', line: 1,
+              claim: 'Output is wrong', evidence: 'file.txt:1', expected: 'Correct output',
+              spec_ref: null, category: 'off-spec done', failure_scenario: 'Incorrect output',
+            }],
+            rubrics: [], coverage: ['reviewed'], limitations: [],
+          }) + '\n```',
+        },
+      };
+    }
+    throw new Error(`unexpected call ${argv[0]}`);
+  };
+  const dispatcher = new Dispatcher(options(call));
+  await dispatcher.tick();
+  await reconcileReviews(dispatcher, dispatcher.settings);
+  const saved = store.q('SELECT state, outcome, findings_json FROM reviews WHERE id = ?').get(row.id);
+  assert.equal(saved.state, 'finished');
+  assert.equal(saved.outcome, 'validate-findings');
+  const findings = JSON.parse(saved.findings_json);
+  assert.equal(findings.blocking[0].id, 'F1');
+  assert.equal(store.getItem(item.id).state, 'awaiting-validation');
+});
+
+for (const scenario of ['clean', 'first-finding', 'second-breach', 'mismatched-breach', 'second-failed', 'advice', 'unknown-advice', 'repair', 'malformed repair', 'no eligible route']) test(`queued review runtime: ${scenario}`, async (t) => {
+  const repairCase = scenario.endsWith('repair');
+  let repairs = 0;
   const c = makeCase('review-queue-runtime');
   t.after(() => c.cleanup());
   const git = (...args) => execFileSync('git', args, { cwd: c.work, encoding: 'utf8', windowsHide: true }).trim();
@@ -164,20 +227,30 @@ for (const scenario of ['clean', 'first-finding', 'second-breach', 'mismatched-b
   store.transition(item.id, 'verifying', { actor: 'foreman' });
   const row = store.queueReview(item.id, { attempt: run.attempt, runId: run.id, run: 'worker-1', snapshot, tree, baseline, claimToken: claim.token, autoReview: true }, 'foreman');
   const review = { ...structuredClone((await import('../src/foreman/review-settings.mjs')).DEFAULT_REVIEW_SETTINGS), enabled: true, projects: ['alpha'], riskPaths: { alpha: [{ pattern: 'file', reason: 'sensitive', lenses: ['security'] }] }, tiers: { T1: { implementers: [{ cli: 'fake', model: 'worker' }], reviewers: [] }, T2: { implementers: [], reviewers: [] }, T3: { implementers: [], reviewers: [{ cli: 'fake', model: 'model-a' }, { cli: 'fake', model: 'model-b' }] } } };
-  if (['advice', 'unknown-advice', 'repair'].includes(scenario)) { review.riskPaths.alpha = []; review.tiers.T2.reviewers = review.tiers.T3.reviewers; review.tiers.T3.reviewers = []; }
-  if (scenario === 'repair') review.tiers.T2.reviewers = [{ cli: 'codex', model: 'model-a' }];
+  if (repairCase || ['advice', 'unknown-advice'].includes(scenario)) { review.riskPaths.alpha = []; review.tiers.T2.reviewers = review.tiers.T3.reviewers; review.tiers.T3.reviewers = []; }
+  if (repairCase) review.tiers.T2.reviewers = [{ cli: 'codex', model: 'model-a' }];
   if (scenario === 'no eligible route') review.tiers.T3.reviewers = [];
   store.setSetting('foreman', { review }, 'foreman');
   const session = '00000000-0000-7000-8000-000000000003';
-  const original = scenario === 'repair' ? craftFinishedRun(c.stateRoot, { dir: c.work, baseline, allow: ['file.txt'], wp: item.id, slice: 's1', extra: { cli: 'codex', model_requested: 'model-a', role: 'review', review_id: 'rv-1', continuation_policy: { flags: [] }, session_identity: { provider: 'codex', id: session } } }) : null;
-  const resumed = scenario === 'repair' ? craftFinishedRun(c.stateRoot, { dir: c.work, baseline, allow: ['file.txt'], wp: item.id, slice: 's1', extra: { cli: 'codex', role: 'review', continued_from: original, session_identity: { provider: 'codex', id: session } } }) : null;
+  const evidence = path.join(c.work, `rollout-${session}.jsonl`);
+  if (repairCase) fs.writeFileSync(evidence, '{}\n');
+  const observed = { provider: 'codex', id: session, cwd: c.work, evidence };
+  const original = repairCase ? craftFinishedRun(c.stateRoot, { dir: c.work, baseline, allow: ['file.txt'], wp: item.id, slice: 's1', extra: {
+    cli: 'codex', model_requested: 'model-a', model_actual: 'model-a', model_mismatch: false, role: 'review', review_id: 'rv-1',
+    continuation_policy: { flags: [] }, session_verified: true, model_verified: true, session_observed: observed, session_identity: observed, session_key: `codex\n${session}`,
+    launch_binding: { argv: ['exec'], exe: 'x', cwd: c.work, role: 'review', muse_sandbox: null, claude_tools: null, claude_permission_mode: null, codex_sandbox: 'read-only', scope: null, agent: null, flags: [], effort: null, max_turns: null, max_price: null, allow_non_ascii: false },
+  } }) : null;
+  const resumed = repairCase ? craftFinishedRun(c.stateRoot, { dir: c.work, baseline, allow: ['file.txt'], wp: item.id, slice: 's1', extra: {
+    cli: 'codex', role: 'review', continued_from: original, model_actual: 'model-a', model_mismatch: false,
+    session_verified: true, model_verified: true, session_observed: observed, session_identity: observed, session_key: `codex\n${session}`,
+  } }) : null;
   let launches = 0;
   const calls = [];
   const call = async (argv, options) => {
-    if (scenario === 'repair' && argv[0] === 'run') { assert.equal(options.resumeRun, original); return { ok: true, out: { admission: 'acquired', id: resumed } }; }
-    if (scenario === 'repair' && argv[0] === 'review' && !argv.includes('--finish')) { launches++; calls.push('model-a'); return { out: { review_id: 'rv-1', run_id: original, status: 'running' } }; }
-    if (scenario === 'repair' && argv[0] === 'review') return { out: { id: 'rv-1', status: 'finished', implementer_run: 'worker-1', ref: snapshot, commit: snapshot, run_id: original, reviewer_cli: 'codex', reviewer_model: 'model-a', containment: 'clean', outcome: 'reviewed' } };
-    if (scenario === 'repair' && argv[0] === 'result') return { ok: true, out: { id: argv[1], status: 'completed', model_requested: 'model-a', final_message: argv[1] === original ? 'invalid' : '```orch-review\n' + JSON.stringify({ nonce: row.nonce, findings: [], rubrics: [], coverage: ['reviewed'], limitations: [] }) + '\n```' } };
+    if (repairCase && argv[0] === 'resume') { repairs++; assert.equal(argv[1], original); assert.equal(options.expectedClaimToken, claim.token); return { ok: true, out: { admission: 'acquired', id: resumed } }; }
+    if (repairCase && argv[0] === 'review' && !argv.includes('--finish')) { launches++; calls.push('model-a'); return { out: { review_id: 'rv-1', run_id: original, status: 'running' } }; }
+    if (repairCase && argv[0] === 'review') return { out: { id: 'rv-1', status: 'finished', implementer_run: 'worker-1', ref: snapshot, commit: snapshot, run_id: original, latest_run_id: repairs ? resumed : null, effective_run_id: repairs ? resumed : original, reviewer_cli: 'codex', reviewer_model: 'model-a', containment: 'clean', outcome: 'reviewed' } };
+    if (repairCase && argv[0] === 'result') return { ok: true, out: { id: argv[1], status: 'completed', model_requested: 'model-a', session_verified: true, model_verified: true, final_message: argv[1] === original || scenario === 'malformed repair' ? 'invalid' : '```orch-review\n' + JSON.stringify({ nonce: row.nonce, findings: [], rubrics: [], coverage: ['reviewed'], limitations: [] }) + '\n```' } };
     if (argv[0] === 'review' && !argv.includes('--finish')) { launches++; assert.equal(options.expectedClaimToken, claim.token); const prompt = fs.readFileSync(argv[argv.indexOf('--prompt') + 1], 'utf8'); assert.match(prompt, /check: 1/); if (!['advice', 'unknown-advice'].includes(scenario)) assert.match(prompt, /security/); const model = argv[argv.indexOf('--model') + 1]; calls.push(model); return { out: { review_id: `rv-${launches}`, run_id: `reviewer-${launches}`, status: 'running' } }; }
     if (argv[0] === 'review') { const n = Number(argv[2].split('-')[1]); return { out: { id: `rv-${n}`, status: 'finished', implementer_run: 'worker-1', ref: snapshot, commit: snapshot, run_id: `reviewer-${n}`, reviewer_cli: 'fake', reviewer_model_actual: scenario === 'advice' ? calls[n - 1] : null, reviewer_model: n === 2 && scenario === 'mismatched-breach' ? 'different-model' : calls[n - 1], containment: n === 2 && ['second-breach', 'mismatched-breach'].includes(scenario) ? 'containment-breach' : 'clean', outcome: 'reviewed' } }; }
     if (argv[0] === 'result') { const n = Number(argv[1].split('-')[1]); const findings = ['advice', 'unknown-advice'].includes(scenario) ? [{ id: 'I1', kind: 'improvement', severity: 'medium', in_scope: true, path: 'file.txt', line: 1, claim: 'Simplify', evidence: 'file.txt:1', expected: 'Simpler code', spec_ref: null, category: 'simplify', better_way: 'Remove repetition', benefit: 'Clarity', reuse: null }] : n === 1 && scenario !== 'clean' ? [{ id: 'F1', kind: 'defect', severity: 'high', in_scope: true, path: 'file.txt', line: 1, claim: 'Output is wrong', evidence: 'file.txt:1', expected: 'Correct output', spec_ref: null, category: 'off-spec done', failure_scenario: 'Incorrect output' }] : []; return { ok: true, out: { id: `reviewer-${n}`, status: 'completed', model_requested: calls[n - 1], final_message: n === 2 && scenario === 'second-failed' ? 'invalid' : '```orch-review\n' + JSON.stringify({ nonce: row.nonce, verdict: ['advice', 'unknown-advice'].includes(scenario) ? 'advised' : findings.length ? 'changes-required' : 'pass', findings, rubrics: [], coverage: ['reviewed'], limitations: [] }) + '\n```' } }; }
@@ -209,11 +282,14 @@ for (const scenario of ['clean', 'first-finding', 'second-breach', 'mismatched-b
     assert.equal(store.kvGet(`advice-episode:${row.id}`), null);
     store.close(); return;
   }
-  if (scenario === 'repair') {
+  if (repairCase) {
     assert.equal(store.getItem(item.id).state, 'reviewing');
     store.close(); store = Store.open(c.stateRoot);
     await new Dispatcher({ ...options, store }).tick();
-    assert.equal(store.getItem(item.id).state, 'needs-review');
+    assert.equal(repairs, 1);
+    assert.equal(store.getItem(item.id).state, scenario === 'malformed repair' ? 'parked' : 'needs-review');
+    const savedRepair = store.q('SELECT value FROM kv WHERE key LIKE ?').get('format-repair:reviewer:%');
+    assert.equal(JSON.parse(savedRepair.value).state, scenario === 'malformed repair' ? 'unchanged' : 'completed');
     assert.equal(store.getItem(item.id).attempt, run.attempt, 'format repair is not a new quality attempt');
     assert.equal(launches, 1);
     store.close(); return;

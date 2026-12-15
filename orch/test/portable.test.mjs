@@ -81,7 +81,7 @@ test('P1: unsupported platforms fail closed while simulated Linux can run the CL
   for (const platform of ['linux', 'darwin']) {
     const result = await runNode(['--import', pre, ORCH_BIN, '--help'], { ...process.env, ORCH_FAKE_PLATFORM: platform });
     assert.equal(result.code, 0, result.stderr);
-    assert.match(result.stdout, /orch run --cli/);
+    assert.match(result.stdout, /orch run --help/);
   }
 });
 

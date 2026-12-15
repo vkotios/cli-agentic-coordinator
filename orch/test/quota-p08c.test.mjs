@@ -128,6 +128,30 @@ function setup(t,remaining=40,parent=os.tmpdir()) {
 }
 const reserve=(s,id,launch=async()=>{})=>quota.withQuotaAdmission({args:s.args,cfg:s.cfg,cli:'codex',model:'a-model',role:'implement',id},launch);
 
+test('scoped quota limits managed harnesses and preserves ordinary OpenCode launches',async t=>{
+  const s=setup(t,80);
+  const raw=JSON.parse(fs.readFileSync(s.policyFile,'utf8'));
+  raw.managedHarnesses=['codex','vibe'];
+  fs.writeFileSync(s.policyFile,JSON.stringify(raw));
+  const args={'quota-policy':s.policyFile};
+  const local=await quota.withQuotaAdmission({args,cfg:s.cfg,cli:'opencode',model:'local-model',role:'implement',id:'local'},async q=>q);
+  assert.equal(local,null);
+  assert.equal(fs.existsSync(path.join(s.policy.stateRoot,'quota')),false);
+  await assert.rejects(quota.withQuotaAdmission({args,cfg:s.cfg,cli:'codex',model:'a-model',role:'implement',id:'missing-size'},async()=>{}),{code:'bad-quota-selection'});
+  await assert.rejects(quota.withQuotaAdmission({args:s.args,cfg:s.cfg,cli:'codex',model:'unbound',role:'implement',id:'unbound'},async()=>{}),{code:'quota-deferred'});
+});
+
+test('scoped policy can preserve an independently task-qualified unmanaged route',()=>{
+  const raw=rawPolicy();
+  raw.managedHarnesses=['codex','vibe'];
+  const scoped=quota.validateQuotaPolicy(raw,rawUsage,process.cwd());
+  const local=[{cli:'opencode',model:'local-model'}];
+  assert.equal(decide({policy:scoped,candidates:local}).pick,null);
+  assert.equal(decide({policy:scoped,candidates:local,allowUnmanaged:true}).pick?.cli,'opencode');
+  raw.managedHarnesses=['codex'];
+  assert.throws(()=>quota.validateQuotaPolicy(raw,rawUsage,process.cwd()),{code:'bad-quota-policy'});
+});
+
 test('owned quota fixture resolves a temporary-directory alias before protected storage',async t=>{
   const c=makeCase('quota-temp-alias');t.after(()=>c.cleanup());
   const target=path.join(c.base,'actual-temp'),alias=path.join(c.base,'temp-alias');fs.mkdirSync(target);fs.symlinkSync(target,alias,'junction');

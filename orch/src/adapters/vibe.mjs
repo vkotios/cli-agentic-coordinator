@@ -464,6 +464,10 @@ export default {
     validateRequest(ctx);
     const exe = resolveExe();
     const args = ['-p', '--workdir', ctx.dir, '--auto-approve', '--trust', '--output', 'streaming'];
+    if (ctx.resumeSession) {
+      if (typeof ctx.resumeSession !== 'string' || !ctx.resumeSession.trim()) throw new OrchError('resume needs the recorded Vibe session id', 'bad-session');
+      args.push('--resume', ctx.resumeSession);
+    }
     if (ctx.maxTurns != null) args.push('--max-turns', String(ctx.maxTurns));
     if (ctx.maxPrice != null) args.push('--max-price', String(ctx.maxPrice));
     if (ctx.agent) args.push('--agent', ctx.agent);
@@ -577,6 +581,12 @@ export default {
       }
     } catch {
       /* no vibe.log */
+    }
+    if (found.file) {
+      const sessionDir = path.dirname(found.file);
+      out.session_identity = { provider: 'vibe', id: path.basename(sessionDir), cwd: ctx.dir, evidence: sessionDir };
+    } else {
+      out.session_identity = null;
     }
     return out;
   },

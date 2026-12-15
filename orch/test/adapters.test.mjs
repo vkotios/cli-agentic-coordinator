@@ -214,7 +214,7 @@ test('S7 agy: argv exactly as specified; never --sandbox; stdin empty; too-long 
   withEnv({ ORCH_AGY_EXE: 'C:\\fake\\agy.exe' }, () => {
     const b = agy.build({ model: 'gemini-3.8-flash-high', dir: wt, flags: [], promptPath: path.join(rd, 'prompt.txt'), runDir: rd, role: 'review' });
     assert.equal(b.file, 'C:\\fake\\agy.exe');
-    assert.deepEqual(b.args, ['--model', 'gemini-3.8-flash-high', '--mode', 'plan', '--dangerously-skip-permissions', '--print-timeout', '45m', '--log-file', path.join(rd, 'agy.log'), '-p', prompt]);
+    assert.deepEqual(b.args, ['--model', 'gemini-3.8-flash-high', '--mode', 'plan', '--dangerously-skip-permissions', '--print-timeout', '45m', '--log-file', path.join(rd, 'agy.log'), '--output-format', 'json', '-p', prompt]);
     assert.ok(!b.args.some((a) => /^--sandbox/.test(a)), 'never --sandbox');
     assert.equal(b.stdinFile, path.join(rd, 'stdin-empty.txt'));
     assert.equal(fs.readFileSync(b.stdinFile, 'utf8'), '', 'stdin is empty: the prompt is not delivered twice');

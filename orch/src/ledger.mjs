@@ -23,7 +23,7 @@ import { publishExclusive } from './exclusive.mjs';
 import { withRunOperation } from './retention.mjs';
 import { withWpOperation } from './resources.mjs';
 import { listReviewEvidence, assertLive } from './archive.mjs';
-import { quotaSnapshot, evaluateQuota } from './quota.mjs';
+import { quotaSnapshot, evaluateQuota, assertCapabilityOption } from './quota.mjs';
 import { routingInputs, selectRouting } from './routing.mjs';
 import { adviserPolicy, adviseRouting } from './adviser.mjs';
 import { gitSafe } from './foreman/git.mjs';
@@ -369,6 +369,7 @@ export function computePick({ roster, rows, workload, size, implementerModels = 
 }
 
 export async function cmdPick(cfg, args, io) {
+  assertCapabilityOption(args, 'orch pick --workload implement --size S --capability <group>');
   const workload = String(args.workload || '');
   const size = String(args.size || '');
   const { models: roster, file: rosterFile } = loadRoster(args.roster);
@@ -400,6 +401,18 @@ export async function cmdPick(cfg, args, io) {
     quota = routing.quota;
     const chosen = routing.profile && roster.find(m=>m.cli===routing.profile.cli && m.model===routing.profile.model);
     res = {...res,pick:chosen?{cli:chosen.cli,model:chosen.model,profile:routing.profile.id,canonical:canonicalId(chosen.model),family:familyOf(chosen.model,roster),lane:chosen.lane,cost_class:chosen.cost_class??null}:null,reason:res.candidates.length?routing.reason:res.reason};
+  } else if (snapshot.enabled && snapshot.policy.managedHarnesses && !Object.hasOwn(args, 'capability')) {
+    const managed=snapshot.policy.managedHarnesses;
+    const fullExcluded=res.excluded;
+    const ordinary=computePick({roster:roster.filter(m=>!managed.includes(m.cli)),rows,workload,size,implementerModels});
+    const managedCandidates=res.candidates.filter(c=>managed.includes(c.cli));
+    const capabilityExcluded=managedCandidates.map(c=>({model:`${c.cli} ${c.model}`,why:'quota-managed route requires --capability'}));
+    const reason=ordinary.pick
+      ? `quota-managed harnesses need --capability; ${ordinary.reason}`
+      : capabilityExcluded.length
+        ? `quota-managed routes require --capability; no unmanaged model is suited for ${workload} ${size}`
+        : ordinary.reason;
+    res={...ordinary,excluded:[...fullExcluded,...capabilityExcluded],reason};
   } else if (snapshot.enabled) {
     quota = evaluateQuota({policy:snapshot.policy,usage:snapshot.usage,leases:snapshot.leases,stateError:snapshot.stateError,candidates:res.candidates,role:workload==='review'?'reviewer':'worker',size,capability:args.capability,purpose:args['quota-purpose']??'normal'});
     const chosen = quota.pick && roster.find(m=>m.cli===quota.pick.cli && m.model===quota.pick.model);
@@ -407,8 +420,13 @@ export async function cmdPick(cfg, args, io) {
   }
   const out = { workload, size, ...res, ...(quota?{quota}:{}), ...(routing?{routing}:{}), ...(advice?{advice}:{}), ledger, ledger_rows: rows.length, ledger_unreadable_lines: bad, roster: rosterFile };
   if (args.json) io.log(JSON.stringify(out, null, 2));
-  else if (res.pick) io.log(`pick: ${res.pick.cli} ${res.pick.model} - ${res.reason}`);
-  else io.log(`pick: none - ${res.reason}`);
+  else {
+    if (res.pick) io.log(`pick: ${res.pick.cli} ${res.pick.model} - ${res.reason}`);
+    else io.log(`pick: none - ${res.reason}`);
+    for (const e of res.excluded || []) {
+      if (e.why === 'quota-managed route requires --capability') io.log(`excluded: ${e.model} — ${e.why}`);
+    }
+  }
   return { ...out, exitCode: res.pick ? 0 : 3 };
 }
 

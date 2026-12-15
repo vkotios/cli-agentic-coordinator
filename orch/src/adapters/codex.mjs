@@ -217,7 +217,7 @@ export default {
 
   build(ctx) {
     const exe = resolveCodexExe();
-    const sandbox = ctx.role === 'review' ? 'read-only' : 'workspace-write';
+    const sandbox = ctx.codexSandboxOverride ?? (ctx.role === 'review' ? 'read-only' : 'workspace-write');
     const effort = ctx.effort || 'medium';
     if (!EFFORTS.includes(String(effort))) throw new OrchError(`--effort must be one of ${EFFORTS.join(', ')}`, 'bad-effort');
     for (const f of ctx.flags || []) {
