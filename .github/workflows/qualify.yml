@@ -76,7 +76,7 @@ jobs:
       matrix:
         shard: ${{ fromJSON(inputs.shards) }}
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 20
+    timeout-minutes: ${{ startsWith(matrix.shard, 'short-') && 60 || 20 }}
     env:
       CI_SHARD: ${{ matrix.shard }}
     steps:

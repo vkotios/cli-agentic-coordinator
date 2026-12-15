@@ -40,9 +40,18 @@ export function jobsFor(policy, plan) {
   if (['metadata', 'draft'].includes(plan.mode)) return {};
   assert.ok(['fast', 'affected'].includes(plan.mode));
   const jobs = new Map([['commit', commit]]);
+  // Keep long groups independently schedulable. Each bundled group still
+  // gets its own Node invocation and result, even if an earlier group fails.
+  const bundles = new Map([
+    ['guard', 'short-a'], ['adoption', 'short-a'], ['eval', 'short-a'],
+    ['usage', 'short-b'], ['adapters', 'short-b'], ['mcp', 'short-b'],
+  ]);
+  const seen = new Set();
   for (const id of plan.integration) {
-    assert.ok(policy.groups[id]?.stage === 'integration' && !jobs.has(id), 'Invalid integration group ' + id);
-    jobs.set(id, [id]);
+    assert.ok(policy.groups[id]?.stage === 'integration' && !seen.has(id), 'Invalid integration group ' + id);
+    seen.add(id);
+    const shard = bundles.get(id) ?? id;
+    jobs.set(shard, [...(jobs.get(shard) ?? []), id]);
   }
   if (plan.stress) jobs.set('stress', ['stress']);
   return Object.fromEntries(jobs);

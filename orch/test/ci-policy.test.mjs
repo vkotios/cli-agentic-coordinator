@@ -224,6 +224,10 @@ test('hosted selection matches local files across all OSs and rejects stale or p
   const jobs = jobsFor(p, plan);
   assert.deepEqual(jobs.commit, ids.filter(id => p.groups[id].stage === 'commit'));
   assert.deepEqual(Object.values(jobs).flat().sort(), [...ids, 'stress'].sort());
+  const subset = jobsFor(p, { ...plan, integration: ['guard', 'review', 'eval'], stress: false });
+  assert.deepEqual(subset, { commit: jobs.commit, 'short-a': ['guard', 'eval'], review: ['review'] });
+  assert.throws(() => jobsFor(p, { ...plan, integration: ['usage', 'usage'] }), /Invalid/);
+  assert.deepEqual(jobsFor(p, { ...plan, integration: [] }), { commit: jobs.commit, stress: ['stress'] });
   assert.deepEqual(jobsFor(p, { ...plan, mode: 'draft' }), {});
   for (const suite of ['fast', 'full', 'stress']) {
     const mode = profile('workflow_dispatch', { inputs: { suite } });
