@@ -150,6 +150,34 @@ test('runStressMode selects the stress inventory from policy', async t => {
     assert.equal(out.phases[0].counts.pass, 1);
 });
 
+test('local verify keeps affected coverage and repeats exactly the CI stress inventory', async t => {
+    const { runVerificationTests } = await import('../tools/ci-verify.mjs');
+    const { runStressMode } = await import('../tools/ci-run.mjs');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-verify-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
+    const plain = 'orch/test/plain.test.mjs', repeated = 'orch/test/repeated.test.mjs';
+    fs.writeFileSync(path.join(root, plain), "import {test} from 'node:test';import assert from 'node:assert/strict';test('ordinary',()=>assert.equal(process.env.ORCH_TEST_REPS,'1'));");
+    fs.writeFileSync(path.join(root, repeated), "import {test} from 'node:test';test('lifecycle',()=>{});");
+    const policy = { stress: [repeated], groups: {
+        fast: { execution: 'parallel', files: [plain] },
+        native: { execution: 'serial', files: [repeated] },
+    } };
+    const plan = { groups: policy.groups, commit: ['fast'], integration: ['native'], stress: true, stressFiles: policy.stress };
+    const ci = await runStressMode(root, policy, { quiet: true });
+    const results = [];
+    const options = { quiet: true, record: (_, result) => results.push(result) };
+    assert.equal(await runVerificationTests(root, plan, options), 0);
+    assert.deepEqual(results.map(r => r.scope), ['affected', 'required-lifecycle-stress']);
+    assert.deepEqual(results[0].phases.flatMap(p => p.files), [plain, repeated]);
+    assert.deepEqual(results[1].files, ci.files);
+    assert.equal(results[1].stress, true);
+    assert.equal(results[1].phases[0].concurrency, 1);
+    results.length = 0;
+    assert.equal(await runVerificationTests(root, { ...plan, stress: false }, options), 0);
+    assert.deepEqual(results.map(r => r.scope), ['affected']);
+});
+
 test('stress inventory finds aliased calls and ignores strings and comments', t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-stress-alias-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
