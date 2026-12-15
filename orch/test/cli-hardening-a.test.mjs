@@ -163,7 +163,7 @@ test('empty capability is refused for pick, run and review', async () => {
     { code: 'bad-quota-selection' },
   );
   await assert.rejects(
-    cmdReview({ _: [], run: 'r1', ref: 'HEAD', reviewer: 'fake', model: 'a', prompt: 'p.md', by: 'test', capability: '', size: 'S' }, { log() {} }),
+    cmdReview({ _: [], run: 'r1', ref: 'HEAD', reviewer: 'fake', model: 'a', prompt: 'p.md', by: 'test', capability: '', size: 'S' }, /** @type {any} */ ({ log() {} })),
     { code: 'bad-quota-selection' },
   );
 });
