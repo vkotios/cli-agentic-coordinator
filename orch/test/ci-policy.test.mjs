@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { validatePolicy, selectPlan, changedSince, resolveBaseline, inputDependencies, readPolicy, testInventory, stressCallers } from '../tools/ci-plan.mjs';
 import { executeGroups, executeFiles, checkRequiredJobs } from '../tools/ci-run.mjs';
+import { profile, selection, jobsFor, identity, verifyReports, checkJobs } from '../tools/ci-hosted.mjs';
 const policy = () => ({ version: 1, critical: ['orch/src/keeper.mjs'], shared: ['orch/test/helpers.mjs', 'orch/package-lock.json', 'orch/tools/**', '.github/**'], ignored: ['docs/**', 'README.md'], stress: ['orch/test/native.test.mjs'], groups: { contracts: { stage: 'commit', execution: 'parallel', files: ['orch/test/unit.test.mjs'], inputs: [] }, native: { stage: 'commit', execution: 'serial', files: ['orch/test/native.test.mjs'], inputs: ['orch/src/keeper.mjs'] }, review: { stage: 'integration', execution: 'serial', files: ['orch/test/review.test.mjs'], inputs: ['orch/src/review.mjs'] }, routing: { stage: 'integration', execution: 'parallel', files: ['orch/test/routing.test.mjs'], inputs: ['orch/src/routing.mjs'] } } });
 test('inventory refuses new tests without a group instead of silently skipping them', () => { assert.throws(() => validatePolicy(policy(), ['orch/test/unit.test.mjs', 'orch/test/native.test.mjs', 'orch/test/review.test.mjs', 'orch/test/routing.test.mjs', 'orch/test/new.test.mjs']), /unclassified.*new.test/); });
 test('inventory refuses duplicate and missing registered tests', () => { const p = policy(); p.groups.review.files.push('orch/test/unit.test.mjs'); assert.throws(() => validatePolicy(p, ['orch/test/unit.test.mjs', 'orch/test/native.test.mjs', 'orch/test/review.test.mjs', 'orch/test/routing.test.mjs']), /duplicate/); assert.throws(() => validatePolicy(policy(), ['orch/test/unit.test.mjs']), /missing/); });
@@ -189,10 +190,79 @@ test('stress inventory finds aliased calls and ignores strings and comments', t 
     assert.deepEqual(stressCallers(root), [aliased]);
 });
 test('every GitHub Action in the workflow is pinned to a full commit SHA', () => {
-  const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
+  const wf = ['test.yml', 'qualify.yml'].map(file => fs.readFileSync(new URL('../../.github/workflows/' + file, import.meta.url), 'utf8')).join('\n');
   const uses = [...wf.matchAll(/^\s*-?\s*uses:\s*(\S+)/gm)].map((m) => m[1]);
   assert.ok(uses.length > 0);
-  for (const u of uses) assert.match(u, /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/, `${u} is not pinned to a commit SHA`);
+  for (const u of uses) {
+    if (u === './.github/workflows/qualify.yml') continue; // pinned to the calling commit
+    assert.match(u, /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/, `${u} is not pinned to a commit SHA`);
+  }
+});
+
+test('draft preflight and fresh ready qualification share a SHA but never a result', () => {
+  const pr = (action, draft, changes = undefined) => profile('pull_request', { action, pull_request: { draft }, changes });
+  assert.equal(pr('edited', false, { title: {} }), 'metadata');
+  assert.equal(pr('edited', false, { base: {} }), 'affected');
+  assert.equal(pr('edited', false), 'affected');
+  for (const action of ['opened', 'converted_to_draft', 'synchronize']) assert.equal(pr(action, true), 'draft');
+  assert.equal(pr('ready_for_review', false), 'affected');
+  assert.equal(profile('push', {}), 'affected');
+  assert.equal(profile('release', {}), 'full');
+  const ok = { result: 'success' };
+  const needs = { plan: ok, lint: ok, security: ok, qualify: ok };
+  checkJobs('draft', { ...needs, qualify: { result: 'skipped' } });
+  assert.throws(() => checkJobs('draft', needs));
+  checkJobs('affected', needs);
+  for (const job of Object.keys(needs)) for (const result of ['skipped', 'failure', 'cancelled', undefined])
+    assert.throws(() => checkJobs('affected', { ...needs, [job]: { result } }));
+});
+
+test('hosted selection matches local files across all OSs and rejects stale or partial attempts', () => {
+  const p = readPolicy(), ids = Object.keys(p.groups);
+  const integration = ids.filter(id => p.groups[id].stage === 'integration');
+  const plan = selection({ head: 'tested', base: 'base', integration, stress: true }, 'affected', undefined);
+  const jobs = jobsFor(p, plan);
+  assert.deepEqual(jobs.commit, ids.filter(id => p.groups[id].stage === 'commit'));
+  assert.deepEqual(Object.values(jobs).flat().sort(), [...ids, 'stress'].sort());
+  assert.deepEqual(jobsFor(p, { ...plan, mode: 'draft' }), {});
+  for (const suite of ['fast', 'full', 'stress']) {
+    const mode = profile('workflow_dispatch', { inputs: { suite } });
+    assert.deepEqual(Object.values(jobsFor(p, selection(plan, mode, undefined))).flat(),
+      suite === 'fast' ? jobs.commit : suite === 'full' ? ids : ['stress']);
+  }
+  const env = { GITHUB_RUN_ID: '17', GITHUB_RUN_ATTEMPT: '2' };
+  const reports = [];
+  for (const os of ['linux', 'darwin', 'win32']) for (const [shard, groups] of Object.entries(jobs)) {
+    for (const group of groups) {
+      const stress = group === 'stress';
+      const phase = { groups: [group], files: stress ? p.stress : p.groups[group].files, code: 0,
+        counts: { tests: 1, pass: 1, fail: 0, cancelled: 0, skipped: 0 } };
+      reports.push({ context: identity(p, plan, os, shard, env), group, result: { phases: [phase], stress, code: 0 } });
+    }
+  }
+  verifyReports(p, plan, reports, env);
+  assert.throws(() => verifyReports(p, plan, reports.slice(1), env), /Missing/);
+  assert.throws(() => verifyReports(p, plan, [...reports, reports[0]], env), /duplicate/);
+  assert.throws(() => verifyReports(p, plan, reports, { ...env, GITHUB_RUN_ATTEMPT: '3' }), /identity/);
+  assert.throws(() => verifyReports(p, { ...plan, sha: 'other' }, reports, env), /identity/);
+  reports[0].result.phases[0].files = [];
+  assert.throws(() => verifyReports(p, plan, reports, env), /Inventory/);
+});
+
+test('workflow keeps the protected name in the caller and each OS waits only for its own commit', () => {
+  const caller = fs.readFileSync(new URL('../../.github/workflows/test.yml', import.meta.url), 'utf8');
+  const os = fs.readFileSync(new URL('../../.github/workflows/qualify.yml', import.meta.url), 'utf8');
+  assert.match(caller, /ready_for_review, converted_to_draft, edited/);
+  assert.match(caller, /qualify:\s+needs: \[plan, security, lint\]/);
+  assert.match(caller, /github\.event\.pull_request\.draft == false && github\.base_ref == 'main'/);
+  assert.match(caller, /github\.ref == 'refs\/heads\/main'/);
+  assert.match(caller, /Draft preflight/);
+  assert.match(caller, /if: always\(\)/);
+  assert.match(caller, /pattern: evidence-.*github.run_attempt/);
+  assert.match(os, /name: evidence-.*github.run_attempt/);
+  assert.match(os, /integration:\s+needs: commit/);
+  assert.match(os, /stress:\s+needs: commit/);
+  assert.match(os, /max-parallel: 2/);
 });
 test('the security job runs a pinned, checksum-verified gitleaks that supports every CI event', () => {
   const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
