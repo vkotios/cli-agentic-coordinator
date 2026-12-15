@@ -58,8 +58,11 @@ orch run --cli opencode --model localai/chosen-model --dir worktree --handoff ha
 Enabled policy requires a task on each selection/launch and an exact profile on launches.
 The task supplies size/capability; conflicting explicit flags are refused. Subscription routes
 require configured, compatible [quota policy](QUOTA.md).
-Under enabled quota policy, local profiles also require an explicit matching `localRoutes`
-declaration; task qualification alone does not opt them out of the quota policy's route checks.
+Under enabled quota policy, local profiles whose harness is managed also require an explicit
+matching `localRoutes` declaration; task qualification alone does not opt them out. A profile
+whose harness is outside `managedHarnesses` is an ordinary fallback and does not need
+`localRoutes`. Ordinary fallbacks do not enter subscription pacing. Advice does not cross the
+metered/ordinary tier, including when the winning subscription has no pacing deficit.
 Cached selection does not refresh telemetry; use `pick --refresh` for bounded collection.
 Launch rechecks the fixed profile and
 P08 atomically refreshes/rechecks/reserves subscription headroom before adapter preflight.

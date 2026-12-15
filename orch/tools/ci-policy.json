@@ -12,7 +12,8 @@
     "orch/src/exclusive.mjs",
     "orch/src/helper-reconciliation.mjs",
     "orch/src/darwin-processes.mjs",
-    "orch/native/**"
+    "orch/native/**",
+    "orch/src/resume.mjs"
   ],
   "shared": [
     ".github/**",
@@ -28,6 +29,7 @@
     "orch/test/fixtures/**",
     "orch/src/commands.mjs",
     "orch/src/cli.mjs",
+    "orch/src/cli-options.mjs",
     "orch/bin/**",
     "orch/src/config.mjs",
     "orch/src/errors.mjs",
@@ -152,6 +154,7 @@
       "files": [
         "orch/test/review.test.mjs",
         "orch/test/review-s4.test.mjs",
+        "orch/test/cli-hardening-b.test.mjs",
         "orch/test/fixround.test.mjs",
         "orch/test/s3fix.test.mjs"
       ],
@@ -246,6 +249,7 @@
       "files": [
         "orch/test/usage-p08a.test.mjs",
         "orch/test/quota-p08c.test.mjs",
+        "orch/test/cli-hardening-a.test.mjs",
         "orch/test/catalog-p06b.test.mjs"
       ],
       "inputs": [

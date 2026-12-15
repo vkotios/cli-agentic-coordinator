@@ -104,12 +104,20 @@ for (const scenario of ['initial', 'repair', 'cloud']) test(`advice intent launc
   let ran = false, repairRun = null, originalRun = null;
   const session = '00000000-0000-7000-8000-000000000003';
   const d = make({ occupancy: async () => ({ serial: false, free: 1 }), call: async (argv, options) => {
+    if (argv[0] === 'resume') {
+      assert.equal(argv[1], originalRun);
+      assert.equal(options.expectedClaimToken, row.claim_token);
+      const evidence = path.join(c.base, `rollout-${session}.jsonl`);
+      if (!fs.existsSync(evidence)) fs.writeFileSync(evidence, '{}\n');
+      const wt = store.currentRun(it.id).worktree;
+      const observed = { provider: 'codex', id: session, cwd: wt, evidence };
+      repairRun = craftFinishedRun(c.stateRoot, { dir: wt, baseline: row.baseline, allow: ['out.txt'], wp: it.id, extra: {
+        cli: 'codex', role: 'implement', continued_from: originalRun, model_actual: route.model, model_mismatch: false,
+        session_verified: true, model_verified: true, session_observed: observed, session_identity: observed, session_key: `codex\n${session}`,
+      } });
+      return { ok: true, out: { id: repairRun, admission: 'acquired' } };
+    }
     if (argv[0] === 'run') {
-      if (options.resumeRun) {
-        assert.equal(options.resumeRun, originalRun);
-        repairRun = craftFinishedRun(c.stateRoot, { dir: store.currentRun(it.id).worktree, baseline: row.baseline, allow: ['out.txt'], wp: it.id, extra: { cli: 'codex', role: 'implement', continued_from: originalRun, session_identity: { provider: 'codex', id: session } } });
-        return { ok: true, out: { id: repairRun, admission: 'acquired' } };
-      }
       ran = true;
       assert.equal(options.expectedClaimToken, row.claim_token);
       assert.equal(argv[argv.indexOf('--model') + 1], route.model);
@@ -117,7 +125,14 @@ for (const scenario of ['initial', 'repair', 'cloud']) test(`advice intent launc
       assert.match(fs.readFileSync(argv[argv.indexOf('--handoff') + 1], 'utf8'), /I1: APPLIED/);
       const wt = argv[argv.indexOf('--dir') + 1];
       if (scenario !== 'cloud') fs.rmSync(path.join(wt, 'out.txt'));
-      const id = craftFinishedRun(c.stateRoot, { dir: wt, baseline: row.baseline, allow: ['out.txt'], wp: it.id, slice: argv[argv.indexOf('--slice') + 1], extra: repair ? { cli: 'codex', model_requested: route.model, continuation_policy: { flags: [] }, session_identity: { provider: 'codex', id: session } } : {} });
+      const evidence = path.join(c.base, `rollout-${session}.jsonl`);
+      if (repair) fs.writeFileSync(evidence, '{}\n');
+      const observed = { provider: 'codex', id: session, cwd: wt, evidence };
+      const id = craftFinishedRun(c.stateRoot, { dir: wt, baseline: row.baseline, allow: ['out.txt'], wp: it.id, slice: argv[argv.indexOf('--slice') + 1], extra: repair ? {
+        cli: 'codex', model_requested: route.model, model_actual: route.model, model_mismatch: false, continuation_policy: { flags: [] },
+        session_verified: true, model_verified: true, session_observed: observed, session_identity: observed, session_key: `codex\n${session}`,
+        launch_binding: { argv: ['exec'], exe: 'x', cwd: wt, role: 'implement', muse_sandbox: null, claude_tools: null, claude_permission_mode: null, codex_sandbox: 'workspace-write', scope: null, agent: null, flags: [], effort: null, max_turns: null, max_price: null, allow_non_ascii: false },
+      } : {} });
       originalRun = id;
       return { ok: true, out: { id, admission: 'acquired' } };
     }
@@ -138,7 +153,7 @@ for (const scenario of ['initial', 'repair', 'cloud']) test(`advice intent launc
   store.transition(it.id, 'verifying', { actor: 'foreman' });
   if (repair || scenario === 'cloud') d.reviewQualified = () => true;
   await d.verify(store.getItem(it.id), run, d.settings);
-  if (repair) { assert.equal(store.getItem(it.id).state, 'verifying'); await d.verify(store.getItem(it.id), run, d.settings); }
+  if (repair) { assert.equal(store.getItem(it.id).state, 'verifying', store.getItem(it.id).park_reason); await d.verify(store.getItem(it.id), run, d.settings); }
   if (repair) assert.equal(store.getItem(it.id).attempt, run.attempt, 'format repair is not a new quality attempt');
   if (scenario === 'cloud') {
     assert.equal(store.getItem(it.id).state, 'needs-review', store.getItem(it.id).park_reason);

@@ -17,6 +17,14 @@ const UNITS=new Set(['percent','tokens','requests','seconds','credits']);
 const hash=v=>crypto.createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const poolContract=p=>hash([p.windows.map(w=>[w.id,w.unit,w.controller,w.review,w.retry,(w.models??[]).map(canonicalId).sort()]).sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0),Object.keys(p.ignore).sort()]);
 const fail=(message,code='bad-quota-policy')=>{throw new OrchError(message,code);};
+
+/** Absent `--capability` is fine; a supplied empty or whitespace value is not. */
+export function assertCapabilityOption(args, usage) {
+  if (!Object.hasOwn(args, 'capability')) return;
+  if (typeof args.capability !== 'string' || !args.capability.trim()) {
+    fail(`--capability must be a non-empty capability group\nusage: ${usage}`, 'bad-quota-selection');
+  }
+}
 const id=v=>{if(typeof v!=='string'||!ID.test(v))fail('Invalid quota identifier');return v;};
 const finite=v=>typeof v==='number'&&Number.isFinite(v)&&v>=0;
 function number(v) {if(!finite(v))fail('Quota estimates and reserves must be finite nonnegative numbers');return v;}
@@ -67,7 +75,11 @@ export function validateQuotaPolicy(raw,usageConfig,baseDir) {
       return {cli:r.cli,model:r.model,role:r.role,capability:id(r.capability)};
     });
     if(new Set([...routes,...localRoutes].map(r=>JSON.stringify([r.role,r.cli,r.model]))).size!==routes.length+localRoutes.length)fail('Ambiguous local/subscription route');
-    return {version:1,usageConfig:path.resolve(baseDir,raw.usageConfig),stateRoot:path.resolve(baseDir,raw.stateRoot),pools,routes,localRoutes};
+    const managedHarnesses=raw.managedHarnesses??null;
+    if(managedHarnesses!==null&&(!Array.isArray(managedHarnesses)||!managedHarnesses.length||
+        new Set(managedHarnesses).size!==managedHarnesses.length||managedHarnesses.some(cli=>!PUBLIC_ADAPTERS.includes(cli))||
+        routes.some(route=>!managedHarnesses.includes(route.cli))))fail('Scoped quota policy needs managed harnesses covering every subscription route');
+    return {version:1,usageConfig:path.resolve(baseDir,raw.usageConfig),stateRoot:path.resolve(baseDir,raw.stateRoot),pools,routes,localRoutes,managedHarnesses};
   } catch(e) {if(e instanceof OrchError&&e.code==='bad-quota-policy')throw e;fail('Invalid quota policy: explicitly bind subscription pools, capabilities, windows, reserves and forecasts');}
 }
 
@@ -84,14 +96,18 @@ export function loadQuotaPolicy(policyFile=undefined) {
 
 const applies=(models,model)=>!models?.length||models.some(m=>canonicalId(m)===canonicalId(model));
 /** Pure decision; candidates must already pass roster/workload/permission/reviewer checks. */
-export function evaluateQuota({policy,usage,leases=[],stateError=null,candidates,role,size,capability,purpose='normal',now=Date.now()}) {
+export function evaluateQuota({policy,usage,leases=[],stateError=null,candidates,role,size,capability,purpose='normal',now=Date.now(),allowUnmanaged=false}) {
   if(!['controller','worker','reviewer'].includes(role)||!['XS','S','M'].includes(size)||!['normal','retry'].includes(purpose)||!ID.test(capability??''))fail('Quota selection needs role, size, capability and normal|retry purpose','bad-quota-selection');
   const routes=candidates.map((candidate,index)=>{
     const r=policy.routes.find(r=>r.role===role&&r.cli===candidate.cli&&r.model===candidate.model);
-    const result={...candidate,index,pool:r?.pool??null,eligible:false,reasons:[],warnings:[],windows:[],pacingDeficit:null};
+    const result={...candidate,index,pool:r?.pool??null,eligible:false,reasons:[],warnings:[],windows:[],pacingDeficit:null,ordinaryKind:null};
     const reject=why=>{result.reasons.push(why);return result;};
-    if(policy.localRoutes?.some(r=>r.role===role&&r.cli===candidate.cli&&r.model===candidate.model&&r.capability===capability)) {
-      result.eligible=true;result.warnings.push('explicit unmetered local route; existing serial lane guard applies');return result;
+    const local=policy.localRoutes?.some(r=>r.role===role&&r.cli===candidate.cli&&r.model===candidate.model&&r.capability===capability);
+    if(local) {
+      result.eligible=true;result.ordinaryKind='local';result.warnings.push('explicit unmetered local route; existing serial lane guard applies');return result;
+    }
+    if(allowUnmanaged&&policy.managedHarnesses&&!policy.managedHarnesses.includes(candidate.cli)) {
+      result.eligible=true;result.ordinaryKind='unmanaged';return result;
     }
     if(!r||r.capability!==capability)return reject('route is not explicitly qualified for this capability');
     if(stateError)return reject('shared quota reservations unavailable; inspect protected state');
@@ -128,10 +144,29 @@ export function evaluateQuota({policy,usage,leases=[],stateError=null,candidates
   });
   const eligible=routes.filter(r=>r.eligible);
   const independent=eligible.some(r=>!r.same_family);
-  const paced=eligible.filter(r=>!independent||!r.same_family).every(r=>r.pacingDeficit!=null);
-  eligible.sort((a,b)=>(!!a.same_family===!!b.same_family?0:a.same_family?1:-1)||(paced?(b.pacingDeficit??-1)-(a.pacingDeficit??-1):0)||a.index-b.index);
+  const preferred=eligible.filter(r=>!independent||!r.same_family);
+  const meteredPreferred=preferred.filter(r=>!r.ordinaryKind);
+  const paced=meteredPreferred.length>0&&meteredPreferred.every(r=>r.pacingDeficit!=null);
+  eligible.sort((a,b)=>{
+    const family=!!a.same_family===!!b.same_family?0:a.same_family?1:-1;
+    if(family)return family;
+    const aOrd=!!a.ordinaryKind,bOrd=!!b.ordinaryKind;
+    if(aOrd!==bOrd)return aOrd?1:-1;
+    if(!aOrd&&paced)return (b.pacingDeficit??-1)-(a.pacingDeficit??-1)||a.index-b.index;
+    return a.index-b.index;
+  });
   const best=eligible[0];
-  return {enabled:true,estimates:true,capability,role,size,purpose,allocationMode:paced?'reset-cycle':'rotation-unknown-cycle',pick:best?{cli:best.cli,model:best.model,pool:best.pool}:null,deferred:!best,reason:best?paced?'equal-capability subscription allocation by limiting reset-cycle deficit and rotation':'equal-capability rotation: reset-cycle metadata incomplete; do not starve unpaced subscriptions':'deferred: no qualified subscription route has known usable headroom',routes};
+  let allocationMode='rotation-unknown-cycle',reason='deferred: no qualified subscription route has known usable headroom';
+  if(best?.ordinaryKind){
+    allocationMode='ordinary-fallback';
+    reason=`no eligible subscription route in the preferred family band; selected an ordinary ${best.ordinaryKind} route`;
+  }else if(best&&paced){
+    allocationMode='reset-cycle';
+    reason='equal-capability subscription allocation by limiting reset-cycle deficit and rotation';
+  }else if(best){
+    reason='equal-capability rotation: reset-cycle metadata incomplete; do not starve unpaced subscriptions';
+  }
+  return {enabled:true,estimates:true,capability,role,size,purpose,allocationMode,pick:best?{cli:best.cli,model:best.model,pool:best.pool}:null,deferred:!best,reason,routes};
 }
 
 const stateFile=p=>path.join(p.stateRoot,'quota','reservations.json');
@@ -203,8 +238,12 @@ export async function quotaSnapshot({policyFile=undefined,refresh=false,now=unde
 /** Atomic forecast hold precedes all launch side effects. Never reroutes a direct launch. */
 export async function withQuotaAdmission({args,cfg,cli,model,role,id},launch) {
   const policy=loadQuotaPolicy(args['quota-policy']);
-  if(!policy)return launch(null,()=>{});
-  if(!args.capability||!args.size)fail('Enabled quota policy requires --capability and --size on every launch','bad-quota-selection');
+  // An unmanaged harness bypasses quota, but an explicit local route for it must still
+  // reach the local-route branch below: skipping it would drop the `billing: 'local'`
+  // result and the run-record provenance.
+  const matchesLocalRoute=()=>policy?.localRoutes?.some(r=>r.role===(role==='review'?'reviewer':'worker')&&r.cli===cli&&r.model===model&&r.capability===args.capability)===true;
+  if(!policy||(policy.managedHarnesses&&!policy.managedHarnesses.includes(cli)&&!matchesLocalRoute()))return launch(null,()=>{});
+  if(!args.capability||!args.size)fail('Quota-managed launches require --capability and --size','bad-quota-selection');
   if(!['XS','S','M'].includes(args.size)||!['normal','retry'].includes(args['quota-purpose']??'normal'))fail('Invalid quota size or purpose','bad-quota-selection');
   if(policy.localRoutes.some(r=>r.role===(role==='review'?'reviewer':'worker')&&r.cli===cli&&r.model===model&&r.capability===args.capability))return launch({billing:'local',reserved:false,capability:args.capability,size:args.size},()=>{});
   await getUsage({stateRoot:policy.stateRoot,configFile:policy.usageConfig,refresh:true});

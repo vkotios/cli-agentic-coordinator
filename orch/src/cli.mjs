@@ -28,23 +28,28 @@ import { cmdUsage } from './usage.mjs';
 import { cmdQuota } from './quota.mjs';
 import { cmdModelrouter } from './catalog.mjs';
 import { cmdSetup } from './setup.mjs';
-import { cmdEnqueue, cmdForeman } from './foreman/commands.mjs';
-import { cmdGui } from './gui/commands.mjs';
 import { cmdSessionBrief } from './session-brief.mjs';
+import { cmdResume } from './resume.mjs';
+import {
+  BOOLEANS,
+  REPEATABLE,
+  OPTIONS,
+  assertCommandArgs,
+  commandHelp,
+  commandIndex,
+  COMMAND_SPECS,
+} from './cli-options.mjs';
 
-export const BOOLEANS = new Set([
-  'json', 'all', 'no-window', 'no-monitor', 'allow-non-ascii', 'keeper', 'verbose', 'help', 'version',
-  // slice 2
-  'force', 'no-wait', 'delete-branch', 'owner-approved-model', 'controller-intervened',
-  // slice 3
-  'dry-run', 'update', 'apply', 'refresh', 'advice', 'adopt',
-  // foreman / gui
-  'once', 'no-foreman', 'approve', 'reject', 'replace-delivery-urls',
-]);
-export const REPEATABLE = new Set(['flag', 'allow', 'blind', 'harness', 'instruction-file', 'author-model']);
+export { BOOLEANS, REPEATABLE, OPTIONS, commandHelp, commandIndex, COMMAND_SPECS, assertCommandArgs };
 
 export function parseArgs(argv) {
   const out = { _: [] };
+  // Detect JSON mode up front: a trailing --json must not be lost when an earlier
+  // token makes the parser fail (`orch pick --bogus --json` still reports as JSON).
+  let jsonMode = argv.some((t) => t === '--json' || t === '--json=true');
+  const fail = (message, code) => {
+    throw new OrchError(message, code, { json: jsonMode });
+  };
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
     if (!tok.startsWith('--')) {
@@ -53,6 +58,9 @@ export function parseArgs(argv) {
     }
     const eq = tok.indexOf('=');
     const name = (eq >= 0 ? tok.slice(2, eq) : tok.slice(2)).trim();
+    if (!BOOLEANS.has(name) && !REPEATABLE.has(name) && !OPTIONS.has(name)) {
+      fail(`unknown option --${name}\n  orch --help`, 'unknown-option');
+    }
     if (BOOLEANS.has(name)) {
       if (eq >= 0) {
         const raw = tok.slice(eq + 1);
@@ -60,10 +68,14 @@ export function parseArgs(argv) {
       } else {
         out[name] = true;
       }
+      if (name === 'json') jsonMode = out.json === true;
       continue;
     }
     const value = eq >= 0 ? tok.slice(eq + 1) : argv[++i];
-    if (value === undefined) throw new OrchError(`--${name} needs a value`, 'missing-value');
+    if (value === undefined) fail(`--${name} needs a value\n  orch --help`, 'missing-value');
+    if (eq < 0 && name !== 'flag' && String(value).startsWith('--')) {
+      fail(`--${name} needs a value\n  orch --help`, 'missing-value');
+    }
     if (REPEATABLE.has(name)) {
       if (!out[name]) out[name] = [];
       out[name].push(value);
@@ -77,7 +89,7 @@ export function parseArgs(argv) {
 /** Commands `runCommand` knows. `mcp` is not one of them: it is a server, started by bin/orch.mjs. */
 export const COMMANDS = [
   'run', 'status', 'result', 'log', 'cancel', 'list', 'wait-lane', 'monitor', 'gc',
-  'claim', 'release', 'claims', 'worktree', 'scope', 'review', 'gate', 'gate-mode', 'record', 'pick', 'adopt', 'cleanup', 'finish', 'maintain', 'usage', 'quota', 'modelrouter', 'setup', 'enqueue', 'foreman', 'gui', 'eval', 'session-brief',
+  'claim', 'release', 'claims', 'worktree', 'scope', 'review', 'gate', 'gate-mode', 'record', 'pick', 'adopt', 'cleanup', 'finish', 'maintain', 'usage', 'quota', 'modelrouter', 'setup', 'enqueue', 'foreman', 'gui', 'eval', 'session-brief', 'resume',
 ];
 
 /**
@@ -88,7 +100,8 @@ export const COMMANDS = [
  * @returns {Promise<any>} the command's return value (`exitCode` when not 0)
  */
 export async function runCommand(cmd, args, io) {
-  if(cmd!=='pick'&&(Object.hasOwn(args,'advice')||args['advice-policy']))throw new OrchError('Advice options are supported by pick only','bad-adviser-selection');
+  if (cmd !== 'pick' && (Object.hasOwn(args, 'advice') || args['advice-policy'])) throw new OrchError('Advice options are supported by pick only', 'bad-adviser-selection');
+  assertCommandArgs(cmd, args);
   switch (cmd) {
     case 'run':
       return cmdRun(args, io);
@@ -145,15 +158,17 @@ export async function runCommand(cmd, args, io) {
     case 'setup':
       return cmdSetup(args, io);
     case 'enqueue':
-      return cmdEnqueue(args, io);
+      return (await import('./foreman/commands.mjs')).cmdEnqueue(args, io);
     case 'foreman':
-      return cmdForeman(args, io);
+      return (await import('./foreman/commands.mjs')).cmdForeman(args, io);
     case 'gui':
-      return cmdGui(args, io);
+      return (await import('./gui/commands.mjs')).cmdGui(args, io);
     case 'eval':
       return cmdEval(args, io);
     case 'session-brief':
       return cmdSessionBrief(args, io);
+    case 'resume':
+      return cmdResume(args, io);
     default:
       throw new OrchError(`unknown command: ${cmd}`, 'unknown-command');
   }

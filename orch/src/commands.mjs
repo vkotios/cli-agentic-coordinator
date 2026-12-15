@@ -10,10 +10,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, ensureDirs } from './config.mjs';
+import { loadConfig, ensureDirs, setting } from './config.mjs';
 import { paths, readRun, writeRun, listRunIds, TERMINAL, keeperFacts } from './store.mjs';
 import { getAdapter, PUBLIC_ADAPTERS } from './adapters/index.mjs';
-import { assertModelPermitted } from './models.mjs';
+import { assertModelPermitted, canonicalId } from './models.mjs';
 import { OrchError } from './errors.mjs';
 import { laneScope, lanePermits, permitScopes, assertLaneOverrideAllowed } from './lanescope.mjs';
 import { connectHello, recoverLinuxSocket } from './lanepipe.mjs';
@@ -29,9 +29,9 @@ import { rolePrompt } from './role-packet.mjs';
 import { withWpOperation, guardRunResource, assertPackageOpen } from './resources.mjs';
 import { beginRunArtifacts, confirmRunArtifacts, transcriptEvidence, transcriptEvidenceAsync, maintainOnUse, withRunOperation } from './retention.mjs';
 import { readArchived, readArchivedAsync, evidenceIdsAsync, evidencePath, assertLive, digest, stamp, safe } from './archive.mjs';
-import { withQuotaAdmission } from './quota.mjs';
+import { withQuotaAdmission, assertCapabilityOption } from './quota.mjs';
 import { prepareRoutingLaunch } from './routing.mjs';
-import { codexSessionFromRollout } from './adapters/codex.mjs';
+import { captureLaunchBinding, evaluateResumable, assertNoScopeExpand, evidenceExists, validateBinding } from './resume.mjs';
 import { runEvalCommand } from './eval/runner.mjs';
 import { reportEvalCommand } from './eval/report.mjs';
 
@@ -63,23 +63,26 @@ const continuationPolicy = (args, opts) => ({ flags: (args.flag || []).map(Strin
 /**
  * @param {any} args
  * @param {{log:(s:string)=>void}} [io]
- * @param {{role?:string, recordExtra?:any, routingImplementerModels?:string[], expectedClaimToken?:string, resumeRun?:string}} [opts] used by `orch review` to launch a
+ * @param {{role?:string, recordExtra?:any, routingImplementerModels?:string[], expectedClaimToken?:string, resumeRun?:string, wpLockHeld?:boolean, sessionExpected?:any, sessionKey?:string, launchBinding?:any, onRegistered?:(id:string)=>void}} [opts] used by `orch review` to launch a
  *   reviewer through this exact machinery and link the record to the implementer run.
  */
 export async function cmdRun(args, io = console, opts = {}) {
+  assertCapabilityOption(args, 'orch run --cli <adapter> --model <id> --dir <worktree> --handoff <file> --capability <group> --size <XS|S|M>');
   const cfg = loadConfig(args['state-root']);
   const maintenance = await maintainOnUse(cfg);
   if (maintenance && maintenance.state === 'pending' && !args.json) io.log(`maintenance pending: ${maintenance.reason || 'retry with orch maintain'}`);
   const launchIo = args.json && maintenance ? { log: (s) => io.log(JSON.stringify({ ...JSON.parse(s), maintenance }, null, 2)) } : io;
   const wp = args.wp || opts.recordExtra && opts.recordExtra.wp;
-  const result = await withWpOperation(cfg, wp, () => {
+  const body = () => {
     assertPackageOpen(cfg, wp, args.by || opts.recordExtra && opts.recordExtra.by);
     if (opts.expectedClaimToken !== undefined) {
       if (!wp) throw new OrchError('expected claim requires a work package', 'claim-changed');
       requireClaim(cfg, wp, args.by || opts.recordExtra?.by, opts.expectedClaimToken);
     }
     return args.dir ? guardRunResource(cfg, path.resolve(args.dir), () => runLocked(args, launchIo, opts)) : runLocked(args, launchIo, opts);
-  });
+  };
+  // Public orch resume already holds the work-package lock (Change B lock order).
+  const result = opts.wpLockHeld ? await body() : await withWpOperation(cfg, wp, body);
   return maintenance ? { ...result, maintenance } : result;
 }
 
@@ -114,23 +117,54 @@ async function runLocked(args, io, opts) {
   if (args.role && args.role !== 'implement') throw new OrchError('run fixes the implementer role; use orch review for a reviewer', 'bad-role');
   const role = opts.role || 'implement';
   let continuation = null;
-  if (opts.resumeRun !== undefined) {
+  const publicResume = opts.resumeRun !== undefined;
+  if (publicResume) {
     const original = readRun(cfg, opts.resumeRun);
-    if (!opts.expectedClaimToken || !original || original.status !== 'completed' || original.cli !== 'codex' || cliName !== original.cli ||
-        original.role !== role || original.model_requested !== model || original.wp !== (args.wp || opts.recordExtra?.wp) ||
-        (role === 'review' && original.review_id !== opts.recordExtra?.review_id) || !original.session_identity || !original.continuation_policy ||
-        JSON.stringify(original.continuation_policy) !== JSON.stringify(continuationPolicy(args, opts)) ||
-        fs.realpathSync.native(dir) !== fs.realpathSync.native(original.dir)) throw new OrchError('original session binding is unavailable', 'resume-unavailable');
-    let events;
-    try { events = adapter.parseProtocol(fs.readFileSync(paths(cfg, original.id).stdout, 'utf8')); } catch { throw new OrchError('original session transcript unavailable', 'resume-unavailable'); }
-    const identity = codexSessionFromRollout({ events, dir: original.dir, startedAtMs: Date.parse(original.started_at || original.created_at) });
-    if (!identity || JSON.stringify(identity) !== JSON.stringify(original.session_identity)) throw new OrchError('original session identity changed', 'resume-unavailable');
-    continuation = identity;
+    if (!original || original.status !== 'completed' || original.cli !== cliName || original.role !== role ||
+        canonicalId(original.model_actual) !== canonicalId(model) || original.session_key !== opts.sessionKey ||
+        original.wp !== (args.wp || opts.recordExtra?.wp || null) ||
+        original.session_observed?.id !== opts.sessionExpected?.id || !opts.sessionExpected?.id) {
+      throw new OrchError('original session binding is unavailable', 'resume-unavailable');
+    }
+    continuation = opts.sessionExpected;
   }
   const routing = await prepareRoutingLaunch({args,cfg,cli:cliName,model,role:role==='review'?'reviewer':'worker',implementerModels:opts.routingImplementerModels??[]});
-  const workflow = await runWorkflowFields(cfg, args, dir, handoff);
+  // Continuations reuse the original scope/baseline; do not re-expand allowlists from a new HEAD.
+  const workflow = publicResume
+    ? (() => {
+      // The stored identifiers alone are not proof the directory still belongs to this
+      // run: a removed worktree can be replaced by another package's worktree at the
+      // same path. Verify the current record the way runWorkflowFields does.
+      const recordedWt = opts.launchBinding?.scope?.worktree_id || null;
+      const currentWt = worktreeRecordForDir(cfg, dir);
+      const resumeWp = args.wp || opts.recordExtra?.wp || null;
+      if (currentWt && resumeWp && wpKey(currentWt.wp) !== wpKey(resumeWp)) {
+        throw new OrchError(`--dir is the worktree of ${currentWt.wp}, not of ${resumeWp}`, 'wp-mismatch');
+      }
+      if (recordedWt && (!currentWt || currentWt.id !== recordedWt)) {
+        throw new OrchError('the worktree recorded for this run no longer occupies --dir; worktree identity changed', 'worktree-stale');
+      }
+      return {
+      wp: args.wp || opts.recordExtra?.wp || null,
+      slice: args.slice || opts.recordExtra?.slice || null,
+      by: args.by || opts.recordExtra?.by || null,
+      size: args.size || null,
+      scope: opts.launchBinding.scope ? {
+        allow: opts.launchBinding.scope.allow,
+        baseline: opts.launchBinding.scope.baseline,
+        baseline_source: opts.launchBinding.scope.baseline_source,
+        worktree_id: opts.launchBinding.scope.worktree_id,
+        repo_top: opts.launchBinding.scope.repo_top,
+      } : null,
+      };
+    })()
+    : await runWorkflowFields(cfg, args, dir, handoff);
   const handoffBuf = fs.readFileSync(handoff);
-  const delivery = rolePrompt(handoffBuf, role);
+  if (publicResume) assertNoScopeExpand(workflow.scope, handoffBuf);
+  // A public resume's handoff is the entire next turn; the vendor session already has the role packet.
+  const delivery = publicResume
+    ? { prompt: handoffBuf, provenance: { kind: 'resume-handoff', continued_from: opts.resumeRun } }
+    : rolePrompt(handoffBuf, role);
 
   const laneName = args.lane || adapter.lane;
   if (!cfg.lanes[laneName]) {
@@ -161,7 +195,7 @@ async function runLocked(args, io, opts) {
   // or a bad model config fails the caller's command loudly and leaves nothing half-born.
   const P = paths(cfg, id);
   const pre = adapter.preLaunch
-    ? adapter.preLaunch({ model, dir, promptPath: handoff, promptBuffer: delivery.prompt, allowNonAscii: !!args['allow-non-ascii'], role, ownerApprovedModel: !!args['owner-approved-model'],
+    ? adapter.preLaunch({ model, dir, museSandboxOverride: opts.launchBinding?.muse_sandbox, promptPath: handoff, promptBuffer: delivery.prompt, allowNonAscii: !!args['allow-non-ascii'], role, ownerApprovedModel: !!args['owner-approved-model'],
         agent: args.agent || null, flags: args.flag || [], maxTurns: args['max-turns'] != null ? Number(args['max-turns']) : null,
         maxPrice: args['max-price'] != null ? String(args['max-price']) : null, effort: args.effort || null, runDir: P.dir, launchPromptPath: P.prompt, allow: workflow.scope ? workflow.scope.allow : null, allowBase: workflow.scope ? workflow.scope.repo_top : null })
     : { notes: [], extra: {} };
@@ -175,6 +209,9 @@ async function runLocked(args, io, opts) {
   confirmRunArtifacts(cfg, id);
 
   let built;
+  const assignSessionId = (!continuation && (cliName === 'copilot' || cliName === 'muse'))
+    ? crypto.randomUUID()
+    : null;
   try {
     built = adapter.build({
       model,
@@ -184,6 +221,7 @@ async function runLocked(args, io, opts) {
       maxTurns: args['max-turns'] != null ? Number(args['max-turns']) : null,
       maxPrice: args['max-price'] != null ? String(args['max-price']) : null,
       promptPath: P.prompt,
+      promptBuffer: delivery.prompt,
       allowNonAscii: !!args['allow-non-ascii'],
       role,
       effort: args.effort || null,
@@ -191,8 +229,16 @@ async function runLocked(args, io, opts) {
       runDir: P.dir,
       allow: workflow.scope ? workflow.scope.allow : null,
       allowBase: workflow.scope ? workflow.scope.repo_top : null,
-      resumeSession: continuation?.id,
+      resumeSession: continuation?.id || null,
+      assignSessionId,
+      // Continuations pin permissions from the recorded binding, not live settings.
+      museSandboxOverride: publicResume ? opts.launchBinding?.muse_sandbox : undefined,
+      codexSandboxOverride: opts.launchBinding?.codex_sandbox,
     });
+    if (publicResume && (built.file !== opts.launchBinding.exe ||
+        built.args.some(a => /^--(?:continue|last|all|allow-workspace-switch)(?:=|$)/.test(a)))) {
+      throw new OrchError('permission-drift or unsafe session selector\nusage: orch resume <run-id> --handoff <file>', 'resume-unavailable');
+    }
   } catch (e) {
     // The run folder already exists. Leave a terminal record, not a folder without run.json
     // (which used to break every later finish/cleanup inventory).
@@ -290,14 +336,48 @@ async function runLocked(args, io, opts) {
   Object.assign(rec, opts.recordExtra || {});
   if (continuation) {
     rec.continued_from = opts.resumeRun;
-    rec.session_identity = continuation;
+    rec.session_expected = continuation;
+    rec.session_key = opts.sessionKey || null;
+    rec.session_observed = null;
+    rec.session_verified = false;
+    rec.model_verified = false;
+    rec.status = 'registered';
   }
+  const museSandbox = built.sandbox ?? (cliName === 'muse' ? setting(null, 'muse.sandbox', 'enabled') : null);
+  const review = role === 'review';
+  rec.launch_binding = publicResume && opts.launchBinding
+    ? { ...opts.launchBinding, model_actual: opts.sessionExpected?.model || null, model_canonical: rec.model_canonical }
+    : captureLaunchBinding({
+      built,
+      args,
+      role,
+      scope: workflow.scope,
+      dirReal,
+      museSandbox,
+      claudeTools: cliName === 'claude' ? (review ? 'Read,Grep,Glob' : 'Read,Grep,Glob,Edit,Write,Bash') : null,
+      claudePermissionMode: cliName === 'claude' ? (review ? 'default' : 'bypassPermissions') : null,
+      codexSandbox: cliName === 'codex' ? (review ? 'read-only' : 'workspace-write') : null,
+    });
+  if (built.assignedSessionId || assignSessionId) rec.assigned_session_id = built.assignedSessionId || assignSessionId;
   if (quota) rec.quota = quota;
   if (routing) rec.routing = routing;
+  // Continuation pre-launch checks run BEFORE the record exists: a refusal here must
+  // not leave a `registered` record with a session_key and no terminal status.
+  if (publicResume) {
+    validateBinding(readRun(cfg, opts.resumeRun));
+    if (!evidenceExists(continuation)) throw new OrchError('session evidence missing\nusage: orch resume <run-id> --handoff <file>', 'resume-unavailable');
+    if (cliName === 'copilot') rec.session_offset = fs.statSync(continuation.evidence).size;
+  }
   writeJsonAtomic(P.record, rec);
+  if (typeof opts.onRegistered === 'function') opts.onRegistered(id);
 
   /* ---- amendment A1: the keeper's bind result BEFORE `orch run` returns ---- */
 
+  if (publicResume) {
+    // Publish intent before the keeper can start. A crash beyond this point is uncertain.
+    rec.launch_attempted_at = nowIso();
+    writeRun(cfg, rec, { createDir: false });
+  }
   markAttempted(); // Beyond this point an uncertain launch retains its forecast hold.
   const keeper = spawn(process.execPath, [KEEPER, '--state-root', cfg.stateRoot, '--id', id, '--run-dir', P.dir], {
     detached: true,
@@ -571,10 +651,6 @@ export async function inspect(cfg, id, dl) {
   const spawned = await withDeadline(() => fsp.readFile(P.spawned, 'utf8').then(JSON.parse), dl.at('read spawned.json').remaining(), null, dl);
   const cancelReq = await withDeadline(() => fsp.stat(P.cancel).then(() => true).catch(() => false), dl.at('stat cancel.json').remaining(), false, dl);
   const cancelDoc = cancelReq ? await withDeadline(() => readJsonAsync(P.cancel, null), dl.at('read cancel.json').remaining(), null, dl) : null;
-  const outStat = await withDeadline(() => fsp.stat(P.stdout).catch(() => null), dl.at('stat stdout.log').remaining(), null, dl);
-  const errStat = await withDeadline(() => fsp.stat(P.stderr).catch(() => null), dl.at('stat stderr.log').remaining(), null, dl);
-  const errTail = await withDeadline(() => readTailLinesAsync(P.stderr, 65536), dl.at('read stderr.log tail').remaining(), [], dl);
-  const outTail = await withDeadline(() => readTailLinesAsync(P.stdout, 262144), dl.at('read stdout.log tail').remaining(), [], dl);
 
   // The lane and the monitor are probed by CONNECTING, never by binding.
   const exclusive = !(rec.launch && rec.launch.lane_exclusive === false);
@@ -622,6 +698,13 @@ export async function inspect(cfg, id, dl) {
     const again = keeperFacts(await withDeadline(() => readTailLinesAsync(P.keeper, 8192), dl.at('re-read keeper.ndjson').remaining(), [], dl));
     if (again.lines >= facts.lines) Object.assign(facts, again);
   }
+  // A worker can finish during the process query. Read the logs after the
+  // final keeper snapshot so a new exit cannot be paired with stale output.
+  const outStat = await withDeadline(() => fsp.stat(P.stdout).catch(() => null), dl.at('stat stdout.log').remaining(), null, dl);
+  const errStat = await withDeadline(() => fsp.stat(P.stderr).catch(() => null), dl.at('stat stderr.log').remaining(), null, dl);
+  const errTail = await withDeadline(() => readTailLinesAsync(P.stderr, 65536), dl.at('read stderr.log tail').remaining(), [], dl);
+  const outTail = await withDeadline(() => readTailLinesAsync(P.stdout, 262144), dl.at('read stdout.log tail').remaining(), [], dl);
+
   // Missing identity is `unknown`, never `gone` (astra H2).
   const workerId = workerPid ? verifyIdentity(workerPid, workerCreatedAt, tableRead ? table : null) : { verdict: 'unknown', reason: 'no-worker-pid-recorded' };
   const keeperId = keeperPid ? verifyIdentity(keeperPid, keeperCreatedAt, tableRead ? table : null) : { verdict: 'unknown', reason: 'no-keeper-pid-recorded' };
@@ -828,6 +911,7 @@ export function cmdResult(args, io = console) {
   if (evidence.files.stdout.state === 'unknown') throw new OrchError(evidence.error || 'stdout evidence is unknown', 'retention-unreadable');
   const stdout = safeRead(P.stdout);
   const finalMessage = evidence.files.stdout.state === 'purged' ? evidence.snapshot.final_message : extractFinalMessage(rec.cli, stdout);
+  const resumeInfo = evaluateResumable(cfg, rec);
   const out = {
     id,
     status: rec.status,
@@ -848,6 +932,11 @@ export function cmdResult(args, io = console) {
     warnings: rec.post_exit_warnings || [],
     escaped_helpers: rec.escaped_helpers || [],
     helper_audit: rec.helper_audit ?? null,
+    resumable: resumeInfo.resumable,
+    resume_block: resumeInfo.resume_block,
+    session_verified: rec.session_verified === true,
+    model_verified: rec.model_verified === true,
+    session_observed: rec.session_observed ? { provider: rec.session_observed.provider } : null,
     paths: { ...P },
   };
   if (args.json) {
@@ -857,6 +946,7 @@ export function cmdResult(args, io = console) {
   io.log(`${id}  ${rec.status}${rec.reason ? ` (${rec.reason})` : ''}  exit=${rec.exit_code ?? '-'}`);
   if (out.model_actual) io.log(`model actual: ${out.model_actual}`);
   if (out.model_mismatch === true) io.log(`** MODEL MISMATCH ** requested ${out.model_canonical}`);
+  io.log(out.resumable ? 'resumable: yes' : `resumable: no (${out.resume_block || 'unknown'})`);
   for (const w of out.warnings) io.log(`warning: ${w}`);
   for (const [stream, payload] of Object.entries(out.transcripts)) if (payload.state !== 'available') io.log(`${stream}: ${payload.state}`);
   if (out.retention_evidence_error) io.log(`retention evidence error: ${out.retention_evidence_error}`);
@@ -1408,7 +1498,9 @@ function safeAdapter(name) {
 
 function req(args, name) {
   const v = args[name];
-  if (v === undefined || v === null || v === '') throw new OrchError(`--${name} is required`, 'missing-arg');
+  if (v === undefined || v === null || v === '' || v === true) {
+    throw new OrchError(`--${name} is required`, 'missing-arg');
+  }
   return Array.isArray(v) ? v[v.length - 1] : v;
 }
 

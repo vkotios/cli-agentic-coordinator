@@ -30,6 +30,8 @@ import crypto from 'node:crypto';
 import { readEvidence, listReviewEvidence } from './archive.mjs';
 import { beginReviewMetadata, confirmReviewMetadata } from './metadata.mjs';
 import { OrchError } from './errors.mjs';
+import { assertCapabilityOption } from './quota.mjs';
+import { reconcileUnstarted, effectiveReviewRunId, withReviewLocks, sessionKey } from './resume.mjs';
 import { loadConfig, setting, localAppData } from './config.mjs';
 import { nowIso, writeJsonAtomic, readTailLines, sleep, newRunId } from './util.mjs';
 import { git, gitOk, splitZ, resolveCommit, worktreeList, samePath, isInside, topLevel } from './git.mjs';
@@ -231,9 +233,10 @@ export function compareSourceStatus(before, after) {
 export async function cmdReview(args, io = console, opts = {}) {
   const cfg = loadConfig(args['state-root']);
   if (args.finish) return finishReview(cfg, String(args.finish), args, io, opts);
+  assertCapabilityOption(args, 'orch review --run <impl-run> --ref <commit> --reviewer <cli> --model <id> --prompt <file> --by <holder> --capability <group> --size <XS|S|M>');
   const hasRun = args.run !== undefined;
   const hasDir = args.dir !== undefined;
-  if (hasRun === hasDir) throw new OrchError('provide either --run <implementer run id> or --dir <directory>', 'missing-arg');
+  if (hasRun === hasDir) throw new OrchError('provide either --run <implementer run id> or --dir <directory>\nusage: orch review --run <id> --ref <commit> --reviewer <cli> --model <id> --prompt <file> --by <holder>', 'missing-arg');
   const hasAuthor = args.author !== undefined;
   const hasModels = args['author-model'] !== undefined;
   if (hasRun) {
@@ -406,7 +409,7 @@ async function reviewLocked(args, io, cfg, opts, implId, directoryReview = null)
         profile: args.profile,
         roster: args.roster,
         ledger: args.ledger,
-        capability: args.capability,
+        ...(args.capability !== undefined ? { capability: args.capability } : {}),
         size: args.size || impl.size,
         json: true,
       },
@@ -549,16 +552,13 @@ async function finishReview(cfg, reviewId, args, io, opts = {}) {
       if (!rv.wp) throw new OrchError('expected claim requires a work package', 'claim-changed');
       requireClaim(cfg, rv.wp, String(args.by || ''), opts.expectedClaimToken);
     }
-    return rv.run_id ? withRunOperation(cfg, rv.run_id, () => finishReviewLocked(cfg, reviewId, args, io, file, rv, opts)) : finishReviewLocked(cfg, reviewId, args, io, file, rv, opts);
+    const first = rv.run_id && readRun(cfg, rv.run_id);
+    const key = first?.session_key || sessionKey(first?.session_observed || first?.session_identity);
+    return withReviewLocks(cfg, rv, key, current => finishReviewLocked(cfg, reviewId, args, io, file, current, opts));
   });
 }
 
-async function finishReviewLocked(cfg, reviewId, args, io, file, initialRv, opts = {}) {
-  const rv = readEvidence(cfg, 'review', reviewId)?.record;
-  if (!rv) throw new OrchError(`no such review: ${reviewId}`, 'no-such-review');
-  if (rv.wp !== initialRv.wp || rv.run_id !== initialRv.run_id) {
-    throw new OrchError(`review ${reviewId} changed while acquiring finish locks`, 'review-stale');
-  }
+async function finishReviewLocked(cfg, reviewId, args, io, file, rv, opts = {}) {
   if (rv.finished_at) {
     if (opts.inspectOnly) throw new OrchError('review was already finalized; original session context is unavailable', 'review-context-unavailable');
     const r = readResource(cfg, rv.id);
@@ -580,31 +580,16 @@ async function finishReviewLocked(cfg, reviewId, args, io, file, initialRv, opts
     if (!by || by === true) throw new OrchError(`--by is required to finish a review of work package ${rv.wp}`, 'missing-arg');
     requireClaim(cfg, rv.wp, String(by));
   }
-  // The reviewer must be finished before anything is inspected or removed.
-  if (rv.run_id) {
-    const f = keeperFacts(readTailLines(paths(cfg, rv.run_id).keeper, 32768));
-    if (!f.workerExit && !f.blocked) {
-      throw new OrchError(`the reviewer run ${rv.run_id} has not finished; nothing inspected, nothing removed`, 'review-still-running');
+  // Every associated reviewer run (first launch + continuations) must be terminal.
+  const relatedIds = [rv.run_id, ...(rv.continuation_ids || []), rv.latest_run_id].filter(Boolean);
+  for (const id of new Set(relatedIds)) {
+    let rec = readRun(cfg, id);
+    if (rec) rec = reconcileUnstarted(cfg, rec);
+    if (rec && !TERMINAL.has(rec.status)) {
+      throw new OrchError(`the reviewer run ${id} has not finished; nothing inspected, nothing removed`, 'review-still-running');
     }
   }
-  const lock = path.join(reviewsDir(cfg), `${reviewId}.finish.lock`);
-  try {
-    fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, at: nowIso() }) + '\n', { flag: 'wx' });
-  } catch (/** @type {any} */ e) {
-    if (e && e.code === 'EEXIST') {
-      throw new OrchError(`another finish of ${reviewId} holds ${lock} (or one was interrupted). Inspect it; nothing is taken over automatically.`, 'finish-in-progress');
-    }
-    throw e;
-  }
-  try {
-    return await doFinish(cfg, rv, file, args, io, opts);
-  } finally {
-    try {
-      fs.unlinkSync(lock); // our own lock
-    } catch {
-      /* already gone */
-    }
-  }
+  return doFinish(cfg, rv, file, args, io, opts);
 }
 
 async function doFinish(cfg, rv, file, args, io, opts = {}) {
@@ -612,7 +597,9 @@ async function doFinish(cfg, rv, file, args, io, opts = {}) {
   const breaches = [];
   const unknown = [];
   const evidence = {};
-  const runRec = rv.run_id ? readRun(cfg, rv.run_id) : null;
+  const effectiveId = effectiveReviewRunId(rv);
+  const runRec = effectiveId ? readRun(cfg, effectiveId) : null;
+  const hadContinuation = !!(rv.latest_run_id || (rv.continuation_ids && rv.continuation_ids.length));
 
   if (rv.worktree_created && fs.existsSync(wt)) {
     const post = await snapshotReviewWorktree(wt);
@@ -702,15 +689,23 @@ async function doFinish(cfg, rv, file, args, io, opts = {}) {
   // review, whatever the containment says - and the exit code says so.
   let outcome;
   if (rv.status === 'not-launched' || !rv.run_id) outcome = 'not-launched';
+  else if (!runRec && hadContinuation) outcome = 'not-reviewed'; // missing continuation record: the reviewer did launch
   else if (!runRec || runRec.status !== 'completed') outcome = 'not-reviewed';
+  else if (hadContinuation && (runRec.session_verified !== true || runRec.model_verified !== true)) outcome = 'not-reviewed';
   else outcome = 'reviewed';
+
+  const receiptFields = {
+    run_id: rv.run_id || null,
+    latest_run_id: rv.latest_run_id || null,
+    effective_run_id: effectiveId || rv.run_id || null,
+  };
 
   // Foreman can inspect containment before deciding whether the same review
   // session needs a format repair. No durable finish or cleanup occurs here;
   // finalization repeats the containment inspection before removing anything.
   if (opts.inspectOnly) {
     const out = { ...rv, status: 'finished', outcome, containment, breaches, unknown, evidence,
-      reviewer_run_status: runRec?.status ?? null, reviewer_model_actual: runRec?.model_actual ?? null };
+      reviewer_run_status: runRec?.status ?? null, reviewer_model_actual: runRec?.model_actual ?? null, ...receiptFields };
     delete out.pre;
     emit(args, io, out, reviewText(out));
     return { ...out, exitCode: exitFor(out) };
@@ -729,6 +724,7 @@ async function doFinish(cfg, rv, file, args, io, opts = {}) {
     reviewer_run_status: runRec ? runRec.status : null,
     reviewer_run_reason: runRec ? runRec.reason : null,
     reviewer_model_actual: runRec ? runRec.model_actual || null : null,
+    ...receiptFields,
   });
   delete rv.pre; // bulky; the evidence of any difference is kept above
   writeJsonAtomic(file, rv);
@@ -776,7 +772,7 @@ function exitFor(rv) {
 function reviewText(rv) {
   const head = rv.outcome && rv.outcome !== 'reviewed' ? `NO REVIEW PERFORMED (${rv.outcome}); containment ${rv.containment}` : rv.containment;
   const lines = [`review ${rv.id}: ${head}`];
-  lines.push(`  reviewer ${rv.reviewer_cli} ${rv.reviewer_model} (run ${rv.run_id || '-'}: ${rv.reviewer_run_status || rv.admission || '-'}) of ${rv.implementer_run ? `implementer run ${rv.implementer_run}` : `directory ${rv.implementer_dir}`} at ${rv.commit}`);
+  lines.push(`  reviewer ${rv.reviewer_cli} ${rv.reviewer_model} (run ${rv.effective_run_id || rv.run_id || '-'}: ${rv.reviewer_run_status || rv.admission || '-'}) of ${rv.implementer_run ? `implementer run ${rv.implementer_run}` : `directory ${rv.implementer_dir}`} at ${rv.commit}`);
   if (rv.reviewer_model_actual) lines.push(`  model reported: ${rv.reviewer_model_actual}`);
   if (rv.blinded && rv.blinded.length) lines.push(`  blinded: ${rv.blinded.join(', ')} (verified before launch: ${rv.blinding_verified})`);
   for (const b of rv.breaches || []) lines.push(`  BREACH: ${b}`);
@@ -790,7 +786,7 @@ function reviewText(rv) {
 
 function req(args, name) {
   const v = args[name];
-  if (v === undefined || v === null || v === '' || v === true) throw new OrchError(`--${name} is required`, 'missing-arg');
+  if (v === undefined || v === null || v === '' || v === true) throw new OrchError(`--${name} is required\nusage: orch review (--run <id> | --dir <directory>) --ref <commit> --reviewer <cli> --model <id> --prompt <file> --by <holder>`, 'missing-arg');
   return Array.isArray(v) ? v[v.length - 1] : v;
 }
 

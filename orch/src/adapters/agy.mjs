@@ -24,7 +24,42 @@ import { canonicalId } from '../models.mjs';
 /** Leave room for the exe path and the other arguments inside the 32 767-char limit. */
 export const MAX_PROMPT_CHARS = 30000;
 
-const FORBIDDEN_FLAGS = /^(--sandbox|--model|--mode|--log-file|--print-timeout|-p|--print|--prompt|--prompt-interactive|-i)(=|$)/;
+const FORBIDDEN_FLAGS = /^(--sandbox|--model|--mode|--log-file|--print-timeout|-p|--print|--prompt|--prompt-interactive|-i|--conversation|--continue|-c|--output-format)(=|$)/;
+
+/** Workspace → conversation id map used as resume evidence (create-on-miss guard). */
+export function agyLastConversationsPath(env = process.env) {
+  const home = env.USERPROFILE || env.HOME || '';
+  return path.join(home, '.gemini', 'antigravity-cli', 'cache', 'last_conversations.json');
+}
+
+export function readAgyWorkspaceConversation(dir, env = process.env) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(agyLastConversationsPath(env), 'utf8'));
+    const key = fs.realpathSync.native(dir);
+    const id = raw?.[key] ?? raw?.[dir];
+    return typeof id === 'string' && id.trim() ? id.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Pull conversation_id / final text from an `--output-format json` envelope (or plain text). */
+export function parseAgyJsonResult(stdout) {
+  const text = String(stdout || '').trim();
+  if (!text) return { conversationId: null, message: '' };
+  try {
+    const doc = JSON.parse(text);
+    const id = typeof doc.conversation_id === 'string' ? doc.conversation_id.trim()
+      : typeof doc.conversationId === 'string' ? doc.conversationId.trim() : null;
+    const message = typeof doc.response === 'string' ? doc.response
+      : typeof doc.result === 'string' ? doc.result
+        : typeof doc.text === 'string' ? doc.text
+          : typeof doc.output === 'string' ? doc.output : text;
+    return { conversationId: id || null, message: String(message).trim() };
+  } catch {
+    return { conversationId: null, message: text };
+  }
+}
 
 /** Keepalive lines are not activity (card: model-list pings, token refresh, quota manager). */
 // Refined in the fix round: `http_helpers.go` also logs the real model calls
@@ -140,9 +175,15 @@ export default {
       '--dangerously-skip-permissions',
       '--print-timeout', String(printTimeout),
       '--log-file', logFile,
+      '--output-format', 'json',
       ...(ctx.flags || []).map(String),
-      '-p', prompt,
     ];
+    // Continuations pin --conversation; never --continue (create-on-miss when the workspace key is missing).
+    if (ctx.resumeSession) {
+      if (typeof ctx.resumeSession !== 'string' || !ctx.resumeSession.trim()) throw new OrchError('resume needs the recorded agy conversation id', 'bad-session');
+      args.push('--conversation', ctx.resumeSession);
+    }
+    args.push('-p', prompt);
     return {
       file: exe,
       args,
@@ -150,12 +191,12 @@ export default {
       envSet: { PWD: ctx.dir },
       envDelete: [],
       stdinFile,
-      notes: [`agy exe: ${exe}`, 'prompt on argv (-p), stdin empty', `per-run log ${logFile}`, 'never --sandbox'],
+      notes: [`agy exe: ${exe}`, 'prompt on argv (-p), stdin empty', `per-run log ${logFile}`, 'json envelope for conversation_id', 'never --sandbox'],
     };
   },
 
   extractFinalMessage(stdout) {
-    return String(stdout).trim();
+    return parseAgyJsonResult(stdout).message;
   },
 
   postExit(ctx) {
@@ -169,6 +210,10 @@ export default {
     else if (got.resolvedVia) warnings.push(`agy resolved the model via "${got.resolvedVia}"`);
     const mismatch = got.model ? canonicalId(got.model) !== canonicalId(ctx.requestedCanonical) : undefined;
     if (mismatch) warnings.push(`MODEL MISMATCH: requested "${ctx.requestedCanonical}" but agy logged "${got.model}"`);
+    const parsed = parseAgyJsonResult(ctx.stdoutPath ? readSafe(ctx.stdoutPath) : '');
+    const listed = ctx.dir ? readAgyWorkspaceConversation(ctx.dir) : null;
+    const id = parsed.conversationId && listed && parsed.conversationId === listed ? parsed.conversationId : null;
+    if (parsed.conversationId && !id) warnings.push('agy conversation_id was not listed for this workspace in last_conversations.json; session is not resumable');
     return {
       actual_model: got.model,
       actual_model_source: got.source,
@@ -177,9 +222,19 @@ export default {
       agy_model_evidence: got.evidence,
       agy_model_claimed: got.claimed,
       model_mismatch: mismatch,
+      session_identity: id ? { provider: 'agy', id, cwd: ctx.dir, evidence: agyLastConversationsPath() } : null,
       warnings,
     };
   },
 
-  statusRules: [],
+  statusRules: [
+    {
+      // `--output-format json` means stdout is never empty, so rule 7 (empty-output)
+      // must look at the parsed envelope's message, not the raw bytes.
+      name: 'agy-empty-output',
+      test: (o) => o.exitCode === 0 && String(o.stdout || '').trim().length > 0 && !parseAgyJsonResult(o.stdout).message,
+      status: 'failed',
+      reason: 'empty-output',
+    },
+  ],
 };

@@ -31,7 +31,7 @@ test('claude: direct executable, stdin prompt, isolated settings/MCP, role tool 
     const built=claude.build(ctx);
     assert.equal(built.file,'C:/fixture/claude.exe');assert.equal(built.cwd,ctx.dir);assert.equal(built.envSet.PWD,ctx.dir);
     assert.equal(built.stdinFile,ctx.promptPath,'the handoff is delivered on stdin, not argv');assert.ok(!built.args.some(a=>a.includes('Unicode handoff')));
-    for(const flag of ['-p','--verbose','--no-session-persistence','--strict-mcp-config','--disable-slash-commands'])assert.ok(built.args.includes(flag),flag);
+    for(const flag of ['-p','--verbose','--strict-mcp-config','--disable-slash-commands'])assert.ok(built.args.includes(flag),flag);
     assert.equal(argAfter(built.args,'--model'),ctx.model);assert.equal(argAfter(built.args,'--output-format'),'stream-json');
     assert.equal(argAfter(built.args,'--setting-sources'),'','user and project settings (and their hooks) are not loaded');
     assert.deepEqual(JSON.parse(argAfter(built.args,'--mcp-config')),{mcpServers:{}},'no MCP servers, so no orch/igm/foreign tools');
@@ -39,7 +39,10 @@ test('claude: direct executable, stdin prompt, isolated settings/MCP, role tool 
     assert.ok(!built.args.includes('--bare'),'--bare blocks the saved subscription login');
     const impl=argAfter(built.args,'--tools').split(',');for(const tool of ['Read','Grep','Glob','Edit','Write','Bash'])assert.ok(impl.includes(tool),tool);
     assert.equal(argAfter(built.args,'--permission-mode'),'bypassPermissions');
-    const review=claude.build({...ctx,role:'review'});
+    assert.ok(!built.args.includes('--no-session-persistence'));
+    const review=claude.build({...ctx,role:'review',resumeSession:'session-fixture'});
+    assert.equal(argAfter(review.args,'--resume'),'session-fixture');
+    assert.ok(!review.args.includes('--no-session-persistence'));
     assert.equal(argAfter(review.args,'--tools'),'Read,Grep,Glob','reviewer gets read-only tools only');assert.equal(argAfter(review.args,'--permission-mode'),'default');
     assert.ok(!review.args.includes('bypassPermissions'));
     assert.equal(claude.build({...ctx,effort:null}).args.includes('--effort'),false);
@@ -79,6 +82,7 @@ test('claude: served model comes from main-agent assistant messages, never from 
   const run=(events,requestedCanonical='example-requested')=>{fs.writeFileSync(stdoutPath,jsonl(events));return claude.postExit({...ctx,stdoutPath,requestedCanonical});};
   const say=(model,extra={})=>({type:'assistant',message:{model,content:[{type:'text',text:'x'}]},...extra});
   const init={type:'system',subtype:'init',model:'requested-only'};
+  assert.equal(run([say('example-requested'),{type:'result',session_id:'session-fixture'}]).session_identity.id,'session-fixture');
   const got=run([init,say('example-served'),say('example-served')]);assert.equal(got.actual_model,'example-served');assert.equal(got.model_mismatch,true);assert.match(got.actual_model_source,/claude/);
   assert.equal(run([init,say('example-requested')]).model_mismatch,false);
   assert.equal(run([init,say('Example-Requested')],'example-requested[1m]').model_mismatch,false,'a context-window suffix on the request is not a different model');

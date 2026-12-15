@@ -18,7 +18,7 @@ identity-checked tree-termination behaviour.
 
 Common to all workers:
 
-- Workers are started only through `orch run` / `orch review`. Never start one by hand: the guard hook
+- Start workers through `orch run` or `orch review` and continue them through `orch resume`. The guard hook
   denies the direct forms, and a hand-started worker has no record, no lane and no monitor.
 - Each run happens in a dedicated git worktree (a throwaway **detached** worktree for reviews).
 - The prompt is delivered from a file (stdin handle or argv, per CLI), never typed into a shell.
@@ -26,6 +26,33 @@ Common to all workers:
   updates or authenticates a CLI.
 - Argument vectors are built in Node with `shell: false`. Never launch a worker through a shell command
   string: Git Bash (MSYS) rewrites switches such as `/d /s /c` into paths, and PowerShell 5.1 has no `&&`.
+
+## Continuing a completed run
+
+Check `orch result <run-id> --json` for `resumable` and `resume_block`. Use the orch run ID
+with `orch resume <run-id> --handoff follow-up.md`. For a work package, add `--by <holder>`.
+The handoff supplies the next turn. It cannot expand or replace the original allowlist.
+Orch rechecks the claim, worktree, model, session evidence and applicable routing and quota
+policy before launch. Inspect `admission` and monitor the new run ID.
+
+| Adapter | Evidence for continuation |
+|---|---|
+| Codex | Thread ID and matching rollout file |
+| Claude | One result session ID from the persisted session |
+| Copilot | Explicit model and assigned session with an events file. Fresh matching events must confirm the new turn. |
+| Muse | Session stream ID and corresponding session log |
+| agy | Conversation ID listed for the workspace |
+| Vibe | One session directory bound to the worktree and run window |
+| Aider, OpenCode, Copilot Auto | Unavailable because orch cannot establish and pin the same served model |
+
+Only one turn can run in a vendor session at a time, even when callers name different ancestor
+runs. If registration was interrupted before any launch attempt, orch can mark it
+`resume-not-started`. If the keeper may have started, inspect the run before retrying.
+
+Resume a reviewer only while the review is unfinished and its worktree still exists.
+Finish waits for every turn to become terminal. The latest continuation must verify both
+session and model for a successful outcome. An unsuccessful review can still be closed
+and cleaned up. Start a new review for a different commit.
 
 ## How orch finds each CLI
 
@@ -281,8 +308,10 @@ shims npm installs are deliberately **not** accepted (see opencode below).
   account change, subscription upgrade or credential write is performed. The provider verifies
   current subscription entitlement; local provenance alone does not prove current access.
 - Workspace trust loads existing project rules for both roles. Review additionally disables
-  shell execution and file writes. Web/reminder tools are disabled; native session worktrees and
-  duplicate session logs are disabled. The detached review audit still checks containment.
+  shell execution and file writes. Web/reminder tools are disabled; native session worktrees are
+  disabled. Worker and reviewer launches keep the Muse session log so `orch resume` can continue
+  the same `stream.kind=session` id (evidence: `session.jsonl`). The controller subscription probe
+  still passes `--no-session-log` and is not resumable. The detached review audit still checks containment.
 - The default keeps Muse's sandbox enabled. An owner can set `"muse": {"sandbox": "disabled"}`
   in the private `orch.config.json` to launch implementers with `--disable-sandbox`. This removes
   filesystem and network confinement, including for Muse's file tools; approval remains `never`.
@@ -380,8 +409,9 @@ shims npm installs are deliberately **not** accepted (see opencode below).
 - Billing is the saved subscription login (`claude auth login`). `ANTHROPIC_*`, `CLAUDE_CODE_USE_*` and
   `AWS_BEARER_TOKEN_BEDROCK` are removed from the child, so a stray key cannot move the run to API billing or
   another endpoint. Aliases (`sonnet`, `opus`, `haiku`, `default`, `auto`) are refused: pin an exact model id.
-- Launch: `claude -p --model <id> --output-format stream-json --verbose --no-session-persistence`, handoff on
-  **stdin** (never argv). No `--max-turns` (not offered by the CLI); `--effort` takes low, medium, high, xhigh, max.
+- Launch: `claude -p --model <id> --output-format stream-json --verbose`, handoff on
+  **stdin** (never argv). Sessions are persisted; continue a completed run with `orch resume <run-id> --handoff <file>`
+  (orch supplies `--resume <session_id>`). No `--max-turns` (not offered by the CLI); `--effort` takes low, medium, high, xhigh, max.
 - Isolation (read from the `system/init` event of offline probes on Claude Code 2.1.x): `--setting-sources ""`
   loads no user/project settings, so none of their hooks or permission rules run (a default launch loaded 5
   hooks, 2 MCP servers and `auto` mode); an empty `--mcp-config` with `--strict-mcp-config` removes every MCP

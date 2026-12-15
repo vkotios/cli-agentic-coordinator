@@ -141,7 +141,7 @@ export function readRounds(cfg, wp, slice) {
 
 function parseFindingsArg(v) {
   const s = String(v ?? '').trim();
-  if (!s) throw new OrchError('--findings is required (a JSON array, or a path to a JSON file; [] for none)', 'missing-arg');
+  if (!s) throw new OrchError('--findings is required (a JSON array, or a path to a JSON file; [] for none)\nusage: orch gate record --wp <WP> --slice <id> --round 1 --findings [] --verification pass --scope-run <id>', 'missing-arg');
   let text = s;
   if (!(s.startsWith('[') || s.startsWith('{'))) {
     if (!fs.existsSync(s)) throw new OrchError(`--findings is neither JSON nor an existing file: ${s}`, 'bad-findings');
@@ -233,7 +233,7 @@ function gateText(g) {
 
 function req(args, name) {
   const v = args[name];
-  if (v === undefined || v === null || v === '' || v === true) throw new OrchError(`--${name} is required`, 'missing-arg');
+  if (v === undefined || v === null || v === '' || v === true) throw new OrchError(`--${name} is required\nusage: orch gate ${args._[0] === 'status' ? 'status --wp <WP> --slice <id>' : 'record --wp <WP> --slice <id> --round <1|2|3> --findings <json> --verification <pass|fail> [--scope-run <id>] [--override-reason <text>]'}`, 'missing-arg');
   return Array.isArray(v) ? v[v.length - 1] : v;
 }
 

@@ -24,6 +24,18 @@ remain available when cloud observations/shared reservation state are unavailabl
 They still pass roster/reviewer checks and the existing serial lane guard. A cloud
 adapter cannot be declared unmetered, and an unqualified local is never an automatic
 capability downgrade. Installing policy does not infer local route declarations.
+
+Set `managedHarnesses` to the launch adapters governed by the policy when other harnesses
+should keep their existing workflow. Every subscription route in the policy must belong to
+a managed harness. Direct launches outside that list use ordinary admission without quota
+flags. A plain `pick` without a capability selects from unmanaged routes and names that
+requirement in its reason. An empty `--capability` is invalid. A quota-aware
+`pick --capability` uses the configured equivalence group. For task-fit routing, execution
+profiles outside the list still have to pass the task-fit checks. Inside the preferred
+family band, qualified subscription routes rank by reset-cycle deficit before ordinary
+routes; an ordinary (unmanaged or explicit `localRoutes`) candidate is selected only when
+that band has no eligible subscription, and it does not change subscription pacing or the
+unknown-cycle rotation. The ordinary reason names a local or unmanaged route.
 The selected launch profile must use the same subscription account as its telemetry
 binding. Orch does not discover, switch or repair inference authentication.
 

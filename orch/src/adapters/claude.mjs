@@ -61,7 +61,8 @@ export default {
   build(ctx){
     validateRequest(ctx);
     const review=ctx.role==='review';
-    const args=['-p','--model',ctx.model,...(ctx.effort?['--effort',ctx.effort]:[]),'--output-format','stream-json','--verbose','--no-session-persistence','--setting-sources','','--strict-mcp-config','--mcp-config',JSON.stringify({mcpServers:{}}),'--disable-slash-commands','--tools',review?REVIEW_TOOLS:IMPLEMENT_TOOLS,'--permission-mode',review?'default':'bypassPermissions'];
+    const args=['-p','--model',ctx.model,...(ctx.effort?['--effort',ctx.effort]:[]),'--output-format','stream-json','--verbose','--setting-sources','','--strict-mcp-config','--mcp-config',JSON.stringify({mcpServers:{}}),'--disable-slash-commands','--tools',review?REVIEW_TOOLS:IMPLEMENT_TOOLS,'--permission-mode',review?'default':'bypassPermissions'];
+    if(ctx.resumeSession){if(typeof ctx.resumeSession!=='string'||!ctx.resumeSession.trim())throw new OrchError('resume needs the recorded Claude session id','bad-session');args.push('--resume',ctx.resumeSession);}
     const file=resolveClaudeExe();validateNativeArgv(file,args);
     return {
       file,args,cwd:ctx.dir,envSet:{PWD:ctx.dir},
@@ -86,7 +87,10 @@ export default {
       const keys=usage?[...new Set(Object.keys(usage).map(servedId).filter(Boolean))]:[];
       if(keys.length===1){models=keys;source='claude-result-model-usage';}
     }
-    return modelResult(models,servedId(ctx.requestedCanonical),source);
+    const out=modelResult(models,servedId(ctx.requestedCanonical),source);
+    const ids=[...new Set(events.filter(e=>e.type==='result'&&typeof e.session_id==='string'&&e.session_id.trim()).map(e=>e.session_id.trim()))];
+    out.session_identity=ids.length===1?{provider:'claude',id:ids[0],cwd:ctx.dir,evidence:null}:null;
+    return out;
   },
   statusRules:[...subscriptionStatusRules,...claudeStatusRules],
 };

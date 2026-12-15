@@ -49,6 +49,7 @@ test('parseArgs: booleans, repeatables, = form, and a missing value', () => {
   assert.deepEqual(a._, ['pos']);
   assert.equal(parseArgs(['--keeper']).keeper, true);
   assert.throws(() => parseArgs(['--model']), /needs a value/);
+  assert.throws(() => parseArgs(['--not-a-real-option']), /unknown option/);
 });
 
 /* --------------------------------------------- T-identity (r2-1, r3-5) ---- */

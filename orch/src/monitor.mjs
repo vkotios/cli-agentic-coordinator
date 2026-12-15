@@ -376,13 +376,18 @@ async function main() {
               runDir: P.dir,
               stdoutPath: P.stdout,
               stderrPath: P.stderr,
+              assignedSessionId: next.assigned_session_id || null,
+              sessionOffset: next.session_offset ?? 0,
+              // A continuation of an older session can name the rollout the parent
+              // recorded; the adapter's date-window scan would otherwise miss it.
+              recordedRollout: next.continued_from ? (next.session_expected?.evidence || next.session_observed?.evidence || next.session_identity?.rollout || null) : (next.session_observed?.evidence || next.session_identity?.rollout || null),
             }),
           'postExit',
         );
         if (post) {
           next.model_actual = post.actual_model ?? null;
           for (const k of ['actual_model_source', 'codex_effort_reported', 'codex_sandbox_reported', 'agy_model_resolved_via', 'agy_model_label', 'agy_model_evidence', 'agy_model_claimed', 'codex_rollout', 'session_identity']) {
-            if (k === 'session_identity' && next.continued_from && next.session_identity && post[k] == null && !post.model_mismatch) continue;
+            // Change B: do not preserve a pre-seeded session_identity when postExit returns null.
             if (post[k] !== undefined) next[k === 'actual_model_source' ? 'model_actual_source' : k] = post[k];
           }
           next.model_actual_alias = post.actual_model_alias ?? null;
@@ -390,6 +395,8 @@ async function main() {
           next.vibe_meta_binding = post.vibe_meta_binding ?? null;
           if (post.model_mismatch !== undefined) next.model_mismatch = post.model_mismatch;
           next.post_exit_warnings = post.warnings || [];
+          const { applySessionVerification } = await import('./resume.mjs');
+          applySessionVerification(next, post);
         }
       }
       // Escaped helpers: one final bounded classification. Reported, never killed,
