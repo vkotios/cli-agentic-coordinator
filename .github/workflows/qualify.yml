@@ -11,6 +11,9 @@ on:
       shards:
         required: true
         type: string
+      benchmark:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -39,6 +42,10 @@ jobs:
       - run: npm run typecheck
         working-directory: orch
       - run: node orch/tools/release-scan.mjs
+      - name: Windows verification benchmark
+        if: inputs.benchmark && runner.os == 'Windows'
+        run: node orch/tools/bench-windows.mjs
+        timeout-minutes: 12
       # Warm-up and timing: the first PowerShell/CIM query on a freshly booted hosted runner
       # was observed to take over 15 s. Tests check identity logic, not cold-boot latency.
       - name: PowerShell startup timing (before tests)

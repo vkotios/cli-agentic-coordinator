@@ -15,6 +15,10 @@ on:
         default: full
         type: choice
         options: [fast, full, stress]
+      windows_benchmark:
+        description: "Also measure Windows fixture and process timings"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -68,6 +72,7 @@ jobs:
       os: ${{ matrix.os }}
       plan: ${{ needs.plan.outputs.plan }}
       shards: ${{ needs.plan.outputs.shards }}
+      benchmark: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_benchmark == true }}
 
   security:
     # Secret, dependency and static-analysis scans. Runs for every event; the CI gate requires it.
