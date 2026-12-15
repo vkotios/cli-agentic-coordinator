@@ -59,6 +59,7 @@ jobs:
         working-directory: orch
       - run: node orch/tools/release-scan.mjs
       - run: node --test orch/test/ci-policy.test.mjs
+      - run: node --test --test-name-pattern="^parseArgs rejects|^all MCP and CLI command options" orch/test/cli-hardening-a.test.mjs
 
   qualify:
     needs: [plan, security, lint]

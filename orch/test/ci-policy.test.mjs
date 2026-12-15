@@ -301,6 +301,12 @@ test('workflow keeps the protected name in the caller and each OS waits only for
   assert.match(caller, /github\.event\.pull_request\.draft == false && github\.base_ref == 'main'/);
   assert.match(caller, /github\.ref == 'refs\/heads\/main'/);
   assert.match(caller, /Draft preflight/);
+  const cli = fs.readFileSync(new URL('./cli-hardening-a.test.mjs', import.meta.url), 'utf8');
+  const smoke = caller.match(/--test-name-pattern="([^"]+)" orch\/test\/cli-hardening-a\.test\.mjs/);
+  assert.ok(smoke);
+  const names = [...cli.matchAll(/^test\('([^']+)'/gm)].map(m => m[1]);
+  for (const prefix of smoke[1].split('|')) assert.equal(names.filter(n => new RegExp(prefix).test(n)).length, 1);
+  assert.equal(smoke[1].split('|').length, 2);
   assert.match(caller, /if: always\(\)/);
   assert.match(caller, /pattern: evidence-.*github.run_attempt/);
   assert.match(os, /name: evidence-.*github.run_attempt/);
