@@ -1499,7 +1499,7 @@ function safeAdapter(name) {
 function req(args, name) {
   const v = args[name];
   if (v === undefined || v === null || v === '' || v === true) {
-    throw new OrchError(`--${name} is required`, 'missing-arg');
+    throw new OrchError(`--${name} is required\nusage: orch run --cli <adapter> --model <id> --dir <worktree> --handoff <file>`, 'missing-arg');
   }
   return Array.isArray(v) ? v[v.length - 1] : v;
 }

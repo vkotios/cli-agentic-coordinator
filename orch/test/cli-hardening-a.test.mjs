@@ -171,7 +171,9 @@ test('empty capability is refused for pick, run and review', async () => {
 test('parseArgs rejects unknown options and missing values; --json selects OrchError JSON mode', () => {
   assert.throws(() => parseArgs(['--bogus']), (e) => e instanceof OrchError && e.code === 'unknown-option' && !e.json);
   assert.throws(() => parseArgs(['--json', '--bogus']), (e) => e instanceof OrchError && e.code === 'unknown-option' && e.json === true);
-  assert.throws(() => parseArgs(['--handoff', '--json']), (e) => e instanceof OrchError && e.code === 'missing-value');
+  assert.throws(() => parseArgs(['--bogus', '--json']), (e) => e instanceof OrchError && e.code === 'unknown-option' && e.json === true);
+  assert.throws(() => parseArgs(['--handoff', '--json']), (e) => e instanceof OrchError && e.code === 'missing-value' && e.json === false);
+  assert.throws(() => parseArgs(['--flag', '--json', '--bogus']), (e) => e instanceof OrchError && e.code === 'unknown-option' && e.json === false);
   assert.throws(() => parseArgs(['--json', '--model']), (e) => e instanceof OrchError && e.code === 'missing-value' && e.json === true);
 });
 

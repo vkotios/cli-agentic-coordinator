@@ -44,9 +44,27 @@ export { BOOLEANS, REPEATABLE, OPTIONS, commandHelp, commandIndex, COMMAND_SPECS
 
 export function parseArgs(argv) {
   const out = { _: [] };
-  // Detect JSON mode up front: a trailing --json must not be lost when an earlier
-  // token makes the parser fail (`orch pick --bogus --json` still reports as JSON).
-  let jsonMode = argv.some((t) => t === '--json' || t === '--json=true');
+  // Detect JSON mode up front for parser failures: a trailing --json must not be lost
+  // when an earlier token fails (`orch pick --bogus --json`). The scan is position
+  // aware: a --json token that is the VALUE of an option (`--handoff --json`,
+  // `--flag --json`) never selects JSON mode, only a boolean-position --json does.
+  let jsonMode = false;
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i];
+    if (!tok.startsWith('--')) continue;
+    const eq = tok.indexOf('=');
+    const name = (eq >= 0 ? tok.slice(2, eq) : tok.slice(2)).trim();
+    if (name === 'json') {
+      if (tok === '--json' || tok === '--json=true') jsonMode = true;
+      continue;
+    }
+    if (BOOLEANS.has(name)) continue;
+    if (OPTIONS.has(name) || REPEATABLE.has(name)) {
+      if (eq < 0) i++; // its value is the next token, whatever it looks like
+      continue;
+    }
+    // Unknown names take no value here: a later --json still reflects the caller's intent.
+  }
   const fail = (message, code) => {
     throw new OrchError(message, code, { json: jsonMode });
   };
