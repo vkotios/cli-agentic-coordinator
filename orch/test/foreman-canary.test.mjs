@@ -15,6 +15,18 @@ import { applyFirstMutation, isMutationCandidate, MUTATION_OPERATORS } from '../
 import { saveSettings, readSettings } from '../src/foreman/settings.mjs';
 import { Store } from '../src/foreman/store.mjs';
 
+// The default drill suite uses its own Git fixture and takes no project inputs.
+// Reuse only a passing receipt within this file. Each store gets an independent copy.
+let drillJson;
+function passingDrill() {
+  if (!drillJson) {
+    const receipt = runLoopDrills();
+    assert.equal(receipt.ok, true, JSON.stringify(receipt.cases.filter(c => !c.ok)));
+    drillJson = JSON.stringify(receipt);
+  }
+  return JSON.parse(drillJson);
+}
+
 function makeTempDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), prefix));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -170,7 +182,7 @@ test('canary fails a project whose check passes on a seeded defect', async (t) =
   try {
     addProject(store, { id: 'demo', repo }, 'owner');
     enqueue(store, validItemSpec('demo', ['node', '--test', 'test/app.test.mjs']), 'owner');
-    const drill = runLoopDrills();
+    const drill = passingDrill();
     store.kvSet('foreman:drill-receipt', JSON.stringify(drill));
 
     const logs = [];
@@ -276,7 +288,7 @@ test('canary passes a valid project, cleans up throwaway worktrees and junctions
     addProject(store, { id: 'demo', repo, setup: ['node', '-e', setupScript] }, 'owner');
     enqueue(store, validItemSpec('demo', ['node', '--test', 'test/app.test.mjs']), 'owner');
 
-    const drill = runLoopDrills();
+    const drill = passingDrill();
     assert.equal(drill.ok, true);
     store.kvSet('foreman:drill-receipt', JSON.stringify(drill));
 
@@ -372,7 +384,7 @@ test('saveSettings fails closed until drill and canary receipts pass and match, 
     assert.throws(() => saveSettings(store, { review }, 'owner'), /qualification/);
 
     // 2. Drill passed, canary missing -> refused.
-    const drill = runLoopDrills();
+    const drill = passingDrill();
     assert.equal(drill.ok, true);
     store.kvSet('foreman:drill-receipt', JSON.stringify(drill));
     assert.throws(() => saveSettings(store, { review }, 'owner'), /qualification/);
@@ -513,7 +525,7 @@ test('canary junction cleanup handles shell metacharacters safely without invoki
       setup: ['node', '-e', setupScript],
     }, 'owner');
     enqueue(store, validItemSpec('demo', ['node', '--test', 'test/app.test.mjs']), 'owner');
-    const drill = runLoopDrills();
+    const drill = passingDrill();
     store.kvSet('foreman:drill-receipt', JSON.stringify(drill));
 
     const cfg = loadConfig(stateRoot);
@@ -613,7 +625,7 @@ test('startOperatorReview and Dispatcher default to receipt-backed isProjectQual
     const item = enqueue(store, validItemSpec('demo', ['node', '--test', 'test/app.test.mjs']), 'owner');
     const cfg = loadConfig(stateRoot);
 
-    const drill = runLoopDrills();
+    const drill = passingDrill();
     assert.equal(drill.ok, true);
     store.kvSet('foreman:drill-receipt', JSON.stringify(drill));
     const receipt = await runAcceptanceCanary(store, cfg, 'demo', { actor: 'owner' });
