@@ -103,6 +103,14 @@
       "inputs": []
     },
     "native": {
+      "isolatedFiles": [
+        "orch/test/foreman-integrate.test.mjs",
+        "orch/test/foreman-integrate-pipeline.test.mjs",
+        "orch/test/foreman-integrate-land.test.mjs",
+        "orch/test/foreman-seam.test.mjs",
+        "orch/test/foreman-plan-delivery.test.mjs",
+        "orch/test/foreman-integrate-canary.test.mjs"
+      ],
       "stage": "commit",
       "execution": "serial",
       "files": [

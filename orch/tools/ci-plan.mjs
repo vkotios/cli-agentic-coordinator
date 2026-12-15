@@ -62,6 +62,10 @@ export function validatePolicy(policy, files, inputs = undefined) {
             throw Error('Invalid execution ' + id);
         if (!Array.isArray(g.files) || !g.files.length || !Array.isArray(g.inputs))
             throw Error('Empty group ' + id);
+        if (g.isolatedFiles !== undefined && (id !== 'native' || g.execution !== 'serial' ||
+            !Array.isArray(g.isolatedFiles) || new Set(g.isolatedFiles).size !== g.isolatedFiles.length ||
+            g.isolatedFiles.some(f => !g.files.includes(f) || stressSeen.has(f))))
+            throw Error('Invalid isolated files for ' + id);
         if (g.stage === 'commit')
             commit++;
         for (const f of g.files) {

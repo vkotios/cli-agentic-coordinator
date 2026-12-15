@@ -30,6 +30,15 @@ function runTests(root, files, concurrency, stress, quiet) {
         } const valid = Object.values(counts).every(v => v !== null) && counts.tests > 0 && counts.fail === 0 && counts.cancelled === 0; resolve({ files, concurrency, elapsedMs: Date.now() - started, code: code === 0 && valid && !launchError ? 0 : code || 1, signal, counts, ...(launchError ? { error: launchError } : {}) }); });
     });
 }
+// Each allowlisted file owns a temporary repository and state directory, uses
+// no shared port and runs in a separate process. Unknown files stay exclusive.
+export function serialBatches(group, serialOnly = false) {
+    const isolated = new Set(serialOnly ? [] : group.isolatedFiles);
+    return [
+        { files: group.files.filter(f => isolated.has(f)), concurrency: 2 },
+        { files: group.files.filter(f => !isolated.has(f)), concurrency: 1 },
+    ].filter(batch => batch.files.length);
+}
 export async function executeGroups(root, policy, ids, { quiet = false, label = 'subset', stress = false } = {}) {
     const unique = [...new Set(ids)];
     for (const id of unique)
@@ -42,15 +51,16 @@ export async function executeGroups(root, policy, ids, { quiet = false, label = 
         const r = await runTests(root, parallel.flatMap(id => policy.groups[id].files), 2, stress, quiet);
         phases.push({ groups: parallel, ...r });
     }
-    if (!phases.some(p => p.code !== 0))
-        for (const id of serial) {
+    for (const id of serial) {
+        if (phases.some(p => p.code !== 0)) break;
+        for (const { files, concurrency } of serialBatches(policy.groups[id], stress || process.env.ORCH_CI_SERIAL_NATIVE === '1')) {
             if (!quiet)
-                console.log(`CI ${label}: exclusive batch ${id}, one file at a time`);
-            const r = await runTests(root, policy.groups[id].files, 1, stress, quiet);
+                console.log(`CI ${label}: ${id}, ${files.length} files, concurrency ${concurrency}`);
+            const r = await runTests(root, files, concurrency, stress, quiet);
             phases.push({ groups: [id], ...r });
-            if (r.code !== 0)
-                break;
+            if (r.code !== 0) break;
         }
+    }
     const result = { scope: label, groups: unique, stress, elapsedMs: Date.now() - started, code: phases.some(p => p.code !== 0) ? 1 : 0, phases };
     if (!quiet)
         console.log('CI_RESULT ' + JSON.stringify(result));

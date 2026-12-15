@@ -509,6 +509,9 @@ pipes and kill paths, so it comes in two sizes, switched by one variable:
 
 - `npm test` runs the commit groups at ordinary repetition counts. Use `npm run test:full`
   for every registered group at ordinary counts.
+  The native group runs only the files listed in `isolatedFiles` two at a time, in separate
+  processes. All remaining native files run exclusively. Set `ORCH_CI_SERIAL_NATIVE=1`
+  to run the entire native group serially for comparison.
 - `npm run verify` runs typechecking, lint, the release scan, commit checks and affected integration tests.
   When the plan requires lifecycle stress, it then runs the same files as `npm run test:stress`.
   Use `npm run verify -- --list` to inspect the selection and registered stress files.

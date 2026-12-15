@@ -44,7 +44,7 @@ async function main() {
     const plan = await createPlan({ base: value('--base'), head: value('--head') ?? 'HEAD' });
     const steps = verificationSteps(planSteps({ has: findOnPath, base: value('--base') }), delivery);
     console.log('CI_PLAN ' + JSON.stringify({ ...plan, delivery, sourceDigest: before,
-        steps: steps.map(s => s.name), concurrency: { parallel: 2, serial: 1 },
+        steps: steps.map(s => s.name), concurrency: { parallel: 2, serial: 1, isolatedNative: process.env.ORCH_CI_SERIAL_NATIVE === '1' ? 1 : 2 },
         ordinaryFiles: [...plan.commit, ...plan.integration].flatMap(id => plan.groups[id].files).length,
         repeatedFiles: plan.stress ? plan.stressFiles.length : 0 }));
     if (args.includes('--list'))

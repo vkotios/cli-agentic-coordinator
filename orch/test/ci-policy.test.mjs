@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { validatePolicy, selectPlan, changedSince, resolveBaseline, inputDependencies, readPolicy, testInventory, stressCallers } from '../tools/ci-plan.mjs';
-import { executeGroups, executeFiles, checkRequiredJobs } from '../tools/ci-run.mjs';
+import { serialBatches, executeGroups, executeFiles, checkRequiredJobs } from '../tools/ci-run.mjs';
 import { profile, selection, jobsFor, identity, verifyReports, checkJobs } from '../tools/ci-hosted.mjs';
 import { verificationSteps, sourceDigest } from '../tools/ci-verify.mjs';
 import { planSteps } from '../tools/pre-push-gate.mjs';
@@ -378,4 +378,23 @@ test('gitleaks allows exactly the two reviewed false positives, each in its own 
     'beb4ad274db4aac9f41529e91594f8434f314311:orch/test/ci-policy.test.mjs:generic-api-key:197',
     '59a59aaae6939714d9509f4393b49fc8322b620b:orch/test/gate.test.mjs:generic-api-key:449',
   ]);
+});
+
+test('native partition preserves every file once, defaults to exclusive and supports serial fallback', () => {
+    const policy = readPolicy();
+    const group = policy.groups.native;
+    const batches = serialBatches(group);
+    assert.deepEqual(batches.map(b => b.concurrency), [2, 1]);
+    assert.deepEqual(batches[0].files, group.isolatedFiles);
+    assert.deepEqual(batches.flatMap(b => b.files).sort(), [...group.files].sort());
+    assert.deepEqual(serialBatches(group, true), [{ files: group.files, concurrency: 1 }]);
+    assert.deepEqual(serialBatches({ files: ['new'] }), [{ files: ['new'], concurrency: 1 }]);
+    const inventory = Object.values(policy.groups).flatMap(g => g.files);
+    for (const invalid of [null, ['unknown'], [group.files[0], group.files[0]]]) {
+        group.isolatedFiles = invalid;
+        assert.throws(() => validatePolicy(policy, inventory), /Invalid isolated/);
+    }
+    group.isolatedFiles = [policy.stress[0]];
+    group.files.push(policy.stress[0]);
+    assert.throws(() => validatePolicy(policy, inventory), /Invalid isolated/);
 });
