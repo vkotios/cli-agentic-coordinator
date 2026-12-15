@@ -317,6 +317,11 @@ test('end to end: a pending check is answered from the CLI, a progressing verdic
     fs.writeFileSync(L.releaseFile, 'ready');
   }
   const done = await waitFor(async () => { await d.tick(); const i = L.store.getItem(L.it.id); return ['needs-review', 'parked'].includes(i.state) ? i : null; }, { timeoutMs: 90000, intervalMs: 500, what: 'the item to finish' });
+  if (done.state === 'parked') {
+    const status = await L.call(['status', pending.run]);
+    const view = status.out?.runs?.[0];
+    t.diagnostic(JSON.stringify({ status: view?.derived_status, reason: view?.derived_reason, rule: view?.derived_rule, stdout: view?.stdout_bytes, stderr: view?.stderr_bytes }));
+  }
   assert.equal(done.state, 'needs-review', done.park_reason);
 });
 

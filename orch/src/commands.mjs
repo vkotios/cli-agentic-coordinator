@@ -633,10 +633,6 @@ export async function inspect(cfg, id, dl) {
   const spawned = await withDeadline(() => fsp.readFile(P.spawned, 'utf8').then(JSON.parse), dl.at('read spawned.json').remaining(), null, dl);
   const cancelReq = await withDeadline(() => fsp.stat(P.cancel).then(() => true).catch(() => false), dl.at('stat cancel.json').remaining(), false, dl);
   const cancelDoc = cancelReq ? await withDeadline(() => readJsonAsync(P.cancel, null), dl.at('read cancel.json').remaining(), null, dl) : null;
-  const outStat = await withDeadline(() => fsp.stat(P.stdout).catch(() => null), dl.at('stat stdout.log').remaining(), null, dl);
-  const errStat = await withDeadline(() => fsp.stat(P.stderr).catch(() => null), dl.at('stat stderr.log').remaining(), null, dl);
-  const errTail = await withDeadline(() => readTailLinesAsync(P.stderr, 65536), dl.at('read stderr.log tail').remaining(), [], dl);
-  const outTail = await withDeadline(() => readTailLinesAsync(P.stdout, 262144), dl.at('read stdout.log tail').remaining(), [], dl);
 
   // The lane and the monitor are probed by CONNECTING, never by binding.
   const exclusive = !(rec.launch && rec.launch.lane_exclusive === false);
@@ -684,6 +680,13 @@ export async function inspect(cfg, id, dl) {
     const again = keeperFacts(await withDeadline(() => readTailLinesAsync(P.keeper, 8192), dl.at('re-read keeper.ndjson').remaining(), [], dl));
     if (again.lines >= facts.lines) Object.assign(facts, again);
   }
+  // A worker can finish during the process query. Read the logs after the
+  // final keeper snapshot so a new exit cannot be paired with stale output.
+  const outStat = await withDeadline(() => fsp.stat(P.stdout).catch(() => null), dl.at('stat stdout.log').remaining(), null, dl);
+  const errStat = await withDeadline(() => fsp.stat(P.stderr).catch(() => null), dl.at('stat stderr.log').remaining(), null, dl);
+  const errTail = await withDeadline(() => readTailLinesAsync(P.stderr, 65536), dl.at('read stderr.log tail').remaining(), [], dl);
+  const outTail = await withDeadline(() => readTailLinesAsync(P.stdout, 262144), dl.at('read stdout.log tail').remaining(), [], dl);
+
   // Missing identity is `unknown`, never `gone` (astra H2).
   const workerId = workerPid ? verifyIdentity(workerPid, workerCreatedAt, tableRead ? table : null) : { verdict: 'unknown', reason: 'no-worker-pid-recorded' };
   const keeperId = keeperPid ? verifyIdentity(keeperPid, keeperCreatedAt, tableRead ? table : null) : { verdict: 'unknown', reason: 'no-keeper-pid-recorded' };
