@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { KIT, makeCase, orch, idFrom, waitForStatus, readRunRecord, readRunFile, hostileHandoff } from './helpers.mjs';
+import { KIT, makeCase, orch, idFrom, waitFor, waitForStatus, readRunRecord, readRunFile, hostileHandoff } from './helpers.mjs';
 import codex, { extractCodexModel } from '../src/adapters/codex.mjs';
 import agy, { extractAgyModel, MAX_PROMPT_CHARS } from '../src/adapters/agy.mjs';
 import vibe, { ALLOWED_EFFORTS as VIBE_ALLOWED_EFFORTS, mergeVibeConfig } from '../src/adapters/vibe.mjs';
@@ -284,24 +284,33 @@ test('S7: a per-run heartbeat LOG counts as activity through the monitor; keepal
   const c = makeCase('s7-heartbeat');
   t.after(() => c.cleanup());
   const env = { ...c.env, ORCH_FAKE_HEARTBEAT: '1' };
-  const r = await orch(['run', '--cli', 'fake', '--dir', c.work, '--handoff', c.handoffPath, '--no-window', '--flag', '--silent', '--flag', '--hold', '--flag', '12'], env);
+  const release = path.join(c.base, 'release-worker');
+  const r = await orch(['run', '--cli', 'fake', '--dir', c.work, '--handoff', c.handoffPath, '--no-window', '--flag', '--silent', '--flag', '--wait-for-file', '--flag', release], env);
   const id = idFrom(r.stdout);
   const hb = path.join(c.stateRoot, 'runs', id, 'fake-heartbeat.log');
-  await new Promise((res) => setTimeout(res, 2500));
-  fs.appendFileSync(hb, 'I0923 http KEEPALIVE ping\n');
-  await new Promise((res) => setTimeout(res, 2500));
-  const quiet = readRunRecord(c.stateRoot, id);
-  assert.notEqual(quiet.last_activity_signal, 'cli-log', 'a keepalive line is not activity');
-  fs.appendFileSync(hb, 'I0923 model_resolver.go Resolving model x\n');
-  const rec = await (async () => {
-    for (let i = 0; i < 40; i++) {
-      const x = readRunRecord(c.stateRoot, id);
-      if (x && x.last_activity_signal === 'cli-log') return x;
-      await new Promise((res) => setTimeout(res, 250));
+  try {
+    await waitForStatus(c.stateRoot, id, ['running'], { timeoutMs: 30000 });
+    fs.appendFileSync(hb, 'I0923 http KEEPALIVE ping\n');
+    // The first write may finish a poll already in flight when we appended.
+    // The second guarantees a full poll with the keepalive present.
+    let previous = readRunRecord(c.stateRoot, id).updated_at;
+    for (let i = 0; i < 2; i++) {
+      const quiet = await waitFor(() => {
+        const rec = readRunRecord(c.stateRoot, id);
+        return rec?.updated_at && rec.updated_at !== previous ? rec : null;
+      }, { timeoutMs: 15000, what: 'monitor poll after keepalive' });
+      assert.notEqual(quiet.last_activity_signal, 'cli-log', 'a keepalive line is not activity');
+      previous = quiet.updated_at;
     }
-    return readRunRecord(c.stateRoot, id);
-  })();
-  assert.equal(rec.last_activity_signal, 'cli-log');
+    fs.appendFileSync(hb, 'I0923 model_resolver.go Resolving model x\n');
+    const rec = await waitFor(() => {
+      const current = readRunRecord(c.stateRoot, id);
+      return current?.last_activity_signal === 'cli-log' ? current : null;
+    }, { timeoutMs: 30000, what: 'model activity in the heartbeat log' });
+    assert.equal(rec.last_activity_signal, 'cli-log');
+  } finally {
+    fs.writeFileSync(release, '');
+  }
   await waitForStatus(c.stateRoot, id, ['completed', 'failed'], { timeoutMs: 60000 });
   assert.equal(readRunFile(c.stateRoot, id, 'stdout.log').trim(), '', 'the worker itself stayed silent');
 });
