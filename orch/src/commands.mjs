@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, ensureDirs, setting } from './config.mjs';
-import { paths, readRun, writeRun, listRuns, listRunIds, TERMINAL, keeperFacts } from './store.mjs';
+import { paths, readRun, writeRun, listRunIds, TERMINAL, keeperFacts } from './store.mjs';
 import { getAdapter, PUBLIC_ADAPTERS } from './adapters/index.mjs';
 import { assertModelPermitted } from './models.mjs';
 import { OrchError } from './errors.mjs';
@@ -1478,10 +1478,7 @@ function safeAdapter(name) {
 function req(args, name) {
   const v = args[name];
   if (v === undefined || v === null || v === '' || v === true) {
-    throw new OrchError(
-      `usage: orch run --cli <adapter> --model <id> --dir <worktree> --handoff <file>`,
-      'missing-arg',
-    );
+    throw new OrchError(`--${name} is required`, 'missing-arg');
   }
   return Array.isArray(v) ? v[v.length - 1] : v;
 }

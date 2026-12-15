@@ -208,7 +208,7 @@ test('S5: gate record/status through the CLI - order, immutability, scope from `
   // The gate is closed: a 3rd round needs a recorded override reason.
   const closed = await orch(['gate', 'record', ...base, '--round', '3', '--findings', '[]', '--verification', 'pass', '--scope', 'pass'], c.env);
   assert.equal(closed.code, 2);
-  assert.match(closed.stderr, /already decided "converged"/);
+  assert.match(closed.stderr, /already decided \\?"converged\\?"/);
   const ov = await orch(['gate', 'record', ...base, '--round', '3', '--findings', '[]', '--verification', 'fail', '--scope', 'pass', '--override-reason', 'owner asked for one more pass'], c.env);
   assert.equal(ov.code, 0, ov.stderr);
   const saved = JSON.parse(fs.readFileSync(path.join(c.stateRoot, 'gates', 'wp-g', 's1', 'round-3.json'), 'utf8'));

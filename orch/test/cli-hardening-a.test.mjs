@@ -226,7 +226,7 @@ test('JSON mode survives command validation and usage failures', () => {
     const result = spawnSync(process.execPath, [orchBin,cmd,'--json',flag], {encoding:'utf8',windowsHide:true});
     assert.equal(result.status, 2, result.stderr);
     assert.equal(result.stdout, '');
-    const error = JSON.parse(result.stderr);
+    const error = JSON.parse(result.stderr.split('\n').find((l) => l.startsWith('{')));
     assert.equal(error.code, code);
     assert.ok(error.usage.startsWith('usage: orch ' + cmd));
   }

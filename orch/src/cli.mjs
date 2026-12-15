@@ -28,8 +28,6 @@ import { cmdUsage } from './usage.mjs';
 import { cmdQuota } from './quota.mjs';
 import { cmdModelrouter } from './catalog.mjs';
 import { cmdSetup } from './setup.mjs';
-import { cmdEnqueue, cmdForeman } from './foreman/commands.mjs';
-import { cmdGui } from './gui/commands.mjs';
 import { cmdSessionBrief } from './session-brief.mjs';
 import { cmdResume } from './resume.mjs';
 import {
@@ -89,7 +87,7 @@ export function parseArgs(argv) {
 /** Commands `runCommand` knows. `mcp` is not one of them: it is a server, started by bin/orch.mjs. */
 export const COMMANDS = [
   'run', 'status', 'result', 'log', 'cancel', 'list', 'wait-lane', 'monitor', 'gc',
-  ''claim'', ''release'', ''claims'', ''worktree'', ''scope'', ''review'', ''gate'', ''gate-mode'', ''record'', ''pick'', ''adopt'', ''cleanup'', ''finish'', ''maintain'', ''usage'', ''quota'', ''modelrouter'', ''setup'', ''enqueue'', ''foreman'', ''gui'', ''eval'', ''session-brief'', ''resume'',
+  'claim', 'release', 'claims', 'worktree', 'scope', 'review', 'gate', 'gate-mode', 'record', 'pick', 'adopt', 'cleanup', 'finish', 'maintain', 'usage', 'quota', 'modelrouter', 'setup', 'enqueue', 'foreman', 'gui', 'eval', 'session-brief', 'resume',
 ];
 
 /**

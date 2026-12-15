@@ -30,7 +30,7 @@ export const OPTIONS = new Set([
   'setup-timeout', 'sha', 'since', 'size', 'slice', 'snapshot', 'state', 'state-root', 'status', 'step',
   'stream', 'tag', 'tail', 'target', 'task', 'text', 'tick', 'tier', 'timeout', 'turns', 'unpin',
   'verdict', 'verification', 'wait-timeout', 'workload', 'wp', 'prompt',
- 'gates', 'author', 'author-model',]);
+ 'gates', 'author', 'author-model', 'set',]);
 
 const shared = ['json', 'state-root', 'help'];
 
@@ -192,7 +192,7 @@ export const COMMAND_SPECS = {
   finish: {
     summary: 'Finish a work package and clean up',
     usage: 'orch finish <WP> --by <holder> [--gates per-slice|package --reason <text>] [--retain <decisions.json>] [--json]',
-    accepts: [...shared, 'by', 'gates', 'reason', 'retain'],
+    accepts: [...shared, 'by', 'gates', 'reason', 'retain', 'dry-run', 'force', 'delete-branch'],
     positionals: '<WP>',
     examples: ['orch finish WP-1 --by codex --json'],
   },
@@ -292,7 +292,7 @@ export const COMMAND_SPECS = {
   'gate-mode': {
     summary: 'Print the acceptance-gate mode in force for a work package',
     usage: 'orch gate-mode <WP> [--json]',
-    accepts: [...shared],
+    accepts: [...shared, 'set', 'reason', 'by'],
     positionals: '<WP>',
     examples: ['orch gate-mode WP-1 --json'],
   },

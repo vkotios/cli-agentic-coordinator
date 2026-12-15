@@ -59,7 +59,7 @@ export function applySessionVerification(rec, post) {
   }
   rec.session_verified = sessionVerified;
 
-  let modelVerified = false;
+  let modelVerified;
   if (rec.continued_from) {
     const bound = expected?.model || rec.launch_binding?.model_actual || rec.launch_binding?.model_canonical;
     const actual = rec.model_actual;
@@ -360,16 +360,26 @@ export async function cmdResume(args, io = console, callOpts = {}) {
     }
     return spawnContinuation();
   };
-  const launch = await withWpOperation(cfg, wp, () => {
-    if (wp) requireClaim(cfg, wp, by, callOpts.expectedClaimToken);
-    if (original.role !== 'review') return withSessionKeyLock(cfg, key, underSession);
-    const rv = original.review_id && readEvidence(cfg, 'review', original.review_id)?.record;
-    if (!rv || rv.wp !== wp) fail('missing reviewer binding');
-    return withReviewLocks(cfg, rv, key, current => {
-      if (current.finished_at || ![current.run_id, ...(current.continuation_ids || [])].includes(runId)) fail('review finalized or unbound');
-      return underSession();
+  let launch;
+  try {
+    launch = await withWpOperation(cfg, wp, () => {
+      if (wp) requireClaim(cfg, wp, by, callOpts.expectedClaimToken);
+      if (original.role !== 'review') return withSessionKeyLock(cfg, key, underSession);
+      const rv = original.review_id && readEvidence(cfg, 'review', original.review_id)?.record;
+      if (!rv || rv.wp !== wp) fail('missing reviewer binding');
+      return withReviewLocks(cfg, rv, key, current => {
+        if (current.finished_at || ![current.run_id, ...(current.continuation_ids || [])].includes(runId)) fail('review finalized or unbound');
+        return underSession();
+      });
     });
-  });
+  } catch (e) {
+    // The session lock being held means a continuation of the same session is live:
+    // report that, not a raw lock file.
+    if (e instanceof OrchError && e.code === 'resource-locked' && String(e.message).includes('session:')) {
+      throw new OrchError(`resume-in-progress\n${USAGE}`, 'resume-in-progress');
+    }
+    throw e;
+  }
 
   if (launch?.id) {
     const out = {

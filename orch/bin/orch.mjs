@@ -7,6 +7,14 @@ import { assertSupportedPlatform } from '../src/platform.mjs';
 import { terminateSelf } from '../src/procs.mjs';
 import { parseArgs, runCommand, COMMANDS, commandHelp, commandIndex } from '../src/cli.mjs';
 
+// Keep the literal list in sync with CLAIMANTS in src/claims.mjs (claimant-help.test.mjs checks it).
+const CLAIMANT_LIST = '--by <claude-code|codex|opencode|vibe|copilot|muse|owner|foreman>';
+
+/** The command index, with the accepted `--by` claimants listed. */
+function indexText() {
+  return `${commandIndex()}\nClaimants: ${CLAIMANT_LIST}\n`;
+}
+
 // The parser lives in src/cli.mjs (shared with the MCP front end); re-exported for the tests.
 export { parseArgs };
 
@@ -47,12 +55,12 @@ async function main() {
   }
 
   if (!cmd) {
-    process.stdout.write(commandIndex());
+    process.stdout.write(indexText());
     return;
   }
   if (args.help) {
     if (!COMMANDS.includes(cmd) && cmd !== 'mcp') {
-      process.stderr.write(`unknown command: ${cmd}\n\n${commandIndex()}`);
+      process.stderr.write(`unknown command: ${cmd}\n\n${indexText()}`);
       process.exitCode = 2;
       return;
     }
@@ -71,7 +79,7 @@ async function main() {
     return;
   }
   if (!COMMANDS.includes(cmd)) {
-    process.stderr.write(`unknown command: ${cmd}\n\n${commandIndex()}`);
+    process.stderr.write(`unknown command: ${cmd}\n\n${indexText()}`);
     process.exitCode = 2;
     return;
   }

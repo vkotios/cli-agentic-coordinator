@@ -236,7 +236,7 @@ export async function cmdReview(args, io = console, opts = {}) {
   assertCapabilityOption(args, 'orch review --run <impl-run> --ref <commit> --reviewer <cli> --model <id> --prompt <file> --by <holder> --capability <group> --size <XS|S|M>');
   const hasRun = args.run !== undefined;
   const hasDir = args.dir !== undefined;
-  if (hasRun === hasDir) throw new OrchError('provide either --run <implementer run id> or --dir <directory>', 'missing-arg');
+  if (hasRun === hasDir) throw new OrchError('provide either --run <implementer run id> or --dir <directory>\nusage: orch review --run <id> --ref <commit> --reviewer <cli> --model <id> --prompt <file> --by <holder>', 'missing-arg');
   const hasAuthor = args.author !== undefined;
   const hasModels = args['author-model'] !== undefined;
   if (hasRun) {
