@@ -507,11 +507,13 @@ npm test
 The suite uses a fake worker and never needs a real worker CLI. It exercises real process trees,
 pipes and kill paths, so it comes in two sizes, switched by one variable:
 
-- `npm test` - the fast default: every test runs, and the process-level stress tests (lane contention,
-  keeper death, monitor kill, cancel, wait-lane, claim race, ledger concurrency) run their scenario once.
-- `npm run verify` runs typechecking, the release scan, commit checks and affected integration tests.
+- `npm test` runs the commit groups at ordinary repetition counts. Use `npm run test:full`
+  for every registered group at ordinary counts.
+- `npm run verify` runs typechecking, lint, the release scan, commit checks and affected integration tests.
   When the plan requires lifecycle stress, it then runs the same files as `npm run test:stress`.
   Use `npm run verify -- --list` to inspect the selection and registered stress files.
+  Use `npm run verify -- --delivery` to include the local gate's available security scanners
+  without rerunning commit checks. This command never pushes or reuses previous runs.
 - `npm run test:stress` - runs only the stress-bearing test files registered under `stress` in
   `orch/tools/ci-policy.json`, one file at a time, at full repetition counts (20x for most).
   It takes about 25 minutes. Run it after changing the lane, keeper, monitor, cancel or claim code.
@@ -531,8 +533,8 @@ patterns (exit 0 = clean). Outside a git work tree it falls back to walking the 
 `npm run lint` runs ESLint (`orch/eslint.config.mjs`) over `orch/` and `hooks/`. Before a push,
 `npm run gate` runs typecheck, lint, `npm test` and the release scan, then Semgrep, OSV-Scanner,
 Gitleaks (with `.gitleaks.toml`) and, on Windows, PSScriptAnalyzer when they are installed; it reports a
-missing scanner as skipped, never as passed. Lint is advisory for now: the gate shows its findings but does
-not fail on them until the existing findings are fixed. ESLint 10 needs Node 22.13 or newer. CI runs Gitleaks, OSV-Scanner and Semgrep in its `security`
+missing scanner as skipped, never as passed. Lint fails on warnings and errors.
+ESLint 10 needs Node 22.13 or newer. CI runs Gitleaks, OSV-Scanner and Semgrep in its `security`
 job, which the `CI` check requires; PSScriptAnalyzer runs only in the local gate.
 
 ## License

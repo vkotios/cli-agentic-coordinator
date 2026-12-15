@@ -251,7 +251,7 @@ export async function createPlan({ root = ROOT, base, head = 'HEAD', github = fa
         }
     }
     const changed = changedSince(root, base, head, { local: !github }), selection = selectPlan(policy, { changedFiles: changed.files, dependencies: inputDependencies(root, policy), fullReason: baselineReason ?? changed.reason });
-    return { version: 1, head: actualHead, base: changed.base, worktreeDirty: !github && git(root, ['status', '--porcelain', '--untracked-files=all']).trim() !== '', ...selection, platforms: ['linux', 'win32'], groups: policy.groups, stressFiles: policy.stress };
+    return { version: 1, head: actualHead, base: changed.base, worktreeDirty: !github && git(root, ['status', '--porcelain', '--untracked-files=all']).trim() !== '', ...selection, platforms: ['linux', 'win32', 'darwin'], groups: policy.groups, stressFiles: policy.stress };
 }
 async function main() { const args = process.argv.slice(2), value = flag => { const i = args.indexOf(flag); if (i < 0)
     return undefined; if (!args[i + 1] || args[i + 1].startsWith('--'))

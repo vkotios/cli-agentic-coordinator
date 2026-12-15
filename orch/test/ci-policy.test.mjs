@@ -8,6 +8,46 @@ import { execFileSync } from 'node:child_process';
 import { validatePolicy, selectPlan, changedSince, resolveBaseline, inputDependencies, readPolicy, testInventory, stressCallers } from '../tools/ci-plan.mjs';
 import { executeGroups, executeFiles, checkRequiredJobs } from '../tools/ci-run.mjs';
 import { profile, selection, jobsFor, identity, verifyReports, checkJobs } from '../tools/ci-hosted.mjs';
+import { verificationSteps, sourceDigest } from '../tools/ci-verify.mjs';
+import { planSteps } from '../tools/pre-push-gate.mjs';
+
+test('delivery shares the gate static checks and runs the commit inventory only through affected', () => {
+    const all = planSteps({ has: () => null });
+    const ordinary = verificationSteps(all, false);
+    assert.deepEqual(ordinary.map(s => s.name), ['typecheck', 'lint (orch)', 'lint (hooks)', 'release scan']);
+    assert.deepEqual(verificationSteps(all, true), [...ordinary, ...all.filter(s => !s.required)]);
+    const changed = { ...all.find(s => s.name === 'tests (commit stage)'), args: ['other-check'] };
+    assert.deepEqual(verificationSteps([changed], true), [changed]);
+    const manifest = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    const policy = readPolicy();
+    const files = Object.values(policy.groups).flatMap((group) => group.files);
+    for (const id of ['setup', 'usage']) {
+        const explicit = manifest.scripts['test:' + id].split(' ').filter(f => f.endsWith('.test.mjs'));
+        assert.ok(explicit.length > 0);
+        for (const file of explicit) assert.ok(files.includes('orch/' + file), file);
+    }
+});
+
+test('delivery detects modified, untracked and removed inputs even with the same HEAD', t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-inputs-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
+        '-c', 'commit.gpgsign=false', ...args], { cwd: dir, windowsHide: true });
+    git('init', '-q');
+    const file = path.join(dir, 'input');
+    fs.writeFileSync(file, 'a');
+    git('add', 'input');
+    git('commit', '-qm', 'baseline');
+    const first = sourceDigest(dir);
+    fs.writeFileSync(file, 'b');
+    const dirty = sourceDigest(dir);
+    assert.notEqual(first, dirty);
+    fs.writeFileSync(path.join(dir, 'extra'), 'c');
+    const untracked = sourceDigest(dir);
+    assert.notEqual(dirty, untracked);
+    fs.unlinkSync(file);
+    assert.notEqual(sourceDigest(dir), untracked);
+});
 const policy = () => ({ version: 1, critical: ['orch/src/keeper.mjs'], shared: ['orch/test/helpers.mjs', 'orch/package-lock.json', 'orch/tools/**', '.github/**'], ignored: ['docs/**', 'README.md'], stress: ['orch/test/native.test.mjs'], groups: { contracts: { stage: 'commit', execution: 'parallel', files: ['orch/test/unit.test.mjs'], inputs: [] }, native: { stage: 'commit', execution: 'serial', files: ['orch/test/native.test.mjs'], inputs: ['orch/src/keeper.mjs'] }, review: { stage: 'integration', execution: 'serial', files: ['orch/test/review.test.mjs'], inputs: ['orch/src/review.mjs'] }, routing: { stage: 'integration', execution: 'parallel', files: ['orch/test/routing.test.mjs'], inputs: ['orch/src/routing.mjs'] } } });
 test('inventory refuses new tests without a group instead of silently skipping them', () => { assert.throws(() => validatePolicy(policy(), ['orch/test/unit.test.mjs', 'orch/test/native.test.mjs', 'orch/test/review.test.mjs', 'orch/test/routing.test.mjs', 'orch/test/new.test.mjs']), /unclassified.*new.test/); });
 test('inventory refuses duplicate and missing registered tests', () => { const p = policy(); p.groups.review.files.push('orch/test/unit.test.mjs'); assert.throws(() => validatePolicy(p, ['orch/test/unit.test.mjs', 'orch/test/native.test.mjs', 'orch/test/review.test.mjs', 'orch/test/routing.test.mjs']), /duplicate/); assert.throws(() => validatePolicy(policy(), ['orch/test/unit.test.mjs']), /missing/); });
