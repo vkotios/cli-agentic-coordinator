@@ -11,6 +11,9 @@ import { executeGroups, runStressMode, saveResult } from './ci-run.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const platforms = PLATFORMS;
+// Bundled short shards are named with this prefix; qualify.yml's per-shard
+// timeout expression must use the same prefix (tied by a ci-policy test).
+export const BUNDLED_SHARD_PREFIX = 'short-';
 
 export function profile(event, payload) {
   if (event === 'pull_request') {
@@ -44,8 +47,8 @@ export function jobsFor(policy, plan) {
   // Keep long groups independently schedulable. Each bundled group still
   // gets its own Node invocation and result, even if an earlier group fails.
   const bundles = new Map([
-    ['guard', 'short-a'], ['adoption', 'short-a'], ['eval', 'short-a'],
-    ['usage', 'short-b'], ['adapters', 'short-b'], ['mcp', 'short-b'],
+    ['guard', BUNDLED_SHARD_PREFIX + 'a'], ['adoption', BUNDLED_SHARD_PREFIX + 'a'], ['eval', BUNDLED_SHARD_PREFIX + 'a'],
+    ['usage', BUNDLED_SHARD_PREFIX + 'b'], ['adapters', BUNDLED_SHARD_PREFIX + 'b'], ['mcp', BUNDLED_SHARD_PREFIX + 'b'],
   ]);
   const seen = new Set();
   for (const id of plan.integration) {
@@ -87,13 +90,26 @@ export function verifyReports(policy, plan, reports, env) {
       // Captured skip identities (a multiset) must account for the skipped count,
       // so a capture loss fails closed instead of passing green.
       assert.ok(Array.isArray(p.skips) && p.skips.length === c.skipped, 'Skip evidence incomplete ' + key);
+      // Per-file records must be self-consistent and sum to the phase totals.
+      const permits = platformSkips(root, p.files, context.platform);
+      const sum = { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 };
+      const collected = [];
       for (const file of p.files) {
         const pf = p.perFile?.[file];
-        assert.ok(pf?.counts && pf.counts.tests >= 1, 'No executed tests in ' + file + ' for ' + key);
-        const permitted = platformSkips(root, [file], context.platform).get(file) ?? new Set();
-        for (const name of pf.skips ?? [])
-          assert.ok(permitted.has(name), 'Unexpected skip "' + name + '" in ' + file + ' for ' + key);
+        assert.ok(pf?.counts && pf.counts.tests >= 1 && pf.code === 0, 'No executed tests in ' + file + ' for ' + key);
+        assert.ok(pf.counts.tests === pf.counts.pass + pf.counts.skipped && pf.counts.fail === 0 && pf.counts.cancelled === 0,
+          'Invalid per-file counts ' + file + ' ' + key);
+        assert.ok(Array.isArray(pf.skips) && pf.skips.length === pf.counts.skipped, 'Per-file skip evidence incomplete ' + file + ' ' + key);
+        for (const k of Object.keys(sum)) sum[k] += pf.counts[k];
+        collected.push(...pf.skips);
+        const allowed = permits.get(file) ?? new Map();
+        for (const name of pf.skips) {
+          assert.ok((allowed.get(name) ?? 0) > 0, 'Unexpected skip "' + name + '" in ' + file + ' for ' + key);
+          allowed.set(name, allowed.get(name) - 1);
+        }
       }
+      assert.deepEqual(sum, c, 'Per-file counts do not sum to phase counts ' + key);
+      assert.deepEqual(collected.sort(), [...p.skips].sort(), 'Per-file skip names do not match phase skips ' + key);
     }
   }
   if (pending.size) throw Error('Missing reports (rerun all jobs): ' + [...pending.keys()].join(', '));
@@ -109,14 +125,16 @@ async function runShard(policy, plan, env) {
   // directory so planted reports are visible as missing/failed evidence.
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
-  // Bundled short shards keep the per-group deadline so one stalled group
-  // cannot consume the whole bundle budget before the others report.
-  const deadlineMs = shard.startsWith('short-') ? Number(env.ORCH_CI_GROUP_TIMEOUT_MS ?? 20 * 60 * 1000) : undefined;
+  // Every multi-group shard gets a per-group deadline (default 20 min,
+  // ORCH_CI_GROUP_TIMEOUT_MS) so one stalled group cannot consume the whole
+  // shard budget before the remaining groups run and report.
+  const perGroupMs = Number(env.ORCH_CI_GROUP_TIMEOUT_MS ?? 20 * 60 * 1000);
   for (const group of groups) {
+    const deadlineAt = groups.length > 1 ? Date.now() + perGroupMs : undefined;
     let result;
     try {
       result = group === 'stress' ? await runStressMode(root, policy)
-        : await executeGroups(root, policy, [group], { label: group, deadlineMs });
+        : await executeGroups(root, policy, [group], { label: group, deadlineAt });
       saveResult(root, result);
     } catch (error) {
       result = { scope: group, groups: [group], stress: group === 'stress', elapsedMs: 0, code: 1, phases: [], error: String(error?.message ?? error) };

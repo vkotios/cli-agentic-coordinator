@@ -221,12 +221,13 @@ export function inputDependencies(root, policy) {
 }
 export const PLATFORMS = ['linux', 'darwin', 'win32'];
 
-/** Per file, the test names whose declaration skips on the given platform:
- * `test(name, { skip: <process.platform expression> }, ...)` and the equivalent
- * `const winTest = (name, fn) => test(name, { skip: ... }, fn)` wrapper calls.
- * Only top-level declarations count (dead code inside functions does not), and
- * only expressions that reference `process.platform` are permitted, so an
- * unconditional skip:true is an unexpected skip, not an approved one. */
+/** Per file, the test names whose declaration skips on the given platform, as a
+ * multiset (name -> permit count): `test(name, { skip: <process.platform
+ * expression> }, ...)` and the equivalent `const winTest = (name, fn) =>
+ * test(name, { skip: ... }, fn)` wrapper calls. Only direct top-level statements
+ * count — declarations inside if/try/blocks or functions never execute
+ * unconditionally — and only expressions referencing `process.platform` are
+ * permitted, so an unconditional skip:true is an unexpected skip, not a permit. */
 export function platformSkips(root = ROOT, files = [], platform = process.platform) {
     const value = (node) => {
         if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
@@ -262,48 +263,47 @@ export function platformSkips(root = ROOT, files = [], platform = process.platfo
     const permitted = new Map();
     for (const file of files) {
         const ast = ts.createSourceFile(file, fs.readFileSync(path.join(root, file), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-        const names = new Set();
+        const names = new Map();
         permitted.set(file, names);
         const testNames = new Set(['test', 'it']);
         const wrappers = new Map();
         const register = (name, expr) => {
             if (!referencesPlatform(expr)) return;
             const skipped = (() => { try { return !!value(expr); } catch { return false; } })();
-            if (skipped) names.add(name);
+            if (skipped) names.set(name, (names.get(name) ?? 0) + 1);
         };
-        const visit = (n) => {
-            if (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n)) return;
-            if (ts.isImportDeclaration(n)) {
-                const bindings = n.importClause?.namedBindings;
+        // Only direct top-level statements are declarations that unconditionally
+        // execute; nothing nested in if/try/blocks or functions is visited.
+        for (const st of ast.statements) {
+            if (ts.isImportDeclaration(st)) {
+                const bindings = st.importClause?.namedBindings;
                 if (bindings && ts.isNamedImports(bindings))
                     for (const el of bindings.elements)
                         if ((el.propertyName ?? el.name).text === 'test' || (el.propertyName ?? el.name).text === 'it') testNames.add(el.name.text);
-            } else if (ts.isVariableStatement(n)) {
-                for (const d of n.declarationList.declarations)
-                    if (ts.isIdentifier(d.name) && d.initializer && ts.isArrowFunction(d.initializer) && ts.isCallExpression(d.initializer.body) &&
-                        ts.isIdentifier(d.initializer.body.expression) && testNames.has(d.initializer.body.expression.text)) {
+            } else if (ts.isVariableStatement(st) && (st.declarationList.flags & ts.NodeFlags.Const)) {
+                for (const d of st.declarationList.declarations)
+                    if (ts.isIdentifier(d.name) && d.initializer && ts.isArrowFunction(d.initializer) && ts.isCallExpression(d.initializer.body)) {
                         const call = d.initializer.body, params = d.initializer.parameters;
                         const opts = call.arguments.find(a => ts.isObjectLiteralExpression(a));
                         const firstParam = params[0]?.name, firstArg = call.arguments[0];
-                        if (params.length >= 2 && ts.isIdentifier(firstParam) && ts.isIdentifier(firstArg) &&
+                        if (ts.isIdentifier(call.expression) && testNames.has(call.expression.text) &&
+                            params.length >= 2 && ts.isIdentifier(firstParam) && ts.isIdentifier(firstArg) &&
                             firstArg.text === firstParam.text && opts) {
                             const prop = skipPropOf(opts);
                             if (prop) wrappers.set(d.name.text, prop.initializer);
                         }
                     }
-            } else if (ts.isExpressionStatement(n) && ts.isCallExpression(n.expression)) {
-                const call = n.expression, callee = call.expression, firstArg = call.arguments[0];
-                if (ts.isIdentifier(callee) && testNames.has(callee.text) && call.arguments.length >= 2 && ts.isStringLiteral(firstArg) &&
-                    ts.isObjectLiteralExpression(call.arguments[1])) {
+            } else if (ts.isExpressionStatement(st) && ts.isCallExpression(st.expression)) {
+                const call = st.expression, callee = call.expression, firstArg = call.arguments[0];
+                if (ts.isIdentifier(callee) && testNames.has(callee.text) && call.arguments.length >= 2 &&
+                    ts.isStringLiteral(firstArg) && ts.isObjectLiteralExpression(call.arguments[1])) {
                     const prop = skipPropOf(call.arguments[1]);
                     if (prop) register(firstArg.text, prop.initializer);
                 } else if (ts.isIdentifier(callee) && wrappers.has(callee.text) && ts.isStringLiteral(firstArg)) {
                     register(firstArg.text, wrappers.get(callee.text));
                 }
             }
-            ts.forEachChild(n, visit);
-        };
-        for (const st of ast.statements) visit(st);
+        }
     }
     return permitted;
 }
