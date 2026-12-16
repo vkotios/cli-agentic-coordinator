@@ -542,6 +542,16 @@ test('bundled shard timeouts are derived from member count and the per-group cap
   }
 });
 
+test('workflow expressions use only GitHub Actions operators (no ?? nullish coalescing)', () => {
+  for (const file of ['test.yml', 'qualify.yml']) {
+    const wf = fs.readFileSync(new URL('../../.github/workflows/' + file, import.meta.url), 'utf8');
+    assert.doesNotMatch(wf, /\?\?/, file + ' must not use ?? (unsupported in workflow expressions)');
+  }
+  const osWf = fs.readFileSync(new URL('../../.github/workflows/qualify.yml', import.meta.url), 'utf8');
+  assert.equal((osWf.match(/fromJSON\(inputs\.shard_timeouts\)\[matrix\.shard\] \|\| 20/g) || []).length, 2,
+    'both shard timeout expressions fall back with ||');
+});
+
 test('executeGroups captures skip names end to end with per-file attribution and count reconciliation', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-skips-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
