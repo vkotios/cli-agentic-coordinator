@@ -242,10 +242,18 @@ export function declaredTests(root = ROOT, files = [], platform = process.platfo
         if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken)
             return !value(node.operand, plat);
         if (ts.isBinaryExpression(node)) {
-            const l = value(node.left, plat), r = value(node.right, plat);
-            if (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken || node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken) return l === r;
-            if (node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken || node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken) return l !== r;
-            if (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return l ? value(node.right, plat) : l;
+            if (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken || node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken)
+                return value(node.left, plat) === value(node.right, plat);
+            if (node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken || node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken)
+                return value(node.left, plat) !== value(node.right, plat);
+            if (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+                const l = value(node.left, plat);
+                return l ? value(node.right, plat) : l;
+            }
+            if (node.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+                const l = value(node.left, plat);
+                return l ? l : value(node.right, plat);
+            }
         }
         if (ts.isConditionalExpression(node)) return value(node.condition, plat) ? value(node.whenTrue, plat) : value(node.whenFalse, plat);
         if (ts.isPropertyAccessExpression(node) && node.name.text === 'platform' && ts.isIdentifier(node.expression) && node.expression.text === 'process')
@@ -269,13 +277,22 @@ export function declaredTests(root = ROOT, files = [], platform = process.platfo
     for (const file of files) {
         const ast = ts.createSourceFile(file, fs.readFileSync(path.join(root, file), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
         const run = new Map(), skip = new Map();
-        declared.set(file, { run, skip });
+        let dynamic = 0;
+        declared.set(file, { run, skip, dynamic: () => dynamic });
         const bump = (map, name) => map.set(name, (map.get(name) ?? 0) + 1);
         const testNames = new Set(['test', 'it']);
         const wrappers = new Map();
-        const register = (name, expr) => {
-            if (!expr) { bump(run, name); return; }
-            if (!referencesPlatform(expr)) { bump(run, name); return; }
+        // Enclosing if-conditions gate whether a nested registration runs on the
+        // reporting platform; { node, negate } pairs, evaluated per platform.
+        const gate = (conds, plat) => conds.every(c => {
+            if (!referencesPlatform(c.node)) return true;
+            try { const v = !!value(c.node, plat); return c.negate ? !v : v; } catch { return true; }
+        });
+        const register = (nameExpr, expr, conds) => {
+            if (!gate(conds, platform)) return;
+            if (!ts.isStringLiteral(nameExpr)) { dynamic++; return; }
+            const name = nameExpr.text;
+            if (!expr || !referencesPlatform(expr)) { bump(run, name); return; }
             let onPlatform = false, elsewhere = false, evaluable = true;
             for (const plat of PLATFORMS) {
                 let v = false;
@@ -288,40 +305,54 @@ export function declaredTests(root = ROOT, files = [], platform = process.platfo
             if (evaluable && onPlatform && elsewhere) bump(skip, name);
             else bump(run, name);
         };
-        // Only direct top-level statements are declarations that unconditionally
-        // execute; nothing nested in if/try/blocks or functions is visited.
-        for (const st of ast.statements) {
-            if (ts.isImportDeclaration(st)) {
-                const bindings = st.importClause?.namedBindings;
+        const visit = (n, conds) => {
+            if (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n)) return;
+            if (ts.isImportDeclaration(n)) {
+                const bindings = n.importClause?.namedBindings;
                 if (bindings && ts.isNamedImports(bindings))
                     for (const el of bindings.elements)
                         if ((el.propertyName ?? el.name).text === 'test' || (el.propertyName ?? el.name).text === 'it') testNames.add(el.name.text);
-            } else if (ts.isVariableStatement(st) && (st.declarationList.flags & ts.NodeFlags.Const)) {
-                for (const d of st.declarationList.declarations)
+                return;
+            }
+            if (ts.isVariableStatement(n) && (n.declarationList.flags & ts.NodeFlags.Const)) {
+                for (const d of n.declarationList.declarations)
                     if (ts.isIdentifier(d.name) && d.initializer && ts.isArrowFunction(d.initializer) && ts.isCallExpression(d.initializer.body)) {
                         const call = d.initializer.body, params = d.initializer.parameters;
                         const opts = call.arguments.find(a => ts.isObjectLiteralExpression(a));
-                        const firstParam = params[0]?.name, firstArg = call.arguments[0];
+                        const firstParam = params[0]?.name, firstArg = call.arguments[0], bodyParam = params[1]?.name;
+                        // The wrapper must forward the test body verbatim as the
+                        // inner call's callback; a body-discarding wrapper is not a
+                        // legitimate declaration source.
                         if (ts.isIdentifier(call.expression) && testNames.has(call.expression.text) &&
-                            params.length >= 2 && ts.isIdentifier(firstParam) && ts.isIdentifier(firstArg) &&
-                            firstArg.text === firstParam.text && opts) {
+                            params.length >= 2 && ts.isIdentifier(firstParam) && ts.isIdentifier(firstArg) && ts.isIdentifier(bodyParam) &&
+                            firstArg.text === firstParam.text && opts &&
+                            call.arguments.slice(2).some(a => ts.isIdentifier(a) && a.text === bodyParam.text)) {
                             const prop = skipPropOf(opts);
                             if (prop) wrappers.set(d.name.text, prop.initializer);
                         }
                     }
-            } else if (ts.isExpressionStatement(st) && ts.isCallExpression(st.expression)) {
-                const call = st.expression, callee = call.expression, firstArg = call.arguments[0];
-                if (ts.isIdentifier(callee) && testNames.has(callee.text) && call.arguments.length >= 2 &&
-                    ts.isStringLiteral(firstArg) && ts.isObjectLiteralExpression(call.arguments[1])) {
-                    const prop = skipPropOf(call.arguments[1]);
-                    register(firstArg.text, prop ? prop.initializer : null);
-                } else if (ts.isIdentifier(callee) && wrappers.has(callee.text) && ts.isStringLiteral(firstArg)) {
-                    register(firstArg.text, wrappers.get(callee.text));
-                } else if (ts.isIdentifier(callee) && testNames.has(callee.text) && ts.isStringLiteral(firstArg)) {
-                    register(firstArg.text, null);
+                return;
+            }
+            if (ts.isIfStatement(n)) {
+                visit(n.thenStatement, [...conds, { node: n.expression, negate: false }]);
+                if (n.elseStatement) visit(n.elseStatement, [...conds, { node: n.expression, negate: true }]);
+                return;
+            }
+            if (ts.isCallExpression(n) && ts.isIdentifier(n.expression)) {
+                const callee = n.expression, firstArg = n.arguments[0];
+                if (testNames.has(callee.text) && firstArg) {
+                    const opts = n.arguments.length >= 2 && ts.isObjectLiteralExpression(n.arguments[1]) ? n.arguments[1] : null;
+                    const prop = opts ? skipPropOf(opts) : null;
+                    register(firstArg, prop ? prop.initializer : null, conds);
+                } else if (wrappers.has(callee.text) && firstArg) {
+                    register(firstArg, wrappers.get(callee.text), conds);
                 }
             }
-        }
+            ts.forEachChild(n, c => visit(c, conds));
+        };
+        // The whole module scope is walked (loops, ifs, blocks) except function
+        // bodies, so conditionally or dynamically registered tests are inventoried.
+        for (const st of ast.statements) visit(st, []);
     }
     return declared;
 }

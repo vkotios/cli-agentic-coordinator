@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readPolicy, testInventory, validatePolicy, sourceInventory, createPlan } from './ci-plan.mjs';
@@ -35,8 +36,7 @@ export function createSpecParser() {
         finish() { if (buf) line(buf); buf = ''; return { counts, skips, names, duplicateSummary }; },
     };
 }
-let specFileCounter = 0;
-function runOneTestFile(root, file, stress, quiet, killers, deadline) {
+function runOneTestFile(root, file, stress, quiet, killers, deadline, specDir) {
     return new Promise(resolve => {
         /** @type {NodeJS.ProcessEnv} */
         const env = { ...process.env, FORCE_COLOR: '0', NODE_DISABLE_COLORS: '1', ORCH_TEST_REPS: stress ? 'stress' : '1' };
@@ -45,9 +45,10 @@ function runOneTestFile(root, file, stress, quiet, killers, deadline) {
                 delete env[key];
         // A nested runner must start a new test process, not inherit Node's IPC test context.
         delete env.NODE_TEST_CONTEXT;
-        // Reporter output goes to a dedicated file, so test-controlled stdout/
-        // stderr can never forge or corrupt the counts and names used as evidence.
-        const specFile = path.join(os.tmpdir(), `orch-spec-${process.pid}-${specFileCounter++}.out`);
+        // Reporter output goes to a dedicated file inside a private per-batch
+        // directory (0700, random name), so test-controlled stdout/stderr can
+        // never forge the evidence and no predictable path can be symlinked.
+        const specFile = path.join(specDir, randomUUID() + '.out');
         const args = ['--test', '--test-concurrency=1', '--test-force-exit', '--test-timeout=1800000', '--test-reporter=spec', '--test-reporter-destination=' + specFile, path.join(root, file)], started = Date.now();
         let launchError = null, timedOut = false, settled = false;
         const child = spawn(process.execPath, args, { cwd: path.join(root, 'orch'), env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
@@ -75,11 +76,21 @@ function runOneTestFile(root, file, stress, quiet, killers, deadline) {
             killers.delete(onDeadline);
             let parsed = { counts: {}, skips: [], names: [], duplicateSummary: false };
             try {
-                let content = fs.readFileSync(specFile, 'utf8');
-                if (content.length > 32 * 1024 * 1024) content = content.slice(-32 * 1024 * 1024);
-                const parser = createSpecParser();
-                parser.push(content);
-                parsed = parser.finish();
+                // Stat first and read only the last 32 MB via an offset, so a
+                // huge reporter file cannot OOM the parent.
+                const CAP = 32 * 1024 * 1024;
+                const size = fs.statSync(specFile).size;
+                const fd = fs.openSync(specFile, 'r');
+                try {
+                    const start = Math.max(0, size - CAP);
+                    const buf = Buffer.alloc(size - start);
+                    fs.readSync(fd, buf, 0, buf.length, start);
+                    const parser = createSpecParser();
+                    parser.push(buf.toString('utf8'));
+                    parsed = parser.finish();
+                } finally {
+                    fs.closeSync(fd);
+                }
             } catch { /* missing reporter file: counts stay null and the file fails */ } finally {
                 try { fs.rmSync(specFile, { force: true }); } catch { /* best effort */ }
             }
@@ -101,16 +112,18 @@ function runTests(root, files, concurrency, stress, quiet, deadlineAt) {
     if (deadlineAt !== undefined && !deadline.fired)
         timer = setTimeout(() => { deadline.fired = true; for (const kill of [...killers]) kill(); }, deadlineAt - started);
     installSignalHandlers(killers);
+    const specDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-spec-'));
     return (async () => {
         /** @type {{ file: string, elapsedMs: number, code: number, signal?: string, counts: Record<string, number | null>, skips: string[], names: string[], timedOut?: boolean, error?: string }[]} */
         const results = [];
         let next = 0;
-        const worker = async () => { while (!deadline.fired && next < files.length) { const file = files[next++]; results.push(await runOneTestFile(root, file, stress, quiet, killers, deadline)); } };
+        const worker = async () => { while (!deadline.fired && next < files.length) { const file = files[next++]; results.push(await runOneTestFile(root, file, stress, quiet, killers, deadline, specDir)); } };
         try {
             await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, files.length)) }, () => worker()));
         } finally {
             if (timer) clearTimeout(timer);
             removeSignalHandlers();
+            try { fs.rmSync(specDir, { recursive: true, force: true }); } catch { /* best effort */ }
         }
         // Files never started still appear in the evidence as timed out, so the
         // phase inventory accounts for every file and the gate fails closed.
@@ -135,13 +148,14 @@ function runTests(root, files, concurrency, stress, quiet, deadlineAt) {
 const signalHandlers = new Map();
 function installSignalHandlers(killers) {
     if (signalHandlers.size) return;
-    const handler = sig => {
-        for (const kill of [...killers]) kill();
-        process.exit(sig === 'SIGINT' ? 130 : 143);
-    };
-    signalHandlers.set('SIGINT', handler);
-    process.on('SIGINT', handler);
-    process.on('SIGTERM', handler);
+    for (const sig of ['SIGINT', 'SIGTERM']) {
+        const handler = () => {
+            for (const kill of [...killers]) kill();
+            process.exit(sig === 'SIGINT' ? 130 : 143);
+        };
+        signalHandlers.set(sig, handler);
+        process.on(sig, handler);
+    }
 }
 function removeSignalHandlers() {
     for (const [sig, handler] of signalHandlers) process.off(sig, handler);

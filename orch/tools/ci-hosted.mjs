@@ -36,6 +36,16 @@ export function selection(plan, mode, pr) {
   };
 }
 
+/** Absolute deadline for one group: the per-group cap, bounded by the remaining
+ * shard budget; stress uses the whole remaining budget (its job allows 90 min).
+ * An exhausted shard budget yields a deadline in the past, so every queued file
+ * is recorded as timed out and evidence is still written. */
+export function groupDeadlineAt(now, shardDeadline, perGroupMs, stress) {
+  const remaining = shardDeadline - now;
+  if (remaining <= 0) return now;
+  return stress ? shardDeadline : now + Math.min(perGroupMs, remaining);
+}
+
 export function jobsFor(policy, plan) {
   const groups = Object.keys(policy.groups);
   const commit = groups.filter(id => policy.groups[id].stage === 'commit');
@@ -97,6 +107,7 @@ export function verifyReports(policy, plan, reports, env) {
         assert.ok(pf.counts.tests === pf.counts.pass + pf.counts.skipped && pf.counts.fail === 0 && pf.counts.cancelled === 0,
           'Invalid per-file counts ' + file + ' ' + key);
         assert.ok(Array.isArray(pf.skips) && pf.skips.length === pf.counts.skipped, 'Per-file skip evidence incomplete ' + file + ' ' + key);
+        assert.ok(Array.isArray(pf.names) && pf.names.length === pf.counts.pass, 'Per-file pass names incomplete ' + file + ' ' + key);
         for (const k of Object.keys(sum)) sum[k] += pf.counts[k];
         collected.push(...pf.skips);
         const allowed = permits.get(file) ?? new Map();
@@ -105,11 +116,17 @@ export function verifyReports(policy, plan, reports, env) {
           allowed.set(name, allowed.get(name) - 1);
         }
         // Every declared test that must run on this platform must appear in the
-        // captured executed names; a file that silently lost coverage fails.
+        // captured executed names, and the pass count must also cover dynamically
+        // registered (non-literal-named) declarations; lost coverage fails.
         const captured = new Map();
-        for (const n of pf.names ?? []) captured.set(n, (captured.get(n) ?? 0) + 1);
-        for (const [name, count] of declared.get(file)?.run ?? [])
+        for (const n of pf.names) captured.set(n, (captured.get(n) ?? 0) + 1);
+        let runTotal = 0;
+        for (const [name, count] of declared.get(file)?.run ?? []) {
+          runTotal += count;
           assert.ok((captured.get(name) ?? 0) >= count, 'Missing declared test "' + name + '" in ' + file + ' for ' + key);
+        }
+        assert.ok(pf.counts.pass >= runTotal + (declared.get(file)?.dynamic() ?? 0),
+          'Fewer executed tests than declared in ' + file + ' for ' + key);
       }
       assert.deepEqual(sum, c, 'Per-file counts do not sum to phase counts ' + key);
       assert.deepEqual(collected.sort(), [...p.skips].sort(), 'Per-file skip names do not match phase skips ' + key);
@@ -128,23 +145,35 @@ async function runShard(policy, plan, env) {
   // directory so planted reports are visible as missing/failed evidence.
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
-  // The tracked tree must stay intact while groups execute: a modification
-  // between groups (e.g. by a dependency install script or code under test)
-  // fails the shard instead of letting evidence be produced from a tampered tree.
-  const assertCleanTree = where => {
-    const dirty = execFileSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: root, encoding: 'utf8' });
-    assert.ok(!dirty.trim(), 'Tracked files changed ' + where + ': ' + dirty.split('\n')[0]);
+  // The tree must stay intact while groups execute: tracked or untracked
+  // (non-ignored) modifications, skip-worktree/assume-unchanged bits, or a
+  // changed installed-dependency lock between groups fails the shard instead of
+  // letting evidence be produced from a tampered tree.
+  const depsFingerprint = () => {
+    const hash = createHash('sha256');
+    for (const f of ['orch/node_modules/.package-lock.json', 'orch/node_modules/typescript/package.json'])
+      try { hash.update(fs.readFileSync(path.join(root, f))); } catch { hash.update('missing:' + f); }
+    return hash.digest('hex');
   };
+  const assertCleanTree = where => {
+    const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' });
+    assert.ok(!dirty.trim(), 'Worktree changed ' + where + ': ' + dirty.split('\n')[0]);
+    const bits = execFileSync('git', ['ls-files', '-v'], { cwd: root, encoding: 'utf8' });
+    const masked = bits.split('\n').find(l => /^[a-z] /.test(l));
+    assert.ok(!masked, 'skip-worktree/assume-unchanged bit set ' + where + ': ' + masked);
+    assert.equal(depsFingerprint(), deps0, 'Installed dependencies changed ' + where);
+  };
+  const deps0 = depsFingerprint();
   assertCleanTree('before the first group');
-  // Every group gets a deadline (default 20 min per group, ORCH_CI_GROUP_TIMEOUT_MS),
-  // capped by the shard job budget (ORCH_CI_JOB_TIMEOUT_MIN, default 45) minus a
-  // setup/upload buffer, so a stalled group is killed and reported instead of
-  // hanging the shard with no evidence.
+  // One absolute shard deadline from the job budget (ORCH_CI_JOB_TIMEOUT_MIN,
+  // default 45) minus a setup/upload buffer; each group gets the per-group cap
+  // (ORCH_CI_GROUP_TIMEOUT_MS, default 20 min) bounded by the remaining budget,
+  // so a stalled group is killed and reported instead of hanging the shard.
   const perGroupMs = Number(env.ORCH_CI_GROUP_TIMEOUT_MS ?? 20 * 60 * 1000);
-  const jobBudgetMs = Math.max(60000, Number(env.ORCH_CI_JOB_TIMEOUT_MIN ?? 45) * 60000 - 300000);
+  const shardDeadline = Date.now() + Math.max(60000, Number(env.ORCH_CI_JOB_TIMEOUT_MIN ?? 45) * 60000 - 300000);
   const reports = [];
   for (const group of groups) {
-    const deadlineAt = Date.now() + Math.min(perGroupMs, jobBudgetMs);
+    const deadlineAt = groupDeadlineAt(Date.now(), shardDeadline, perGroupMs, group === 'stress');
     let result;
     try {
       result = group === 'stress' ? await runStressMode(root, policy, { deadlineAt })
@@ -166,13 +195,56 @@ async function runShard(policy, plan, env) {
   // group's report; a failed write fails the shard instead of being skipped.
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
+  const digest = createHash('sha256');
   for (const report of reports) {
+    const bytes = Buffer.from(JSON.stringify(report));
     try {
-      fs.writeFileSync(path.join(dir, report.group + '.json'), JSON.stringify(report), { flag: 'wx' });
+      fs.writeFileSync(path.join(dir, report.group + '.json'), bytes, { flag: 'wx' });
+      // Re-read immediately: anything that rewrote the file in-process is caught.
+      assert.ok(fs.readFileSync(path.join(dir, report.group + '.json')).equals(bytes), 'Evidence rewritten after write for ' + report.group);
+      digest.update(bytes);
     } catch (error) {
       console.error('Evidence write failed for ' + report.group + ': ' + (error?.message ?? error));
       process.exitCode = 1;
     }
+  }
+  // Contain leftover detached descendants of the test children before the
+  // upload step reads the evidence; survivors that cannot be reaped fail the shard.
+  reapDescendants();
+  if (env.GITHUB_OUTPUT) fs.appendFileSync(env.GITHUB_OUTPUT, 'evidence_digest=' + digest.digest('hex') + '\n');
+  console.log('EVIDENCE_DIGEST ' + digest.digest('hex'));
+}
+// Best-effort kill of any surviving descendant processes of this runner.
+function reapDescendants() {
+  try {
+    let rows = [];
+    if (process.platform === 'win32') {
+      const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress"], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+      rows = (JSON.parse(out) || []).map(r => [Number(r.ProcessId), Number(r.ParentProcessId)]);
+    } else {
+      const out = execFileSync('ps', ['-eo', 'pid=,ppid='], { encoding: 'utf8', timeout: 15000 });
+      rows = out.trim().split('\n').map(l => l.trim().split(/\s+/).map(Number));
+    }
+    const children = new Map();
+    for (const [pid, ppid] of rows) {
+      if (!children.has(ppid)) children.set(ppid, []);
+      children.get(ppid).push(pid);
+    }
+    const mine = [];
+    const walk = pid => { for (const c of children.get(pid) ?? []) { mine.push(c); walk(c); } };
+    walk(process.pid);
+    for (const pid of mine) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+    if (mine.length) {
+      if (process.platform !== 'win32') execFileSync('sleep', ['1'], { timeout: 5000 });
+      else execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep 1'], { timeout: 5000, windowsHide: true });
+      const alive = mine.filter(pid => { try { process.kill(pid, 0); return true; } catch { return false; } });
+      assert.ok(!alive.length, 'Detached test descendants survived: ' + alive.join(','));
+    }
+  } catch (error) {
+    console.error('Descendant reaping skipped: ' + (error?.message ?? error));
   }
 }
 
