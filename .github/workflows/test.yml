@@ -15,10 +15,6 @@ on:
         default: full
         type: choice
         options: [fast, full, stress]
-      windows_benchmark:
-        description: "Also measure Windows fixture and process timings"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -77,7 +73,6 @@ jobs:
       plan: ${{ needs.plan.outputs.plan }}
       shards: ${{ needs.plan.outputs.shards }}
       shard_timeouts: ${{ needs.plan.outputs.shard_timeouts }}
-      benchmark: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_benchmark == true }}
 
   security:
     # Secret, dependency and static-analysis scans. Runs for every event except
