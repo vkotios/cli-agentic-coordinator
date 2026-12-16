@@ -219,9 +219,14 @@ export function inputDependencies(root, policy) {
     }
     return out;
 }
-/** Test names whose `test(name, { skip: ... })` declaration skips on the given
- * platform. Only statically evaluable `process.platform` comparisons count;
- * anything else is treated as not permitted, so an unexpected skip fails the gate. */
+export const PLATFORMS = ['linux', 'darwin', 'win32'];
+
+/** Per file, the test names whose declaration skips on the given platform:
+ * `test(name, { skip: <process.platform expression> }, ...)` and the equivalent
+ * `const winTest = (name, fn) => test(name, { skip: ... }, fn)` wrapper calls.
+ * Only top-level declarations count (dead code inside functions does not), and
+ * only expressions that reference `process.platform` are permitted, so an
+ * unconditional skip:true is an unexpected skip, not an approved one. */
 export function platformSkips(root = ROOT, files = [], platform = process.platform) {
     const value = (node) => {
         if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
@@ -244,21 +249,61 @@ export function platformSkips(root = ROOT, files = [], platform = process.platfo
             return node.expression.expression.elements.some(e => value(e) === value(node.arguments[0]));
         throw Error('unevaluable skip expression');
     };
-    const permitted = new Set();
+    const referencesPlatform = (node) => {
+        let found = false;
+        const w = n => {
+            if (ts.isPropertyAccessExpression(n) && n.name.text === 'platform' && ts.isIdentifier(n.expression) && n.expression.text === 'process') found = true;
+            ts.forEachChild(n, w);
+        };
+        w(node);
+        return found;
+    };
+    const skipPropOf = obj => obj.properties.find(p => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === 'skip');
+    const permitted = new Map();
     for (const file of files) {
         const ast = ts.createSourceFile(file, fs.readFileSync(path.join(root, file), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-        const walk = (n) => {
-            if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && (n.expression.text === 'test' || n.expression.text === 'it') &&
-                n.arguments.length >= 2 && ts.isStringLiteral(n.arguments[0]) && ts.isObjectLiteralExpression(n.arguments[1])) {
-                for (const prop of n.arguments[1].properties)
-                    if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name) && prop.name.text === 'skip') {
-                        const skipped = (() => { try { return !!value(prop.initializer); } catch { return false; } })();
-                        if (skipped) permitted.add(n.arguments[0].text);
-                    }
-            }
-            ts.forEachChild(n, walk);
+        const names = new Set();
+        permitted.set(file, names);
+        const testNames = new Set(['test', 'it']);
+        const wrappers = new Map();
+        const register = (name, expr) => {
+            if (!referencesPlatform(expr)) return;
+            const skipped = (() => { try { return !!value(expr); } catch { return false; } })();
+            if (skipped) names.add(name);
         };
-        walk(ast);
+        const visit = (n) => {
+            if (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n)) return;
+            if (ts.isImportDeclaration(n)) {
+                const bindings = n.importClause?.namedBindings;
+                if (bindings && ts.isNamedImports(bindings))
+                    for (const el of bindings.elements)
+                        if ((el.propertyName ?? el.name).text === 'test' || (el.propertyName ?? el.name).text === 'it') testNames.add(el.name.text);
+            } else if (ts.isVariableStatement(n)) {
+                for (const d of n.declarationList.declarations)
+                    if (ts.isIdentifier(d.name) && d.initializer && ts.isArrowFunction(d.initializer) && ts.isCallExpression(d.initializer.body) &&
+                        ts.isIdentifier(d.initializer.body.expression) && testNames.has(d.initializer.body.expression.text)) {
+                        const call = d.initializer.body, params = d.initializer.parameters;
+                        const opts = call.arguments.find(a => ts.isObjectLiteralExpression(a));
+                        const firstParam = params[0]?.name, firstArg = call.arguments[0];
+                        if (params.length >= 2 && ts.isIdentifier(firstParam) && ts.isIdentifier(firstArg) &&
+                            firstArg.text === firstParam.text && opts) {
+                            const prop = skipPropOf(opts);
+                            if (prop) wrappers.set(d.name.text, prop.initializer);
+                        }
+                    }
+            } else if (ts.isExpressionStatement(n) && ts.isCallExpression(n.expression)) {
+                const call = n.expression, callee = call.expression, firstArg = call.arguments[0];
+                if (ts.isIdentifier(callee) && testNames.has(callee.text) && call.arguments.length >= 2 && ts.isStringLiteral(firstArg) &&
+                    ts.isObjectLiteralExpression(call.arguments[1])) {
+                    const prop = skipPropOf(call.arguments[1]);
+                    if (prop) register(firstArg.text, prop.initializer);
+                } else if (ts.isIdentifier(callee) && wrappers.has(callee.text) && ts.isStringLiteral(firstArg)) {
+                    register(firstArg.text, wrappers.get(callee.text));
+                }
+            }
+            ts.forEachChild(n, visit);
+        };
+        for (const st of ast.statements) visit(st);
     }
     return permitted;
 }
@@ -298,7 +343,7 @@ export async function createPlan({ root = ROOT, base, head = 'HEAD', github = fa
         }
     }
     const changed = changedSince(root, base, head, { local: !github }), selection = selectPlan(policy, { changedFiles: changed.files, dependencies: inputDependencies(root, policy), fullReason: baselineReason ?? changed.reason });
-    return { version: 1, head: actualHead, base: changed.base, worktreeDirty: !github && git(root, ['status', '--porcelain', '--untracked-files=all']).trim() !== '', ...selection, platforms: ['linux', 'win32', 'darwin'], groups: policy.groups, stressFiles: policy.stress };
+    return { version: 1, head: actualHead, base: changed.base, worktreeDirty: !github && git(root, ['status', '--porcelain', '--untracked-files=all']).trim() !== '', ...selection, platforms: [...PLATFORMS], groups: policy.groups, stressFiles: policy.stress };
 }
 async function main() { const args = process.argv.slice(2), value = flag => { const i = args.indexOf(flag); if (i < 0)
     return undefined; if (!args[i + 1] || args[i + 1].startsWith('--'))

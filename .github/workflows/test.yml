@@ -49,7 +49,9 @@ jobs:
           node-version-file: orch/package.json
           cache: npm
           cache-dependency-path: orch/package-lock.json
-      - run: npm ci
+      # No install scripts: this job holds GITHUB_TOKEN for the planner, so
+      # PR-controlled dependency scripts must not run here.
+      - run: npm ci --ignore-scripts
         working-directory: orch
       - id: plan
         run: node orch/tools/ci-hosted.mjs plan
@@ -163,16 +165,23 @@ jobs:
       - name: Reject cancellation or failed prerequisites
         if: cancelled() || (needs.security.result != 'success' && !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null)) || (needs.lint.result != 'success' && !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null)) || (needs.plan.result != 'success' && !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null))
         run: exit 1
+      # Metadata-only edits skip the planner; the evaluator then needs no
+      # checkout, install or gate run — it only reports the intentional skip.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: needs.plan.result != 'skipped'
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: needs.plan.result != 'skipped'
         with:
           node-version-file: orch/package.json
           cache: npm
           cache-dependency-path: orch/package-lock.json
-      - run: npm ci
+      # No install scripts: this job runs the gate with GITHUB_TOKEN in its
+      # environment, so PR-controlled dependency scripts must not run here.
+      - run: npm ci --ignore-scripts
+        if: needs.plan.result != 'skipped'
         working-directory: orch
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: needs.qualify.result == 'success'

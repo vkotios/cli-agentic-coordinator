@@ -6,11 +6,11 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createPlan, platformSkips, readPolicy, sourceInventory, testInventory, validatePolicy } from './ci-plan.mjs';
+import { createPlan, PLATFORMS, platformSkips, readPolicy, sourceInventory, testInventory, validatePolicy } from './ci-plan.mjs';
 import { executeGroups, runStressMode, saveResult } from './ci-run.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const platforms = ['linux', 'darwin', 'win32'];
+const platforms = PLATFORMS;
 
 export function profile(event, payload) {
   if (event === 'pull_request') {
@@ -84,9 +84,16 @@ export function verifyReports(policy, plan, reports, env) {
       const c = p.counts;
       assert.ok(p.code === 0 && c.tests > 0 && c.fail === 0 && c.cancelled === 0 && c.pass > 0 &&
         Number.isInteger(c.pass) && Number.isInteger(c.skipped) && c.tests === c.pass + c.skipped, 'Invalid counts ' + key);
-      const permitted = platformSkips(root, p.files, context.platform);
-      for (const name of p.skips ?? [])
-        assert.ok(permitted.has(name), 'Unexpected skip "' + name + '" in ' + key);
+      // Captured skip identities (a multiset) must account for the skipped count,
+      // so a capture loss fails closed instead of passing green.
+      assert.ok(Array.isArray(p.skips) && p.skips.length === c.skipped, 'Skip evidence incomplete ' + key);
+      for (const file of p.files) {
+        const pf = p.perFile?.[file];
+        assert.ok(pf?.counts && pf.counts.tests >= 1, 'No executed tests in ' + file + ' for ' + key);
+        const permitted = platformSkips(root, [file], context.platform).get(file) ?? new Set();
+        for (const name of pf.skips ?? [])
+          assert.ok(permitted.has(name), 'Unexpected skip "' + name + '" in ' + file + ' for ' + key);
+      }
     }
   }
   if (pending.size) throw Error('Missing reports (rerun all jobs): ' + [...pending.keys()].join(', '));
@@ -98,6 +105,9 @@ async function runShard(policy, plan, env) {
   assert.ok(Array.isArray(groups) && groups.length, 'Unknown shard ' + shard);
   const context = identity(policy, plan, process.platform, shard, env);
   const dir = path.join(root, 'orch/.state-test/evidence');
+  // A pre-existing evidence file must never survive into the upload: clear the
+  // directory so planted reports are visible as missing/failed evidence.
+  fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
   // Bundled short shards keep the per-group deadline so one stalled group
   // cannot consume the whole bundle budget before the others report.
@@ -113,14 +123,19 @@ async function runShard(policy, plan, env) {
     }
     try {
       fs.writeFileSync(path.join(dir, group + '.json'), JSON.stringify({ context, group, result }), { flag: 'wx' });
-    } catch { /* a missing report fails the gate as incomplete evidence */ }
+    } catch (error) {
+      // A failed evidence write is a shard failure, never a silent skip.
+      console.error('Evidence write failed for ' + group + ': ' + (error?.message ?? error));
+      process.exitCode = 1;
+    }
     if (result.code) process.exitCode = 1;
   }
 }
 
-async function checkFresh(env, pr) {
+/** @param {(url: string, init?: { headers?: Record<string, string>, signal?: AbortSignal }) => Promise<{ ok: boolean, status: number, json: () => Promise<any> }>} [fetchImpl] */
+export async function checkFresh(env, pr, fetchImpl = fetch) {
   if (!pr) return;
-  const response = await fetch(env.GITHUB_API_URL + '/repos/' + env.GITHUB_REPOSITORY + '/pulls/' + pr.number,
+  const response = await fetchImpl(env.GITHUB_API_URL + '/repos/' + env.GITHUB_REPOSITORY + '/pulls/' + pr.number,
     { headers: { Authorization: 'Bearer ' + env.GITHUB_TOKEN }, signal: AbortSignal.timeout(15000) });
   if (!response.ok) throw Error('Cannot confirm PR state: HTTP ' + response.status);
   const live = await response.json();
@@ -159,8 +174,22 @@ async function main(action, env) {
   checkJobs(mode, needs);
   if (mode !== 'draft') {
     const dir = path.join(root, 'evidence');
-    const files = fs.readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter(f => f.endsWith('.json'));
-    verifyReports(policy, plan, files.map(f => JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'))), env);
+    const osLabel = { linux: 'ubuntu-latest', darwin: 'macos-latest', win32: 'windows-latest' };
+    const origins = new Map();
+    for (const platform of platforms) for (const shard of Object.keys(jobsFor(policy, plan)))
+      origins.set(`evidence-${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}-${osLabel[platform]}-${shard}`, { platform, shard });
+    const reports = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      assert.ok(entry.isDirectory() && origins.has(entry.name), 'Unexpected evidence origin ' + entry.name);
+      const origin = origins.get(entry.name);
+      for (const f of fs.readdirSync(path.join(dir, entry.name), { encoding: 'utf8' }).filter(f => f.endsWith('.json'))) {
+        const report = JSON.parse(fs.readFileSync(path.join(dir, entry.name, f), 'utf8'));
+        assert.equal(report.context.platform, origin.platform, 'Evidence origin mismatch ' + entry.name);
+        assert.equal(report.context.shard, origin.shard, 'Evidence origin mismatch ' + entry.name);
+        reports.push(report);
+      }
+    }
+    verifyReports(policy, plan, reports, env);
   }
   await checkFresh(env, payload.pull_request);
   console.log('Verified ' + mode + ' at ' + sha);

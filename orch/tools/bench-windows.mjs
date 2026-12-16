@@ -1,4 +1,5 @@
-// Opt-in diagnostic. Run the same file on a hosted Windows runner and a workstation.
+// Opt-in diagnostic. Run the same file on a hosted Windows runner and a workstation:
+// node orch/tools/bench-windows.mjs
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -21,7 +22,7 @@ async function timed(key, fn) {
     samples.get(key).push(Math.round(performance.now() - start));
     return value;
   } catch (e) {
-    errors.push({ key, code: e.code ?? e.name });
+    errors.push({ key, code: e.code ?? e.name, message: String(e?.message ?? '').split(/\r?\n/)[0].slice(0, 300) });
     throw e;
   }
 }
@@ -29,7 +30,7 @@ const run = (cmd, args) => execFileSync(cmd, args, { cwd: KIT, timeout: 30000, e
 const ps = command => run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command]);
 const cli = async (c, args) => {
   const result = await orch(args, c.env, { timeout: 60000 });
-  assert.equal(result.code, 0, 'fixture CLI ' + args[0]);
+  assert.equal(result.code, 0, 'fixture CLI ' + args[0] + ': ' + String(result.stderr ?? '').split(/\r?\n/)[0].slice(0, 300));
   return result.stdout;
 };
 
@@ -65,7 +66,7 @@ async function fixture() {
       }
     });
   } finally {
-    fs.writeFileSync(release, '');
+    try { fs.writeFileSync(release, ''); } catch { /* cleanup below still cancels the worker */ }
     let leak = null;
     try {
       await timed('cleanup', () => c.cleanup());
@@ -80,7 +81,7 @@ async function fixture() {
 }
 
 const host = { revision: g(KIT, 'rev-parse', 'HEAD').trim(), runner: process.env.ImageVersion ?? 'local',
-  build: os.release(), cpu: os.cpus()[0].model, cores: os.availableParallelism(), freeBytes: os.freemem(),
+  build: os.release(), cpu: os.cpus()[0].model, cores: os.availableParallelism(), availableMemoryBytes: os.freemem(),
   node: process.version, git: run('git', ['--version']), powershell: ps('$PSVersionTable.PSVersion.ToString()'),
   lock: createHash('sha256').update(fs.readFileSync(path.join(KIT, 'package-lock.json'))).digest('hex'),
   storage: fs.statfsSync(KIT).type, concurrency: 1, nodeOptionsPresent: !!process.env.NODE_OPTIONS };
