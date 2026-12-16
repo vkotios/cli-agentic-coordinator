@@ -28,6 +28,11 @@ jobs:
     env:
       CI_SHARD: ${{ (fromJSON(inputs.plan).mode == 'full' || fromJSON(inputs.plan).mode == 'stress') && fromJSON(inputs.plan).mode || 'commit' }}
       ORCH_CI_JOB_TIMEOUT_MIN: ${{ fromJSON(inputs.plan).mode == 'full' && 90 || fromJSON(inputs.plan).mode == 'stress' && 90 || 45 }}
+      # The native group's batches share one group deadline and measured up to
+      # ~23 min on a slow Windows runner; the 20-min default cap would kill it
+      # while the 40-minute shard budget still has room. The budget still
+      # bounds every group (the cap is min(this, remaining)).
+      ORCH_CI_GROUP_TIMEOUT_MS: 2100000
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

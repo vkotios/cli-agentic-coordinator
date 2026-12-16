@@ -562,6 +562,17 @@ test('bundled shard timeouts are derived from member count and the per-group cap
   }
 });
 
+test('the commit job lets a slow group use its whole shard budget', () => {
+  const os = fs.readFileSync(new URL('../../.github/workflows/qualify.yml', import.meta.url), 'utf8');
+  const commit = os.match(/^ {2}commit:\n([\s\S]*?)(?=^ {2}\S)/m);
+  assert.ok(commit, 'commit job exists');
+  // The native group's isolated and serial batches share one group deadline
+  // and measured up to ~23 min on a slow Windows runner; the 20-min default
+  // cap would kill it while the 40-minute shard budget still has room.
+  assert.match(commit[1], /^ {6}ORCH_CI_GROUP_TIMEOUT_MS: 2100000$/m,
+    'the commit shard raises the per-group cap above the 20-minute default');
+});
+
 test('gate runner labels match the qualify matrix in test.yml', () => {
   const wf = fs.readFileSync(new URL('../../.github/workflows/test.yml', import.meta.url), 'utf8');
   const matrix = wf.match(/^\s+os:\s*\[([^\]]+)\]/m)?.[1].split(',').map(x => x.trim()).sort();
