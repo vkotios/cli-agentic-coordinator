@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { validatePolicy, selectPlan, changedSince, resolveBaseline, inputDependencies, readPolicy, testInventory, stressCallers, platformSkips } from '../tools/ci-plan.mjs';
+import { validatePolicy, selectPlan, changedSince, resolveBaseline, inputDependencies, readPolicy, testInventory, stressCallers, platformSkips, declaredTests, createPlan } from '../tools/ci-plan.mjs';
 import { serialBatches, executeGroups, executeFiles, checkRequiredJobs, createSpecParser } from '../tools/ci-run.mjs';
 import { profile, selection, jobsFor, identity, verifyReports, checkJobs, checkFresh, BUNDLED_SHARD_PREFIX } from '../tools/ci-hosted.mjs';
 import { verificationSteps, sourceDigest } from '../tools/ci-verify.mjs';
@@ -281,9 +281,13 @@ test('hosted selection matches local files across all OSs and rejects stale or p
       const stress = group === 'stress';
       const phaseFiles = stress ? p.stress : p.groups[group].files;
       const one = { tests: 1, pass: 1, fail: 0, cancelled: 0, skipped: 0 };
+      const declared = declaredTests(fileURLToPath(new URL('../../', import.meta.url)), phaseFiles, os);
       const phase = { groups: [group], files: phaseFiles, code: 0, skips: [],
         counts: { tests: phaseFiles.length, pass: phaseFiles.length, fail: 0, cancelled: 0, skipped: 0 },
-        perFile: Object.fromEntries(phaseFiles.map(f => [f, { counts: one, skips: [], code: 0 }])) };
+        perFile: Object.fromEntries(phaseFiles.map(f => [f, {
+          counts: one, skips: [], code: 0,
+          names: [...(declared.get(f)?.run ?? new Map())].flatMap(([n, c]) => Array(c).fill(n)),
+        }])) };
       reports.push({ context: identity(p, plan, os, shard, env), group, result: { phases: [phase], stress, code: 0 } });
     }
   }
@@ -313,35 +317,68 @@ test('the gate rejects an entirely skipped suite and unexpected skip identities'
   assert.equal(platformSkips(root, [wrapperFile], 'linux').get(wrapperFile).size, 8);
   assert.equal(platformSkips(root, [wrapperFile], 'win32').get(wrapperFile)?.size ?? 0, 0);
   const one = { tests: 1, pass: 1, fail: 0, cancelled: 0, skipped: 0 };
+  const namesFor = (g, os) => {
+    const d = declaredTests(root, p.groups[g].files, os);
+    return Object.fromEntries(p.groups[g].files.map(f => [f, [...(d.get(f)?.run ?? new Map())].flatMap(([n, c]) => Array(c).fill(n))]));
+  };
   // Build a phase whose per-file records always sum to the phase totals.
-  const phaseFor = (g, perFile) => {
-    const files = p.groups[g].files;
-    perFile = perFile ?? Object.fromEntries(files.map(f => [f, { counts: one, skips: [], code: 0 }]));
+  const phaseFor = (g, os, perFile) => {
+    const files = p.groups[g].files, names = namesFor(g, os);
+    perFile = perFile ?? {};
+    for (const f of files) perFile[f] = { names: names[f], counts: one, skips: [], code: 0, ...(perFile[f] ?? {}) };
     const counts = { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 };
     for (const pf of Object.values(perFile)) for (const k of Object.keys(counts)) counts[k] += pf.counts[k];
     return { groups: [g], files, code: 0, counts, skips: Object.values(perFile).flatMap(pf => pf.skips), perFile };
   };
   const build = (os, g, phase) => ({ context: identity(p, plan, os, 'commit', env), group: g, result: { phases: [phase], stress: false, code: 0 } });
-  const all = (target, phase) => jobsFor(p, plan).commit.flatMap(g =>
-    ['linux', 'darwin', 'win32'].map(os => build(os, g, os === target && g === group ? phase : phaseFor(g))));
-  const filePhase = overrides => phaseFor(group, Object.fromEntries(p.groups[group].files.map(f =>
-    [f, overrides[f] ?? { counts: one, skips: [], code: 0 }])));
+  const all = (target, phaseFn) => jobsFor(p, plan).commit.flatMap(g =>
+    ['linux', 'darwin', 'win32'].map(os => build(os, g, os === target && g === group ? phaseFn(os) : phaseFor(g, os))));
+  const filePhase = (os, overrides) => phaseFor(group, os, overrides);
   // A declared platform skip verifies on the platform that permits it...
-  verifyReports(p, plan, all('win32', filePhase({ [file]: { counts: passing, skips: [linuxSkip], code: 0 } })), env);
+  verifyReports(p, plan, all('win32', os => filePhase(os, { [file]: { counts: passing, skips: [linuxSkip], code: 0 } })), env);
   // ...but the same identity is unexpected on Linux, where the test must run.
-  assert.throws(() => verifyReports(p, plan, all('linux', filePhase({ [file]: { counts: passing, skips: [linuxSkip], code: 0 } })), env), /Unexpected skip/);
+  assert.throws(() => verifyReports(p, plan, all('linux', os => filePhase(os, { [file]: { counts: passing, skips: [linuxSkip], code: 0 } })), env), /Unexpected skip/);
   // An entirely skipped suite has no executed cases and must fail.
-  assert.throws(() => verifyReports(p, plan, all('linux', filePhase(Object.fromEntries(p.groups[group].files.map(f =>
+  assert.throws(() => verifyReports(p, plan, all('linux', os => filePhase(os, Object.fromEntries(p.groups[group].files.map(f =>
     [f, { counts: { tests: 1, pass: 0, fail: 0, cancelled: 0, skipped: 1 }, skips: [linuxSkip], code: 0 }])))), env), /Invalid counts/);
   // Skip names that do not account for the skipped count fail closed.
-  assert.throws(() => verifyReports(p, plan, all('win32', filePhase({ [file]: { counts: { tests: 2, pass: 1, fail: 0, cancelled: 0, skipped: 1 }, skips: [], code: 0 } })), env), /Skip evidence incomplete|Per-file skip/);
+  assert.throws(() => verifyReports(p, plan, all('win32', os => filePhase(os, { [file]: { counts: { tests: 2, pass: 1, fail: 0, cancelled: 0, skipped: 1 }, skips: [], code: 0 } })), env), /Skip evidence incomplete|Per-file skip/);
   // A file with no executed tests is rejected even when phase-mates pass.
-  assert.throws(() => verifyReports(p, plan, all('linux', filePhase({ [file]: { counts: { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 }, skips: [], code: 0 } })), env), /No executed tests/);
+  assert.throws(() => verifyReports(p, plan, all('linux', os => filePhase(os, { [file]: { counts: { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 }, skips: [], code: 0 } })), env), /No executed tests/);
+  // A file that lost a declared test is rejected even when counts look fine.
+  assert.throws(() => verifyReports(p, plan, all('linux', os => filePhase(os, { [file]: { counts: one, skips: [], code: 0, names: [] } })), env), /Missing declared test/);
   // Per-file counts that contradict the phase totals are rejected.
-  const tampered = filePhase({ [file]: { counts: passing, skips: [linuxSkip], code: 0 } });
+  const tampered = filePhase('win32', { [file]: { counts: passing, skips: [linuxSkip], code: 0 } });
   tampered.counts.tests += 1;
   tampered.counts.pass += 1;
-  assert.throws(() => verifyReports(p, plan, all('win32', tampered), env), /do not sum/);
+  assert.throws(() => verifyReports(p, plan, all('win32', () => tampered), env), /do not sum/);
+});
+
+test('tautological platform-skip expressions grant no permit', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-taut-'));
+  const file = 'orch/test/taut.test.mjs';
+  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
+  fs.writeFileSync(path.join(root, file),
+    "import { test } from 'node:test';\n" +
+    "test('tautology', { skip: process.platform !== 'plan9' }, () => {});\n" +
+    "test('both branches truthy', { skip: process.platform !== 'win32' ? 'a' : 'b' }, () => {});\n" +
+    "test('real skip', { skip: process.platform !== 'win32' }, () => {});\n");
+  try {
+    for (const os of ['linux', 'darwin', 'win32']) {
+      const d = declaredTests(root, [file], os);
+      assert.ok(!d.get(file).skip.has('tautology'), 'tautology must not be a permit on ' + os);
+      assert.ok(!d.get(file).skip.has('both branches truthy'), 'both-branches-truthy must not be a permit on ' + os);
+      assert.ok(d.get(file).run.has('tautology') && d.get(file).run.has('both branches truthy'));
+    }
+    assert.ok(declaredTests(root, [file], 'linux').get(file).skip.has('real skip'));
+    assert.ok(declaredTests(root, [file], 'win32').get(file).run.has('real skip'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the local plan refuses a head that is not checked out', async () => {
+  await assert.rejects(() => createPlan({ head: 'HEAD~1' }), /Plan head must match/);
 });
 
 test('the superseded-PR freshness check rejects every stale live state', async () => {
@@ -398,6 +435,7 @@ test('executeGroups captures skip names end to end with per-file attribution and
   assert.equal(phase.counts.skipped, 2);
   assert.deepEqual(phase.skips, ['skipped one', 'skipped one']);
   assert.deepEqual(phase.perFile[file].skips, ['skipped one', 'skipped one']);
+  assert.deepEqual(phase.perFile[file].names, ['runs here']);
   assert.equal(phase.perFile[file].counts.skipped, 2);
   assert.equal(phase.skips.length, phase.counts.skipped);
 });
@@ -409,9 +447,14 @@ test('the spec parser retains skip names and counts from a large output stream',
   parser.push('x'.repeat(5 * 1024 * 1024) + '\n'); // verbose noise must not accumulate
   parser.push('◌ skipped two (0.4ms) # reason here\n');
   parser.push('ℹ tests 3\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 2\n');
-  const { counts, skips } = parser.finish();
+  const { counts, skips, names, duplicateSummary } = parser.finish();
   assert.deepEqual(skips, ['skipped one', 'skipped two']);
+  assert.deepEqual(names, ['runs']);
+  assert.equal(duplicateSummary, false);
   assert.deepEqual(counts, { tests: 3, pass: 1, fail: 0, cancelled: 0, skipped: 2 });
+  const dup = createSpecParser();
+  dup.push('ℹ tests 1\nℹ tests 2\n');
+  assert.equal(dup.finish().duplicateSummary, true);
 });
 
 test('workflow keeps the protected name in the caller and each OS waits only for its own commit', () => {

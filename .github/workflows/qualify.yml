@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: ${{ fromJSON(inputs.plan).mode == 'full' && 90 || fromJSON(inputs.plan).mode == 'stress' && 90 || 45 }}
     env:
       CI_SHARD: ${{ (fromJSON(inputs.plan).mode == 'full' || fromJSON(inputs.plan).mode == 'stress') && fromJSON(inputs.plan).mode || 'commit' }}
+      ORCH_CI_JOB_TIMEOUT_MIN: ${{ fromJSON(inputs.plan).mode == 'full' && 90 || fromJSON(inputs.plan).mode == 'stress' && 90 || 45 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -87,6 +88,7 @@ jobs:
     timeout-minutes: ${{ startsWith(matrix.shard, 'short-') && 60 || 20 }}
     env:
       CI_SHARD: ${{ matrix.shard }}
+      ORCH_CI_JOB_TIMEOUT_MIN: ${{ startsWith(matrix.shard, 'short-') && 60 || 20 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -150,6 +152,7 @@ jobs:
     timeout-minutes: 90
     env:
       CI_SHARD: stress
+      ORCH_CI_JOB_TIMEOUT_MIN: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

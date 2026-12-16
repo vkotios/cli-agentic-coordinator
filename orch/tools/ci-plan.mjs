@@ -66,6 +66,8 @@ export function validatePolicy(policy, files, inputs = undefined) {
             !Array.isArray(g.isolatedFiles) || new Set(g.isolatedFiles).size !== g.isolatedFiles.length ||
             g.isolatedFiles.some(f => !g.files.includes(f) || stressSeen.has(f))))
             throw Error('Invalid isolated files for ' + id);
+        if (g.bundle !== undefined && (g.stage !== 'integration' || typeof g.bundle !== 'string' || !/^short-[a-z0-9-]+$/.test(g.bundle)))
+            throw Error('Invalid bundle for ' + id);
         if (g.stage === 'commit')
             commit++;
         for (const f of g.files) {
@@ -221,33 +223,36 @@ export function inputDependencies(root, policy) {
 }
 export const PLATFORMS = ['linux', 'darwin', 'win32'];
 
-/** Per file, the test names whose declaration skips on the given platform, as a
- * multiset (name -> permit count): `test(name, { skip: <process.platform
- * expression> }, ...)` and the equivalent `const winTest = (name, fn) =>
- * test(name, { skip: ... }, fn)` wrapper calls. Only direct top-level statements
- * count — declarations inside if/try/blocks or functions never execute
- * unconditionally — and only expressions referencing `process.platform` are
- * permitted, so an unconditional skip:true is an unexpected skip, not a permit. */
-export function platformSkips(root = ROOT, files = [], platform = process.platform) {
-    const value = (node) => {
+/** Per file, the declared test names as multisets: `run` names must execute on
+ * the given platform, `skip` names are permitted platform skips. Covers direct
+ * `test(name, { skip: <expr> }, ...)` calls and `const winTest = (name, fn) =>
+ * test(name, { skip: ... }, fn)` wrapper calls — only direct top-level statements
+ * count, since declarations inside if/try/blocks or functions never execute
+ * unconditionally. A skip expression is a permit only when it references
+ * `process.platform`, is truthy on the reporting platform and falsy on at
+ * least one other supported platform (so `!== 'plan9'` style tautologies do
+ * not permit skips everywhere). Unconditional skip:true is never a permit. */
+/** @param {string} [platform] */
+export function declaredTests(root = ROOT, files = [], platform = process.platform) {
+    const value = (node, plat) => {
         if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
         if (node.kind === ts.SyntaxKind.FalseKeyword || node.kind === ts.SyntaxKind.NullKeyword) return false;
         if (ts.isStringLiteral(node) || ts.isNumericLiteral(node)) return node.text;
-        if (ts.isParenthesizedExpression(node)) return value(node.expression);
+        if (ts.isParenthesizedExpression(node)) return value(node.expression, plat);
         if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken)
-            return !value(node.operand);
+            return !value(node.operand, plat);
         if (ts.isBinaryExpression(node)) {
-            const l = value(node.left), r = value(node.right);
+            const l = value(node.left, plat), r = value(node.right, plat);
             if (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken || node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken) return l === r;
             if (node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken || node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken) return l !== r;
-            if (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return l ? value(node.right) : l;
+            if (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return l ? value(node.right, plat) : l;
         }
-        if (ts.isConditionalExpression(node)) return value(node.condition) ? value(node.whenTrue) : value(node.whenFalse);
+        if (ts.isConditionalExpression(node)) return value(node.condition, plat) ? value(node.whenTrue, plat) : value(node.whenFalse, plat);
         if (ts.isPropertyAccessExpression(node) && node.name.text === 'platform' && ts.isIdentifier(node.expression) && node.expression.text === 'process')
-            return platform;
+            return plat;
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'includes' &&
             ts.isArrayLiteralExpression(node.expression.expression) && node.arguments.length === 1)
-            return node.expression.expression.elements.some(e => value(e) === value(node.arguments[0]));
+            return node.expression.expression.elements.some(e => value(e, plat) === value(node.arguments[0], plat));
         throw Error('unevaluable skip expression');
     };
     const referencesPlatform = (node) => {
@@ -260,17 +265,28 @@ export function platformSkips(root = ROOT, files = [], platform = process.platfo
         return found;
     };
     const skipPropOf = obj => obj.properties.find(p => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === 'skip');
-    const permitted = new Map();
+    const declared = new Map();
     for (const file of files) {
         const ast = ts.createSourceFile(file, fs.readFileSync(path.join(root, file), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-        const names = new Map();
-        permitted.set(file, names);
+        const run = new Map(), skip = new Map();
+        declared.set(file, { run, skip });
+        const bump = (map, name) => map.set(name, (map.get(name) ?? 0) + 1);
         const testNames = new Set(['test', 'it']);
         const wrappers = new Map();
         const register = (name, expr) => {
-            if (!referencesPlatform(expr)) return;
-            const skipped = (() => { try { return !!value(expr); } catch { return false; } })();
-            if (skipped) names.set(name, (names.get(name) ?? 0) + 1);
+            if (!expr) { bump(run, name); return; }
+            if (!referencesPlatform(expr)) { bump(run, name); return; }
+            let onPlatform = false, elsewhere = false, evaluable = true;
+            for (const plat of PLATFORMS) {
+                let v = false;
+                try { v = !!value(expr, plat); } catch { evaluable = false; }
+                if (v && plat === platform) onPlatform = true;
+                if (!v && plat !== platform) elsewhere = true;
+            }
+            // A permit requires the expression to be falsy on at least one other
+            // supported platform; tautologies like !== 'plan9' permit nothing.
+            if (evaluable && onPlatform && elsewhere) bump(skip, name);
+            else bump(run, name);
         };
         // Only direct top-level statements are declarations that unconditionally
         // execute; nothing nested in if/try/blocks or functions is visited.
@@ -298,14 +314,24 @@ export function platformSkips(root = ROOT, files = [], platform = process.platfo
                 if (ts.isIdentifier(callee) && testNames.has(callee.text) && call.arguments.length >= 2 &&
                     ts.isStringLiteral(firstArg) && ts.isObjectLiteralExpression(call.arguments[1])) {
                     const prop = skipPropOf(call.arguments[1]);
-                    if (prop) register(firstArg.text, prop.initializer);
+                    register(firstArg.text, prop ? prop.initializer : null);
                 } else if (ts.isIdentifier(callee) && wrappers.has(callee.text) && ts.isStringLiteral(firstArg)) {
                     register(firstArg.text, wrappers.get(callee.text));
+                } else if (ts.isIdentifier(callee) && testNames.has(callee.text) && ts.isStringLiteral(firstArg)) {
+                    register(firstArg.text, null);
                 }
             }
         }
     }
-    return permitted;
+    return declared;
+}
+/** Per file, the test names permitted to skip on the given platform (multiset).
+ * @param {string} [platform] */
+export function platformSkips(root = ROOT, files = [], platform = process.platform) {
+    const out = new Map();
+    for (const [file, { skip }] of declaredTests(root, files, platform))
+        out.set(file, skip);
+    return out;
 }
 /** @param {{root?:string,base?:string|null,head?:string,github?:boolean}} [options] */
 export async function createPlan({ root = ROOT, base, head = 'HEAD', github = false } = {}) {

@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createPlan, PLATFORMS, platformSkips, readPolicy, sourceInventory, testInventory, validatePolicy } from './ci-plan.mjs';
+import { createPlan, PLATFORMS, declaredTests, platformSkips, readPolicy, sourceInventory, testInventory, validatePolicy } from './ci-plan.mjs';
 import { executeGroups, runStressMode, saveResult } from './ci-run.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -46,15 +46,11 @@ export function jobsFor(policy, plan) {
   const jobs = new Map([['commit', commit]]);
   // Keep long groups independently schedulable. Each bundled group still
   // gets its own Node invocation and result, even if an earlier group fails.
-  const bundles = new Map([
-    ['guard', BUNDLED_SHARD_PREFIX + 'a'], ['adoption', BUNDLED_SHARD_PREFIX + 'a'], ['eval', BUNDLED_SHARD_PREFIX + 'a'],
-    ['usage', BUNDLED_SHARD_PREFIX + 'b'], ['adapters', BUNDLED_SHARD_PREFIX + 'b'], ['mcp', BUNDLED_SHARD_PREFIX + 'b'],
-  ]);
   const seen = new Set();
   for (const id of plan.integration) {
     assert.ok(policy.groups[id]?.stage === 'integration' && !seen.has(id), 'Invalid integration group ' + id);
     seen.add(id);
-    const shard = bundles.get(id) ?? id;
+    const shard = policy.groups[id].bundle ?? id;
     jobs.set(shard, [...(jobs.get(shard) ?? []), id]);
   }
   if (plan.stress) jobs.set('stress', ['stress']);
@@ -91,6 +87,7 @@ export function verifyReports(policy, plan, reports, env) {
       // so a capture loss fails closed instead of passing green.
       assert.ok(Array.isArray(p.skips) && p.skips.length === c.skipped, 'Skip evidence incomplete ' + key);
       // Per-file records must be self-consistent and sum to the phase totals.
+      const declared = declaredTests(root, p.files, context.platform);
       const permits = platformSkips(root, p.files, context.platform);
       const sum = { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 };
       const collected = [];
@@ -107,6 +104,12 @@ export function verifyReports(policy, plan, reports, env) {
           assert.ok((allowed.get(name) ?? 0) > 0, 'Unexpected skip "' + name + '" in ' + file + ' for ' + key);
           allowed.set(name, allowed.get(name) - 1);
         }
+        // Every declared test that must run on this platform must appear in the
+        // captured executed names; a file that silently lost coverage fails.
+        const captured = new Map();
+        for (const n of pf.names ?? []) captured.set(n, (captured.get(n) ?? 0) + 1);
+        for (const [name, count] of declared.get(file)?.run ?? [])
+          assert.ok((captured.get(name) ?? 0) >= count, 'Missing declared test "' + name + '" in ' + file + ' for ' + key);
       }
       assert.deepEqual(sum, c, 'Per-file counts do not sum to phase counts ' + key);
       assert.deepEqual(collected.sort(), [...p.skips].sort(), 'Per-file skip names do not match phase skips ' + key);
@@ -125,28 +128,51 @@ async function runShard(policy, plan, env) {
   // directory so planted reports are visible as missing/failed evidence.
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
-  // Every multi-group shard gets a per-group deadline (default 20 min,
-  // ORCH_CI_GROUP_TIMEOUT_MS) so one stalled group cannot consume the whole
-  // shard budget before the remaining groups run and report.
+  // The tracked tree must stay intact while groups execute: a modification
+  // between groups (e.g. by a dependency install script or code under test)
+  // fails the shard instead of letting evidence be produced from a tampered tree.
+  const assertCleanTree = where => {
+    const dirty = execFileSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: root, encoding: 'utf8' });
+    assert.ok(!dirty.trim(), 'Tracked files changed ' + where + ': ' + dirty.split('\n')[0]);
+  };
+  assertCleanTree('before the first group');
+  // Every group gets a deadline (default 20 min per group, ORCH_CI_GROUP_TIMEOUT_MS),
+  // capped by the shard job budget (ORCH_CI_JOB_TIMEOUT_MIN, default 45) minus a
+  // setup/upload buffer, so a stalled group is killed and reported instead of
+  // hanging the shard with no evidence.
   const perGroupMs = Number(env.ORCH_CI_GROUP_TIMEOUT_MS ?? 20 * 60 * 1000);
+  const jobBudgetMs = Math.max(60000, Number(env.ORCH_CI_JOB_TIMEOUT_MIN ?? 45) * 60000 - 300000);
+  const reports = [];
   for (const group of groups) {
-    const deadlineAt = groups.length > 1 ? Date.now() + perGroupMs : undefined;
+    const deadlineAt = Date.now() + Math.min(perGroupMs, jobBudgetMs);
     let result;
     try {
-      result = group === 'stress' ? await runStressMode(root, policy)
+      result = group === 'stress' ? await runStressMode(root, policy, { deadlineAt })
         : await executeGroups(root, policy, [group], { label: group, deadlineAt });
       saveResult(root, result);
     } catch (error) {
       result = { scope: group, groups: [group], stress: group === 'stress', elapsedMs: 0, code: 1, phases: [], error: String(error?.message ?? error) };
     }
     try {
-      fs.writeFileSync(path.join(dir, group + '.json'), JSON.stringify({ context, group, result }), { flag: 'wx' });
+      assertCleanTree('after group ' + group);
     } catch (error) {
-      // A failed evidence write is a shard failure, never a silent skip.
-      console.error('Evidence write failed for ' + group + ': ' + (error?.message ?? error));
+      result = { ...result, code: 1, error: String(error.message) };
+    }
+    reports.push({ context, group, result });
+    if (result.code) process.exitCode = 1;
+  }
+  // Evidence is accumulated in memory and written only after all groups ran, so
+  // code under test in a later group cannot truncate or replace an earlier
+  // group's report; a failed write fails the shard instead of being skipped.
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  for (const report of reports) {
+    try {
+      fs.writeFileSync(path.join(dir, report.group + '.json'), JSON.stringify(report), { flag: 'wx' });
+    } catch (error) {
+      console.error('Evidence write failed for ' + report.group + ': ' + (error?.message ?? error));
       process.exitCode = 1;
     }
-    if (result.code) process.exitCode = 1;
   }
 }
 

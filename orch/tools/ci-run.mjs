@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -7,26 +8,34 @@ const ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
 export function checkRequiredJobs(results, required) { const names = [...(required.full ? ['full'] : ['plan', 'commit', ...(required.integration ? ['integration'] : []), ...(required.stress ? ['stress'] : [])]), ...(required.security ? ['security'] : []), ...(required.lint ? ['lint'] : [])]; for (const name of names)
     if (results[name] !== 'success')
         throw Error(`Required ${name} job did not succeed: ${results[name] ?? 'missing'}`); return true; }
-// Incremental spec-reporter parser: retains only skip names and summary counts,
+// Incremental spec-reporter parser: retains only test names and summary counts,
 // so a verbose or hung file cannot grow the parent's memory without bound.
+// Test lines are `<marker> name (Xms)` with an optional `# ...` annotation;
+// markers: U+2714 pass, U+2716 fail, U+25CC/U+FE63 skip (color-dependent).
 export function createSpecParser() {
-    const counts = {}, skips = [];
-    let buf = '';
-    // Skipped tests print as `<marker> name (Xms) # SKIP` or `# <reason>`; the
-    // marker is U+25CC with colors and U+FE63 with FORCE_COLOR=0.
-    const skipRe = /^\s*[\u25CC\uFE63]\s+(.+?)\s+\(\d+(?:\.\d+)?ms\)\s+#/;
+    const counts = {}, skips = [], names = [];
+    let buf = '', duplicateSummary = false;
+    const testRe = /^\s*([\u2714\u2716\u25CC\uFE63])\s+(.+?)\s+\(\d+(?:\.\d+)?ms\)(?:\s+#.*)?$/;
     const countRe = /(?:ℹ|#)\s+(tests|pass|fail|cancelled|skipped)\s+(\d+)\s*$/;
     const line = l => {
-        const s = skipRe.exec(l);
-        if (s) { skips.push(s[1]); return; }
+        const t = testRe.exec(l);
+        if (t) {
+            if (t[1] === '\u25CC' || t[1] === '\uFE63') skips.push(t[2]);
+            else names.push(t[2]);
+            return;
+        }
         const c = countRe.exec(l);
-        if (c) counts[c[1]] = Number(c[2]);
+        if (c) {
+            if (c[1] in counts) duplicateSummary = true;
+            counts[c[1]] = Number(c[2]);
+        }
     };
     return {
         push(chunk) { buf += chunk; const lines = buf.split('\n'); buf = lines.pop(); for (const l of lines) line(l); },
-        finish() { if (buf) line(buf); buf = ''; return { counts, skips }; },
+        finish() { if (buf) line(buf); buf = ''; return { counts, skips, names, duplicateSummary }; },
     };
 }
+let specFileCounter = 0;
 function runOneTestFile(root, file, stress, quiet, killers, deadline) {
     return new Promise(resolve => {
         /** @type {NodeJS.ProcessEnv} */
@@ -36,8 +45,10 @@ function runOneTestFile(root, file, stress, quiet, killers, deadline) {
                 delete env[key];
         // A nested runner must start a new test process, not inherit Node's IPC test context.
         delete env.NODE_TEST_CONTEXT;
-        const args = ['--test', '--test-concurrency=1', '--test-force-exit', '--test-timeout=1800000', '--test-reporter=spec', path.join(root, file)], started = Date.now();
-        const parser = createSpecParser();
+        // Reporter output goes to a dedicated file, so test-controlled stdout/
+        // stderr can never forge or corrupt the counts and names used as evidence.
+        const specFile = path.join(os.tmpdir(), `orch-spec-${process.pid}-${specFileCounter++}.out`);
+        const args = ['--test', '--test-concurrency=1', '--test-force-exit', '--test-timeout=1800000', '--test-reporter=spec', '--test-reporter-destination=' + specFile, path.join(root, file)], started = Date.now();
         let launchError = null, timedOut = false, settled = false;
         const child = spawn(process.execPath, args, { cwd: path.join(root, 'orch'), env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
         const killTree = () => {
@@ -54,7 +65,7 @@ function runOneTestFile(root, file, stress, quiet, killers, deadline) {
         const onDeadline = () => { timedOut = true; deadline.fired = true; killTree(); setTimeout(() => finish(1, 'TIMEOUT'), 5000); };
         killers.add(onDeadline);
         const output = (chunk, stream) => { if (!quiet)
-            stream.write(chunk); parser.push(chunk.toString()); };
+            stream.write(chunk); };
         child.stdout.on('data', b => output(b, process.stdout));
         child.stderr.on('data', b => output(b, process.stderr));
         child.on('error', e => { launchError = e.message; });
@@ -62,12 +73,21 @@ function runOneTestFile(root, file, stress, quiet, killers, deadline) {
             if (settled) return;
             settled = true;
             killers.delete(onDeadline);
-            const { counts: parsed, skips } = parser.finish();
+            let parsed = { counts: {}, skips: [], names: [], duplicateSummary: false };
+            try {
+                let content = fs.readFileSync(specFile, 'utf8');
+                if (content.length > 32 * 1024 * 1024) content = content.slice(-32 * 1024 * 1024);
+                const parser = createSpecParser();
+                parser.push(content);
+                parsed = parser.finish();
+            } catch { /* missing reporter file: counts stay null and the file fails */ } finally {
+                try { fs.rmSync(specFile, { force: true }); } catch { /* best effort */ }
+            }
             const counts = {};
             for (const key of ['tests', 'pass', 'fail', 'cancelled', 'skipped'])
-                counts[key] = key in parsed ? parsed[key] : null;
-            const valid = Object.values(counts).every(v => v !== null) && counts.tests > 0 && counts.fail === 0 && counts.cancelled === 0;
-            resolve({ file, elapsedMs: Date.now() - started, code: timedOut || code !== 0 || !valid || launchError ? (code || 1) : 0, signal, counts, skips, ...(timedOut ? { timedOut: true } : {}), ...(launchError ? { error: launchError } : {}) });
+                counts[key] = key in parsed.counts ? parsed.counts[key] : null;
+            const valid = !parsed.duplicateSummary && Object.values(counts).every(v => v !== null) && counts.tests > 0 && counts.fail === 0 && counts.cancelled === 0;
+            resolve({ file, elapsedMs: Date.now() - started, code: timedOut || code !== 0 || !valid || launchError ? (code || 1) : 0, signal, counts, skips: parsed.skips, names: parsed.names, ...(timedOut ? { timedOut: true } : {}), ...(launchError ? { error: launchError } : {}) });
         }
         child.on('close', finish);
     });
@@ -80,17 +100,22 @@ function runTests(root, files, concurrency, stress, quiet, deadlineAt) {
     let timer = null;
     if (deadlineAt !== undefined && !deadline.fired)
         timer = setTimeout(() => { deadline.fired = true; for (const kill of [...killers]) kill(); }, deadlineAt - started);
+    installSignalHandlers(killers);
     return (async () => {
-        /** @type {{ file: string, elapsedMs: number, code: number, signal?: string, counts: Record<string, number | null>, skips: string[], timedOut?: boolean, error?: string }[]} */
+        /** @type {{ file: string, elapsedMs: number, code: number, signal?: string, counts: Record<string, number | null>, skips: string[], names: string[], timedOut?: boolean, error?: string }[]} */
         const results = [];
         let next = 0;
         const worker = async () => { while (!deadline.fired && next < files.length) { const file = files[next++]; results.push(await runOneTestFile(root, file, stress, quiet, killers, deadline)); } };
-        await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, files.length)) }, () => worker()));
-        if (timer) clearTimeout(timer);
+        try {
+            await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, files.length)) }, () => worker()));
+        } finally {
+            if (timer) clearTimeout(timer);
+            removeSignalHandlers();
+        }
         // Files never started still appear in the evidence as timed out, so the
         // phase inventory accounts for every file and the gate fails closed.
         for (const file of files.slice(next))
-            results.push({ file, elapsedMs: 0, code: 1, signal: 'TIMEOUT', counts: { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 }, skips: [], timedOut: true });
+            results.push({ file, elapsedMs: 0, code: 1, signal: 'TIMEOUT', counts: { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 }, skips: [], names: [], timedOut: true });
         const counts = {};
         for (const key of ['tests', 'pass', 'fail', 'cancelled', 'skipped']) {
             const vals = results.map(r => r.counts[key]);
@@ -98,12 +123,29 @@ function runTests(root, files, concurrency, stress, quiet, deadlineAt) {
         }
         const perFile = {};
         for (const r of results)
-            perFile[r.file] = { counts: r.counts, skips: r.skips, code: r.code, elapsedMs: r.elapsedMs, ...(r.timedOut ? { timedOut: true } : {}), ...(r.error ? { error: r.error } : {}) };
+            perFile[r.file] = { counts: r.counts, skips: r.skips, names: r.names ?? [], code: r.code, elapsedMs: r.elapsedMs, ...(r.timedOut ? { timedOut: true } : {}), ...(r.error ? { error: r.error } : {}) };
         const skips = results.flatMap(r => r.skips);
         const valid = Object.values(counts).every(v => v !== null) && counts.tests > 0 && counts.fail === 0 && counts.cancelled === 0;
         return { files, concurrency, elapsedMs: Date.now() - started, code: deadline.fired || results.some(r => r.code !== 0) || !valid ? 1 : 0,
             signal: results.find(r => r.signal)?.signal, counts, skips, perFile, ...(deadline.fired ? { timedOut: true } : {}) };
     })();
+}
+// While test children run detached (own process group on POSIX), forward parent
+// interrupts to the whole batch so Ctrl-C cannot orphan them.
+const signalHandlers = new Map();
+function installSignalHandlers(killers) {
+    if (signalHandlers.size) return;
+    const handler = sig => {
+        for (const kill of [...killers]) kill();
+        process.exit(sig === 'SIGINT' ? 130 : 143);
+    };
+    signalHandlers.set('SIGINT', handler);
+    process.on('SIGINT', handler);
+    process.on('SIGTERM', handler);
+}
+function removeSignalHandlers() {
+    for (const [sig, handler] of signalHandlers) process.off(sig, handler);
+    signalHandlers.clear();
 }
 // Each allowlisted file owns a temporary repository and state directory, uses
 // no shared port and runs in a separate process. Unknown files stay exclusive.
@@ -149,14 +191,16 @@ export async function executeGroups(root, policy, ids, options = {}) {
 }
 /** Run an explicit file list (the registered stress files) as one serial batch,
  * instead of re-running every group. `--mode full` still runs all groups. */
-export async function executeFiles(root, files, { quiet = false, label = 'files', stress = false } = {}) {
+/** @param {{quiet?: boolean, label?: string, stress?: boolean, deadlineAt?: number}} [options] */
+export async function executeFiles(root, files, options = {}) {
+    const { quiet = false, label = 'files', stress = false, deadlineAt } = options;
     const unique = [...new Set(files)];
     if (!unique.length)
         throw Error('No CI files to run');
     const started = Date.now();
     if (!quiet)
         console.log(`CI ${label}: stress files (${unique.join(', ')}), one file at a time`);
-    const r = await runTests(root, unique, 1, stress, quiet);
+    const r = await runTests(root, unique, 1, stress, quiet, deadlineAt);
     const result = { scope: label, groups: [label], files: unique, stress, elapsedMs: Date.now() - started, code: r.code, phases: [{ groups: [label], ...r }] };
     if (!quiet)
         console.log('CI_RESULT ' + JSON.stringify(result));
