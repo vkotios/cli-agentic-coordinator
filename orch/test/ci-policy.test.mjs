@@ -510,7 +510,7 @@ test('the superseded-PR freshness check rejects every stale live state', async (
   await assert.rejects(() => checkFresh(env, pr, async () => ({ ok: false, status: 500, json: async () => ({}) }), fast), /Cannot confirm PR state/);
   // transient failures retry; a 500 then a network error then success passes
   let calls = 0;
-  await checkFresh(env, pr, async (...a) => {
+  await checkFresh(env, pr, async () => {
     if (++calls === 1) return { ok: false, status: 500, json: async () => ({}) };
     if (calls === 2) throw Error('network blip');
     return okFetch();
