@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPlan, PLATFORMS, declaredTests, readPolicy, sourceInventory, testInventory, validatePolicy } from './ci-plan.mjs';
-import { executeGroups, runStressMode, saveResult } from './ci-run.mjs';
+import { executeGroups, runStressMode, saveResult, testRoots } from './ci-run.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const platforms = PLATFORMS;
@@ -150,6 +150,46 @@ export function verifyReports(policy, plan, reports, env) {
   if (pending.size) throw Error('Missing reports (rerun all jobs): ' + [...pending.keys()].join(', '));
 }
 
+/** Integrity guard for a hosted shard: the tree must stay exactly the planned
+ * commit while groups execute. Besides tracked or untracked (non-ignored)
+ * modifications, skip-worktree/assume-unchanged bits and the installed
+ * dependency fingerprint, it also fails the shard when HEAD moves (test code
+ * that commits its tampering leaves `git status` clean but a different commit),
+ * when repository config or exclude files change (a `.git/info/exclude` entry
+ * or a `core.excludesFile` would mask an untracked helper from `git status`),
+ * and on untracked files hidden by a `status.showUntrackedFiles` setting (the
+ * status query pins that setting to `all` for this invocation). */
+export function treeGuard(root, expectedHead) {
+  const depsFingerprint = () => {
+    const hash = createHash('sha256');
+    for (const f of ['orch/node_modules/.package-lock.json', 'orch/node_modules/typescript/package.json'])
+      try { hash.update(fs.readFileSync(path.join(root, f))); } catch { hash.update('missing:' + f); }
+    return hash.digest('hex');
+  };
+  const gitFingerprint = () => {
+    const hash = createHash('sha256');
+    for (const f of ['.git/info/exclude', '.git/config'])
+      try { hash.update(fs.readFileSync(path.join(root, f))); } catch { hash.update('missing:' + f); }
+    return hash.digest('hex');
+  };
+  const deps0 = depsFingerprint(), git0 = gitFingerprint();
+  return {
+    assert(where) {
+      const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+      assert.equal(head, expectedHead, 'HEAD moved ' + where + ' (expected ' + expectedHead + ')');
+      const dirty = execFileSync('git', ['-c', 'status.showUntrackedFiles=all', 'status', '--porcelain', '--untracked-files=all'],
+        { cwd: root, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+      assert.ok(!dirty.trim(), 'Worktree changed ' + where + ': ' + dirty.split('\n')[0]);
+      const bits = execFileSync('git', ['ls-files', '-v'], { cwd: root, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+      // ls-files -v: 'S' = skip-worktree, lowercase = assume-unchanged.
+      const masked = bits.split('\n').find(l => /^[a-zS] /.test(l));
+      assert.ok(!masked, 'skip-worktree/assume-unchanged bit set ' + where + ': ' + masked);
+      assert.equal(depsFingerprint(), deps0, 'Installed dependencies changed ' + where);
+      assert.equal(gitFingerprint(), git0, 'Repository config or excludes changed ' + where);
+    },
+  };
+}
+
 async function runShard(policy, plan, env) {
   const shard = env.CI_SHARD;
   const groups = jobsFor(policy, plan)[shard];
@@ -160,30 +200,14 @@ async function runShard(policy, plan, env) {
   // directory so planted reports are visible as missing/failed evidence.
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
-  // The tree must stay intact while groups execute: tracked or untracked
-  // (non-ignored) modifications, skip-worktree/assume-unchanged bits, or a
-  // changed installed-dependency lock between groups fails the shard instead of
-  // letting evidence be produced from a tampered tree.
-  const depsFingerprint = () => {
-    const hash = createHash('sha256');
-    for (const f of ['orch/node_modules/.package-lock.json', 'orch/node_modules/typescript/package.json'])
-      try { hash.update(fs.readFileSync(path.join(root, f))); } catch { hash.update('missing:' + f); }
-    return hash.digest('hex');
-  };
-  const assertCleanTree = where => {
-    const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' });
-    assert.ok(!dirty.trim(), 'Worktree changed ' + where + ': ' + dirty.split('\n')[0]);
-    const bits = execFileSync('git', ['ls-files', '-v'], { cwd: root, encoding: 'utf8' });
-    // ls-files -v: 'S' = skip-worktree, lowercase = assume-unchanged.
-    const masked = bits.split('\n').find(l => /^[a-zS] /.test(l));
-    assert.ok(!masked, 'skip-worktree/assume-unchanged bit set ' + where + ': ' + masked);
-    assert.equal(depsFingerprint(), deps0, 'Installed dependencies changed ' + where);
-  };
-  const deps0 = depsFingerprint();
-  assertCleanTree('before the first group');
+  // The tree must stay exactly the planned commit while groups execute, and
+  // also between the individual files of a group, so tampering cannot be
+  // consumed by a later file and then restored before a boundary check.
+  const guard = treeGuard(root, context.tested_sha);
+  guard.assert('before the first group');
   // One absolute shard deadline anchored at job start (ORCH_JOB_STARTED_MS is
-  // recorded after checkout and setup-node but before npm ci and any opt-in
-  // benchmark, which therefore count against the budget; the buffer below
+  // recorded after checkout and setup-node but before npm ci, which therefore
+  // counts against the budget; the buffer below
   // covers checkout, setup and evidence upload) from the job budget (ORCH_CI_JOB_TIMEOUT_MIN,
   // default 45) minus a setup/upload buffer; each group gets the per-group cap
   // (ORCH_CI_GROUP_TIMEOUT_MS, default 20 min) bounded by the remaining budget,
@@ -197,58 +221,133 @@ async function runShard(policy, plan, env) {
     const deadlineAt = groupDeadlineAt(Date.now(), shardDeadline, perGroupMs, group === 'stress');
     let result;
     try {
-      result = group === 'stress' ? await runStressMode(root, policy, { deadlineAt })
-        : await executeGroups(root, policy, [group], { label: group, deadlineAt });
+      result = group === 'stress' ? await runStressMode(root, policy, { deadlineAt, guard })
+        : await executeGroups(root, policy, [group], { label: group, deadlineAt, guard });
       saveResult(root, result);
     } catch (error) {
       result = { scope: group, groups: [group], stress: group === 'stress', elapsedMs: 0, code: 1, phases: [], error: String(error?.message ?? error) };
     }
     try {
-      assertCleanTree('after group ' + group);
+      guard.assert('after group ' + group);
     } catch (error) {
       result = { ...result, code: 1, error: String(error.message) };
     }
     reports.push({ context, group, result });
     if (result.code) process.exitCode = 1;
   }
-  // Contain leftover detached descendants of the test children before the
-  // evidence is finalised; survivors that cannot be reaped fail the shard.
-  reapDescendants();
+  // Contain leftover descendants of the test children before the evidence is
+  // finalised; survivors that cannot be reaped fail the shard. The walk starts
+  // from every recorded test-process root, so a descendant whose test parent
+  // already exited is still found and killed.
+  reapDescendants([...testRoots]);
   // Evidence is accumulated in memory and written only after all groups ran, so
   // code under test in a later group cannot truncate or replace an earlier
   // group's report; a failed write fails the shard instead of being skipped.
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
-  const digest = createHash('sha256');
   for (const report of reports) {
     const bytes = Buffer.from(JSON.stringify(report));
     try {
       fs.writeFileSync(path.join(dir, report.group + '.json'), bytes, { flag: 'wx' });
       // Re-read immediately: anything that rewrote the file in-process is caught.
       assert.ok(fs.readFileSync(path.join(dir, report.group + '.json')).equals(bytes), 'Evidence rewritten after write for ' + report.group);
-      digest.update(bytes);
     } catch (error) {
       console.error('Evidence write failed for ' + report.group + ': ' + (error?.message ?? error));
       process.exitCode = 1;
     }
   }
-  const evidenceDigest = digest.digest('hex');
-  if (env.GITHUB_OUTPUT) fs.appendFileSync(env.GITHUB_OUTPUT, 'evidence_digest=' + evidenceDigest + '\n');
-  console.log('EVIDENCE_DIGEST ' + evidenceDigest);
+  const digest = evidenceDigest(dir);
+  // The digest travels beside the evidence as its own artifact: the gate
+  // recomputes it per shard, so any process that changes the evidence bytes
+  // between the write here and the gate fails instead of forging a result.
+  try {
+    fs.writeFileSync(path.join(root, 'orch/.state-test/evidence-digest.txt'), digest + '\n', { flag: 'wx' });
+  } catch (error) {
+    console.error('Evidence digest write failed: ' + (error?.message ?? error));
+    process.exitCode = 1;
+  }
+  if (env.GITHUB_OUTPUT) fs.appendFileSync(env.GITHUB_OUTPUT, 'evidence_digest=' + digest + '\n');
+  console.log('EVIDENCE_DIGEST ' + digest);
+}
+
+/** Digest of an evidence directory, as the gate recomputes it: the report
+ * files sorted by name, hashed over their exact bytes. Computed from disk
+ * (after the write-time re-read check) so the gate can detect any change to
+ * the artifact content between the shard and the gate. */
+export function evidenceDigest(dir) {
+  const hash = createHash('sha256');
+  for (const f of fs.readdirSync(dir).sort()) hash.update(fs.readFileSync(path.join(dir, f)));
+  return hash.digest('hex');
+}
+
+/** Reads the downloaded evidence artifacts of this run and attempt: one
+ * directory per expected origin named evidence-<run>-<attempt>-<os>-<shard>,
+ * each with a sibling digest-<run>-<attempt>-<os>-<shard> artifact holding
+ * the digest the shard computed when it wrote the evidence. Fails closed on
+ * unexpected or missing origins, unexpected files, a missing digest, and any
+ * mismatch between the recomputed and transported digest. */
+export function collectGateEvidence(dir, shards, runId, attempt) {
+  const origins = new Map();
+  for (const platform of platforms) for (const shard of shards)
+    origins.set('evidence-' + runId + '-' + attempt + '-' + OS_LABELS[platform] + '-' + shard, { platform, shard });
+  const entries = new Map();
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    assert.ok(entry.isDirectory(), 'Unexpected evidence entry ' + entry.name);
+    entries.set(entry.name, entry);
+  }
+  const digests = new Map();
+  for (const name of entries.keys()) {
+    if (!name.startsWith('digest-')) continue;
+    const origin = name.slice('digest-'.length);
+    assert.ok([...origins.keys()].some(k => k.slice('evidence-'.length) === origin), 'Unexpected digest origin ' + name);
+    const files = fs.readdirSync(path.join(dir, name), { encoding: 'utf8' });
+    assert.equal(files.length, 1, 'Digest artifact must hold exactly the digest file: ' + name);
+    digests.set(origin, fs.readFileSync(path.join(dir, name, files[0]), 'utf8').trim());
+  }
+  const reports = [];
+  const seen = new Set();
+  for (const name of digests.keys()) seen.add('digest-' + name);
+  for (const [name, origin] of origins) {
+    assert.ok(entries.has(name), 'Missing evidence origin ' + name);
+    seen.add(name);
+    const files = fs.readdirSync(path.join(dir, name), { encoding: 'utf8' });
+    assert.ok(files.length > 0 && files.every(f => f.endsWith('.json')), 'Unexpected evidence files in ' + name);
+    const expected = digests.get(name.slice('evidence-'.length));
+    assert.ok(expected !== undefined, 'Missing evidence digest for ' + name);
+    assert.equal(evidenceDigest(path.join(dir, name)), expected, 'Evidence digest mismatch ' + name);
+    for (const f of files) {
+      const report = JSON.parse(fs.readFileSync(path.join(dir, name, f), 'utf8'));
+      assert.equal(report.context.platform, origin.platform, 'Evidence origin mismatch ' + name);
+      assert.equal(report.context.shard, origin.shard, 'Evidence origin mismatch ' + name);
+      reports.push(report);
+    }
+  }
+  assert.equal(digests.size, origins.size, 'Every origin must publish exactly one evidence digest');
+  for (const name of entries.keys()) assert.ok(seen.has(name), 'Unexpected evidence origin ' + name);
+  return reports;
 }
 // Kill any surviving descendant processes of this runner. A scan or reap
 // failure fails the shard (exitCode) instead of being swallowed, so orphaned
 // descendants cannot outlive the shard and rewrite evidence before upload.
-function reapDescendants() {
+// The walk starts from the runner pid and from every recorded test-process
+// root (ci-run records them at spawn): a process whose parent has already
+// exited still lists the dead pid as its parent, so descendants of an exited
+// test child are found. On POSIX the test children are spawned detached (own
+// process groups), so any process in one of their groups is a leftover
+// descendant as well — including a double-forked one that was reparented to
+// init after its intermediate parent exited and is unreachable by parent
+// chain. (A descendant that creates its own session escapes the group scan;
+// the gate-side evidence digest comparison is the backstop for rewriting.)
+export function reapDescendants(roots = []) {
   let mine = [];
   try {
     let rows = [];
     if (process.platform === 'win32') {
       const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
         "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress"], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
-      rows = (JSON.parse(out) || []).map(r => [Number(r.ProcessId), Number(r.ParentProcessId)]);
+      rows = (JSON.parse(out) || []).map(r => [Number(r.ProcessId), Number(r.ParentProcessId), Number(r.ProcessId)]);
     } else {
-      const out = execFileSync('ps', ['-eo', 'pid=,ppid='], { encoding: 'utf8', timeout: 15000 });
+      const out = execFileSync('ps', ['-eo', 'pid=,ppid=,pgid='], { encoding: 'utf8', timeout: 15000 });
       rows = out.trim().split('\n').map(l => l.trim().split(/\s+/).map(Number));
     }
     const children = new Map();
@@ -256,8 +355,15 @@ function reapDescendants() {
       if (!children.has(ppid)) children.set(ppid, []);
       children.get(ppid).push(pid);
     }
-    const walk = pid => { for (const c of children.get(pid) ?? []) { mine.push(c); walk(c); } };
-    walk(process.pid);
+    const walk = pid => { for (const c of children.get(pid) ?? []) { if (!mine.includes(c)) { mine.push(c); walk(c); } } };
+    for (const seed of [process.pid, ...roots]) walk(seed);
+    // POSIX: test children lead their own process groups; group members are
+    // descendants even when their parent chain is gone (double fork).
+    if (process.platform !== 'win32') {
+      const groups = new Set(roots);
+      for (const [pid, , pgid] of rows)
+        if (pid !== process.pid && groups.has(pgid) && !mine.includes(pid)) mine.push(pid);
+    }
     for (const pid of mine) {
       try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
     }
@@ -338,21 +444,7 @@ async function main(action, env) {
   const needs = JSON.parse(env.CI_JOB_RESULTS);
   checkJobs(mode, needs);
   if (mode !== 'draft') {
-    const dir = path.join(root, 'evidence');
-    const origins = new Map();
-    for (const platform of platforms) for (const shard of Object.keys(jobsFor(policy, plan)))
-      origins.set(`evidence-${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}-${OS_LABELS[platform]}-${shard}`, { platform, shard });
-    const reports = [];
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      assert.ok(entry.isDirectory() && origins.has(entry.name), 'Unexpected evidence origin ' + entry.name);
-      const origin = origins.get(entry.name);
-      for (const f of fs.readdirSync(path.join(dir, entry.name), { encoding: 'utf8' }).filter(f => f.endsWith('.json'))) {
-        const report = JSON.parse(fs.readFileSync(path.join(dir, entry.name, f), 'utf8'));
-        assert.equal(report.context.platform, origin.platform, 'Evidence origin mismatch ' + entry.name);
-        assert.equal(report.context.shard, origin.shard, 'Evidence origin mismatch ' + entry.name);
-        reports.push(report);
-      }
-    }
+    const reports = collectGateEvidence(path.join(root, 'evidence'), Object.keys(jobsFor(policy, plan)), env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT);
     verifyReports(policy, plan, reports, env);
   }
   await checkFresh(env, payload.pull_request);

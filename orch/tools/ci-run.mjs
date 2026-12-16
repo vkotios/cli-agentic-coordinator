@@ -36,6 +36,10 @@ export function createSpecParser() {
         finish() { if (buf) line(buf); buf = ''; return { counts, skips, names, duplicateSummary }; },
     };
 }
+// Pids of every test process this runner spawns. The shard reaper walks from
+// these roots as well as from the runner itself, so descendants of a test
+// process that already exited are still found and contained.
+export const testRoots = new Set();
 function runOneTestFile(root, file, stress, quiet, killers, deadline, specDir) {
     return new Promise(resolve => {
         /** @type {NodeJS.ProcessEnv} */
@@ -52,6 +56,7 @@ function runOneTestFile(root, file, stress, quiet, killers, deadline, specDir) {
         const args = ['--test', '--test-concurrency=1', '--test-force-exit', '--test-timeout=1800000', '--test-reporter=spec', '--test-reporter-destination=' + specFile, path.join(root, file)], started = Date.now();
         let launchError = null, timedOut = false, settled = false;
         const child = spawn(process.execPath, args, { cwd: path.join(root, 'orch'), env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+        if (child.pid) testRoots.add(child.pid);
         const killTree = () => {
             if (process.platform === 'win32') {
                 try { execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); }
@@ -103,7 +108,8 @@ function runOneTestFile(root, file, stress, quiet, killers, deadline, specDir) {
         child.on('close', finish);
     });
 }
-function runTests(root, files, concurrency, stress, quiet, deadlineAt) {
+/** @param {{ assert: (where: string) => void }} [guard] */
+function runTests(root, files, concurrency, stress, quiet, deadlineAt, guard) {
     const started = Date.now(), killers = new Set();
     // Absolute deadline shared by every file of this invocation: once it has
     // fired, no queued file may start, so the deadline bounds the whole batch.
@@ -117,7 +123,31 @@ function runTests(root, files, concurrency, stress, quiet, deadlineAt) {
         /** @type {{ file: string, elapsedMs: number, code: number, signal?: string, counts: Record<string, number | null>, skips: string[], names: string[], timedOut?: boolean, error?: string }[]} */
         const results = [];
         let next = 0;
-        const worker = async () => { while (!deadline.fired && next < files.length) { const file = files[next++]; results.push(await runOneTestFile(root, file, stress, quiet, killers, deadline, specDir)); } };
+        // A worktree integrity failure stops the batch: the file is recorded as
+        // failed, no queued file starts, and the remaining files are recorded
+        // instead of silently vanishing from the evidence.
+        let guardFailed = false;
+        const guardError = error => 'worktree integrity failure: ' + String(error?.message ?? error);
+        const worker = async () => { while (!deadline.fired && !guardFailed && next < files.length) { const file = files[next++];
+            if (guard) {
+                try { guard.assert('before ' + file); }
+                catch (error) {
+                    guardFailed = true;
+                    results.push({ file, elapsedMs: 0, code: 1, signal: 'INTEGRITY', counts: { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 }, skips: [], names: [], error: guardError(error) });
+                    continue;
+                }
+            }
+            const result = await runOneTestFile(root, file, stress, quiet, killers, deadline, specDir);
+            if (guard) {
+                try { guard.assert('after ' + file); }
+                catch (error) {
+                    result.code = 1;
+                    result.error = guardError(error);
+                    guardFailed = true;
+                }
+            }
+            results.push(result);
+        } };
         try {
             await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, files.length)) }, () => worker()));
         } finally {
@@ -125,10 +155,13 @@ function runTests(root, files, concurrency, stress, quiet, deadlineAt) {
             removeSignalHandlers();
             try { fs.rmSync(specDir, { recursive: true, force: true }); } catch { /* best effort */ }
         }
-        // Files never started still appear in the evidence as timed out, so the
-        // phase inventory accounts for every file and the gate fails closed.
+        // Files never started still appear in the evidence as timed out (or,
+        // after an integrity failure, as not started), so the phase inventory
+        // accounts for every file and the gate fails closed.
         for (const file of files.slice(next))
-            results.push({ file, elapsedMs: 0, code: 1, signal: 'TIMEOUT', counts: { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 }, skips: [], names: [], timedOut: true });
+            results.push(guardFailed
+                ? { file, elapsedMs: 0, code: 1, signal: 'INTEGRITY', counts: { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 }, skips: [], names: [], error: 'not started: worktree integrity failure' }
+                : { file, elapsedMs: 0, code: 1, signal: 'TIMEOUT', counts: { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 }, skips: [], names: [], timedOut: true });
         const counts = {};
         for (const key of ['tests', 'pass', 'fail', 'cancelled', 'skipped']) {
             const vals = results.map(r => r.counts[key]);
@@ -170,9 +203,9 @@ export function serialBatches(group, serialOnly = false) {
         { files: group.files.filter(f => !isolated.has(f)), concurrency: 1 },
     ].filter(batch => batch.files.length);
 }
-/** @param {{quiet?: boolean, label?: string, stress?: boolean, deadlineAt?: number}} [options] */
+/** @param {{quiet?: boolean, label?: string, stress?: boolean, deadlineAt?: number, guard?: { assert: (where: string) => void }}} [options] */
 export async function executeGroups(root, policy, ids, options = {}) {
-    const { quiet = false, label = 'subset', stress = false, deadlineAt } = options;
+    const { quiet = false, label = 'subset', stress = false, deadlineAt, guard } = options;
     // One absolute deadline for the whole group: every batch gets only the
     // remaining time, so the per-group budget is not restarted per batch.
     const batchDeadline = () => deadlineAt === undefined ? undefined : deadlineAt;
@@ -184,7 +217,7 @@ export async function executeGroups(root, policy, ids, options = {}) {
     if (parallel.length) {
         if (!quiet)
             console.log(`CI ${label}: isolated batch (${parallel.join(', ')}), at most 2 files at once`);
-        const r = await runTests(root, parallel.flatMap(id => policy.groups[id].files), 2, stress, quiet, batchDeadline());
+        const r = await runTests(root, parallel.flatMap(id => policy.groups[id].files), 2, stress, quiet, batchDeadline(), guard);
         phases.push({ groups: parallel, ...r });
     }
     for (const id of serial) {
@@ -194,7 +227,7 @@ export async function executeGroups(root, policy, ids, options = {}) {
         for (const { files, concurrency } of serialBatches(policy.groups[id], stress || process.env.ORCH_CI_SERIAL_NATIVE === '1')) {
             if (!quiet)
                 console.log(`CI ${label}: ${id}, ${files.length} files, concurrency ${concurrency}`);
-            const r = await runTests(root, files, concurrency, stress, quiet, batchDeadline());
+            const r = await runTests(root, files, concurrency, stress, quiet, batchDeadline(), guard);
             phases.push({ groups: [id], ...r });
         }
     }
@@ -205,16 +238,16 @@ export async function executeGroups(root, policy, ids, options = {}) {
 }
 /** Run an explicit file list (the registered stress files) as one serial batch,
  * instead of re-running every group. `--mode full` still runs all groups. */
-/** @param {{quiet?: boolean, label?: string, stress?: boolean, deadlineAt?: number}} [options] */
+/** @param {{quiet?: boolean, label?: string, stress?: boolean, deadlineAt?: number, guard?: { assert: (where: string) => void }}} [options] */
 export async function executeFiles(root, files, options = {}) {
-    const { quiet = false, label = 'files', stress = false, deadlineAt } = options;
+    const { quiet = false, label = 'files', stress = false, deadlineAt, guard } = options;
     const unique = [...new Set(files)];
     if (!unique.length)
         throw Error('No CI files to run');
     const started = Date.now();
     if (!quiet)
         console.log(`CI ${label}: stress files (${unique.join(', ')}), one file at a time`);
-    const r = await runTests(root, unique, 1, stress, quiet, deadlineAt);
+    const r = await runTests(root, unique, 1, stress, quiet, deadlineAt, guard);
     const result = { scope: label, groups: [label], files: unique, stress, elapsedMs: Date.now() - started, code: r.code, phases: [{ groups: [label], ...r }] };
     if (!quiet)
         console.log('CI_RESULT ' + JSON.stringify(result));

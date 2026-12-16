@@ -4,10 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { validatePolicy, selectPlan, changedSince, resolveBaseline, inputDependencies, readPolicy, testInventory, stressCallers, platformSkips, declaredTests, createPlan } from '../tools/ci-plan.mjs';
 import { serialBatches, executeGroups, executeFiles, checkRequiredJobs, createSpecParser } from '../tools/ci-run.mjs';
-import { profile, selection, jobsFor, identity, verifyReports, checkJobs, checkFresh, OS_LABELS, BUNDLED_SHARD_PREFIX, groupDeadlineAt, shardTimeoutMinutes } from '../tools/ci-hosted.mjs';
+import { profile, selection, jobsFor, identity, verifyReports, checkJobs, checkFresh, OS_LABELS, BUNDLED_SHARD_PREFIX, groupDeadlineAt, shardTimeoutMinutes, treeGuard, reapDescendants, evidenceDigest, collectGateEvidence } from '../tools/ci-hosted.mjs';
 import { verificationSteps, sourceDigest } from '../tools/ci-verify.mjs';
 import { planSteps } from '../tools/pre-push-gate.mjs';
 
@@ -628,8 +628,9 @@ test('workflow keeps the protected name in the caller and each OS waits only for
   for (const prefix of smoke[1].split('|')) assert.equal(names.filter(n => new RegExp(prefix).test(n)).length, 1);
   assert.equal(smoke[1].split('|').length, 2);
   assert.match(caller, /if: always\(\)/);
-  assert.match(caller, /pattern: evidence-.*github.run_attempt/);
+  assert.match(caller, /pattern: \$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}-\*/, 'the gate downloads only this run and attempt (evidence and digest artifacts)');
   assert.match(os, /name: evidence-.*github.run_attempt/);
+  assert.match(os, /name: digest-.*github.run_attempt/, 'each shard uploads its evidence digest next to the evidence');
   assert.match(os, /integration:\s+needs: commit/);
   assert.match(os, /stress:\s+needs: commit/);
   assert.match(os, /max-parallel: 2/);
@@ -717,4 +718,261 @@ test('native partition preserves every file once, defaults to exclusive and supp
     group.isolatedFiles = [policy.stress[0]];
     group.files.push(policy.stress[0]);
     assert.throws(() => validatePolicy(policy, inventory), /Invalid isolated/);
+});
+
+test('every npm ci in both CI workflows disables install scripts', () => {
+  for (const file of ['test.yml', 'qualify.yml']) {
+    const wf = fs.readFileSync(new URL('../../.github/workflows/' + file, import.meta.url), 'utf8');
+    const installs = wf.split('\n').filter(l => /npm ci/.test(l) && !l.trim().startsWith('#'));
+    assert.ok(installs.length >= 3, file + ' has npm ci install steps to check');
+    for (const line of installs)
+      assert.match(line, /--ignore-scripts/, file + ' must install dependencies without lifecycle scripts: ' + line.trim());
+  }
+});
+
+test('the macOS process helper is built by an explicit step, not the install lifecycle', () => {
+  const os = fs.readFileSync(new URL('../../.github/workflows/qualify.yml', import.meta.url), 'utf8');
+  assert.equal((os.match(/build-darwin-helper\.mjs/g) || []).length, 3, 'all three qualify jobs build the helper explicitly');
+  assert.equal((os.match(/if: runner\.os == 'macOS'\n\s*run: node orch\/tools\/build-darwin-helper\.mjs/g) || []).length, 3,
+    'each helper build is gated on macOS and runs the reviewed tool directly');
+});
+
+test('the shard tree guard rejects committed, restored, masked and excluded tampering', (t) => {
+  // Each case gets a fresh fixture repository so fingerprints start clean.
+  const fresh = () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-tree-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', ...args],
+      { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    git('init', '-q');
+    fs.writeFileSync(path.join(root, 'helper.mjs'), 'original\n');
+    git('add', '.');
+    git('commit', '-qm', 'base');
+    return { root, git, head: git('rev-parse', 'HEAD').trim() };
+  };
+  // Committed tampering leaves a clean status but a different commit.
+  {
+    const { root, git, head } = fresh();
+    fs.writeFileSync(path.join(root, 'helper.mjs'), 'tampered\n');
+    git('add', 'helper.mjs');
+    git('commit', '-qm', 'tamper');
+    assert.throws(() => treeGuard(root, head).assert('fixture'), /HEAD moved/);
+  }
+  // A modified tracked file is caught even with status.showUntrackedFiles=no.
+  {
+    const { root, git, head } = fresh();
+    git('config', 'status.showUntrackedFiles', 'no');
+    fs.writeFileSync(path.join(root, 'helper.mjs'), 'tampered\n');
+    assert.throws(() => treeGuard(root, head).assert('fixture'), /Worktree changed/);
+    git('checkout', '--', 'helper.mjs');
+    treeGuard(root, head).assert('fixture');
+  }
+  // An untracked helper appended to .git/info/exclude cannot mask itself.
+  {
+    const { root, head } = fresh();
+    const guard = treeGuard(root, head);
+    fs.writeFileSync(path.join(root, 'untracked-helper.mjs'), 'x\n');
+    fs.appendFileSync(path.join(root, '.git/info/exclude'), 'untracked-helper.mjs\n');
+    assert.throws(() => guard.assert('fixture'), /Repository config or excludes changed/);
+  }
+  // An untracked file stays visible despite the masking config.
+  {
+    const { root, git, head } = fresh();
+    git('config', 'status.showUntrackedFiles', 'no');
+    fs.writeFileSync(path.join(root, 'untracked-helper.mjs'), 'x\n');
+    assert.throws(() => treeGuard(root, head).assert('fixture'), /Worktree changed/);
+  }
+  // The skip-worktree bit cannot hide a modification.
+  {
+    const { root, git, head } = fresh();
+    fs.writeFileSync(path.join(root, 'helper.mjs'), 'tampered\n');
+    git('update-index', '--skip-worktree', 'helper.mjs');
+    assert.throws(() => treeGuard(root, head).assert('fixture'), /skip-worktree/);
+  }
+  // A clean, unchanged tree passes.
+  {
+    const { root, head } = fresh();
+    treeGuard(root, head).assert('fixture');
+  }
+});
+
+test('a tampered worktree fails the batch at the next file boundary and queues nothing on it', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-guard-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'helper.mjs'), 'original\n');
+  fs.writeFileSync(path.join(root, 'orch/test/a.test.mjs'),
+    "import { test } from 'node:test';\n" +
+    "import fs from 'node:fs';\n" +
+    "import { fileURLToPath } from 'node:url';\n" +
+    "test('tamper', () => { fs.writeFileSync(fileURLToPath(new URL('../helper.mjs', import.meta.url)), 'tampered\\n'); });\n");
+  fs.writeFileSync(path.join(root, 'orch/test/b.test.mjs'),
+    "import fs from 'node:fs';\nimport { fileURLToPath } from 'node:url';\n" +
+    "fs.writeFileSync(fileURLToPath(new URL('../started-b', import.meta.url)), 'x');\n");
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', ...args],
+    { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  git('init', '-q');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  const head = git('rev-parse', 'HEAD').trim();
+  const guard = treeGuard(root, head);
+  const policy = { groups: { g: { execution: 'serial', files: ['orch/test/a.test.mjs', 'orch/test/b.test.mjs'] } }, stress: [] };
+  const out = await executeGroups(root, policy, ['g'], { label: 't', quiet: true, guard });
+  assert.notEqual(out.code, 0);
+  const perFile = out.phases[0].perFile;
+  assert.equal(perFile['orch/test/a.test.mjs'].code, 1, 'the tampering file is recorded as failed');
+  assert.match(perFile['orch/test/a.test.mjs'].error, /worktree integrity failure/);
+  assert.equal(perFile['orch/test/b.test.mjs'].error, 'not started: worktree integrity failure', 'the queued file is recorded as not started');
+  assert.equal(out.phases[0].signal, 'INTEGRITY', 'the phase reports the integrity failure');
+  assert.equal(fs.existsSync(path.join(root, 'orch/started-b')), false, 'no later file runs on the tampered tree');
+});
+
+test('dead control flow grants no skip permit and no run requirement', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-dead-'));
+  const file = 'orch/test/dead.test.mjs';
+  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
+  fs.writeFileSync(path.join(root, file),
+    "import { test } from 'node:test';\n" +
+    "false && test('dead and', { skip: process.platform !== 'win32' }, () => {});\n" +
+    "true || test('dead or', { skip: process.platform !== 'win32' }, () => {});\n" +
+    "false ? test('dead ternary', { skip: process.platform !== 'win32' }, () => {}) : null;\n" +
+    "for (let i = 0; i < 0; i++) test('dead loop', { skip: process.platform !== 'win32' }, () => {});\n" +
+    "while (false) test('dead while', { skip: process.platform !== 'win32' }, () => {});\n" +
+    "switch (process.platform) { case 'plan9': test('dead case', { skip: process.platform !== 'win32' }, () => {}); break; default: break; }\n" +
+    "test('live', { skip: process.platform !== 'win32' }, () => {});\n");
+  try {
+    const dead = ['dead and', 'dead or', 'dead ternary', 'dead loop', 'dead while', 'dead case'];
+    for (const plat of ['linux', 'darwin', 'win32']) {
+      const d = declaredTests(root, [file], plat).get(file);
+      for (const name of dead) {
+        assert.ok(!d.skip.has(name), name + ' must not be a permit on ' + plat);
+        assert.ok(!d.run.has(name), name + ' must not be a requirement on ' + plat);
+      }
+      if (plat === 'win32') assert.ok(d.run.has('live'), 'the live test still runs on win32');
+      else assert.ok(d.skip.has('live'), 'the live test is still permitted to skip on ' + plat);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime guards fail closed: a possibly-unrun declaration never mints a permit', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-envguard-'));
+  const file = 'orch/test/envguard.test.mjs';
+  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
+  fs.writeFileSync(path.join(root, file),
+    "import { test } from 'node:test';\n" +
+    "if (process.env.MAYBE) test('env if skip', { skip: process.platform !== 'win32' }, () => {});\n" +
+    "process.env.MAYBE && test('env and skip', { skip: process.platform !== 'win32' }, () => {});\n" +
+    "false || process.env.MAYBE ? test('env ternary skip', { skip: process.platform !== 'win32' }, () => {}) : null;\n" +
+    "if (process.env.MAYBE) test('env if plain', () => {});\n");
+  try {
+    for (const plat of ['linux', 'darwin', 'win32']) {
+      const d = declaredTests(root, [file], plat).get(file);
+      for (const name of ['env if skip', 'env and skip', 'env ternary skip']) {
+        assert.ok(!d.skip.has(name), name + ' behind a runtime guard must not be a permit on ' + plat);
+        assert.ok(d.run.has(name), name + ' behind a runtime guard registers as must-run on ' + plat);
+      }
+      assert.ok(d.run.has('env if plain'));
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('platform guards in &&, ternaries and switch clauses register per platform', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-live-'));
+  const file = 'orch/test/live.test.mjs';
+  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
+  fs.writeFileSync(path.join(root, file),
+    "import { test } from 'node:test';\n" +
+    "process.platform === 'win32' && test('and permit', { skip: process.platform === 'win32' }, () => {});\n" +
+    "process.platform === 'win32' ? test('ternary win', () => {}) : test('ternary other', () => {});\n" +
+    "switch (process.platform) { case 'win32': test('switch win', { skip: process.platform !== 'win32' }, () => {}); break; default: test('switch default', () => {}); }\n");
+  try {
+    const win = declaredTests(root, [file], 'win32').get(file);
+    assert.ok(win.skip.has('and permit'), 'the && declaration permits its win32 skip');
+    assert.ok(!win.run.has('and permit'));
+    assert.ok(win.run.has('ternary win') && !win.run.has('ternary other'));
+    assert.ok(win.run.has('switch win') && win.run.has('switch default'));
+    const linux = declaredTests(root, [file], 'linux').get(file);
+    for (const name of ['and permit', 'ternary win', 'switch win'])
+      assert.ok(!linux.skip.has(name) && !linux.run.has(name), name + ' is dead on linux');
+    assert.ok(linux.run.has('ternary other') && linux.run.has('switch default'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the reaper contains a descendant that outlives its test process', async (t) => {
+  const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  // The root is spawned like a ci-run test child: detached on POSIX, so it
+  // leads its own process group. The sleeper outlives it the way a leftover
+  // test descendant does: still in the group on POSIX (killable through the
+  // recorded group), detached on Windows (where a non-detached child would
+  // die with its parent's job object, and the orphan keeps the dead root's
+  // pid as its parent, so it is found through the recorded root).
+  const sleeperOpts = "{ stdio: 'ignore', detached: " + (process.platform === 'win32') + " }";
+  const root = spawn(process.execPath, ['-e',
+    "const { spawn } = require('node:child_process');" +
+    "const s = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], " + sleeperOpts + ");" +
+    "s.unref();" +
+    "process.stdout.write(String(s.pid));"],
+    { stdio: ['ignore', 'pipe', 'ignore'], detached: process.platform !== 'win32' });
+  const pid = Number(await new Promise((resolve, reject) => {
+    let out = '';
+    root.stdout.on('data', d => { out += d; });
+    root.on('error', reject);
+    root.on('close', () => resolve(out.trim()));
+  }));
+  t.after(() => { try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } });
+  assert.ok(Number.isInteger(pid) && pid > 0, 'fixture spawned a sleeper');
+  assert.ok(alive(pid), 'the sleeper outlived its test process');
+  reapDescendants([root.pid]);
+  await new Promise(r => setTimeout(r, 300));
+  assert.equal(alive(pid), false, 'the reaper found and killed the detached descendant through the recorded root');
+});
+
+test('the gate recomputes and compares the per-shard evidence digest', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-digest-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const shards = ['commit'];
+  const build = () => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(dir, { recursive: true });
+    for (const platform of ['linux', 'darwin', 'win32']) {
+      const name = 'evidence-17-2-' + OS_LABELS[platform] + '-commit';
+      const p = path.join(dir, name);
+      fs.mkdirSync(p);
+      fs.writeFileSync(path.join(p, 'commit.json'), JSON.stringify({ context: { platform, shard: 'commit' }, result: { code: 0 } }));
+      const dp = path.join(dir, 'digest-17-2-' + OS_LABELS[platform] + '-commit');
+      fs.mkdirSync(dp);
+      fs.writeFileSync(path.join(dp, 'evidence-digest.txt'), evidenceDigest(p) + '\n');
+    }
+  };
+  build();
+  assert.equal(collectGateEvidence(dir, shards, '17', '2').length, 3, 'every origin is collected');
+  // Evidence changed after the shard wrote it fails the digest comparison.
+  build();
+  fs.appendFileSync(path.join(dir, 'evidence-17-2-' + OS_LABELS.win32 + '-commit', 'commit.json'), ' ');
+  assert.throws(() => collectGateEvidence(dir, shards, '17', '2'), /Evidence digest mismatch/);
+  // A missing digest artifact fails closed.
+  build();
+  fs.rmSync(path.join(dir, 'digest-17-2-' + OS_LABELS.darwin + '-commit'), { recursive: true, force: true });
+  assert.throws(() => collectGateEvidence(dir, shards, '17', '2'), /Missing evidence digest/);
+  // A missing evidence origin fails closed.
+  build();
+  fs.rmSync(path.join(dir, 'evidence-17-2-' + OS_LABELS.linux + '-commit'), { recursive: true, force: true });
+  assert.throws(() => collectGateEvidence(dir, shards, '17', '2'), /Missing evidence origin/);
+  // Unexpected origins on either artifact fail closed.
+  build();
+  fs.mkdirSync(path.join(dir, 'evidence-17-2-ubuntu-latest-review'));
+  assert.throws(() => collectGateEvidence(dir, shards, '17', '2'), /Unexpected evidence origin/);
+  build();
+  fs.mkdirSync(path.join(dir, 'digest-17-2-ubuntu-latest-review'));
+  assert.throws(() => collectGateEvidence(dir, shards, '17', '2'), /Unexpected digest origin/);
+  // Non-JSON evidence files fail closed.
+  build();
+  fs.writeFileSync(path.join(dir, 'evidence-17-2-' + OS_LABELS.win32 + '-commit', 'notes.txt'), 'x');
+  assert.throws(() => collectGateEvidence(dir, shards, '17', '2'), /Unexpected evidence files/);
 });

@@ -226,12 +226,61 @@ export const PLATFORMS = ['linux', 'darwin', 'win32'];
 /** Per file, the declared test names as multisets: `run` names must execute on
  * the given platform, `skip` names are permitted platform skips. Covers direct
  * `test(name, { skip: <expr> }, ...)` calls and `const winTest = (name, fn) =>
- * test(name, { skip: ... }, fn)` wrapper calls — only direct top-level statements
- * count, since declarations inside if/try/blocks or functions never execute
- * unconditionally. A skip expression is a permit only when it references
- * `process.platform`, is truthy on the reporting platform and falsy on at
- * least one other supported platform (so `!== 'plan9'` style tautologies do
- * not permit skips everywhere). Unconditional skip:true is never a permit. */
+ * test(name, { skip: ... }, fn)` wrapper calls across the whole module scope
+ * (describe/suite callbacks included), except function bodies. Control flow
+ * gates reachability per platform: if/else conditions, the left side of && and
+ * ||, ternary branches, switch clauses and counter-loop conditions are
+ * evaluated per platform with the same constant evaluator as the skip
+ * expressions, so a declaration behind a constant-dead guard
+ * (if (false), false && ..., true || ..., a switch clause that cannot match,
+ * for (let i = 0; i < 0; i++)) registers nothing. A guard that cannot be
+ * evaluated from constants and process.platform keeps the declaration
+ * reachable but forbids it from granting a skip permit (registered as
+ * must-run instead), so a runtime-guarded declaration can never mint a permit
+ * for a skip it did not take. A skip expression is a permit only when it
+ * references `process.platform`, is truthy on the reporting platform and falsy
+ * on at least one other supported platform (so `!== 'plan9'` style tautologies
+ * do not permit skips everywhere). Unconditional skip:true is never a permit. */
+/** A counter loop whose condition is already false at its constant initial
+ * value, with an update that moves the counter away from ever satisfying the
+ * condition (for (let i = 0; i < 0; i++)), can never start its body: the
+ * declarations inside are dead on every platform. Any other loop shape is
+ * conservatively treated as reachable, exactly as before. */
+function deadCounterLoop(n) {
+    if (!ts.isForStatement(n) || !n.initializer || !n.condition || !n.incrementor) return false;
+    if (!ts.isVariableDeclarationList(n.initializer) || n.initializer.declarations.length !== 1) return false;
+    const d = n.initializer.declarations[0];
+    if (!ts.isIdentifier(d.name) || !d.initializer || !ts.isNumericLiteral(d.initializer)) return false;
+    const name = d.name.text, start = Number(d.initializer.text);
+    const cond = n.condition;
+    if (!ts.isBinaryExpression(cond)) return false;
+    const kind = cond.operatorToken.kind;
+    const num = e => ts.isNumericLiteral(e) ? Number(e.text) : null;
+    const isCounter = e => ts.isIdentifier(e) && e.text === name;
+    if (!isCounter(cond.left) || num(cond.right) === null) return false;
+    const bound = num(cond.right);
+    const first = kind === ts.SyntaxKind.LessThanToken ? start < bound
+        : kind === ts.SyntaxKind.LessThanEqualsToken ? start <= bound
+        : kind === ts.SyntaxKind.GreaterThanToken ? start > bound
+        : kind === ts.SyntaxKind.GreaterThanEqualsToken ? start >= bound : null;
+    if (first === null) return false;
+    const u = n.incrementor;
+    let direction = 0; // +1 the counter grows, -1 it shrinks
+    if ((ts.isPostfixUnaryExpression(u) || ts.isPrefixUnaryExpression(u)) && isCounter(u.operand))
+        direction = u.operator === ts.SyntaxKind.PlusPlusToken ? 1 : u.operator === ts.SyntaxKind.MinusMinusToken ? -1 : 0;
+    else if (ts.isBinaryExpression(u) && isCounter(u.left) && num(u.right) !== null)
+        direction = u.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken ? (num(u.right) >= 0 ? 1 : -1)
+            : u.operatorToken.kind === ts.SyntaxKind.MinusEqualsToken ? (num(u.right) >= 0 ? -1 : 1) : 0;
+    else if (ts.isBinaryExpression(u) && u.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isBinaryExpression(u.right) &&
+        u.right.operatorToken.kind === ts.SyntaxKind.PlusToken && isCounter(u.right.left) && num(u.right.right) !== null)
+        direction = num(u.right.right) >= 0 ? 1 : -1;
+    if (direction === 0) return false;
+    // The condition is satisfied by values the update moves away from, and it
+    // is already false at the initial value: the body can never start.
+    const toward = kind === ts.SyntaxKind.LessThanToken || kind === ts.SyntaxKind.LessThanEqualsToken ? -1 : 1;
+    return first === false && direction === -toward;
+}
+
 /** @param {string} [platform] */
 export function declaredTests(root = ROOT, files = [], platform = process.platform) {
     const value = (node, plat) => {
@@ -282,13 +331,18 @@ export function declaredTests(root = ROOT, files = [], platform = process.platfo
         const bump = (map, name) => map.set(name, (map.get(name) ?? 0) + 1);
         const testNames = new Set(['test', 'it']);
         const wrappers = new Map();
-        // Enclosing if-conditions gate whether a nested registration runs on the
-        // reporting platform; { node, negate } pairs, evaluated per platform.
+        // Enclosing reachability guards: each evaluates per platform; a guard
+        // that evaluates false makes nested declarations unreachable (dead) on
+        // that platform. A guard that cannot be evaluated from constants and
+        // process.platform is treated as reachable, but it forbids skip
+        // permits (fail closed: the declaration registers as must-run).
+        const condOf = (node, negate) => plat => { const v = !!value(node, plat); return negate ? !v : v; };
         const gate = (conds, plat) => conds.every(c => {
-            // Constant-false conditions (e.g. if (false)) make the declaration
-            // unreachable on every platform; anything else unevaluable is
-            // treated as reachable.
-            try { const v = !!value(c.node, plat); return c.negate ? !v : v; } catch { return true; }
+            try { return c(plat); } catch { return true; }
+        });
+        const guardsEvaluable = conds => conds.every(c => {
+            for (const plat of PLATFORMS) { try { c(plat); } catch { return false; } }
+            return true;
         });
         const register = (nameExpr, expr, conds) => {
             if (!gate(conds, platform)) return;
@@ -303,8 +357,10 @@ export function declaredTests(root = ROOT, files = [], platform = process.platfo
                 if (!v && plat !== platform) elsewhere = true;
             }
             // A permit requires the expression to be falsy on at least one other
-            // supported platform; tautologies like !== 'plan9' permit nothing.
-            if (evaluable && onPlatform && elsewhere) bump(skip, name);
+            // supported platform (tautologies like !== 'plan9' permit nothing)
+            // and every enclosing guard to be evaluable: a declaration behind a
+            // runtime guard may never run, so it must not mint a permit.
+            if (evaluable && onPlatform && elsewhere && guardsEvaluable(conds)) bump(skip, name);
             else bump(run, name);
         };
         const visit = (n, conds) => {
@@ -344,8 +400,65 @@ export function declaredTests(root = ROOT, files = [], platform = process.platfo
                 return;
             }
             if (ts.isIfStatement(n)) {
-                visit(n.thenStatement, [...conds, { node: n.expression, negate: false }]);
-                if (n.elseStatement) visit(n.elseStatement, [...conds, { node: n.expression, negate: true }]);
+                visit(n.thenStatement, [...conds, condOf(n.expression, false)]);
+                if (n.elseStatement) visit(n.elseStatement, [...conds, condOf(n.expression, true)]);
+                return;
+            }
+            // Short-circuit operators gate their right side exactly like an if:
+            // the right operand only runs when the left has the right truthiness,
+            // so a constant-dead left side (false && / true ||) makes the nested
+            // registration unreachable on every platform.
+            if (ts.isBinaryExpression(n) && (n.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || n.operatorToken.kind === ts.SyntaxKind.BarBarToken)) {
+                visit(n.left, conds);
+                visit(n.right, [...conds, condOf(n.left, n.operatorToken.kind === ts.SyntaxKind.BarBarToken)]);
+                return;
+            }
+            // A conditional expression walks each branch under its own copy of
+            // the condition, like if/else.
+            if (ts.isConditionalExpression(n)) {
+                visit(n.condition, conds);
+                visit(n.whenTrue, [...conds, condOf(n.condition, false)]);
+                visit(n.whenFalse, [...conds, condOf(n.condition, true)]);
+                return;
+            }
+            if (ts.isForStatement(n)) {
+                if (n.initializer) visit(n.initializer, conds);
+                const bodyConds = deadCounterLoop(n) ? [...conds, () => false]
+                    : n.condition ? [...conds, condOf(n.condition, false)] : conds;
+                if (n.incrementor) visit(n.incrementor, bodyConds);
+                visit(n.statement, bodyConds);
+                return;
+            }
+            if (ts.isWhileStatement(n)) {
+                visit(n.expression, conds);
+                visit(n.statement, [...conds, condOf(n.expression, false)]);
+                return;
+            }
+            // A do body runs at least once before its condition is evaluated.
+            if (ts.isDoStatement(n)) {
+                visit(n.expression, conds);
+                visit(n.statement, conds);
+                return;
+            }
+            // Switch clauses run when the discriminant equals the case value or
+            // an earlier matched clause falls through; the default clause keeps
+            // every platform reachable (it also runs through fallthrough).
+            // Unevaluable discriminants keep every clause reachable.
+            if (ts.isSwitchStatement(n)) {
+                visit(n.expression, conds);
+                let matched = [];
+                for (const clause of n.caseBlock.clauses) {
+                    const caseExpr = ts.isCaseClause(clause) ? clause.expression : null;
+                    if (caseExpr) {
+                        visit(caseExpr, conds);
+                        const equals = plat => value(n.expression, plat) === value(caseExpr, plat);
+                        matched = [...matched, equals];
+                    }
+                    const clauseConds = caseExpr
+                        ? [...conds, plat => matched.some(c => { try { return c(plat); } catch { return true; } })]
+                        : conds;
+                    for (const st of clause.statements) visit(st, clauseConds);
+                }
                 return;
             }
             if (ts.isCallExpression(n)) {

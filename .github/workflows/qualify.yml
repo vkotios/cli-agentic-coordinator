@@ -42,8 +42,15 @@ jobs:
       # checkout and setup-node precede it and are covered by the 5-minute buffer.
       - name: Record job start
         run: node -e "require('node:fs').appendFileSync(process.env.GITHUB_ENV,'ORCH_JOB_STARTED_MS='+Date.now()+'\n')"
-      - run: npm ci
+      # No install scripts: PR-controlled package.json/lockfile lifecycle scripts
+      # must not run before the evidence-producing tests (see ci-policy test).
+      - run: npm ci --ignore-scripts
         working-directory: orch
+      # The macOS process helper is built by an explicit, reviewed step instead
+      # of the npm install lifecycle, so installs stay script-free.
+      - name: Build macOS process helper
+        if: runner.os == 'macOS'
+        run: node orch/tools/build-darwin-helper.mjs
       - run: npm run typecheck
         working-directory: orch
       - run: node orch/tools/release-scan.mjs
@@ -54,6 +61,16 @@ jobs:
           name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.os }}-${{ env.CI_SHARD }}
           path: orch/.state-test/evidence/*.json
           include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+      # The digest travels as its own artifact next to the evidence: the gate
+      # recomputes it per shard, so evidence changed after the shard wrote it
+      # fails instead of forging a qualification result.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: digest-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.os }}-${{ env.CI_SHARD }}
+          path: orch/.state-test/evidence-digest.txt
           if-no-files-found: error
           retention-days: 7
 
@@ -84,8 +101,15 @@ jobs:
       # checkout and setup-node precede it and are covered by the 5-minute buffer.
       - name: Record job start
         run: node -e "require('node:fs').appendFileSync(process.env.GITHUB_ENV,'ORCH_JOB_STARTED_MS='+Date.now()+'\n')"
-      - run: npm ci
+      # No install scripts: PR-controlled package.json/lockfile lifecycle scripts
+      # must not run before the evidence-producing tests (see ci-policy test).
+      - run: npm ci --ignore-scripts
         working-directory: orch
+      # The macOS process helper is built by an explicit, reviewed step instead
+      # of the npm install lifecycle, so installs stay script-free.
+      - name: Build macOS process helper
+        if: runner.os == 'macOS'
+        run: node orch/tools/build-darwin-helper.mjs
       - run: node orch/tools/ci-hosted.mjs run
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
@@ -93,6 +117,16 @@ jobs:
           name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.os }}-${{ env.CI_SHARD }}
           path: orch/.state-test/evidence/*.json
           include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+      # The digest travels as its own artifact next to the evidence: the gate
+      # recomputes it per shard, so evidence changed after the shard wrote it
+      # fails instead of forging a qualification result.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: digest-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.os }}-${{ env.CI_SHARD }}
+          path: orch/.state-test/evidence-digest.txt
           if-no-files-found: error
           retention-days: 7
 
@@ -118,8 +152,15 @@ jobs:
       # checkout and setup-node precede it and are covered by the 5-minute buffer.
       - name: Record job start
         run: node -e "require('node:fs').appendFileSync(process.env.GITHUB_ENV,'ORCH_JOB_STARTED_MS='+Date.now()+'\n')"
-      - run: npm ci
+      # No install scripts: PR-controlled package.json/lockfile lifecycle scripts
+      # must not run before the evidence-producing tests (see ci-policy test).
+      - run: npm ci --ignore-scripts
         working-directory: orch
+      # The macOS process helper is built by an explicit, reviewed step instead
+      # of the npm install lifecycle, so installs stay script-free.
+      - name: Build macOS process helper
+        if: runner.os == 'macOS'
+        run: node orch/tools/build-darwin-helper.mjs
       - run: node orch/tools/ci-hosted.mjs run
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
@@ -127,5 +168,15 @@ jobs:
           name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.os }}-${{ env.CI_SHARD }}
           path: orch/.state-test/evidence/*.json
           include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+      # The digest travels as its own artifact next to the evidence: the gate
+      # recomputes it per shard, so evidence changed after the shard wrote it
+      # fails instead of forging a qualification result.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: digest-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.os }}-${{ env.CI_SHARD }}
+          path: orch/.state-test/evidence-digest.txt
           if-no-files-found: error
           retention-days: 7
