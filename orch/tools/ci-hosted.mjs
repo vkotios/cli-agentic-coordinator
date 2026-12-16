@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createPlan, PLATFORMS, declaredTests, platformSkips, readPolicy, sourceInventory, testInventory, validatePolicy } from './ci-plan.mjs';
+import { createPlan, PLATFORMS, declaredTests, readPolicy, sourceInventory, testInventory, validatePolicy } from './ci-plan.mjs';
 import { executeGroups, runStressMode, saveResult } from './ci-run.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -44,6 +44,13 @@ export function groupDeadlineAt(now, shardDeadline, perGroupMs, stress) {
   const remaining = shardDeadline - now;
   if (remaining <= 0) return now;
   return stress ? shardDeadline : now + Math.min(perGroupMs, remaining);
+}
+
+/** Job timeout in minutes for an integration shard: the per-group cap times the
+ * member count plus a setup/upload buffer for bundles, 20 for single groups. */
+export function shardTimeoutMinutes(shard, groupCount, perGroupMs = 20 * 60 * 1000) {
+  if (!shard.startsWith(BUNDLED_SHARD_PREFIX)) return 20;
+  return Math.ceil(groupCount * perGroupMs / 60000 + 10);
 }
 
 export function jobsFor(policy, plan) {
@@ -97,8 +104,11 @@ export function verifyReports(policy, plan, reports, env) {
       // so a capture loss fails closed instead of passing green.
       assert.ok(Array.isArray(p.skips) && p.skips.length === c.skipped, 'Skip evidence incomplete ' + key);
       // Per-file records must be self-consistent and sum to the phase totals.
+      // Permits come from the same declaredTests walk (its skip map), so each
+      // file is parsed once.
       const declared = declaredTests(root, p.files, context.platform);
-      const permits = platformSkips(root, p.files, context.platform);
+      const permits = new Map();
+      for (const [f, d] of declared) permits.set(f, d.skip);
       const sum = { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 };
       const collected = [];
       for (const file of p.files) {
@@ -159,18 +169,23 @@ async function runShard(policy, plan, env) {
     const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' });
     assert.ok(!dirty.trim(), 'Worktree changed ' + where + ': ' + dirty.split('\n')[0]);
     const bits = execFileSync('git', ['ls-files', '-v'], { cwd: root, encoding: 'utf8' });
-    const masked = bits.split('\n').find(l => /^[a-z] /.test(l));
+    // ls-files -v: 'S' = skip-worktree, lowercase = assume-unchanged.
+    const masked = bits.split('\n').find(l => /^[a-zS] /.test(l));
     assert.ok(!masked, 'skip-worktree/assume-unchanged bit set ' + where + ': ' + masked);
     assert.equal(depsFingerprint(), deps0, 'Installed dependencies changed ' + where);
   };
   const deps0 = depsFingerprint();
   assertCleanTree('before the first group');
-  // One absolute shard deadline from the job budget (ORCH_CI_JOB_TIMEOUT_MIN,
+  // One absolute shard deadline anchored at job start (ORCH_JOB_STARTED_MS is
+  // recorded by an early workflow step, so checkout/setup/benchmark time already
+  // spent counts against the budget) from the job budget (ORCH_CI_JOB_TIMEOUT_MIN,
   // default 45) minus a setup/upload buffer; each group gets the per-group cap
   // (ORCH_CI_GROUP_TIMEOUT_MS, default 20 min) bounded by the remaining budget,
   // so a stalled group is killed and reported instead of hanging the shard.
   const perGroupMs = Number(env.ORCH_CI_GROUP_TIMEOUT_MS ?? 20 * 60 * 1000);
-  const shardDeadline = Date.now() + Math.max(60000, Number(env.ORCH_CI_JOB_TIMEOUT_MIN ?? 45) * 60000 - 300000);
+  const jobStart = Number(env.ORCH_JOB_STARTED_MS);
+  const shardDeadline = (Number.isFinite(jobStart) ? jobStart : Date.now()) +
+    Math.max(60000, Number(env.ORCH_CI_JOB_TIMEOUT_MIN ?? 45) * 60000 - 300000);
   const reports = [];
   for (const group of groups) {
     const deadlineAt = groupDeadlineAt(Date.now(), shardDeadline, perGroupMs, group === 'stress');
@@ -190,6 +205,9 @@ async function runShard(policy, plan, env) {
     reports.push({ context, group, result });
     if (result.code) process.exitCode = 1;
   }
+  // Contain leftover detached descendants of the test children before the
+  // evidence is finalised; survivors that cannot be reaped fail the shard.
+  reapDescendants();
   // Evidence is accumulated in memory and written only after all groups ran, so
   // code under test in a later group cannot truncate or replace an earlier
   // group's report; a failed write fails the shard instead of being skipped.
@@ -208,14 +226,15 @@ async function runShard(policy, plan, env) {
       process.exitCode = 1;
     }
   }
-  // Contain leftover detached descendants of the test children before the
-  // upload step reads the evidence; survivors that cannot be reaped fail the shard.
-  reapDescendants();
-  if (env.GITHUB_OUTPUT) fs.appendFileSync(env.GITHUB_OUTPUT, 'evidence_digest=' + digest.digest('hex') + '\n');
-  console.log('EVIDENCE_DIGEST ' + digest.digest('hex'));
+  const evidenceDigest = digest.digest('hex');
+  if (env.GITHUB_OUTPUT) fs.appendFileSync(env.GITHUB_OUTPUT, 'evidence_digest=' + evidenceDigest + '\n');
+  console.log('EVIDENCE_DIGEST ' + evidenceDigest);
 }
-// Best-effort kill of any surviving descendant processes of this runner.
+// Kill any surviving descendant processes of this runner. A scan or reap
+// failure fails the shard (exitCode) instead of being swallowed, so orphaned
+// descendants cannot outlive the shard and rewrite evidence before upload.
 function reapDescendants() {
+  let mine = [];
   try {
     let rows = [];
     if (process.platform === 'win32') {
@@ -231,20 +250,26 @@ function reapDescendants() {
       if (!children.has(ppid)) children.set(ppid, []);
       children.get(ppid).push(pid);
     }
-    const mine = [];
     const walk = pid => { for (const c of children.get(pid) ?? []) { mine.push(c); walk(c); } };
     walk(process.pid);
     for (const pid of mine) {
       try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
     }
-    if (mine.length) {
+  } catch (error) {
+    console.error('Descendant scan failed: ' + (error?.message ?? error));
+    process.exitCode = 1;
+    return;
+  }
+  if (mine.length) {
+    try {
       if (process.platform !== 'win32') execFileSync('sleep', ['1'], { timeout: 5000 });
       else execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep 1'], { timeout: 5000, windowsHide: true });
-      const alive = mine.filter(pid => { try { process.kill(pid, 0); return true; } catch { return false; } });
-      assert.ok(!alive.length, 'Detached test descendants survived: ' + alive.join(','));
+    } catch { /* timing is best-effort */ }
+    const alive = mine.filter(pid => { try { process.kill(pid, 0); return true; } catch { return false; } });
+    if (alive.length) {
+      console.error('Detached test descendants survived: ' + alive.join(','));
+      process.exitCode = 1;
     }
-  } catch (error) {
-    console.error('Descendant reaping skipped: ' + (error?.message ?? error));
   }
 }
 
@@ -272,8 +297,12 @@ async function main(action, env) {
   const policy = readPolicy(root);
   if (action === 'plan') {
     const plan = selection(await createPlan({ github: true }), mode, payload.pull_request);
-    const shards = Object.keys(jobsFor(policy, plan)).filter(s => !['commit', 'full', 'stress'].includes(s));
-    fs.appendFileSync(env.GITHUB_OUTPUT, 'plan=' + JSON.stringify(plan) + '\nshards=' + JSON.stringify(shards) + '\n');
+    const jobs = jobsFor(policy, plan);
+    const shards = Object.keys(jobs).filter(s => !['commit', 'full', 'stress'].includes(s));
+    const perGroupMs = Number(env.ORCH_CI_GROUP_TIMEOUT_MS ?? 20 * 60 * 1000);
+    const shardTimeouts = Object.fromEntries(shards.map(s => [s, shardTimeoutMinutes(s, jobs[s].length, perGroupMs)]));
+    fs.appendFileSync(env.GITHUB_OUTPUT, 'plan=' + JSON.stringify(plan) + '\nshards=' + JSON.stringify(shards) +
+      '\nshard_timeouts=' + JSON.stringify(shardTimeouts) + '\n');
     console.log(JSON.stringify(plan));
     return;
   }

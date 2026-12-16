@@ -285,7 +285,9 @@ export function declaredTests(root = ROOT, files = [], platform = process.platfo
         // Enclosing if-conditions gate whether a nested registration runs on the
         // reporting platform; { node, negate } pairs, evaluated per platform.
         const gate = (conds, plat) => conds.every(c => {
-            if (!referencesPlatform(c.node)) return true;
+            // Constant-false conditions (e.g. if (false)) make the declaration
+            // unreachable on every platform; anything else unevaluable is
+            // treated as reachable.
             try { const v = !!value(c.node, plat); return c.negate ? !v : v; } catch { return true; }
         });
         const register = (nameExpr, expr, conds) => {
@@ -307,6 +309,14 @@ export function declaredTests(root = ROOT, files = [], platform = process.platfo
         };
         const visit = (n, conds) => {
             if (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n)) return;
+            // describe/suite callbacks run at module load, so their bodies are
+            // registration scope and must be walked.
+            if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) &&
+                (n.expression.text === 'describe' || n.expression.text === 'suite')) {
+                const cb = n.arguments.find(a => ts.isFunctionExpression(a) || ts.isArrowFunction(a));
+                if (cb) visit(cb.body, conds);
+                return;
+            }
             if (ts.isImportDeclaration(n)) {
                 const bindings = n.importClause?.namedBindings;
                 if (bindings && ts.isNamedImports(bindings))
@@ -338,14 +348,17 @@ export function declaredTests(root = ROOT, files = [], platform = process.platfo
                 if (n.elseStatement) visit(n.elseStatement, [...conds, { node: n.expression, negate: true }]);
                 return;
             }
-            if (ts.isCallExpression(n) && ts.isIdentifier(n.expression)) {
-                const callee = n.expression, firstArg = n.arguments[0];
-                if (testNames.has(callee.text) && firstArg) {
+            if (ts.isCallExpression(n)) {
+                // Namespace/member calls (nt.test(...)) are registrations too.
+                const calleeName = ts.isIdentifier(n.expression) ? n.expression.text
+                    : ts.isPropertyAccessExpression(n.expression) ? n.expression.name.text : null;
+                const firstArg = n.arguments[0];
+                if (calleeName && testNames.has(calleeName) && firstArg) {
                     const opts = n.arguments.length >= 2 && ts.isObjectLiteralExpression(n.arguments[1]) ? n.arguments[1] : null;
                     const prop = opts ? skipPropOf(opts) : null;
                     register(firstArg, prop ? prop.initializer : null, conds);
-                } else if (wrappers.has(callee.text) && firstArg) {
-                    register(firstArg, wrappers.get(callee.text), conds);
+                } else if (calleeName && wrappers.has(calleeName) && firstArg) {
+                    register(firstArg, wrappers.get(calleeName), conds);
                 }
             }
             ts.forEachChild(n, c => visit(c, conds));

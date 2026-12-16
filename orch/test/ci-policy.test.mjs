@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { validatePolicy, selectPlan, changedSince, resolveBaseline, inputDependencies, readPolicy, testInventory, stressCallers, platformSkips, declaredTests, createPlan } from '../tools/ci-plan.mjs';
 import { serialBatches, executeGroups, executeFiles, checkRequiredJobs, createSpecParser } from '../tools/ci-run.mjs';
-import { profile, selection, jobsFor, identity, verifyReports, checkJobs, checkFresh, BUNDLED_SHARD_PREFIX, groupDeadlineAt } from '../tools/ci-hosted.mjs';
+import { profile, selection, jobsFor, identity, verifyReports, checkJobs, checkFresh, BUNDLED_SHARD_PREFIX, groupDeadlineAt, shardTimeoutMinutes } from '../tools/ci-hosted.mjs';
 import { verificationSteps, sourceDigest } from '../tools/ci-verify.mjs';
 import { planSteps } from '../tools/pre-push-gate.mjs';
 
@@ -457,6 +457,46 @@ test('signal handlers are removed after each batch', async (t) => {
   assert.deepEqual([process.listenerCount('SIGINT'), process.listenerCount('SIGTERM')], before);
 });
 
+test('if(false) declarations grant no permit and describe-registered tests are inventoried', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-gate-'));
+  const file = 'orch/test/gate.test.mjs';
+  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
+  fs.writeFileSync(path.join(root, file),
+    "import { test, describe } from 'node:test';\n" +
+    "if (false) { test('dead', { skip: process.platform !== 'win32' }, () => {}); }\n" +
+    "describe('suite', () => { test('inside describe', () => {}); });\n" +
+    "if (process.platform === 'linux') { test('linux only', () => {}); }\n");
+  try {
+    const d = declaredTests(root, [file], 'linux').get(file);
+    assert.ok(!d.skip.has('dead') && !d.run.has('dead'), 'if(false) declaration is unreachable');
+    assert.ok(d.run.has('inside describe'), 'describe-registered test is inventoried');
+    assert.ok(d.run.has('linux only'), 'platform-true if registers on linux');
+    assert.ok(!declaredTests(root, [file], 'win32').get(file).run.has('linux only'), 'platform if gates per platform');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a stalled file is killed at the shared deadline and queued files are recorded as timed out', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-deadline-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'orch/test/hang.test.mjs'), "import { test } from 'node:test';\ntest('hang', () => { while (true) {} });\n");
+  fs.writeFileSync(path.join(root, 'orch/test/ok.test.mjs'), "import { test } from 'node:test';\ntest('ok', () => {});\n");
+  const policy = { groups: { g: { execution: 'serial', files: ['orch/test/hang.test.mjs', 'orch/test/ok.test.mjs'] } }, stress: [] };
+  const before = [process.listenerCount('SIGINT'), process.listenerCount('SIGTERM')];
+  const started = Date.now();
+  const r = await executeGroups(root, policy, ['g'], { label: 't', quiet: true, deadlineAt: started + 1500 });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 30000, 'deadline bounded the batch, took ' + elapsed + 'ms');
+  assert.equal(r.code, 1);
+  assert.ok(r.phases[0].timedOut, 'phase marked timed out');
+  const perFile = r.phases[0].perFile;
+  assert.ok(perFile['orch/test/hang.test.mjs']?.timedOut, 'hung file recorded as timed out');
+  assert.ok(perFile['orch/test/ok.test.mjs']?.timedOut, 'queued file recorded as timed out without starting');
+  assert.deepEqual([process.listenerCount('SIGINT'), process.listenerCount('SIGTERM')], before);
+});
+
 test('the superseded-PR freshness check rejects every stale live state', async () => {
   const pr = { number: 88, head: { sha: 'h' }, base: { sha: 's', ref: 'main' }, draft: false };
   const env = { GITHUB_API_URL: 'https://api.example', GITHUB_REPOSITORY: 'o/r', GITHUB_TOKEN: 't' };
@@ -469,30 +509,37 @@ test('the superseded-PR freshness check rejects every stale live state', async (
   await assert.rejects(() => checkFresh(env, pr, async () => ({ ok: false, status: 500, json: async () => ({}) })), /Cannot confirm PR state/);
 });
 
-test('the metadata-only edit predicate is identical everywhere it appears in test.yml', () => {
+test('the metadata-only edit predicate is identical and exact-count everywhere in test.yml', () => {
   const wf = fs.readFileSync(new URL('../../.github/workflows/test.yml', import.meta.url), 'utf8');
   const predicate = "github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null";
-  const occurrences = wf.split(predicate).length - 1;
-  // concurrency group + cancel, plan/qualify/security/lint ifs, evaluator name, reject step (x3)
-  assert.ok(occurrences >= 8, 'expected at least 8 copies of the metadata predicate, found ' + occurrences);
+  // concurrency group + cancel, plan/qualify/security/lint ifs, evaluator name, reject step (x3 on one line)
+  assert.equal(wf.split(predicate).length - 1, 10, 'exact copy count of the metadata predicate');
+  assert.equal((wf.match(/github\.event\.action == 'edited'/g) || []).length, 10, 'no extra action clauses');
+  // pin the job-level copies including their negation, not just the predicate
+  assert.match(wf, /^ {4}if: \$\{\{ !\(/m, 'plan job copy is negated');
+  assert.match(wf, new RegExp("^ {4}if: \\$\\{\\{ \\!\\(" + predicate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + "\\) \\}\\}$", 'm'), 'a job if carries the full negated predicate');
   // the JS classifier in profile() must agree on the same fields
   assert.equal(profile('pull_request', { action: 'edited', pull_request: { draft: false }, changes: { title: {} } }), 'metadata');
   assert.equal(profile('pull_request', { action: 'edited', pull_request: { draft: false }, changes: { base: {} } }), 'affected');
 });
 
-test('bundled short shards share one prefix between jobsFor, runShard and qualify.yml', () => {
+test('bundled shard timeouts are derived from member count and the per-group cap', () => {
   const os = fs.readFileSync(new URL('../../.github/workflows/qualify.yml', import.meta.url), 'utf8');
-  const m = os.match(/startsWith\(matrix\.shard, '([^']+)'\)/);
-  assert.ok(m, 'qualify.yml derives the bundled-shard timeout from a name prefix');
-  assert.equal(m[1], BUNDLED_SHARD_PREFIX);
+  assert.match(os, /fromJSON\(inputs\.shard_timeouts\)\[matrix\.shard\]/, 'qualify.yml consumes planner-derived shard timeouts');
+  assert.doesNotMatch(os, /startsWith\(matrix\.shard/, 'no name-prefix timeout derivation left in qualify.yml');
+  // bundled: members x per-group cap + buffer; single group: 20
+  assert.equal(shardTimeoutMinutes(BUNDLED_SHARD_PREFIX + 'a', 3), 70);
+  assert.equal(shardTimeoutMinutes('review', 1), 20);
   const p = readPolicy();
   const integration = Object.keys(p.groups).filter(id => p.groups[id].stage === 'integration');
   const plan = selection({ head: 't', base: 'b', integration, stress: true }, 'affected', undefined);
-  const shards = Object.keys(jobsFor(p, plan)).filter(s => !['commit', 'full', 'stress'].includes(s));
-  const bundled = shards.filter(s => s.startsWith(BUNDLED_SHARD_PREFIX));
-  assert.ok(bundled.length >= 2, 'expected bundled shards');
-  assert.ok(shards.filter(s => !s.startsWith(BUNDLED_SHARD_PREFIX)).every(s => !['guard', 'adoption', 'eval', 'usage', 'adapters', 'mcp'].includes(s)),
-    'only bundle members may use the bundled prefix');
+  const jobs = jobsFor(p, plan);
+  for (const [shard, members] of Object.entries(jobs)) {
+    if (['commit', 'full', 'stress'].includes(shard)) continue;
+    const expected = shardTimeoutMinutes(shard, members.length);
+    assert.ok(expected >= 20 && (shard.startsWith(BUNDLED_SHARD_PREFIX) ? expected >= members.length * 20 + 10 : true),
+      'shard ' + shard + ' timeout covers its groups');
+  }
 });
 
 test('executeGroups captures skip names end to end with per-file attribution and count reconciliation', async (t) => {

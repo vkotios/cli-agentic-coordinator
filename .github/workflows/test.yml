@@ -38,6 +38,7 @@ jobs:
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
       shards: ${{ steps.plan.outputs.shards }}
+      shard_timeouts: ${{ steps.plan.outputs.shard_timeouts }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -75,6 +76,7 @@ jobs:
       os: ${{ matrix.os }}
       plan: ${{ needs.plan.outputs.plan }}
       shards: ${{ needs.plan.outputs.shards }}
+      shard_timeouts: ${{ needs.plan.outputs.shard_timeouts }}
       benchmark: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_benchmark == true }}
 
   security:

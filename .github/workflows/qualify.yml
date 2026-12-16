@@ -11,6 +11,9 @@ on:
       shards:
         required: true
         type: string
+      shard_timeouts:
+        required: true
+        type: string
       benchmark:
         type: boolean
         default: false
@@ -38,6 +41,10 @@ jobs:
           node-version-file: orch/package.json
           cache: npm
           cache-dependency-path: orch/package-lock.json
+      # Anchor the shard deadline to job start so setup time counts against it.
+      # Anchor the shard deadline to job start so setup time counts against it.
+      - name: Record job start
+        run: node -e "require('node:fs').appendFileSync(process.env.GITHUB_ENV,'ORCH_JOB_STARTED_MS='+Date.now()+'\n')"
       - run: npm ci
         working-directory: orch
       - run: npm run typecheck
@@ -85,10 +92,10 @@ jobs:
       matrix:
         shard: ${{ fromJSON(inputs.shards) }}
     runs-on: ${{ inputs.os }}
-    timeout-minutes: ${{ startsWith(matrix.shard, 'short-') && 60 || 20 }}
+    timeout-minutes: ${{ fromJSON(inputs.shard_timeouts)[matrix.shard] ?? 20 }}
     env:
       CI_SHARD: ${{ matrix.shard }}
-      ORCH_CI_JOB_TIMEOUT_MIN: ${{ startsWith(matrix.shard, 'short-') && 60 || 20 }}
+      ORCH_CI_JOB_TIMEOUT_MIN: ${{ fromJSON(inputs.shard_timeouts)[matrix.shard] ?? 20 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -99,6 +106,9 @@ jobs:
           node-version-file: orch/package.json
           cache: npm
           cache-dependency-path: orch/package-lock.json
+      # Anchor the shard deadline to job start so setup time counts against it.
+      - name: Record job start
+        run: node -e "require('node:fs').appendFileSync(process.env.GITHUB_ENV,'ORCH_JOB_STARTED_MS='+Date.now()+'\n')"
       - run: npm ci
         working-directory: orch
       # Warm-up and timing: the first PowerShell/CIM query on a freshly booted hosted runner
@@ -163,6 +173,9 @@ jobs:
           node-version-file: orch/package.json
           cache: npm
           cache-dependency-path: orch/package-lock.json
+      # Anchor the shard deadline to job start so setup time counts against it.
+      - name: Record job start
+        run: node -e "require('node:fs').appendFileSync(process.env.GITHUB_ENV,'ORCH_JOB_STARTED_MS='+Date.now()+'\n')"
       - run: npm ci
         working-directory: orch
       - run: node orch/tools/ci-hosted.mjs run
