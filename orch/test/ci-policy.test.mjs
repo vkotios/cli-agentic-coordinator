@@ -402,6 +402,9 @@ test('tautological platform-skip expressions grant no permit', () => {
 
 test('the local plan refuses a head that is not checked out', async () => {
   await assert.rejects(() => createPlan({ head: 'HEAD~1' }), /Plan head must match/);
+  // An unresolvable head (a shallow depth-1 qualification checkout has no
+  // HEAD~1; this ref exists nowhere) fails closed with the same error.
+  await assert.rejects(() => createPlan({ head: 'refs/heads/orch-no-such-plan-head' }), /Plan head must match/);
 });
 
 test('logical OR platform skips are evaluated per platform', () => {

@@ -496,7 +496,13 @@ export async function createPlan({ root = ROOT, base, head = 'HEAD', github = fa
     validatePolicy(policy, testInventory(root), sourceInventory(root));
     const actualHead = git(root, ['rev-parse', 'HEAD']).trim();
     let baselineReason = null;
-    if (git(root, ['rev-parse', head]).trim() !== actualHead)
+    // An unresolvable --head (for example a revision outside a shallow,
+    // depth-1 qualification checkout) fails closed with the same error as a
+    // resolvable but unchecked-out head instead of surfacing the git crash.
+    let headOid;
+    try { headOid = git(root, ['rev-parse', head]).trim(); }
+    catch { throw Error('Plan head must match the checked-out source'); }
+    if (headOid !== actualHead)
         throw Error('Plan head must match the checked-out source');
     if (github) {
         head = actualHead;
