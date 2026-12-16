@@ -642,7 +642,8 @@ test('workflow keeps the protected name in the caller and each OS waits only for
   for (const prefix of smoke[1].split('|')) assert.equal(names.filter(n => new RegExp(prefix).test(n)).length, 1);
   assert.equal(smoke[1].split('|').length, 2);
   assert.match(caller, /if: always\(\)/);
-  assert.match(caller, /pattern: \$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}-\*/, 'the gate downloads only this run and attempt (evidence and digest artifacts)');
+  assert.match(caller, /pattern: evidence-.*github.run_attempt/, 'the gate downloads only this run and attempt (evidence artifacts)');
+  assert.match(caller, /pattern: digest-.*github.run_attempt/, 'the gate also downloads the per-shard digest artifacts');
   assert.match(os, /name: evidence-.*github.run_attempt/);
   assert.match(os, /name: digest-.*github.run_attempt/, 'each shard uploads its evidence digest next to the evidence');
   assert.match(os, /integration:\s+needs: commit/);

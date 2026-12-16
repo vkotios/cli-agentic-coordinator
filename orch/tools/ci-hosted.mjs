@@ -287,6 +287,7 @@ export function evidenceDigest(dir) {
  * unexpected or missing origins, unexpected files, a missing digest, and any
  * mismatch between the recomputed and transported digest. */
 export function collectGateEvidence(dir, shards, runId, attempt) {
+  assert.ok(fs.existsSync(dir), 'No evidence downloaded (rerun all jobs)');
   const origins = new Map();
   for (const platform of platforms) for (const shard of shards)
     origins.set('evidence-' + runId + '-' + attempt + '-' + OS_LABELS[platform] + '-' + shard, { platform, shard });
