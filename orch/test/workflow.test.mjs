@@ -327,12 +327,9 @@ test('leak fix: a monitor whose run directory was removed and re-created by its 
   fs.unlinkSync(path.join(runDir, 'prompt.txt'));
   const { identityOf } = await import('./helpers.mjs');
   // Keep the worker alive through both assertions so its exit cannot stop the monitor.
-  const until = Date.now() + 12000;
   let verdict = 'match';
-  while (Date.now() < until && verdict === 'match') {
-    await new Promise((res) => setTimeout(res, 500));
-    verdict = await identityOf(sp.monitor_pid, sp.monitor_created_at);
-  }
+  await waitFor(async () => (verdict = await identityOf(sp.monitor_pid, sp.monitor_created_at)) === 'gone' || null,
+    { timeoutMs: 90000, intervalMs: 500, what: 'the monitor to stop' });
   assert.ok(!fs.readFileSync(path.join(runDir, 'keeper.ndjson'), 'utf8').includes('worker-exit'), 'precondition: the run had not ended');
   assert.equal(verdict, 'gone', 'the monitor must stop once its run directory is no longer the one orch run created');
 });

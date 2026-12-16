@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { validatePolicy, selectPlan, changedSince, resolveBaseline, inputDependencies, readPolicy, testInventory, stressCallers, platformSkips, declaredTests, createPlan } from '../tools/ci-plan.mjs';
 import { serialBatches, executeGroups, executeFiles, checkRequiredJobs, createSpecParser } from '../tools/ci-run.mjs';
-import { profile, selection, jobsFor, identity, verifyReports, checkJobs, checkFresh, BUNDLED_SHARD_PREFIX, groupDeadlineAt, shardTimeoutMinutes } from '../tools/ci-hosted.mjs';
+import { profile, selection, jobsFor, identity, verifyReports, checkJobs, checkFresh, OS_LABELS, BUNDLED_SHARD_PREFIX, groupDeadlineAt, shardTimeoutMinutes } from '../tools/ci-hosted.mjs';
 import { verificationSteps, sourceDigest } from '../tools/ci-verify.mjs';
 import { planSteps } from '../tools/pre-push-gate.mjs';
 
@@ -506,7 +506,23 @@ test('the superseded-PR freshness check rejects every stale live state', async (
   await checkFresh(env, null, okFetch);
   for (const patch of [{ state: 'closed' }, { head: { sha: 'x' } }, { base: { sha: 'x', ref: 'main' } }, { base: { sha: 's', ref: 'other' } }, { draft: true }])
     await assert.rejects(() => checkFresh(env, pr, async () => ({ ok: true, status: 200, json: async () => ({ ...live, ...patch }) })), /Superseded/);
-  await assert.rejects(() => checkFresh(env, pr, async () => ({ ok: false, status: 500, json: async () => ({}) })), /Cannot confirm PR state/);
+  const fast = { backoffMs: 0 };
+  await assert.rejects(() => checkFresh(env, pr, async () => ({ ok: false, status: 500, json: async () => ({}) }), fast), /Cannot confirm PR state/);
+  // transient failures retry; a 500 then a network error then success passes
+  let calls = 0;
+  await checkFresh(env, pr, async (...a) => {
+    if (++calls === 1) return { ok: false, status: 500, json: async () => ({}) };
+    if (calls === 2) throw Error('network blip');
+    return okFetch();
+  }, fast);
+  assert.equal(calls, 3);
+  // other 4xx and a superseded PR are never retried
+  calls = 0;
+  await assert.rejects(() => checkFresh(env, pr, async () => { calls++; return { ok: false, status: 404, json: async () => ({}) }; }, fast), /HTTP 404/);
+  assert.equal(calls, 1);
+  calls = 0;
+  await assert.rejects(() => checkFresh(env, pr, async () => { calls++; return { ok: true, status: 200, json: async () => ({ ...live, state: 'closed' }) }; }, fast), /Superseded/);
+  assert.equal(calls, 1);
 });
 
 test('the metadata-only edit predicate is identical and exact-count everywhere in test.yml', () => {
@@ -527,9 +543,10 @@ test('bundled shard timeouts are derived from member count and the per-group cap
   const os = fs.readFileSync(new URL('../../.github/workflows/qualify.yml', import.meta.url), 'utf8');
   assert.match(os, /fromJSON\(inputs\.shard_timeouts\)\[matrix\.shard\]/, 'qualify.yml consumes planner-derived shard timeouts');
   assert.doesNotMatch(os, /startsWith\(matrix\.shard/, 'no name-prefix timeout derivation left in qualify.yml');
-  // bundled: members x per-group cap + buffer; single group: 20
+  // members x per-group cap + buffer; a single group keeps its whole cap
+  // after runShard reserves 5 minutes for upload (20 + 10 = 30)
   assert.equal(shardTimeoutMinutes(BUNDLED_SHARD_PREFIX + 'a', 3), 70);
-  assert.equal(shardTimeoutMinutes('review', 1), 20);
+  assert.equal(shardTimeoutMinutes('review', 1), 30);
   const p = readPolicy();
   const integration = Object.keys(p.groups).filter(id => p.groups[id].stage === 'integration');
   const plan = selection({ head: 't', base: 'b', integration, stress: true }, 'affected', undefined);
@@ -537,9 +554,15 @@ test('bundled shard timeouts are derived from member count and the per-group cap
   for (const [shard, members] of Object.entries(jobs)) {
     if (['commit', 'full', 'stress'].includes(shard)) continue;
     const expected = shardTimeoutMinutes(shard, members.length);
-    assert.ok(expected >= 20 && (shard.startsWith(BUNDLED_SHARD_PREFIX) ? expected >= members.length * 20 + 10 : true),
+    assert.ok(expected >= 30 && (shard.startsWith(BUNDLED_SHARD_PREFIX) ? expected >= members.length * 20 + 10 : true),
       'shard ' + shard + ' timeout covers its groups');
   }
+});
+
+test('gate runner labels match the qualify matrix in test.yml', () => {
+  const wf = fs.readFileSync(new URL('../../.github/workflows/test.yml', import.meta.url), 'utf8');
+  const matrix = wf.match(/^\s+os:\s*\[([^\]]+)\]/m)?.[1].split(',').map(x => x.trim()).sort();
+  assert.deepEqual(matrix, Object.values(OS_LABELS).sort(), 'the gate must accept exactly the matrix runner labels');
 });
 
 test('workflow expressions use only GitHub Actions operators (no ?? nullish coalescing)', () => {
@@ -548,7 +571,7 @@ test('workflow expressions use only GitHub Actions operators (no ?? nullish coal
     assert.doesNotMatch(wf, /\?\?/, file + ' must not use ?? (unsupported in workflow expressions)');
   }
   const osWf = fs.readFileSync(new URL('../../.github/workflows/qualify.yml', import.meta.url), 'utf8');
-  assert.equal((osWf.match(/fromJSON\(inputs\.shard_timeouts\)\[matrix\.shard\] \|\| 20/g) || []).length, 2,
+  assert.equal((osWf.match(/fromJSON\(inputs\.shard_timeouts\)\[matrix\.shard\] \|\| 30/g) || []).length, 2,
     'both shard timeout expressions fall back with ||');
 });
 

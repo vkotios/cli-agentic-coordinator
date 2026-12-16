@@ -11,9 +11,13 @@ import { executeGroups, runStressMode, saveResult } from './ci-run.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const platforms = PLATFORMS;
-// Bundled short shards are named with this prefix; qualify.yml's per-shard
-// timeout expression must use the same prefix (tied by a ci-policy test).
+// Bundled short shards are named with this prefix. The planner (jobsFor and
+// shardTimeoutMinutes here) and ci-policy.json bundle names must agree; a
+// ci-policy test ties them. qualify.yml only consumes the planner's timeouts.
 export const BUNDLED_SHARD_PREFIX = 'short-';
+// Runner labels the qualify matrix in test.yml uses per platform; the gate
+// derives artifact origins from these (tied to the matrix by a ci-policy test).
+export const OS_LABELS = { linux: 'ubuntu-latest', darwin: 'macos-latest', win32: 'windows-latest' };
 
 export function profile(event, payload) {
   if (event === 'pull_request') {
@@ -47,10 +51,11 @@ export function groupDeadlineAt(now, shardDeadline, perGroupMs, stress) {
 }
 
 /** Job timeout in minutes for an integration shard: the per-group cap times the
- * member count plus a setup/upload buffer for bundles, 20 for single groups. */
+ * member count plus a 10-minute setup/upload buffer (runShard reserves 5 of it
+ * for upload), so a single group can still use its whole cap. */
 export function shardTimeoutMinutes(shard, groupCount, perGroupMs = 20 * 60 * 1000) {
-  if (!shard.startsWith(BUNDLED_SHARD_PREFIX)) return 20;
-  return Math.ceil(groupCount * perGroupMs / 60000 + 10);
+  const members = shard.startsWith(BUNDLED_SHARD_PREFIX) ? groupCount : 1;
+  return Math.ceil(members * perGroupMs / 60000 + 10);
 }
 
 export function jobsFor(policy, plan) {
@@ -177,8 +182,9 @@ async function runShard(policy, plan, env) {
   const deps0 = depsFingerprint();
   assertCleanTree('before the first group');
   // One absolute shard deadline anchored at job start (ORCH_JOB_STARTED_MS is
-  // recorded by an early workflow step, so checkout/setup/benchmark time already
-  // spent counts against the budget) from the job budget (ORCH_CI_JOB_TIMEOUT_MIN,
+  // recorded after checkout and setup-node but before npm ci and any opt-in
+  // benchmark, which therefore count against the budget; the buffer below
+  // covers checkout, setup and evidence upload) from the job budget (ORCH_CI_JOB_TIMEOUT_MIN,
   // default 45) minus a setup/upload buffer; each group gets the per-group cap
   // (ORCH_CI_GROUP_TIMEOUT_MS, default 20 min) bounded by the remaining budget,
   // so a stalled group is killed and reported instead of hanging the shard.
@@ -274,10 +280,24 @@ function reapDescendants() {
 }
 
 /** @param {(url: string, init?: { headers?: Record<string, string>, signal?: AbortSignal }) => Promise<{ ok: boolean, status: number, json: () => Promise<any> }>} [fetchImpl] */
-export async function checkFresh(env, pr, fetchImpl = fetch) {
+export async function checkFresh(env, pr, fetchImpl = fetch, { attempts = 3, backoffMs = 2000 } = {}) {
   if (!pr) return;
-  const response = await fetchImpl(env.GITHUB_API_URL + '/repos/' + env.GITHUB_REPOSITORY + '/pulls/' + pr.number,
-    { headers: { Authorization: 'Bearer ' + env.GITHUB_TOKEN }, signal: AbortSignal.timeout(15000) });
+  // Retry only transient failures (network error, 429, 5xx): one blip must not
+  // discard a complete multi-OS qualification. Other 4xx fail immediately, and a
+  // superseded PR is never retried.
+  let response;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      response = await fetchImpl(env.GITHUB_API_URL + '/repos/' + env.GITHUB_REPOSITORY + '/pulls/' + pr.number,
+        { headers: { Authorization: 'Bearer ' + env.GITHUB_TOKEN }, signal: AbortSignal.timeout(15000) });
+    } catch (error) {
+      if (attempt >= attempts) throw error;
+      await new Promise(r => setTimeout(r, backoffMs * attempt));
+      continue;
+    }
+    if (response.ok || attempt >= attempts || !(response.status === 429 || response.status >= 500)) break;
+    await new Promise(r => setTimeout(r, backoffMs * attempt));
+  }
   if (!response.ok) throw Error('Cannot confirm PR state: HTTP ' + response.status);
   const live = await response.json();
   assert.ok(live.state === 'open' && live.head.sha === pr.head.sha && live.base.sha === pr.base.sha &&
@@ -319,10 +339,9 @@ async function main(action, env) {
   checkJobs(mode, needs);
   if (mode !== 'draft') {
     const dir = path.join(root, 'evidence');
-    const osLabel = { linux: 'ubuntu-latest', darwin: 'macos-latest', win32: 'windows-latest' };
     const origins = new Map();
     for (const platform of platforms) for (const shard of Object.keys(jobsFor(policy, plan)))
-      origins.set(`evidence-${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}-${osLabel[platform]}-${shard}`, { platform, shard });
+      origins.set(`evidence-${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}-${OS_LABELS[platform]}-${shard}`, { platform, shard });
     const reports = [];
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       assert.ok(entry.isDirectory() && origins.has(entry.name), 'Unexpected evidence origin ' + entry.name);
