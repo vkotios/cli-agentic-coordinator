@@ -608,7 +608,7 @@ test('workflow keeps the protected name in the caller and each OS waits only for
   assert.equal((os.match(/uses: actions\/upload-artifact@/g) ?? []).length, 3);
   assert.match(os, /integration:\s+needs: commit/);
   assert.match(os, /stress:\s+needs: commit/);
-  assert.match(os, /max-parallel: 2/);
+  assert.match(os, /max-parallel: 4\s*$/m);
 });
 test('the security job runs a pinned, checksum-verified gitleaks that supports every CI event', () => {
   const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
