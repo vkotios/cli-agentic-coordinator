@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { validatePolicy, selectPlan, changedSince, resolveBaseline, inputDependencies, readPolicy, testInventory, stressCallers, declaredTests, createPlan } from '../tools/ci-plan.mjs';
 import { serialBatches, executeGroups, executeFiles, verifyFile } from '../tools/ci-run.mjs';
 import { profile, selection, jobsFor, identity, verifyReports, checkJobs, checkFresh, OS_LABELS, BUNDLED_SHARD_PREFIX, groupDeadlineAt, shardTimeoutMinutes, checkCheckout, collectGateEvidence } from '../tools/ci-hosted.mjs';
@@ -278,8 +278,9 @@ test('hosted selection matches local files across all OSs and rejects stale or p
       const dir = fileURLToPath(new URL('../../', import.meta.url));
       const perFile = Object.fromEntries(phaseFiles.map(f => {
         const { run, skip: skips, generated } = declaredTests(dir, f, os);
-        const names = [...run, ...Array(generated).fill('dynamic')];
-        return [f, { counts: { tests: names.length + skips.length, pass: names.length, fail: 0, cancelled: 0, skipped: skips.length }, skips, names, code: 0 }];
+        const names = [...run, ...generated.map(() => 'dynamic')];
+        const sites = [...run.map(() => null), ...generated];
+        return [f, { sites, counts: { tests: names.length + skips.length, pass: names.length, fail: 0, cancelled: 0, skipped: skips.length }, skips, names, code: 0 }];
       }));
       const counts = { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 };
       for (const pf of Object.values(perFile)) for (const k of Object.keys(counts)) counts[k] += pf.counts[k];
@@ -339,6 +340,31 @@ test('an incomplete file fails immediately even with internally consistent count
   assert.throws(() => verifyFile(root, file, { code: 0, names, skips: [], counts }, 'linux'), /Missing declared test/);
 });
 
+test('a sibling loop and a subtest cannot replace a missing generated declaration', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-generated-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
+  const file = 'orch/test/loops.test.mjs';
+  const run = async cases => {
+    // Both loops share a line so the column matters too.
+    fs.writeFileSync(path.join(root, file), `import { test } from 'node:test';
+      const cases = ${JSON.stringify(cases)};
+      for (const x of cases) test(x, () => {}); for (const y of ['a', 'b']) test(y, () => {});
+      test('parent', async t => { await t.test('child', () => {}); });`);
+    return executeFiles(root, [file], { quiet: true });
+  };
+  const ok = await run(['first']);
+  assert.equal(ok.code, 0);
+  const entry = ok.phases[0].perFile[file];
+  assert.equal(entry.sites[entry.names.indexOf('child')], null);
+  const replay = JSON.parse(JSON.stringify(entry));
+  replay.sites[0] = replay.sites[1];
+  assert.throws(() => verifyFile(root, file, replay, process.platform), /Missing generated test at .*:3:/);
+  const empty = await run([]);
+  assert.equal(empty.code, 1);
+  assert.match(empty.phases[0].perFile[file].error, /Missing generated test at .*:3:/);
+});
+
 test('platform exceptions are limited to the suite’s explicit forms', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-platform-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -350,7 +376,7 @@ test('platform exceptions are limited to the suite’s explicit forms', t => {
     for (const name of cases) test(name, () => {});
   `);
   assert.deepEqual(declaredTests(root, 'cases.mjs', 'win32'), {
-    run: ['tautology', 'unconditional', 'computed'], skip: ['linux'], generated: 1,
+    run: ['tautology', 'unconditional', 'computed'], skip: ['linux'], generated: ['6:31'],
   });
   const repo = fileURLToPath(new URL('../../', import.meta.url));
   const wrapper = 'orch/test/keeper-control.test.mjs';
@@ -423,6 +449,19 @@ test('the superseded-PR freshness check rejects every stale live state', async (
     if (calls === 2) throw Error('network blip');
     return okFetch();
   }, fast);
+  assert.equal(calls, 3);
+  // A successful HTTP status can precede a truncated or aborted response.
+  calls = 0;
+  await checkFresh(env, pr, async () => {
+    if (++calls === 1) return new Response('{"head":');
+    return okFetch();
+  }, fast);
+  assert.equal(calls, 2);
+  calls = 0;
+  await assert.rejects(() => checkFresh(env, pr, async () => {
+    calls++;
+    return { ok: true, status: 200, json: async () => { throw Error('body timeout'); } };
+  }, fast), /body timeout/);
   assert.equal(calls, 3);
   // other 4xx and a superseded PR are never retried
   calls = 0;
@@ -516,6 +555,13 @@ test('executeGroups rejects unexpected skips and captures their names end to end
   assert.equal(phase.skips.length, phase.counts.skipped);
 });
 
+function runFixtureScript(script) {
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  delete env.GITHUB_STEP_SUMMARY;
+  return spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', env });
+}
+
 test('structured evidence ignores printed results and retains late assertion diagnostics', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-report-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -535,10 +581,7 @@ test('structured evidence ignores printed results and retains late assertion dia
   const runner = new URL('../tools/ci-run.mjs', import.meta.url).href;
   const script = `import { executeFiles } from '${runner}';
     process.exitCode = (await executeFiles(${JSON.stringify(root)}, ['${file}'])).code;`;
-  const { spawnSync } = await import('node:child_process');
-  const env = { ...process.env };
-  delete env.NODE_TEST_CONTEXT;
-  const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', env });
+  const run = runFixtureScript(script);
   assert.equal(run.status, 1);
   assert.match(run.stdout + run.stderr, /late assertion/);
   assert.match(run.stdout + run.stderr, /report\.test\.mjs:\d+/);
@@ -680,6 +723,40 @@ test('hosted checkout boundaries catch accidental changes', t => {
   assert.throws(() => checkCheckout(root, 'wrong'), /HEAD moved/);
   fs.writeFileSync(path.join(root, 'unexpected'), 'change');
   assert.throws(() => checkCheckout(root, head), /Worktree changed/);
+});
+
+test('a failed checkout check preserves evidence written as each group completes', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-shard-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  const dir = path.join(root, 'orch/.state-test/evidence');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'stale.json'), '{}');
+  fs.writeFileSync(path.join(root, '.gitignore'), 'orch/.state-test/');
+  fs.mkdirSync(path.join(root, 'orch/test'));
+  fs.writeFileSync(path.join(root, 'orch/test/unit.test.mjs'), "import { test } from 'node:test'; test('first', () => {});");
+  fs.writeFileSync(path.join(root, 'orch/test/native.test.mjs'), `import { test } from 'node:test';
+    import fs from 'node:fs';
+    test('second', () => {
+      fs.readFileSync('.state-test/evidence/contracts.json');
+      fs.writeFileSync('unexpected', 'change');
+    });`);
+  git('init', '-q');
+  git('add', '.');
+  git('-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base');
+  const plan = { mode: 'fast', integration: [], tested_sha: git('rev-parse', 'HEAD') };
+  const hosted = new URL('../tools/ci-hosted.mjs', import.meta.url).href;
+  const run = runFixtureScript(`import { runShard } from '${hosted}';
+    await runShard(${JSON.stringify(root)}, ${JSON.stringify(policy())}, ${JSON.stringify(plan)}, { CI_SHARD: 'commit' });`);
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /Worktree changed/);
+  assert.match(run.stderr, /unexpected/);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['contracts.json', 'native.json']);
+  for (const group of ['contracts', 'native']) {
+    const report = JSON.parse(fs.readFileSync(path.join(dir, group + '.json'), 'utf8'));
+    assert.equal(report.result.code, 0);
+    assert.equal(report.context.tested_sha, plan.tested_sha);
+  }
 });
 
 test('the gate accepts exactly one evidence directory for each expected origin', t => {

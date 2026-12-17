@@ -237,8 +237,7 @@ function platformSkip(expr, platform) {
 /** @param {string} [platform] */
 export function declaredTests(root, file, platform = process.platform) {
     const ast = ts.createSourceFile(file, fs.readFileSync(path.join(root, file), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-    const run = [], skip = [];
-    let generated = 0;
+    const run = [], skip = [], generated = [];
     function visit(statement) {
         if (ts.isForOfStatement(statement) || ts.isForStatement(statement)) return visit(statement.statement);
         if (ts.isBlock(statement)) return statement.statements.forEach(visit);
@@ -248,7 +247,11 @@ export function declaredTests(root, file, platform = process.platform) {
         const windowsOnly = file === 'orch/test/keeper-control.test.mjs' && call.expression.text === 'windowsTest';
         if (!windowsOnly && !['test', 'it'].includes(call.expression.text)) return;
         const [name, opts] = call.arguments;
-        if (!name || !ts.isStringLiteralLike(name)) { generated++; return; }
+        if (!name || !ts.isStringLiteralLike(name)) {
+            const { line, character } = ast.getLineAndCharacterOfPosition(call.getStart(ast));
+            generated.push(`${line + 1}:${character + 1}`);
+            return;
+        }
         const prop = opts && ts.isObjectLiteralExpression(opts) &&
             opts.properties.find(p => ts.isPropertyAssignment(p) && p.name.getText() === 'skip');
         const allowed = windowsOnly ? platform !== 'win32' : platformSkip(prop && ts.isPropertyAssignment(prop) && prop.initializer, platform);

@@ -133,7 +133,7 @@ export function checkCheckout(dir, expectedHead) {
   assert.equal(git('status', '--porcelain', '--untracked-files=all'), '', 'Worktree changed during qualification');
 }
 
-async function runShard(policy, plan, env) {
+export async function runShard(root, policy, plan, env) {
   const shard = env.CI_SHARD;
   const groups = jobsFor(policy, plan)[shard];
   assert.ok(Array.isArray(groups) && groups.length, 'Unknown shard ' + shard);
@@ -151,7 +151,9 @@ async function runShard(policy, plan, env) {
   const jobStart = Number(env.ORCH_JOB_STARTED_MS);
   const shardDeadline = (Number.isFinite(jobStart) ? jobStart : Date.now()) +
     Math.max(60000, Number(env.ORCH_CI_JOB_TIMEOUT_MIN ?? 45) * 60000 - 300000);
-  const reports = [];
+  // Preserve completed groups even if a later group or the final checkout check fails.
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
   for (const group of groups) {
     const deadlineAt = groupDeadlineAt(Date.now(), shardDeadline, perGroupMs, group === 'stress');
     let result;
@@ -163,14 +165,15 @@ async function runShard(policy, plan, env) {
       console.error(group, error);
       result = { scope: group, groups: [group], stress: group === 'stress', elapsedMs: 0, code: 1, phases: [], error: String(error?.message ?? error) };
     }
-    reports.push({ context, group, result });
+    try {
+      fs.writeFileSync(path.join(dir, group + '.json'), JSON.stringify({ context, group, result }));
+    } catch (error) {
+      console.error('Failed to write evidence for ' + group, error);
+      process.exitCode = 1;
+    }
     if (result.code) process.exitCode = 1;
   }
   checkCheckout(root, context.tested_sha);
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.mkdirSync(dir, { recursive: true });
-  for (const report of reports)
-    fs.writeFileSync(path.join(dir, report.group + '.json'), JSON.stringify(report));
 }
 
 // download-artifact preserves one directory per immutable shard artifact.
@@ -198,27 +201,31 @@ export function collectGateEvidence(dir, shards, runId, attempt) {
   return reports;
 }
 
-/** @param {(url: string, init?: { headers?: Record<string, string>, signal?: AbortSignal }) => Promise<{ ok: boolean, status: number, json: () => Promise<any> }>} [fetchImpl] */
+/** @param {(url: string, init?: { headers?: Record<string, string>, signal?: AbortSignal }) => Promise<{ ok: boolean, status: number, body?: { cancel: () => Promise<void> } | null, json: () => Promise<any> }>} [fetchImpl] */
 export async function checkFresh(env, pr, fetchImpl = fetch, { attempts = 3, backoffMs = 2000 } = {}) {
   if (!pr) return;
   // Retry only transient failures (network error, 429, 5xx): one blip must not
   // discard a complete multi-OS qualification. Other 4xx fail immediately, and a
   // superseded PR is never retried.
-  let response;
+  let live;
   for (let attempt = 1; ; attempt++) {
+    let response;
     try {
       response = await fetchImpl(env.GITHUB_API_URL + '/repos/' + env.GITHUB_REPOSITORY + '/pulls/' + pr.number,
         { headers: { Authorization: 'Bearer ' + env.GITHUB_TOKEN }, signal: AbortSignal.timeout(15000) });
+      if (response.ok) {
+        // A timeout or truncated response can surface only while reading the body.
+        live = await response.json();
+        break;
+      }
+      await response.body?.cancel();
     } catch (error) {
       if (attempt >= attempts) throw error;
-      await new Promise(r => setTimeout(r, backoffMs * attempt));
-      continue;
     }
-    if (response.ok || attempt >= attempts || !(response.status === 429 || response.status >= 500)) break;
+    if (response && !response.ok && (attempt >= attempts || !(response.status === 429 || response.status >= 500)))
+      throw Error('Cannot confirm PR state: HTTP ' + response.status);
     await new Promise(r => setTimeout(r, backoffMs * attempt));
   }
-  if (!response.ok) throw Error('Cannot confirm PR state: HTTP ' + response.status);
-  const live = await response.json();
   assert.ok(live.state === 'open' && live.head.sha === pr.head.sha && live.base.sha === pr.base.sha &&
     live.base.ref === pr.base.ref && live.draft === pr.draft, 'Superseded PR qualification');
 }
@@ -252,7 +259,7 @@ async function main(action, env) {
   assert.equal(plan.base, payload.pull_request?.base.sha);
   assert.equal(plan.head, payload.pull_request?.head.sha);
   assert.equal(plan.baseRef, payload.pull_request?.base.ref);
-  if (action === 'run') return runShard(policy, plan, env);
+  if (action === 'run') return runShard(root, policy, plan, env);
   assert.equal(action, 'gate');
   const needs = JSON.parse(env.CI_JOB_RESULTS);
   checkJobs(mode, needs);

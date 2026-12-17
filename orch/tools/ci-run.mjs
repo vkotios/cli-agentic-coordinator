@@ -19,13 +19,18 @@ export function verifyFile(root, file, result, platform) {
     assert.ok(Array.isArray(result.skips) && result.skips.length === c.skipped, 'Incomplete skip names in ' + file);
     const { run, skip, generated } = declaredTests(root, file, platform);
     assert.deepEqual([...result.skips].sort(), skip.sort(), 'Unexpected or missing platform skip in ' + file);
-    const passed = [...result.names];
+    // A sibling loop or subtest cannot stand in for a missing declaration.
+    const passed = result.names.filter((_, i) => !generated.includes(result.sites?.[i]));
     for (const name of run) {
         const index = passed.indexOf(name);
         assert.ok(index >= 0, 'Missing declared test "' + name + '" in ' + file);
         passed.splice(index, 1);
     }
-    assert.ok(passed.length >= generated, 'Missing generated tests in ' + file);
+    if (generated.length) {
+        assert.ok(Array.isArray(result.sites) && result.sites.length === c.pass, 'Incomplete pass locations in ' + file);
+        for (const site of generated)
+            assert.ok(result.sites.includes(site), 'Missing generated test at ' + file + ':' + site);
+    }
 }
 
 function runOneTestFile(root, file, stress, quiet, killers, deadline, reportDir) {
@@ -82,7 +87,7 @@ function runOneTestFile(root, file, stress, quiet, killers, deadline, reportDir)
                     !valid ? 'Incomplete or empty test report' : null);
             if (error && !quiet) console.error(file + ': ' + error);
             resolve({ file, elapsedMs: Date.now() - started, code: error ? (code || 1) : 0, signal, counts,
-                skips: parsed?.skips ?? [], names: parsed?.names ?? [], ...(timedOut ? { timedOut } : {}), ...(error ? { error } : {}) });
+                skips: parsed?.skips ?? [], names: parsed?.names ?? [], sites: parsed?.sites ?? [], ...(timedOut ? { timedOut } : {}), ...(error ? { error } : {}) });
         }
         child.on('close', finish);
     });
@@ -98,7 +103,7 @@ function runTests(root, files, concurrency, stress, quiet, deadlineAt) {
     installSignalHandlers(killers);
     const reportDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-report-'));
     return (async () => {
-        /** @type {{ file: string, elapsedMs: number, code: number, signal?: string, counts: Record<string, number | null>, skips: string[], names: string[], timedOut?: boolean, error?: string }[]} */
+        /** @type {{ file: string, elapsedMs: number, code: number, signal?: string, counts: Record<string, number | null>, skips: string[], names: string[], sites?: (string | null)[], timedOut?: boolean, error?: string }[]} */
         const results = [];
         let next = 0;
         const worker = async () => {
@@ -132,7 +137,7 @@ function runTests(root, files, concurrency, stress, quiet, deadlineAt) {
         }
         const perFile = {};
         for (const r of results)
-            perFile[r.file] = { counts: r.counts, skips: r.skips, names: r.names ?? [], code: r.code, elapsedMs: r.elapsedMs, ...(r.timedOut ? { timedOut: true } : {}), ...(r.error ? { error: r.error } : {}) };
+            perFile[r.file] = { counts: r.counts, skips: r.skips, names: r.names ?? [], sites: r.sites ?? [], code: r.code, elapsedMs: r.elapsedMs, ...(r.timedOut ? { timedOut: true } : {}), ...(r.error ? { error: r.error } : {}) };
         const skips = results.flatMap(r => r.skips);
         const valid = Object.values(counts).every(v => v !== null) && counts.tests > 0 && counts.fail === 0 && counts.cancelled === 0;
         return { files, concurrency, elapsedMs: Date.now() - started, code: deadline.fired || results.some(r => r.code !== 0) || !valid ? 1 : 0,
