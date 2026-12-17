@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { makeCase, waitFor, TEST_ROOT } from './helpers.mjs';
+import { makeCase, keeperLines, waitFor, TEST_ROOT } from './helpers.mjs';
 import { makeRepo, craftFinishedRun } from './wf-helpers.mjs';
 import { Store } from '../src/foreman/store.mjs';
 import { Dispatcher } from '../src/foreman/dispatcher.mjs';
@@ -940,7 +940,8 @@ test('dispatcher: an interrupted launch is parked for inspection, never retried'
 });
 
 test('dispatcher: a serial lane with no free permit leaves the item ready; concurrency is capped', { timeout: 90000 }, async (t) => {
-  const { store, make } = setup(t, 'fm-lane');
+  const { c, store, make } = setup(t, 'fm-lane');
+  const release = path.join(c.base, 'release-slot');
   const it = enqueueLegacyFixture(store, item(), 'test');
   let free = 0;
   const d = make({ occupancy: async () => ({ serial: true, total: 1, free, used: 1 - free, permits: [] }) });
@@ -951,12 +952,19 @@ test('dispatcher: a serial lane with no free permit leaves the item ready; concu
   const done = await drive(d, store, it.id, ['needs-review', 'parked']);
   assert.equal(done.state, 'needs-review', done.park_reason);
 
-  const a = enqueueLegacyFixture(store, item({ title: 'a', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt', '--hold', '12'] } }), 'test');
+  const a = enqueueLegacyFixture(store, item({ title: 'a', route: { cli: 'fake', model: 'localai/qwen3-coder-30b', flags: ['--write-file', 'out.txt', '--wait-for-file', release] } }), 'test');
   const b = enqueueLegacyFixture(store, item({ title: 'b' }), 'test');
-  await d.tick();
-  await d.tick();
-  assert.equal(store.getItem(a.id).state, 'running');
-  assert.equal(store.getItem(b.id).state, 'ready', 'maxConcurrent 1: the second waits');
+  try {
+    await d.tick();
+    const id = store.currentRun(a.id).run_id;
+    await waitFor(() => keeperLines(c.stateRoot, id).some(x => x.event === 'worker-identity'),
+      { timeoutMs: 30000, what: 'first lane worker identity' });
+    await d.tick();
+    assert.equal(store.getItem(a.id).state, 'running');
+    assert.equal(store.getItem(b.id).state, 'ready', 'maxConcurrent 1: the second waits');
+  } finally {
+    fs.writeFileSync(release, '');
+  }
   await drive(d, store, b.id, ['needs-review', 'parked']);
 });
 

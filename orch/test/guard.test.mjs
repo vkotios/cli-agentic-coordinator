@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync, execFileSync } from 'node:child_process';
+import { execFile, spawnSync, execFileSync } from 'node:child_process';
 import { KIT } from './helpers.mjs';
 import { checkCommand } from '../../hooks/rules.mjs';
 
@@ -22,10 +22,33 @@ function hook(input, { raw = null, cwd = KIT } = {}) {
     windowsHide: true,
     timeout: 30000,
   });
+  return hookResult(r);
+}
+
+function hookResult(r) {
   const out = (r.stdout || '').trim();
   let decision = null;
   if (out) decision = JSON.parse(out); // anything printed MUST be the JSON contract
   return { status: r.status, stdout: out, stderr: r.stderr, decision };
+}
+
+// Only the read-only launch matrix overlaps processes. Each input still goes
+// through a fresh hook, including stdin, JSON parsing, stdout and exit status.
+function launchHook(input) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = r => { if (!settled) { settled = true; resolve(r); } };
+    const child = execFile(process.execPath, [GUARD], {
+      cwd: KIT, encoding: 'utf8', windowsHide: true, timeout: 30000,
+    }, (err, stdout, stderr) => {
+      // A non-zero exit is a result, not an exception: report the real status so
+      // assertDeny checks it and the case description survives in the failure.
+      const status = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
+      done({ status, stdout, stderr });
+    });
+    child.stdin.on('error', e => done({ status: 1, stdout: '', stderr: String(e) }));
+    child.stdin.end(JSON.stringify(input));
+  });
 }
 
 const pre = (tool_name, command, extra = {}) => ({
@@ -99,20 +122,27 @@ function launchForms(prog, args) {
   ];
 }
 
-test('T2: every blocked worker-launch form is DENIED (bare, .exe, .cmd, full path, & call, cmd /c, chained ; && || |, wrappers)', { timeout: 600000 }, () => {
+test('T2: every blocked worker-launch form is DENIED (bare, .exe, .cmd, full path, & call, cmd /c, chained ; && || |, wrappers)', { timeout: 600000 }, async () => {
   let n = 0;
   const rows = [];
+  const cases = [];
   for (const [cli, prog, argForms] of BLOCKED) {
     for (const args of argForms) {
       for (const [form, cmd] of launchForms(prog, args)) {
         for (const tool of ['Bash', 'PowerShell']) {
           if (tool === 'Bash' && /^(& |\$null|Get-Content|powershell|pwsh|Invoke-Expression)/.test(cmd)) continue;
-          const res = hook(pre(tool, cmd));
-          assertDeny(res, `${tool} [${form}] ${cmd}`, new RegExp(`orch run --cli ${cli}`));
-          n++;
+          cases.push({ input: pre(tool, cmd), what: `${tool} [${form}] ${cmd}`, reason: new RegExp(`orch run --cli ${cli}`) });
         }
       }
       rows.push(`${cli}: ${args}`);
+    }
+  }
+  for (let i = 0; i < cases.length; i += 2) {
+    const pair = cases.slice(i, i + 2);
+    const results = await Promise.all(pair.map(c => launchHook(c.input)));
+    for (const [index, c] of pair.entries()) {
+      assertDeny(hookResult(results[index]), c.what, c.reason);
+      n++;
     }
   }
   // runners that execute the worker package or its script

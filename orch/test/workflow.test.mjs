@@ -306,16 +306,18 @@ test('leak fix: a monitor whose run directory was removed and re-created by its 
   // next writeRun re-created it holding only run.json, and the monitor then polled for an
   // hour. The state that race leaves behind is simulated here: prompt.txt gone.
   const c = makeCase('leak-monitor');
+  const release = path.join(c.base, 'release-worker');
   let keeperFile = null;
   // Cleanup must never delete a LIVE run's directory (that is how the leak happened):
   // wait for the keeper to finish first, whatever the assertions did.
   t.after(async () => {
+    fs.writeFileSync(release, '');
     if (keeperFile) {
-      await waitFor(() => fs.existsSync(keeperFile) && fs.readFileSync(keeperFile, 'utf8').includes('keeper-exit'), { timeoutMs: 120000, what: 'the keeper to finish' }).catch(() => {});
+      await waitFor(() => fs.existsSync(keeperFile) && fs.readFileSync(keeperFile, 'utf8').includes('keeper-exit'), { timeoutMs: 90000, what: 'the keeper to finish' });
     }
     c.cleanup();
   });
-  const r = await orch(['run', '--cli', 'fake', '--dir', c.work, '--handoff', c.handoffPath, '--no-window', '--flag', '--hold', '--flag', '60'], c.env);
+  const r = await orch(['run', '--cli', 'fake', '--dir', c.work, '--handoff', c.handoffPath, '--no-window', '--flag', '--wait-for-file', '--flag', release], c.env);
   const id = idFrom(r.stdout);
   const runDir = path.join(c.stateRoot, 'runs', id);
   keeperFile = path.join(runDir, 'keeper.ndjson');
@@ -324,18 +326,12 @@ test('leak fix: a monitor whose run directory was removed and re-created by its 
   assert.ok(sp.monitor_pid && sp.monitor_created_at, 'monitor identity recorded');
   fs.unlinkSync(path.join(runDir, 'prompt.txt'));
   const { identityOf } = await import('./helpers.mjs');
-  // The worker is still running (it holds 60 s): the monitor must stop on its own account,
-  // not because the run ended. Observed within ~12 s.
-  const until = Date.now() + 12000;
+  // Keep the worker alive through both assertions so its exit cannot stop the monitor.
   let verdict = 'match';
-  while (Date.now() < until && verdict === 'match') {
-    await new Promise((res) => setTimeout(res, 500));
-    verdict = await identityOf(sp.monitor_pid, sp.monitor_created_at);
-  }
+  await waitFor(async () => (verdict = await identityOf(sp.monitor_pid, sp.monitor_created_at)) === 'gone' || null,
+    { timeoutMs: 90000, intervalMs: 500, what: 'the monitor to stop' });
   assert.ok(!fs.readFileSync(path.join(runDir, 'keeper.ndjson'), 'utf8').includes('worker-exit'), 'precondition: the run had not ended');
   assert.equal(verdict, 'gone', 'the monitor must stop once its run directory is no longer the one orch run created');
-  // let the fake worker finish on its own (60 s hold, then exit; self-destruct backstop)
-  await waitFor(() => fs.readFileSync(path.join(runDir, 'keeper.ndjson'), 'utf8').includes('keeper-exit'), { timeoutMs: 90000, what: 'the keeper to finish' });
 });
 
 test('parseAllowBlock and path normalisation (unit)', () => {

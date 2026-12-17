@@ -1,0 +1,157 @@
+name: Qualify one OS
+on:
+  workflow_call:
+    inputs:
+      os:
+        required: true
+        type: string
+      plan:
+        required: true
+        type: string
+      shards:
+        required: true
+        type: string
+      shard_timeouts:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CI_PLAN: ${{ inputs.plan }}
+
+jobs:
+  commit:
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: ${{ fromJSON(inputs.plan).mode == 'full' && 90 || fromJSON(inputs.plan).mode == 'stress' && 90 || 45 }}
+    env:
+      CI_SHARD: ${{ (fromJSON(inputs.plan).mode == 'full' || fromJSON(inputs.plan).mode == 'stress') && fromJSON(inputs.plan).mode || 'commit' }}
+      ORCH_CI_JOB_TIMEOUT_MIN: ${{ fromJSON(inputs.plan).mode == 'full' && 90 || fromJSON(inputs.plan).mode == 'stress' && 90 || 45 }}
+      # The native group's batches share one group deadline and measured up to
+      # ~23 min on a slow Windows runner; the 20-min default cap would kill it
+      # while the 40-minute shard budget still has room. The budget still
+      # bounds every group (the cap is min(this, remaining)).
+      ORCH_CI_GROUP_TIMEOUT_MS: 2100000
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: orch/package.json
+          cache: npm
+          cache-dependency-path: orch/package-lock.json
+      # Anchor the shard deadline here: npm ci and later steps count against it;
+      # checkout and setup-node precede it and are covered by the 5-minute buffer.
+      - name: Record job start
+        run: node -e "require('node:fs').appendFileSync(process.env.GITHUB_ENV,'ORCH_JOB_STARTED_MS='+Date.now()+'\n')"
+      # No install scripts: PR-controlled package.json/lockfile lifecycle scripts
+      # must not run before the evidence-producing tests (see ci-policy test).
+      - run: npm ci --ignore-scripts
+        working-directory: orch
+      # The macOS process helper is built by an explicit, reviewed step instead
+      # of the npm install lifecycle, so installs stay script-free.
+      - name: Build macOS process helper
+        if: runner.os == 'macOS'
+        run: node orch/tools/build-darwin-helper.mjs
+      - run: npm run typecheck
+        working-directory: orch
+      - run: node orch/tools/release-scan.mjs
+      - run: node orch/tools/ci-hosted.mjs run
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.os }}-${{ env.CI_SHARD }}
+          path: orch/.state-test/evidence/*.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  integration:
+    needs: commit
+    if: inputs.shards != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: ${{ fromJSON(inputs.shards) }}
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: ${{ fromJSON(inputs.shard_timeouts)[matrix.shard] || 30 }}
+    env:
+      CI_SHARD: ${{ matrix.shard }}
+      ORCH_CI_JOB_TIMEOUT_MIN: ${{ fromJSON(inputs.shard_timeouts)[matrix.shard] || 30 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: orch/package.json
+          cache: npm
+          cache-dependency-path: orch/package-lock.json
+      # Anchor the shard deadline here: npm ci and later steps count against it;
+      # checkout and setup-node precede it and are covered by the 5-minute buffer.
+      - name: Record job start
+        run: node -e "require('node:fs').appendFileSync(process.env.GITHUB_ENV,'ORCH_JOB_STARTED_MS='+Date.now()+'\n')"
+      # No install scripts: PR-controlled package.json/lockfile lifecycle scripts
+      # must not run before the evidence-producing tests (see ci-policy test).
+      - run: npm ci --ignore-scripts
+        working-directory: orch
+      # The macOS process helper is built by an explicit, reviewed step instead
+      # of the npm install lifecycle, so installs stay script-free.
+      - name: Build macOS process helper
+        if: runner.os == 'macOS'
+        run: node orch/tools/build-darwin-helper.mjs
+      - run: node orch/tools/ci-hosted.mjs run
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.os }}-${{ env.CI_SHARD }}
+          path: orch/.state-test/evidence/*.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  stress:
+    needs: commit
+    if: fromJSON(inputs.plan).stress
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 90
+    env:
+      CI_SHARD: stress
+      ORCH_CI_JOB_TIMEOUT_MIN: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: orch/package.json
+          cache: npm
+          cache-dependency-path: orch/package-lock.json
+      # Anchor the shard deadline here: npm ci and later steps count against it;
+      # checkout and setup-node precede it and are covered by the 5-minute buffer.
+      - name: Record job start
+        run: node -e "require('node:fs').appendFileSync(process.env.GITHUB_ENV,'ORCH_JOB_STARTED_MS='+Date.now()+'\n')"
+      # No install scripts: PR-controlled package.json/lockfile lifecycle scripts
+      # must not run before the evidence-producing tests (see ci-policy test).
+      - run: npm ci --ignore-scripts
+        working-directory: orch
+      # The macOS process helper is built by an explicit, reviewed step instead
+      # of the npm install lifecycle, so installs stay script-free.
+      - name: Build macOS process helper
+        if: runner.os == 'macOS'
+        run: node orch/tools/build-darwin-helper.mjs
+      - run: node orch/tools/ci-hosted.mjs run
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.os }}-${{ env.CI_SHARD }}
+          path: orch/.state-test/evidence/*.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7

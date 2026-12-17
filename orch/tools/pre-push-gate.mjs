@@ -98,7 +98,7 @@ export function summarize(results) {
   return { lines, code: failed.length ? 1 : 0 };
 }
 
-function runStep(step) {
+export function runStep(step) {
   if (step.missing) return { name: step.name, status: 'skipped (not installed)', detail: step.missing };
   console.log(`\n=== ${step.name}`);
   const started = Date.now();

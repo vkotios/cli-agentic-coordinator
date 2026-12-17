@@ -62,6 +62,12 @@ export function validatePolicy(policy, files, inputs = undefined) {
             throw Error('Invalid execution ' + id);
         if (!Array.isArray(g.files) || !g.files.length || !Array.isArray(g.inputs))
             throw Error('Empty group ' + id);
+        if (g.isolatedFiles !== undefined && (id !== 'native' || g.execution !== 'serial' ||
+            !Array.isArray(g.isolatedFiles) || new Set(g.isolatedFiles).size !== g.isolatedFiles.length ||
+            g.isolatedFiles.some(f => !g.files.includes(f) || stressSeen.has(f))))
+            throw Error('Invalid isolated files for ' + id);
+        if (g.bundle !== undefined && (g.stage !== 'integration' || typeof g.bundle !== 'string' || !/^short-[a-z0-9-]+$/.test(g.bundle)))
+            throw Error('Invalid bundle for ' + id);
         if (g.stage === 'commit')
             commit++;
         for (const f of g.files) {
@@ -215,13 +221,59 @@ export function inputDependencies(root, policy) {
     }
     return out;
 }
+export const PLATFORMS = ['linux', 'darwin', 'win32'];
+
+// Only the platform declarations used by the suite can authorize skips.
+// Generated cases are counted by Node. We also require every literal name
+// and at least one result for each generated declaration in a loop.
+function platformSkip(expr, platform) {
+    if (!expr) return false;
+    const text = expr.getText();
+    if (text === "!['darwin', 'linux'].includes(process.platform)") return platform === 'win32';
+    const match = /^process\.platform\s*(===|!==)\s*'(win32|linux|darwin)'(?:\s*&&\s*'[^']+'|\s*\?\s*'[^']+'\s*:\s*false)?$/.exec(text);
+    return !!match && (match[1] === '===' ? platform === match[2] : platform !== match[2]);
+}
+
+/** @param {string} [platform] */
+export function declaredTests(root, file, platform = process.platform) {
+    const ast = ts.createSourceFile(file, fs.readFileSync(path.join(root, file), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+    const run = [], skip = [], generated = [];
+    function visit(statement) {
+        if (ts.isForOfStatement(statement) || ts.isForStatement(statement)) return visit(statement.statement);
+        if (ts.isBlock(statement)) return statement.statements.forEach(visit);
+        if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) return;
+        const call = statement.expression;
+        if (!ts.isIdentifier(call.expression)) return;
+        const windowsOnly = file === 'orch/test/keeper-control.test.mjs' && call.expression.text === 'windowsTest';
+        if (!windowsOnly && !['test', 'it'].includes(call.expression.text)) return;
+        const [name, opts] = call.arguments;
+        if (!name || !ts.isStringLiteralLike(name)) {
+            const { line, character } = ast.getLineAndCharacterOfPosition(call.getStart(ast));
+            generated.push(`${line + 1}:${character + 1}`);
+            return;
+        }
+        const prop = opts && ts.isObjectLiteralExpression(opts) &&
+            opts.properties.find(p => ts.isPropertyAssignment(p) && p.name.getText() === 'skip');
+        const allowed = windowsOnly ? platform !== 'win32' : platformSkip(prop && ts.isPropertyAssignment(prop) && prop.initializer, platform);
+        (allowed ? skip : run).push(name.text);
+    }
+    ast.statements.forEach(visit);
+    return { run, skip, generated };
+}
+
 /** @param {{root?:string,base?:string|null,head?:string,github?:boolean}} [options] */
 export async function createPlan({ root = ROOT, base, head = 'HEAD', github = false } = {}) {
     const policy = readPolicy(root);
     validatePolicy(policy, testInventory(root), sourceInventory(root));
     const actualHead = git(root, ['rev-parse', 'HEAD']).trim();
     let baselineReason = null;
-    if (git(root, ['rev-parse', head]).trim() !== actualHead)
+    // An unresolvable --head (for example a revision outside a shallow,
+    // depth-1 qualification checkout) fails closed with the same error as a
+    // resolvable but unchecked-out head instead of surfacing the git crash.
+    let headOid;
+    try { headOid = git(root, ['rev-parse', head]).trim(); }
+    catch { throw Error('Plan head must match the checked-out source'); }
+    if (headOid !== actualHead)
         throw Error('Plan head must match the checked-out source');
     if (github) {
         head = actualHead;
@@ -251,7 +303,7 @@ export async function createPlan({ root = ROOT, base, head = 'HEAD', github = fa
         }
     }
     const changed = changedSince(root, base, head, { local: !github }), selection = selectPlan(policy, { changedFiles: changed.files, dependencies: inputDependencies(root, policy), fullReason: baselineReason ?? changed.reason });
-    return { version: 1, head: actualHead, base: changed.base, worktreeDirty: !github && git(root, ['status', '--porcelain', '--untracked-files=all']).trim() !== '', ...selection, platforms: ['linux', 'win32'], groups: policy.groups, stressFiles: policy.stress };
+    return { version: 1, head: actualHead, base: changed.base, worktreeDirty: !github && git(root, ['status', '--porcelain', '--untracked-files=all']).trim() !== '', ...selection, platforms: [...PLATFORMS], groups: policy.groups, stressFiles: policy.stress };
 }
 async function main() { const args = process.argv.slice(2), value = flag => { const i = args.indexOf(flag); if (i < 0)
     return undefined; if (!args[i + 1] || args[i + 1].startsWith('--'))

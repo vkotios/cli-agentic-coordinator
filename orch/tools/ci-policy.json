@@ -103,6 +103,14 @@
       "inputs": []
     },
     "native": {
+      "isolatedFiles": [
+        "orch/test/foreman-integrate.test.mjs",
+        "orch/test/foreman-integrate-pipeline.test.mjs",
+        "orch/test/foreman-integrate-land.test.mjs",
+        "orch/test/foreman-seam.test.mjs",
+        "orch/test/foreman-plan-delivery.test.mjs",
+        "orch/test/foreman-integrate-canary.test.mjs"
+      ],
       "stage": "commit",
       "execution": "serial",
       "files": [
@@ -229,6 +237,7 @@
     "adoption": {
       "stage": "integration",
       "execution": "parallel",
+      "bundle": "short-a",
       "files": [
         "orch/test/adopt.test.mjs",
         "orch/test/adoption-p01.test.mjs",
@@ -246,6 +255,7 @@
     "usage": {
       "stage": "integration",
       "execution": "parallel",
+      "bundle": "short-b",
       "files": [
         "orch/test/usage-p08a.test.mjs",
         "orch/test/quota-p08c.test.mjs",
@@ -265,6 +275,7 @@
     "adapters": {
       "stage": "integration",
       "execution": "serial",
+      "bundle": "short-b",
       "files": [
         "orch/test/adapters.test.mjs",
         "orch/test/adapters-p04b.test.mjs",
@@ -278,6 +289,7 @@
     "mcp": {
       "stage": "integration",
       "execution": "serial",
+      "bundle": "short-b",
       "files": [
         "orch/test/mcp.test.mjs"
       ],
@@ -288,6 +300,7 @@
     "guard": {
       "stage": "integration",
       "execution": "parallel",
+      "bundle": "short-a",
       "files": [
         "orch/test/guard.test.mjs",
         "orch/test/guard-vibe.test.mjs",
@@ -300,6 +313,7 @@
     "eval": {
       "stage": "integration",
       "execution": "serial",
+      "bundle": "short-a",
       "files": [
         "orch/test/eval-harness.test.mjs"
       ],
