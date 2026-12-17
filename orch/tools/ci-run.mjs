@@ -1,22 +1,34 @@
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readPolicy, testInventory, validatePolicy, sourceInventory, createPlan } from './ci-plan.mjs';
+import { declaredTests, readPolicy, testInventory, validatePolicy, sourceInventory, createPlan } from './ci-plan.mjs';
 const ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
-export function checkRequiredJobs(results, required) { const names = [...(required.full ? ['full'] : ['plan', 'commit', ...(required.integration ? ['integration'] : []), ...(required.stress ? ['stress'] : [])]), ...(required.security ? ['security'] : []), ...(required.lint ? ['lint'] : [])]; for (const name of names)
-    if (results[name] !== 'success')
-        throw Error(`Required ${name} job did not succeed: ${results[name] ?? 'missing'}`); return true; }
 const reporter = new URL('./ci-reporter.mjs', import.meta.url).href;
 const fileTimeoutMs = 30 * 60 * 1000;
 
-// Pids of every test process this runner spawns. The shard reaper walks from
-// these roots as well as from the runner itself, so descendants of a test
-// process that already exited are still found and contained.
-export const testRoots = new Set();
-function runOneTestFile(root, file, stress, quiet, killers, deadline, specDir) {
+// Use the same checks at file completion and when accepting a shard.
+export function verifyFile(root, file, result, platform) {
+    const c = result?.counts;
+    assert.ok(result?.code === 0 && c?.tests > 0, 'No executed tests in ' + file);
+    assert.ok(c.tests === c.pass + c.skipped && c.fail === 0 && c.cancelled === 0, 'Invalid per-file counts in ' + file);
+    assert.ok(Array.isArray(result.names) && result.names.length === c.pass, 'Incomplete pass names in ' + file);
+    assert.ok(Array.isArray(result.skips) && result.skips.length === c.skipped, 'Incomplete skip names in ' + file);
+    const { run, skip, generated } = declaredTests(root, file, platform);
+    assert.deepEqual([...result.skips].sort(), skip.sort(), 'Unexpected or missing platform skip in ' + file);
+    const passed = [...result.names];
+    for (const name of run) {
+        const index = passed.indexOf(name);
+        assert.ok(index >= 0, 'Missing declared test "' + name + '" in ' + file);
+        passed.splice(index, 1);
+    }
+    assert.ok(passed.length >= generated, 'Missing generated tests in ' + file);
+}
+
+function runOneTestFile(root, file, stress, quiet, killers, deadline, reportDir) {
     return new Promise(resolve => {
         /** @type {NodeJS.ProcessEnv} */
         const env = { ...process.env, FORCE_COLOR: '0', NODE_DISABLE_COLORS: '1', ORCH_TEST_REPS: stress ? 'stress' : '1' };
@@ -25,7 +37,7 @@ function runOneTestFile(root, file, stress, quiet, killers, deadline, specDir) {
                 delete env[key];
         // A nested runner must start a new test process, not inherit Node's IPC test context.
         delete env.NODE_TEST_CONTEXT;
-        const report = path.join(specDir, randomUUID() + '.json');
+        const report = path.join(reportDir, randomUUID() + '.json');
         // Let Node flush test events. --test-force-exit can discard the last
         // events even when every test ran. Bound open handles from the parent.
         const args = ['--test', '--test-concurrency=1', '--test-timeout=' + fileTimeoutMs,
@@ -34,7 +46,6 @@ function runOneTestFile(root, file, stress, quiet, killers, deadline, specDir) {
         const started = Date.now();
         let launchError = null, timedOut = false, settled = false;
         const child = spawn(process.execPath, args, { cwd: path.join(root, 'orch'), env, windowsHide: true, stdio: quiet ? 'ignore' : ['ignore', 'inherit', 'inherit'], detached: process.platform !== 'win32' });
-        if (child.pid) testRoots.add(child.pid);
         const killTree = () => {
             if (process.platform === 'win32') {
                 try { execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5000 }); }
@@ -76,8 +87,7 @@ function runOneTestFile(root, file, stress, quiet, killers, deadline, specDir) {
         child.on('close', finish);
     });
 }
-/** @param {{ assert: (where: string) => void }} [guard] */
-function runTests(root, files, concurrency, stress, quiet, deadlineAt, guard) {
+function runTests(root, files, concurrency, stress, quiet, deadlineAt) {
     const started = Date.now(), killers = new Set();
     // Absolute deadline shared by every file of this invocation: once it has
     // fired, no queued file may start, so the deadline bounds the whole batch.
@@ -86,50 +96,35 @@ function runTests(root, files, concurrency, stress, quiet, deadlineAt, guard) {
     if (deadlineAt !== undefined && !deadline.fired)
         timer = setTimeout(() => { deadline.fired = true; for (const kill of [...killers]) kill(); }, deadlineAt - started);
     installSignalHandlers(killers);
-    const specDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-spec-'));
+    const reportDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-report-'));
     return (async () => {
         /** @type {{ file: string, elapsedMs: number, code: number, signal?: string, counts: Record<string, number | null>, skips: string[], names: string[], timedOut?: boolean, error?: string }[]} */
         const results = [];
         let next = 0;
-        // A worktree integrity failure stops the batch: the file is recorded as
-        // failed, no queued file starts, and the remaining files are recorded
-        // instead of silently vanishing from the evidence.
-        let guardFailed = false;
-        const guardError = error => 'worktree integrity failure: ' + String(error?.message ?? error);
-        const worker = async () => { while (!deadline.fired && !guardFailed && next < files.length) { const file = files[next++];
-            if (guard) {
-                try { guard.assert('before ' + file); }
-                catch (error) {
-                    guardFailed = true;
-                    results.push({ file, elapsedMs: 0, code: 1, signal: 'INTEGRITY', counts: { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 }, skips: [], names: [], error: guardError(error) });
-                    continue;
+        const worker = async () => {
+            while (!deadline.fired && next < files.length) {
+                const file = files[next++];
+                const result = await runOneTestFile(root, file, stress, quiet, killers, deadline, reportDir);
+                if (!result.code) {
+                    try { verifyFile(root, file, result, process.platform); }
+                    catch (error) {
+                        result.code = 1;
+                        result.error = error.message;
+                        if (!quiet) console.error(file + ': ' + error.message);
+                    }
                 }
+                results.push(result);
             }
-            const result = await runOneTestFile(root, file, stress, quiet, killers, deadline, specDir);
-            if (guard) {
-                try { guard.assert('after ' + file); }
-                catch (error) {
-                    result.code = 1;
-                    result.error = guardError(error);
-                    guardFailed = true;
-                }
-            }
-            results.push(result);
-        } };
+        };
         try {
             await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, files.length)) }, () => worker()));
         } finally {
             if (timer) clearTimeout(timer);
             removeSignalHandlers();
-            try { fs.rmSync(specDir, { recursive: true, force: true }); } catch { /* best effort */ }
+            try { fs.rmSync(reportDir, { recursive: true, force: true }); } catch { /* best effort */ }
         }
-        // Files never started still appear in the evidence as timed out (or,
-        // after an integrity failure, as not started), so the phase inventory
-        // accounts for every file and the gate fails closed.
         for (const file of files.slice(next))
-            results.push(guardFailed
-                ? { file, elapsedMs: 0, code: 1, signal: 'INTEGRITY', counts: { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 }, skips: [], names: [], error: 'not started: worktree integrity failure' }
-                : { file, elapsedMs: 0, code: 1, signal: 'TIMEOUT', counts: { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 }, skips: [], names: [], timedOut: true });
+            results.push({ file, elapsedMs: 0, code: 1, signal: 'TIMEOUT', counts: { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 }, skips: [], names: [], timedOut: true });
         const counts = {};
         for (const key of ['tests', 'pass', 'fail', 'cancelled', 'skipped']) {
             const vals = results.map(r => r.counts[key]);
@@ -171,12 +166,11 @@ export function serialBatches(group, serialOnly = false) {
         { files: group.files.filter(f => !isolated.has(f)), concurrency: 1 },
     ].filter(batch => batch.files.length);
 }
-/** @param {{quiet?: boolean, label?: string, stress?: boolean, deadlineAt?: number, guard?: { assert: (where: string) => void }}} [options] */
+/** @param {{quiet?: boolean, label?: string, stress?: boolean, deadlineAt?: number}} [options] */
 export async function executeGroups(root, policy, ids, options = {}) {
-    const { quiet = false, label = 'subset', stress = false, deadlineAt, guard } = options;
+    const { quiet = false, label = 'subset', stress = false, deadlineAt } = options;
     // One absolute deadline for the whole group: every batch gets only the
     // remaining time, so the per-group budget is not restarted per batch.
-    const batchDeadline = () => deadlineAt === undefined ? undefined : deadlineAt;
     const unique = [...new Set(ids)];
     for (const id of unique)
         if (!policy.groups[id])
@@ -185,7 +179,7 @@ export async function executeGroups(root, policy, ids, options = {}) {
     if (parallel.length) {
         if (!quiet)
             console.log(`CI ${label}: isolated batch (${parallel.join(', ')}), at most 2 files at once`);
-        const r = await runTests(root, parallel.flatMap(id => policy.groups[id].files), 2, stress, quiet, batchDeadline(), guard);
+        const r = await runTests(root, parallel.flatMap(id => policy.groups[id].files), 2, stress, quiet, deadlineAt);
         phases.push({ groups: parallel, ...r });
     }
     for (const id of serial) {
@@ -195,7 +189,7 @@ export async function executeGroups(root, policy, ids, options = {}) {
         for (const { files, concurrency } of serialBatches(policy.groups[id], stress || process.env.ORCH_CI_SERIAL_NATIVE === '1')) {
             if (!quiet)
                 console.log(`CI ${label}: ${id}, ${files.length} files, concurrency ${concurrency}`);
-            const r = await runTests(root, files, concurrency, stress, quiet, batchDeadline(), guard);
+            const r = await runTests(root, files, concurrency, stress, quiet, deadlineAt);
             phases.push({ groups: [id], ...r });
         }
     }
@@ -206,16 +200,16 @@ export async function executeGroups(root, policy, ids, options = {}) {
 }
 /** Run an explicit file list (the registered stress files) as one serial batch,
  * instead of re-running every group. `--mode full` still runs all groups. */
-/** @param {{quiet?: boolean, label?: string, stress?: boolean, deadlineAt?: number, guard?: { assert: (where: string) => void }}} [options] */
+/** @param {{quiet?: boolean, label?: string, stress?: boolean, deadlineAt?: number}} [options] */
 export async function executeFiles(root, files, options = {}) {
-    const { quiet = false, label = 'files', stress = false, deadlineAt, guard } = options;
+    const { quiet = false, label = 'files', stress = false, deadlineAt } = options;
     const unique = [...new Set(files)];
     if (!unique.length)
         throw Error('No CI files to run');
     const started = Date.now();
     if (!quiet)
         console.log(`CI ${label}: stress files (${unique.join(', ')}), one file at a time`);
-    const r = await runTests(root, unique, 1, stress, quiet, deadlineAt, guard);
+    const r = await runTests(root, unique, 1, stress, quiet, deadlineAt);
     const result = { scope: label, groups: [label], files: unique, stress, elapsedMs: Date.now() - started, code: r.code, phases: [{ groups: [label], ...r }] };
     if (!quiet)
         console.log('CI_RESULT ' + JSON.stringify(result));
@@ -230,12 +224,7 @@ export function saveResult(root, result) { const dir = path.join(root, 'orch/.st
 } return file; }
 async function main() {
     const args = process.argv.slice(2), value = k => { const i = args.indexOf(k); return i < 0 ? undefined : args[i + 1]; };
-    if (args.includes('--gate')) {
-        const full = process.env.CI_FULL_REQUIRED === 'true', raw = JSON.parse(process.env.CI_JOB_RESULTS ?? '{}'), results = Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, typeof v === 'string' ? v : v.result]));
-        checkRequiredJobs(results, { full, integration: process.env.CI_INTEGRATION_REQUIRED === 'true', stress: process.env.CI_STRESS_REQUIRED === 'true', security: process.env.CI_SECURITY_REQUIRED === 'true', lint: process.env.CI_LINT_REQUIRED === 'true' });
-        console.log('All required CI jobs succeeded');
-        return;
-    }
+    if (args.includes('--gate')) throw Error('The hosted gate is ci-hosted.mjs gate');
     const mode = value('--mode') ?? 'commit', policy = readPolicy(ROOT);
     validatePolicy(policy, testInventory(ROOT), sourceInventory(ROOT));
     let ids;

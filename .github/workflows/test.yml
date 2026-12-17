@@ -187,21 +187,12 @@ jobs:
         with:
           pattern: evidence-${{ github.run_id }}-${{ github.run_attempt }}-*
           path: evidence
-      # The per-shard evidence digests travel beside the evidence; the gate
-      # recomputes and compares them per origin.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        if: needs.qualify.result == 'success'
-        with:
-          pattern: digest-${{ github.run_id }}-${{ github.run_attempt }}-*
-          path: evidence
       - run: node orch/tools/ci-hosted.mjs gate
         if: needs.plan.result != 'skipped'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           CI_PLAN: ${{ needs.plan.outputs.plan }}
           CI_JOB_RESULTS: ${{ toJSON(needs) }}
-          CI_SECURITY_REQUIRED: true
-          CI_LINT_REQUIRED: true
       - name: Reject late cancellation
         if: cancelled()
         run: exit 1

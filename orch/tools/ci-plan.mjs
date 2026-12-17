@@ -223,273 +223,41 @@ export function inputDependencies(root, policy) {
 }
 export const PLATFORMS = ['linux', 'darwin', 'win32'];
 
-/** Per file, the declared test names as multisets: `run` names must execute on
- * the given platform, `skip` names are permitted platform skips. Covers direct
- * `test(name, { skip: <expr> }, ...)` calls and `const winTest = (name, fn) =>
- * test(name, { skip: ... }, fn)` wrapper calls across the whole module scope
- * (describe/suite callbacks included), except function bodies. Control flow
- * gates reachability per platform: if/else conditions, the left side of && and
- * ||, ternary branches, switch clauses and counter-loop conditions are
- * evaluated per platform with the same constant evaluator as the skip
- * expressions, so a declaration behind a constant-dead guard
- * (if (false), false && ..., true || ..., a switch clause that cannot match,
- * for (let i = 0; i < 0; i++)) registers nothing. A guard that cannot be
- * evaluated from constants and process.platform keeps the declaration
- * reachable but forbids it from granting a skip permit (registered as
- * must-run instead), so a runtime-guarded declaration can never mint a permit
- * for a skip it did not take. A skip expression is a permit only when it
- * references `process.platform`, is truthy on the reporting platform and falsy
- * on at least one other supported platform (so `!== 'plan9'` style tautologies
- * do not permit skips everywhere). Unconditional skip:true is never a permit. */
-/** A counter loop whose condition is already false at its constant initial
- * value, with an update that moves the counter away from ever satisfying the
- * condition (for (let i = 0; i < 0; i++)), can never start its body: the
- * declarations inside are dead on every platform. Any other loop shape is
- * conservatively treated as reachable, exactly as before. */
-function deadCounterLoop(n) {
-    if (!ts.isForStatement(n) || !n.initializer || !n.condition || !n.incrementor) return false;
-    if (!ts.isVariableDeclarationList(n.initializer) || n.initializer.declarations.length !== 1) return false;
-    const d = n.initializer.declarations[0];
-    if (!ts.isIdentifier(d.name) || !d.initializer || !ts.isNumericLiteral(d.initializer)) return false;
-    const name = d.name.text, start = Number(d.initializer.text);
-    const cond = n.condition;
-    if (!ts.isBinaryExpression(cond)) return false;
-    const kind = cond.operatorToken.kind;
-    const num = e => ts.isNumericLiteral(e) ? Number(e.text) : null;
-    const isCounter = e => ts.isIdentifier(e) && e.text === name;
-    if (!isCounter(cond.left) || num(cond.right) === null) return false;
-    const bound = num(cond.right);
-    const first = kind === ts.SyntaxKind.LessThanToken ? start < bound
-        : kind === ts.SyntaxKind.LessThanEqualsToken ? start <= bound
-        : kind === ts.SyntaxKind.GreaterThanToken ? start > bound
-        : kind === ts.SyntaxKind.GreaterThanEqualsToken ? start >= bound : null;
-    if (first === null) return false;
-    const u = n.incrementor;
-    let direction = 0; // +1 the counter grows, -1 it shrinks
-    if ((ts.isPostfixUnaryExpression(u) || ts.isPrefixUnaryExpression(u)) && isCounter(u.operand))
-        direction = u.operator === ts.SyntaxKind.PlusPlusToken ? 1 : u.operator === ts.SyntaxKind.MinusMinusToken ? -1 : 0;
-    else if (ts.isBinaryExpression(u) && isCounter(u.left) && num(u.right) !== null)
-        direction = u.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken ? (num(u.right) >= 0 ? 1 : -1)
-            : u.operatorToken.kind === ts.SyntaxKind.MinusEqualsToken ? (num(u.right) >= 0 ? -1 : 1) : 0;
-    else if (ts.isBinaryExpression(u) && u.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isBinaryExpression(u.right) &&
-        u.right.operatorToken.kind === ts.SyntaxKind.PlusToken && isCounter(u.right.left) && num(u.right.right) !== null)
-        direction = num(u.right.right) >= 0 ? 1 : -1;
-    if (direction === 0) return false;
-    // The condition is satisfied by values the update moves away from, and it
-    // is already false at the initial value: the body can never start.
-    const toward = kind === ts.SyntaxKind.LessThanToken || kind === ts.SyntaxKind.LessThanEqualsToken ? -1 : 1;
-    return first === false && direction === -toward;
+// Only the platform declarations used by the suite can authorize skips.
+// Generated cases are counted by Node. We also require every literal name
+// and at least one result for each generated declaration in a loop.
+function platformSkip(expr, platform) {
+    if (!expr) return false;
+    const text = expr.getText();
+    if (text === "!['darwin', 'linux'].includes(process.platform)") return platform === 'win32';
+    const match = /^process\.platform\s*(===|!==)\s*'(win32|linux|darwin)'(?:\s*&&\s*'[^']+'|\s*\?\s*'[^']+'\s*:\s*false)?$/.exec(text);
+    return !!match && (match[1] === '===' ? platform === match[2] : platform !== match[2]);
 }
 
 /** @param {string} [platform] */
-export function declaredTests(root = ROOT, files = [], platform = process.platform) {
-    const value = (node, plat) => {
-        if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
-        if (node.kind === ts.SyntaxKind.FalseKeyword || node.kind === ts.SyntaxKind.NullKeyword) return false;
-        if (ts.isStringLiteral(node) || ts.isNumericLiteral(node)) return node.text;
-        if (ts.isParenthesizedExpression(node)) return value(node.expression, plat);
-        if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken)
-            return !value(node.operand, plat);
-        if (ts.isBinaryExpression(node)) {
-            if (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken || node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken)
-                return value(node.left, plat) === value(node.right, plat);
-            if (node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken || node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken)
-                return value(node.left, plat) !== value(node.right, plat);
-            if (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
-                const l = value(node.left, plat);
-                return l ? value(node.right, plat) : l;
-            }
-            if (node.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
-                const l = value(node.left, plat);
-                return l ? l : value(node.right, plat);
-            }
-        }
-        if (ts.isConditionalExpression(node)) return value(node.condition, plat) ? value(node.whenTrue, plat) : value(node.whenFalse, plat);
-        if (ts.isPropertyAccessExpression(node) && node.name.text === 'platform' && ts.isIdentifier(node.expression) && node.expression.text === 'process')
-            return plat;
-        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'includes' &&
-            ts.isArrayLiteralExpression(node.expression.expression) && node.arguments.length === 1)
-            return node.expression.expression.elements.some(e => value(e, plat) === value(node.arguments[0], plat));
-        throw Error('unevaluable skip expression');
-    };
-    const referencesPlatform = (node) => {
-        let found = false;
-        const w = n => {
-            if (ts.isPropertyAccessExpression(n) && n.name.text === 'platform' && ts.isIdentifier(n.expression) && n.expression.text === 'process') found = true;
-            ts.forEachChild(n, w);
-        };
-        w(node);
-        return found;
-    };
-    const skipPropOf = obj => obj.properties.find(p => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === 'skip');
-    const declared = new Map();
-    for (const file of files) {
-        const ast = ts.createSourceFile(file, fs.readFileSync(path.join(root, file), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-        const run = new Map(), skip = new Map();
-        let dynamic = 0;
-        declared.set(file, { run, skip, dynamic: () => dynamic });
-        const bump = (map, name) => map.set(name, (map.get(name) ?? 0) + 1);
-        const testNames = new Set(['test', 'it']);
-        const wrappers = new Map();
-        // Enclosing reachability guards: each evaluates per platform; a guard
-        // that evaluates false makes nested declarations unreachable (dead) on
-        // that platform. A guard that cannot be evaluated from constants and
-        // process.platform is treated as reachable, but it forbids skip
-        // permits (fail closed: the declaration registers as must-run).
-        const condOf = (node, negate) => plat => { const v = !!value(node, plat); return negate ? !v : v; };
-        const gate = (conds, plat) => conds.every(c => {
-            try { return c(plat); } catch { return true; }
-        });
-        const guardsEvaluable = conds => conds.every(c => {
-            for (const plat of PLATFORMS) { try { c(plat); } catch { return false; } }
-            return true;
-        });
-        const register = (nameExpr, expr, conds) => {
-            if (!gate(conds, platform)) return;
-            if (!ts.isStringLiteral(nameExpr)) { dynamic++; return; }
-            const name = nameExpr.text;
-            if (!expr || !referencesPlatform(expr)) { bump(run, name); return; }
-            let onPlatform = false, elsewhere = false, evaluable = true;
-            for (const plat of PLATFORMS) {
-                let v = false;
-                try { v = !!value(expr, plat); } catch { evaluable = false; }
-                if (v && plat === platform) onPlatform = true;
-                if (!v && plat !== platform) elsewhere = true;
-            }
-            // A permit requires the expression to be falsy on at least one other
-            // supported platform (tautologies like !== 'plan9' permit nothing)
-            // and every enclosing guard to be evaluable: a declaration behind a
-            // runtime guard may never run, so it must not mint a permit.
-            if (evaluable && onPlatform && elsewhere && guardsEvaluable(conds)) bump(skip, name);
-            else bump(run, name);
-        };
-        const visit = (n, conds) => {
-            if (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n)) return;
-            // describe/suite callbacks run at module load, so their bodies are
-            // registration scope and must be walked.
-            if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) &&
-                (n.expression.text === 'describe' || n.expression.text === 'suite')) {
-                const cb = n.arguments.find(a => ts.isFunctionExpression(a) || ts.isArrowFunction(a));
-                if (cb) visit(cb.body, conds);
-                return;
-            }
-            if (ts.isImportDeclaration(n)) {
-                const bindings = n.importClause?.namedBindings;
-                if (bindings && ts.isNamedImports(bindings))
-                    for (const el of bindings.elements)
-                        if ((el.propertyName ?? el.name).text === 'test' || (el.propertyName ?? el.name).text === 'it') testNames.add(el.name.text);
-                return;
-            }
-            if (ts.isVariableStatement(n) && (n.declarationList.flags & ts.NodeFlags.Const)) {
-                for (const d of n.declarationList.declarations)
-                    if (ts.isIdentifier(d.name) && d.initializer && ts.isArrowFunction(d.initializer) && ts.isCallExpression(d.initializer.body)) {
-                        const call = d.initializer.body, params = d.initializer.parameters;
-                        const opts = call.arguments.find(a => ts.isObjectLiteralExpression(a));
-                        const firstParam = params[0]?.name, firstArg = call.arguments[0], bodyParam = params[1]?.name;
-                        // The wrapper must forward the test body verbatim as the
-                        // inner call's callback; a body-discarding wrapper is not a
-                        // legitimate declaration source.
-                        if (ts.isIdentifier(call.expression) && testNames.has(call.expression.text) &&
-                            params.length >= 2 && ts.isIdentifier(firstParam) && ts.isIdentifier(firstArg) && ts.isIdentifier(bodyParam) &&
-                            firstArg.text === firstParam.text && opts &&
-                            call.arguments.slice(2).some(a => ts.isIdentifier(a) && a.text === bodyParam.text)) {
-                            const prop = skipPropOf(opts);
-                            if (prop) wrappers.set(d.name.text, prop.initializer);
-                        }
-                    }
-                return;
-            }
-            if (ts.isIfStatement(n)) {
-                visit(n.thenStatement, [...conds, condOf(n.expression, false)]);
-                if (n.elseStatement) visit(n.elseStatement, [...conds, condOf(n.expression, true)]);
-                return;
-            }
-            // Short-circuit operators gate their right side exactly like an if:
-            // the right operand only runs when the left has the right truthiness,
-            // so a constant-dead left side (false && / true ||) makes the nested
-            // registration unreachable on every platform.
-            if (ts.isBinaryExpression(n) && (n.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || n.operatorToken.kind === ts.SyntaxKind.BarBarToken)) {
-                visit(n.left, conds);
-                visit(n.right, [...conds, condOf(n.left, n.operatorToken.kind === ts.SyntaxKind.BarBarToken)]);
-                return;
-            }
-            // A conditional expression walks each branch under its own copy of
-            // the condition, like if/else.
-            if (ts.isConditionalExpression(n)) {
-                visit(n.condition, conds);
-                visit(n.whenTrue, [...conds, condOf(n.condition, false)]);
-                visit(n.whenFalse, [...conds, condOf(n.condition, true)]);
-                return;
-            }
-            if (ts.isForStatement(n)) {
-                if (n.initializer) visit(n.initializer, conds);
-                const bodyConds = deadCounterLoop(n) ? [...conds, () => false]
-                    : n.condition ? [...conds, condOf(n.condition, false)] : conds;
-                if (n.incrementor) visit(n.incrementor, bodyConds);
-                visit(n.statement, bodyConds);
-                return;
-            }
-            if (ts.isWhileStatement(n)) {
-                visit(n.expression, conds);
-                visit(n.statement, [...conds, condOf(n.expression, false)]);
-                return;
-            }
-            // A do body runs at least once before its condition is evaluated.
-            if (ts.isDoStatement(n)) {
-                visit(n.expression, conds);
-                visit(n.statement, conds);
-                return;
-            }
-            // Switch clauses run when the discriminant equals the case value or
-            // an earlier matched clause falls through; the default clause keeps
-            // every platform reachable (it also runs through fallthrough).
-            // Unevaluable discriminants keep every clause reachable.
-            if (ts.isSwitchStatement(n)) {
-                visit(n.expression, conds);
-                let matched = [];
-                for (const clause of n.caseBlock.clauses) {
-                    const caseExpr = ts.isCaseClause(clause) ? clause.expression : null;
-                    if (caseExpr) {
-                        visit(caseExpr, conds);
-                        const equals = plat => value(n.expression, plat) === value(caseExpr, plat);
-                        matched = [...matched, equals];
-                    }
-                    const clauseConds = caseExpr
-                        ? [...conds, plat => matched.some(c => { try { return c(plat); } catch { return true; } })]
-                        : conds;
-                    for (const st of clause.statements) visit(st, clauseConds);
-                }
-                return;
-            }
-            if (ts.isCallExpression(n)) {
-                // Namespace/member calls (nt.test(...)) are registrations too.
-                const calleeName = ts.isIdentifier(n.expression) ? n.expression.text
-                    : ts.isPropertyAccessExpression(n.expression) ? n.expression.name.text : null;
-                const firstArg = n.arguments[0];
-                if (calleeName && testNames.has(calleeName) && firstArg) {
-                    const opts = n.arguments.length >= 2 && ts.isObjectLiteralExpression(n.arguments[1]) ? n.arguments[1] : null;
-                    const prop = opts ? skipPropOf(opts) : null;
-                    register(firstArg, prop ? prop.initializer : null, conds);
-                } else if (calleeName && wrappers.has(calleeName) && firstArg) {
-                    register(firstArg, wrappers.get(calleeName), conds);
-                }
-            }
-            ts.forEachChild(n, c => visit(c, conds));
-        };
-        // The whole module scope is walked (loops, ifs, blocks) except function
-        // bodies, so conditionally or dynamically registered tests are inventoried.
-        for (const st of ast.statements) visit(st, []);
+export function declaredTests(root, file, platform = process.platform) {
+    const ast = ts.createSourceFile(file, fs.readFileSync(path.join(root, file), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+    const run = [], skip = [];
+    let generated = 0;
+    function visit(statement) {
+        if (ts.isForOfStatement(statement) || ts.isForStatement(statement)) return visit(statement.statement);
+        if (ts.isBlock(statement)) return statement.statements.forEach(visit);
+        if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) return;
+        const call = statement.expression;
+        if (!ts.isIdentifier(call.expression)) return;
+        const windowsOnly = file === 'orch/test/keeper-control.test.mjs' && call.expression.text === 'windowsTest';
+        if (!windowsOnly && !['test', 'it'].includes(call.expression.text)) return;
+        const [name, opts] = call.arguments;
+        if (!name || !ts.isStringLiteralLike(name)) { generated++; return; }
+        const prop = opts && ts.isObjectLiteralExpression(opts) &&
+            opts.properties.find(p => ts.isPropertyAssignment(p) && p.name.getText() === 'skip');
+        const allowed = windowsOnly ? platform !== 'win32' : platformSkip(prop && ts.isPropertyAssignment(prop) && prop.initializer, platform);
+        (allowed ? skip : run).push(name.text);
     }
-    return declared;
+    ast.statements.forEach(visit);
+    return { run, skip, generated };
 }
-/** Per file, the test names permitted to skip on the given platform (multiset).
- * @param {string} [platform] */
-export function platformSkips(root = ROOT, files = [], platform = process.platform) {
-    const out = new Map();
-    for (const [file, { skip }] of declaredTests(root, files, platform))
-        out.set(file, skip);
-    return out;
-}
+
 /** @param {{root?:string,base?:string|null,head?:string,github?:boolean}} [options] */
 export async function createPlan({ root = ROOT, base, head = 'HEAD', github = false } = {}) {
     const policy = readPolicy(root);

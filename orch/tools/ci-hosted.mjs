@@ -6,8 +6,8 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createPlan, PLATFORMS, declaredTests, readPolicy, sourceInventory, testInventory, validatePolicy } from './ci-plan.mjs';
-import { executeGroups, runStressMode, saveResult, testRoots } from './ci-run.mjs';
+import { createPlan, PLATFORMS, readPolicy, sourceInventory, testInventory, validatePolicy } from './ci-plan.mjs';
+import { executeGroups, runStressMode, saveResult, verifyFile } from './ci-run.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const platforms = PLATFORMS;
@@ -99,7 +99,8 @@ export function verifyReports(policy, plan, reports, env) {
     assert.equal(result.code, 0);
     assert.equal(result.stress, group === 'stress');
     const files = group === 'stress' ? policy.stress : policy.groups[group].files;
-    const phases = result.phases.filter(p => p.groups.includes(group));
+    const phases = result.phases;
+    for (const p of phases) assert.deepEqual(p.groups, [group], 'Wrong phase group ' + key);
     assert.deepEqual(phases.flatMap(p => p.files).sort(), [...files].sort(), 'Inventory mismatch ' + key);
     for (const p of phases) {
       const c = p.counts;
@@ -108,40 +109,14 @@ export function verifyReports(policy, plan, reports, env) {
       // Captured skip identities (a multiset) must account for the skipped count,
       // so a capture loss fails closed instead of passing green.
       assert.ok(Array.isArray(p.skips) && p.skips.length === c.skipped, 'Skip evidence incomplete ' + key);
-      // Per-file records must be self-consistent and sum to the phase totals.
-      // Permits come from the same declaredTests walk (its skip map), so each
-      // file is parsed once.
-      const declared = declaredTests(root, p.files, context.platform);
-      const permits = new Map();
-      for (const [f, d] of declared) permits.set(f, d.skip);
+      assert.deepEqual(Object.keys(p.perFile).sort(), [...p.files].sort(), 'Wrong per-file inventory ' + key);
       const sum = { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 };
       const collected = [];
       for (const file of p.files) {
         const pf = p.perFile?.[file];
-        assert.ok(pf?.counts && pf.counts.tests >= 1 && pf.code === 0, 'No executed tests in ' + file + ' for ' + key);
-        assert.ok(pf.counts.tests === pf.counts.pass + pf.counts.skipped && pf.counts.fail === 0 && pf.counts.cancelled === 0,
-          'Invalid per-file counts ' + file + ' ' + key);
-        assert.ok(Array.isArray(pf.skips) && pf.skips.length === pf.counts.skipped, 'Per-file skip evidence incomplete ' + file + ' ' + key);
-        assert.ok(Array.isArray(pf.names) && pf.names.length === pf.counts.pass, 'Per-file pass names incomplete ' + file + ' ' + key);
+        verifyFile(root, file, pf, context.platform);
         for (const k of Object.keys(sum)) sum[k] += pf.counts[k];
         collected.push(...pf.skips);
-        const allowed = permits.get(file) ?? new Map();
-        for (const name of pf.skips) {
-          assert.ok((allowed.get(name) ?? 0) > 0, 'Unexpected skip "' + name + '" in ' + file + ' for ' + key);
-          allowed.set(name, allowed.get(name) - 1);
-        }
-        // Every declared test that must run on this platform must appear in the
-        // captured executed names, and the pass count must also cover dynamically
-        // registered (non-literal-named) declarations; lost coverage fails.
-        const captured = new Map();
-        for (const n of pf.names) captured.set(n, (captured.get(n) ?? 0) + 1);
-        let runTotal = 0;
-        for (const [name, count] of declared.get(file)?.run ?? []) {
-          runTotal += count;
-          assert.ok((captured.get(name) ?? 0) >= count, 'Missing declared test "' + name + '" in ' + file + ' for ' + key);
-        }
-        assert.ok(pf.counts.pass >= runTotal + (declared.get(file)?.dynamic() ?? 0),
-          'Fewer executed tests than declared in ' + file + ' for ' + key);
       }
       assert.deepEqual(sum, c, 'Per-file counts do not sum to phase counts ' + key);
       assert.deepEqual(collected.sort(), [...p.skips].sort(), 'Per-file skip names do not match phase skips ' + key);
@@ -150,44 +125,12 @@ export function verifyReports(policy, plan, reports, env) {
   if (pending.size) throw Error('Missing reports (rerun all jobs): ' + [...pending.keys()].join(', '));
 }
 
-/** Integrity guard for a hosted shard: the tree must stay exactly the planned
- * commit while groups execute. Besides tracked or untracked (non-ignored)
- * modifications, skip-worktree/assume-unchanged bits and the installed
- * dependency fingerprint, it also fails the shard when HEAD moves (test code
- * that commits its tampering leaves `git status` clean but a different commit),
- * when repository config or exclude files change (a `.git/info/exclude` entry
- * or a `core.excludesFile` would mask an untracked helper from `git status`),
- * and on untracked files hidden by a `status.showUntrackedFiles` setting (the
- * status query pins that setting to `all` for this invocation). */
-export function treeGuard(root, expectedHead) {
-  const depsFingerprint = () => {
-    const hash = createHash('sha256');
-    for (const f of ['orch/node_modules/.package-lock.json', 'orch/node_modules/typescript/package.json'])
-      try { hash.update(fs.readFileSync(path.join(root, f))); } catch { hash.update('missing:' + f); }
-    return hash.digest('hex');
-  };
-  const gitFingerprint = () => {
-    const hash = createHash('sha256');
-    for (const f of ['.git/info/exclude', '.git/config'])
-      try { hash.update(fs.readFileSync(path.join(root, f))); } catch { hash.update('missing:' + f); }
-    return hash.digest('hex');
-  };
-  const deps0 = depsFingerprint(), git0 = gitFingerprint();
-  return {
-    assert(where) {
-      const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
-      assert.equal(head, expectedHead, 'HEAD moved ' + where + ' (expected ' + expectedHead + ')');
-      const dirty = execFileSync('git', ['-c', 'status.showUntrackedFiles=all', 'status', '--porcelain', '--untracked-files=all'],
-        { cwd: root, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
-      assert.ok(!dirty.trim(), 'Worktree changed ' + where + ': ' + dirty.split('\n')[0]);
-      const bits = execFileSync('git', ['ls-files', '-v'], { cwd: root, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
-      // ls-files -v: 'S' = skip-worktree, lowercase = assume-unchanged.
-      const masked = bits.split('\n').find(l => /^[a-zS] /.test(l));
-      assert.ok(!masked, 'skip-worktree/assume-unchanged bit set ' + where + ': ' + masked);
-      assert.equal(depsFingerprint(), deps0, 'Installed dependencies changed ' + where);
-      assert.equal(gitFingerprint(), git0, 'Repository config or excludes changed ' + where);
-    },
-  };
+// Detect accidental changes at shard boundaries. These checks run with
+// the same authority as the tests and cannot authenticate hostile code.
+export function checkCheckout(dir, expectedHead) {
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+  assert.equal(git('rev-parse', 'HEAD'), expectedHead, 'HEAD moved during qualification');
+  assert.equal(git('status', '--porcelain', '--untracked-files=all'), '', 'Worktree changed during qualification');
 }
 
 async function runShard(policy, plan, env) {
@@ -196,15 +139,7 @@ async function runShard(policy, plan, env) {
   assert.ok(Array.isArray(groups) && groups.length, 'Unknown shard ' + shard);
   const context = identity(policy, plan, process.platform, shard, env);
   const dir = path.join(root, 'orch/.state-test/evidence');
-  // A pre-existing evidence file must never survive into the upload: clear the
-  // directory so planted reports are visible as missing/failed evidence.
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.mkdirSync(dir, { recursive: true });
-  // The tree must stay exactly the planned commit while groups execute, and
-  // also between the individual files of a group, so tampering cannot be
-  // consumed by a later file and then restored before a boundary check.
-  const guard = treeGuard(root, context.tested_sha);
-  guard.assert('before the first group');
+  checkCheckout(root, context.tested_sha);
   // One absolute shard deadline anchored at job start (ORCH_JOB_STARTED_MS is
   // recorded after checkout and setup-node but before npm ci, which therefore
   // counts against the budget; the buffer below
@@ -221,169 +156,46 @@ async function runShard(policy, plan, env) {
     const deadlineAt = groupDeadlineAt(Date.now(), shardDeadline, perGroupMs, group === 'stress');
     let result;
     try {
-      result = group === 'stress' ? await runStressMode(root, policy, { deadlineAt, guard })
-        : await executeGroups(root, policy, [group], { label: group, deadlineAt, guard });
+      result = group === 'stress' ? await runStressMode(root, policy, { deadlineAt })
+        : await executeGroups(root, policy, [group], { label: group, deadlineAt });
       saveResult(root, result);
     } catch (error) {
+      console.error(group, error);
       result = { scope: group, groups: [group], stress: group === 'stress', elapsedMs: 0, code: 1, phases: [], error: String(error?.message ?? error) };
-    }
-    try {
-      guard.assert('after group ' + group);
-    } catch (error) {
-      result = { ...result, code: 1, error: String(error.message) };
     }
     reports.push({ context, group, result });
     if (result.code) process.exitCode = 1;
   }
-  // Contain leftover descendants of the test children before the evidence is
-  // finalised; survivors that cannot be reaped fail the shard. The walk starts
-  // from every recorded test-process root, so a descendant whose test parent
-  // already exited is still found and killed.
-  reapDescendants([...testRoots]);
-  // Evidence is accumulated in memory and written only after all groups ran, so
-  // code under test in a later group cannot truncate or replace an earlier
-  // group's report; a failed write fails the shard instead of being skipped.
+  checkCheckout(root, context.tested_sha);
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
-  for (const report of reports) {
-    const bytes = Buffer.from(JSON.stringify(report));
-    try {
-      fs.writeFileSync(path.join(dir, report.group + '.json'), bytes, { flag: 'wx' });
-      // Re-read immediately: anything that rewrote the file in-process is caught.
-      assert.ok(fs.readFileSync(path.join(dir, report.group + '.json')).equals(bytes), 'Evidence rewritten after write for ' + report.group);
-    } catch (error) {
-      console.error('Evidence write failed for ' + report.group + ': ' + (error?.message ?? error));
-      process.exitCode = 1;
-    }
-  }
-  const digest = evidenceDigest(dir);
-  // The digest travels beside the evidence as its own artifact: the gate
-  // recomputes it per shard, so any process that changes the evidence bytes
-  // between the write here and the gate fails instead of forging a result.
-  try {
-    fs.writeFileSync(path.join(root, 'orch/.state-test/evidence-digest.txt'), digest + '\n', { flag: 'wx' });
-  } catch (error) {
-    console.error('Evidence digest write failed: ' + (error?.message ?? error));
-    process.exitCode = 1;
-  }
-  if (env.GITHUB_OUTPUT) fs.appendFileSync(env.GITHUB_OUTPUT, 'evidence_digest=' + digest + '\n');
-  console.log('EVIDENCE_DIGEST ' + digest);
+  for (const report of reports)
+    fs.writeFileSync(path.join(dir, report.group + '.json'), JSON.stringify(report));
 }
 
-/** Digest of an evidence directory, as the gate recomputes it: the report
- * files sorted by name, hashed over their exact bytes. Computed from disk
- * (after the write-time re-read check) so the gate can detect any change to
- * the artifact content between the shard and the gate. */
-export function evidenceDigest(dir) {
-  const hash = createHash('sha256');
-  for (const f of fs.readdirSync(dir).sort()) hash.update(fs.readFileSync(path.join(dir, f)));
-  return hash.digest('hex');
-}
-
-/** Reads the downloaded evidence artifacts of this run and attempt: one
- * directory per expected origin named evidence-<run>-<attempt>-<os>-<shard>,
- * each with a sibling digest-<run>-<attempt>-<os>-<shard> artifact holding
- * the digest the shard computed when it wrote the evidence. Fails closed on
- * unexpected or missing origins, unexpected files, a missing digest, and any
- * mismatch between the recomputed and transported digest. */
+// download-artifact preserves one directory per immutable shard artifact.
 export function collectGateEvidence(dir, shards, runId, attempt) {
   assert.ok(fs.existsSync(dir), 'No evidence downloaded (rerun all jobs)');
-  const origins = new Map();
+  const expected = new Map();
   for (const platform of platforms) for (const shard of shards)
-    origins.set('evidence-' + runId + '-' + attempt + '-' + OS_LABELS[platform] + '-' + shard, { platform, shard });
-  const entries = new Map();
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    assert.ok(entry.isDirectory(), 'Unexpected evidence entry ' + entry.name);
-    entries.set(entry.name, entry);
-  }
-  const digests = new Map();
-  for (const name of entries.keys()) {
-    if (!name.startsWith('digest-')) continue;
-    const origin = name.slice('digest-'.length);
-    assert.ok([...origins.keys()].some(k => k.slice('evidence-'.length) === origin), 'Unexpected digest origin ' + name);
-    const files = fs.readdirSync(path.join(dir, name), { encoding: 'utf8' });
-    assert.equal(files.length, 1, 'Digest artifact must hold exactly the digest file: ' + name);
-    digests.set(origin, fs.readFileSync(path.join(dir, name, files[0]), 'utf8').trim());
-  }
+    expected.set(`evidence-${runId}-${attempt}-${OS_LABELS[platform]}-${shard}`, { platform, shard });
   const reports = [];
-  const seen = new Set();
-  for (const name of digests.keys()) seen.add('digest-' + name);
-  for (const [name, origin] of origins) {
-    assert.ok(entries.has(name), 'Missing evidence origin ' + name);
-    seen.add(name);
-    const files = fs.readdirSync(path.join(dir, name), { encoding: 'utf8' });
-    assert.ok(files.length > 0 && files.every(f => f.endsWith('.json')), 'Unexpected evidence files in ' + name);
-    const expected = digests.get(name.slice('evidence-'.length));
-    assert.ok(expected !== undefined, 'Missing evidence digest for ' + name);
-    assert.equal(evidenceDigest(path.join(dir, name)), expected, 'Evidence digest mismatch ' + name);
-    for (const f of files) {
-      const report = JSON.parse(fs.readFileSync(path.join(dir, name, f), 'utf8'));
-      assert.equal(report.context.platform, origin.platform, 'Evidence origin mismatch ' + name);
-      assert.equal(report.context.shard, origin.shard, 'Evidence origin mismatch ' + name);
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const origin = expected.get(entry.name);
+    assert.ok(entry.isDirectory() && origin, 'Unexpected evidence origin ' + entry.name);
+    expected.delete(entry.name);
+    const folder = path.join(dir, entry.name);
+    const files = fs.readdirSync(folder);
+    assert.ok(files.length && files.every(f => f.endsWith('.json')), 'Unexpected evidence files in ' + entry.name);
+    for (const file of files) {
+      const report = JSON.parse(fs.readFileSync(path.join(folder, file), 'utf8'));
+      assert.equal(report.context.platform, origin.platform, 'Evidence origin mismatch ' + entry.name);
+      assert.equal(report.context.shard, origin.shard, 'Evidence origin mismatch ' + entry.name);
       reports.push(report);
     }
   }
-  assert.equal(digests.size, origins.size, 'Every origin must publish exactly one evidence digest');
-  for (const name of entries.keys()) assert.ok(seen.has(name), 'Unexpected evidence origin ' + name);
+  if (expected.size) throw Error('Missing evidence origin (rerun all jobs): ' + [...expected.keys()].join(', '));
   return reports;
-}
-// Kill any surviving descendant processes of this runner. A scan or reap
-// failure fails the shard (exitCode) instead of being swallowed, so orphaned
-// descendants cannot outlive the shard and rewrite evidence before upload.
-// The walk starts from the runner pid and from every recorded test-process
-// root (ci-run records them at spawn): a process whose parent has already
-// exited still lists the dead pid as its parent, so descendants of an exited
-// test child are found. On POSIX the test children are spawned detached (own
-// process groups), so any process in one of their groups is a leftover
-// descendant as well — including a double-forked one that was reparented to
-// init after its intermediate parent exited and is unreachable by parent
-// chain. (A descendant that creates its own session escapes the group scan;
-// the gate-side evidence digest comparison is the backstop for rewriting.)
-export function reapDescendants(roots = []) {
-  let mine = [];
-  try {
-    let rows = [];
-    if (process.platform === 'win32') {
-      const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-        "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress"], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
-      rows = (JSON.parse(out) || []).map(r => [Number(r.ProcessId), Number(r.ParentProcessId), Number(r.ProcessId)]);
-    } else {
-      const out = execFileSync('ps', ['-eo', 'pid=,ppid=,pgid='], { encoding: 'utf8', timeout: 15000 });
-      rows = out.trim().split('\n').map(l => l.trim().split(/\s+/).map(Number));
-    }
-    const children = new Map();
-    for (const [pid, ppid] of rows) {
-      if (!children.has(ppid)) children.set(ppid, []);
-      children.get(ppid).push(pid);
-    }
-    const walk = pid => { for (const c of children.get(pid) ?? []) { if (!mine.includes(c)) { mine.push(c); walk(c); } } };
-    for (const seed of [process.pid, ...roots]) walk(seed);
-    // POSIX: test children lead their own process groups; group members are
-    // descendants even when their parent chain is gone (double fork).
-    if (process.platform !== 'win32') {
-      const groups = new Set(roots);
-      for (const [pid, , pgid] of rows)
-        if (pid !== process.pid && groups.has(pgid) && !mine.includes(pid)) mine.push(pid);
-    }
-    for (const pid of mine) {
-      try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
-    }
-  } catch (error) {
-    console.error('Descendant scan failed: ' + (error?.message ?? error));
-    process.exitCode = 1;
-    return;
-  }
-  if (mine.length) {
-    try {
-      if (process.platform !== 'win32') execFileSync('sleep', ['1'], { timeout: 5000 });
-      else execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep 1'], { timeout: 5000, windowsHide: true });
-    } catch { /* timing is best-effort */ }
-    const alive = mine.filter(pid => { try { process.kill(pid, 0); return true; } catch { return false; } });
-    if (alive.length) {
-      console.error('Detached test descendants survived: ' + alive.join(','));
-      process.exitCode = 1;
-    }
-  }
 }
 
 /** @param {(url: string, init?: { headers?: Record<string, string>, signal?: AbortSignal }) => Promise<{ ok: boolean, status: number, json: () => Promise<any> }>} [fetchImpl] */

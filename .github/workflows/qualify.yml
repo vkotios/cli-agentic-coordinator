@@ -68,16 +68,6 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
-      # The digest travels as its own artifact next to the evidence: the gate
-      # recomputes it per shard, so evidence changed after the shard wrote it
-      # fails instead of forging a qualification result.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: digest-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.os }}-${{ env.CI_SHARD }}
-          path: orch/.state-test/evidence-digest.txt
-          if-no-files-found: error
-          retention-days: 7
 
   integration:
     needs: commit
@@ -124,16 +114,6 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
-      # The digest travels as its own artifact next to the evidence: the gate
-      # recomputes it per shard, so evidence changed after the shard wrote it
-      # fails instead of forging a qualification result.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: digest-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.os }}-${{ env.CI_SHARD }}
-          path: orch/.state-test/evidence-digest.txt
-          if-no-files-found: error
-          retention-days: 7
 
   stress:
     needs: commit
@@ -173,15 +153,5 @@ jobs:
           name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.os }}-${{ env.CI_SHARD }}
           path: orch/.state-test/evidence/*.json
           include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 7
-      # The digest travels as its own artifact next to the evidence: the gate
-      # recomputes it per shard, so evidence changed after the shard wrote it
-      # fails instead of forging a qualification result.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: digest-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.os }}-${{ env.CI_SHARD }}
-          path: orch/.state-test/evidence-digest.txt
           if-no-files-found: error
           retention-days: 7

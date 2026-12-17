@@ -4,10 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync, spawn } from 'node:child_process';
-import { validatePolicy, selectPlan, changedSince, resolveBaseline, inputDependencies, readPolicy, testInventory, stressCallers, platformSkips, declaredTests, createPlan } from '../tools/ci-plan.mjs';
-import { serialBatches, executeGroups, executeFiles, checkRequiredJobs } from '../tools/ci-run.mjs';
-import { profile, selection, jobsFor, identity, verifyReports, checkJobs, checkFresh, OS_LABELS, BUNDLED_SHARD_PREFIX, groupDeadlineAt, shardTimeoutMinutes, treeGuard, reapDescendants, evidenceDigest, collectGateEvidence } from '../tools/ci-hosted.mjs';
+import { execFileSync } from 'node:child_process';
+import { validatePolicy, selectPlan, changedSince, resolveBaseline, inputDependencies, readPolicy, testInventory, stressCallers, declaredTests, createPlan } from '../tools/ci-plan.mjs';
+import { serialBatches, executeGroups, executeFiles, verifyFile } from '../tools/ci-run.mjs';
+import { profile, selection, jobsFor, identity, verifyReports, checkJobs, checkFresh, OS_LABELS, BUNDLED_SHARD_PREFIX, groupDeadlineAt, shardTimeoutMinutes, checkCheckout, collectGateEvidence } from '../tools/ci-hosted.mjs';
 import { verificationSteps, sourceDigest } from '../tools/ci-verify.mjs';
 import { planSteps } from '../tools/pre-push-gate.mjs';
 
@@ -71,11 +71,6 @@ test('Git selection includes both sides of renames, deletions and local new inpu
 test('runner executes isolated files together, then exclusive files, retaining actual counts', async (t) => { const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-run-')); t.after(() => fs.rmSync(root, { recursive: true, force: true })); fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true }); const pre = "import {test} from 'node:test';import fs from 'node:fs';import assert from 'node:assert/strict';"; for (const id of ['a', 'b'])
     fs.writeFileSync(path.join(root, `orch/test/${id}.test.mjs`), pre + `test('parallel ${id}',async()=>{fs.writeFileSync('${id}.ready','');const end=Date.now()+5000;while(!fs.existsSync('${id === 'a' ? 'b' : 'a'}.ready')&&Date.now()<end)await new Promise(r=>setTimeout(r,10));assert.ok(fs.existsSync('${id === 'a' ? 'b' : 'a'}.ready'));fs.writeFileSync('${id}.done','');});`); fs.writeFileSync(path.join(root, 'orch/test/c.test.mjs'), pre + "test('exclusive starts last',()=>{assert.ok(fs.existsSync('a.done'));assert.ok(fs.existsSync('b.done'));});"); const p = { groups: { parallel: { execution: 'parallel', files: ['orch/test/a.test.mjs', 'orch/test/b.test.mjs'] }, serial: { execution: 'serial', files: ['orch/test/c.test.mjs'] } } }; const out = await executeGroups(root, p, ['serial', 'parallel'], { quiet: true, label: 'subset' }); assert.equal(out.scope, 'subset'); assert.equal(out.phases.length, 2); assert.equal(out.phases[0].concurrency, 2); assert.equal(out.phases[1].concurrency, 1); assert.equal(out.phases.reduce((n, x) => n + x.counts.pass, 0), 3); assert.equal(out.code, 0); });
 test('runner propagates a real assertion failure and does not start later groups', async (t) => { const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-fail-')); t.after(() => fs.rmSync(root, { recursive: true, force: true })); fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true }); fs.writeFileSync(path.join(root, 'orch/test/a.test.mjs'), "import {test} from 'node:test';import assert from 'node:assert/strict';test('failure',()=>assert.equal(1,2));"); fs.writeFileSync(path.join(root, 'orch/test/b.test.mjs'), "import fs from 'node:fs';fs.writeFileSync('should-not-start','');"); const out = await executeGroups(root, { groups: { p: { execution: 'parallel', files: ['orch/test/a.test.mjs'] }, s: { execution: 'serial', files: ['orch/test/b.test.mjs'] } } }, ['p', 's'], { quiet: true, label: 'subset' }); assert.notEqual(out.code, 0); assert.equal(out.phases[0].counts.fail, 1); assert.equal(fs.existsSync(path.join(root, 'orch/should-not-start')), false); });
-test('aggregate gate refuses missing, cancelled and skipped required jobs', () => { assert.equal(checkRequiredJobs({ plan: 'success', commit: 'success', integration: 'skipped', stress: 'skipped', full: 'skipped' }, { integration: false, stress: false, full: false }), true); for (const value of ['failure', 'cancelled', 'skipped', undefined])
-    assert.throws(() => checkRequiredJobs({ plan: 'success', commit: value, integration: 'skipped', stress: 'skipped', full: 'skipped' }, { integration: false, stress: false, full: false }), /commit/); assert.throws(() => checkRequiredJobs({ plan: 'success', commit: 'success', integration: 'skipped', stress: 'skipped', full: 'skipped' }, { integration: true, stress: false, full: false }), /integration/); assert.throws(() => checkRequiredJobs({ full: 'skipped' }, { full: true }), /full/); });
-test('aggregate gate requires the security job when asked, on every event kind', () => { const ok = { plan: 'success', commit: 'success', integration: 'skipped', stress: 'skipped', full: 'skipped' }; assert.equal(checkRequiredJobs({ ...ok, security: 'success' }, { integration: false, stress: false, full: false, security: true }), true); assert.equal(checkRequiredJobs({ full: 'success', security: 'success' }, { full: true, security: true }), true); for (const value of ['failure', 'cancelled', 'skipped', undefined]) { assert.throws(() => checkRequiredJobs({ ...ok, security: value }, { integration: false, stress: false, full: false, security: true }), /security/); assert.throws(() => checkRequiredJobs({ full: 'success', security: value }, { full: true, security: true }), /security/); } });
-test('aggregate gate requires the lint job when asked, on every event kind', () => { const ok = { plan: 'success', commit: 'success', integration: 'skipped', stress: 'skipped', full: 'skipped' }; assert.equal(checkRequiredJobs({ ...ok, lint: 'success' }, { integration: false, stress: false, full: false, lint: true }), true); assert.equal(checkRequiredJobs({ full: 'success', lint: 'success' }, { full: true, lint: true }), true); for (const value of ['failure', 'cancelled', 'skipped', undefined]) { assert.throws(() => checkRequiredJobs({ ...ok, lint: value }, { integration: false, stress: false, full: false, lint: true }), /lint/); assert.throws(() => checkRequiredJobs({ full: 'success', lint: value }, { full: true, lint: true }), /lint/); } });
-
 test('uncertain dependency matches cannot hide an otherwise unknown input', () => {
     const out = selectPlan(policy(), { changedFiles: ['orch/src/unmapped.mjs'], dependencies: { review: ['**'] } });
     assert.deepEqual(out.integration, ['review', 'routing']);
@@ -280,11 +275,10 @@ test('hosted selection matches local files across all OSs and rejects stale or p
     for (const group of groups) {
       const stress = group === 'stress';
       const phaseFiles = stress ? p.stress : p.groups[group].files;
-      const declared = declaredTests(fileURLToPath(new URL('../../', import.meta.url)), phaseFiles, os);
+      const dir = fileURLToPath(new URL('../../', import.meta.url));
       const perFile = Object.fromEntries(phaseFiles.map(f => {
-        const names = [...[...(declared.get(f)?.run ?? new Map())].flatMap(([n, c]) => Array(c).fill(n)),
-          ...Array(declared.get(f)?.dynamic() ?? 0).fill('dynamic')];
-        const skips = [...(declared.get(f)?.skip ?? new Map())].flatMap(([n, c]) => Array(c).fill(n));
+        const { run, skip: skips, generated } = declaredTests(dir, f, os);
+        const names = [...run, ...Array(generated).fill('dynamic')];
         return [f, { counts: { tests: names.length + skips.length, pass: names.length, fail: 0, cancelled: 0, skipped: skips.length }, skips, names, code: 0 }];
       }));
       const counts = { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 };
@@ -302,102 +296,66 @@ test('hosted selection matches local files across all OSs and rejects stale or p
   assert.throws(() => verifyReports(p, plan, reports, env), /Inventory/);
 });
 
-test('the gate rejects an entirely skipped suite and unexpected skip identities', () => {
-  const p = readPolicy();
+test('the gate rejects empty phases, inconsistent counts and unexpected skips', () => {
   const file = 'orch/test/linux-process-evidence.test.mjs';
-  const group = Object.keys(p.groups).find(id => p.groups[id].files.includes(file));
-  const plan = selection({ head: 'tested', base: 'base', integration: [], stress: false }, 'fast', undefined);
+  const group = 'contracts';
+  const p = { groups: { contracts: { stage: 'commit', files: [file] } } };
+  const plan = { mode: 'fast', integration: [], stress: false };
   const env = { GITHUB_RUN_ID: '17', GITHUB_RUN_ATTEMPT: '2' };
-  const linuxSkip = 'Linux malformed procfs metadata remains unknown rather than proving a process gone';
   const root = fileURLToPath(new URL('../../', import.meta.url));
-  // The declared platform skip is permitted where it skips (win32/darwin)...
-  assert.equal(platformSkips(root, [file], 'win32').get(file).get(linuxSkip), 1);
-  assert.ok(!platformSkips(root, [file], 'linux').get(file)?.has(linuxSkip));
-  // ...and wrapper-based declarations (windowsTest) resolve to their file's names.
-  const wrapperFile = 'orch/test/keeper-control.test.mjs';
-  assert.equal(platformSkips(root, [wrapperFile], 'linux').get(wrapperFile).size, 8);
-  assert.equal(platformSkips(root, [wrapperFile], 'win32').get(wrapperFile)?.size ?? 0, 0);
-  const mkCounts = (names, skips) => ({ tests: names.length + skips.length, pass: names.length, fail: 0, cancelled: 0, skipped: skips.length });
-  const namesFor = (g, os) => {
-    const d = declaredTests(root, p.groups[g].files, os);
-    return Object.fromEntries(p.groups[g].files.map(f => [f, [
-      ...[...(d.get(f)?.run ?? new Map())].flatMap(([n, c]) => Array(c).fill(n)),
-      ...Array(d.get(f)?.dynamic() ?? 0).fill('dynamic'),
-    ]]));
-  };
-  const skipsFor = (g, os) => {
-    const d = declaredTests(root, p.groups[g].files, os);
-    return Object.fromEntries(p.groups[g].files.map(f => [f,
-      [...(d.get(f)?.skip ?? new Map())].flatMap(([n, c]) => Array(c).fill(n))]));
-  };
-  // Build a phase whose per-file records always sum to the phase totals and
-  // whose names/pass counts agree.
-  const phaseFor = (g, os, perFile) => {
-    const files = p.groups[g].files, names = namesFor(g, os), skips = skipsFor(g, os);
-    perFile = perFile ?? {};
-    for (const f of files) {
-      const entry = perFile[f] ?? {};
-      entry.names = entry.names ?? names[f];
-      entry.skips = entry.skips ?? skips[f];
-      entry.counts = entry.counts ?? mkCounts(entry.names, entry.skips);
-      entry.code = entry.code ?? 0;
-      perFile[f] = entry;
-    }
-    const counts = { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 };
-    for (const pf of Object.values(perFile)) for (const k of Object.keys(counts)) counts[k] += pf.counts[k];
-    return { groups: [g], files, code: 0, counts, skips: Object.values(perFile).flatMap(pf => pf.skips), perFile };
-  };
-  const build = (os, g, phase) => ({ context: identity(p, plan, os, 'commit', env), group: g, result: { phases: [phase], stress: false, code: 0 } });
-  const all = (target, phaseFn) => jobsFor(p, plan).commit.flatMap(g =>
-    ['linux', 'darwin', 'win32'].map(os => build(os, g, os === target && g === group ? phaseFn(os) : phaseFor(g, os))));
-  const filePhase = (os, overrides) => phaseFor(group, os, overrides);
-  const runNames = os => namesFor(group, os)[file];
-  // A declared platform skip verifies on the platform that permits it...
-  verifyReports(p, plan, all('win32', os => filePhase(os, { [file]: { names: [...runNames('win32'), 'aux'], skips: [linuxSkip], code: 0 } })), env);
-  // ...but the same identity is unexpected on Linux, where the test must run.
-  assert.throws(() => verifyReports(p, plan, all('linux', os => filePhase(os, { [file]: { names: [...runNames('linux'), 'aux'], skips: [linuxSkip], code: 0 } })), env), /Unexpected skip/);
-  // An entirely skipped suite has no executed cases and must fail.
-  assert.throws(() => verifyReports(p, plan, all('linux', os => filePhase(os, Object.fromEntries(p.groups[group].files.map(f =>
-    [f, { names: [], skips: [linuxSkip], code: 0 }])))), env), /Invalid counts/);
-  // Skip names that do not account for the skipped count fail closed.
-  assert.throws(() => verifyReports(p, plan, all('win32', os => filePhase(os, { [file]: { names: ['aux'], skips: [], counts: { tests: 2, pass: 1, fail: 0, cancelled: 0, skipped: 1 }, code: 0 } })), env), /Skip evidence incomplete|Per-file skip/);
-  // A file with no executed tests is rejected even when phase-mates pass.
-  assert.throws(() => verifyReports(p, plan, all('linux', os => filePhase(os, { [file]: { names: [], skips: [], counts: { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 }, code: 0 } })), env), /No executed tests/);
-  // A file that lost a declared test is rejected even when counts look fine.
-  assert.throws(() => verifyReports(p, plan, all('linux', os => filePhase(os, { [file]: { names: [linuxSkip], skips: [], code: 0 } })), env), /Missing declared test/);
-  // Captured pass names that contradict the pass count are rejected.
-  assert.throws(() => verifyReports(p, plan, all('linux', os => filePhase(os, { [file]: {
-    names: [...runNames('linux'), 'aux', 'extra'], skips: [],
-    counts: { tests: runNames('linux').length + 1, pass: runNames('linux').length + 1, fail: 0, cancelled: 0, skipped: 0 }, code: 0,
-  } })), env), /pass names incomplete/);
-  // Per-file counts that contradict the phase totals are rejected.
-  const tampered = filePhase('win32', { [file]: { names: [...runNames('win32'), 'aux'], skips: [linuxSkip], code: 0 } });
-  tampered.counts.tests += 1;
-  tampered.counts.pass += 1;
-  assert.throws(() => verifyReports(p, plan, all('win32', () => tampered), env), /do not sum/);
+  const linux = 'Linux malformed procfs metadata remains unknown rather than proving a process gone';
+  const reports = ['linux', 'darwin', 'win32'].map(os => {
+    const { run: names, skip: skips } = declaredTests(root, file, os);
+    assert.equal(skips.includes(linux), os !== 'linux');
+    const counts = { tests: names.length + skips.length, pass: names.length, fail: 0, skipped: skips.length, cancelled: 0 };
+    const entry = { code: 0, names, skips, counts: { ...counts } };
+    const phase = { groups: [group], files: [file], code: 0, counts, skips, perFile: { [file]: entry } };
+    return { context: identity(p, plan, os, 'commit', env), group, result: { phases: [phase], stress: false, code: 0 } };
+  });
+  verifyReports(p, plan, reports, env);
+  function reject(change, reason) {
+    const edited = structuredClone(reports);
+    const phase = edited[0].result.phases[0];
+    change(phase, phase.perFile[file]);
+    assert.throws(() => verifyReports(p, plan, edited, env), reason);
+  }
+  reject(phase => { phase.counts.pass = 0; phase.counts.skipped = phase.counts.tests; }, /Invalid counts/);
+  reject((phase, pf) => { pf.counts.tests = 0; }, /No executed tests/);
+  reject((phase, pf) => { pf.names.pop(); }, /Incomplete pass/);
+  reject((phase, pf) => { pf.skips = ['other']; }, /Incomplete skip/);
+  reject(phase => { phase.counts.tests++; phase.counts.pass++; }, /do not sum/);
+  reject((phase, pf) => {
+    pf.skips = [pf.names.pop()];
+    pf.counts.pass--;
+    pf.counts.skipped++;
+  }, /Unexpected or missing platform skip/);
 });
 
-test('tautological platform-skip expressions grant no permit', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-taut-'));
-  const file = 'orch/test/taut.test.mjs';
-  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
-  fs.writeFileSync(path.join(root, file),
-    "import { test } from 'node:test';\n" +
-    "test('tautology', { skip: process.platform !== 'plan9' }, () => {});\n" +
-    "test('both branches truthy', { skip: process.platform !== 'win32' ? 'a' : 'b' }, () => {});\n" +
-    "test('real skip', { skip: process.platform !== 'win32' }, () => {});\n");
-  try {
-    for (const os of ['linux', 'darwin', 'win32']) {
-      const d = declaredTests(root, [file], os);
-      assert.ok(!d.get(file).skip.has('tautology'), 'tautology must not be a permit on ' + os);
-      assert.ok(!d.get(file).skip.has('both branches truthy'), 'both-branches-truthy must not be a permit on ' + os);
-      assert.ok(d.get(file).run.has('tautology') && d.get(file).run.has('both branches truthy'));
-    }
-    assert.ok(declaredTests(root, [file], 'linux').get(file).skip.has('real skip'));
-    assert.ok(declaredTests(root, [file], 'win32').get(file).run.has('real skip'));
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+test('an incomplete file fails immediately even with internally consistent counts', () => {
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const file = 'orch/test/foreman-review-runtime.test.mjs';
+  const names = Array(41).fill('other');
+  const counts = { tests: 41, pass: 41, fail: 0, skipped: 0, cancelled: 0 };
+  assert.throws(() => verifyFile(root, file, { code: 0, names, skips: [], counts }, 'linux'), /Missing declared test/);
+});
+
+test('platform exceptions are limited to the suite’s explicit forms', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-platform-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, 'cases.mjs'), `
+    test('linux', {skip: process.platform !== 'linux'}, () => {});
+    test('tautology', {skip: process.platform !== 'plan9'}, () => {});
+    test('unconditional', {skip: true}, () => {});
+    test('computed', {skip: process.platform === 'win32' && '1' === 1}, () => {});
+    for (const name of cases) test(name, () => {});
+  `);
+  assert.deepEqual(declaredTests(root, 'cases.mjs', 'win32'), {
+    run: ['tautology', 'unconditional', 'computed'], skip: ['linux'], generated: 1,
+  });
+  const repo = fileURLToPath(new URL('../../', import.meta.url));
+  const wrapper = 'orch/test/keeper-control.test.mjs';
+  assert.equal(declaredTests(repo, wrapper, 'linux').skip.length, 8);
+  assert.equal(declaredTests(repo, wrapper, 'win32').skip.length, 0);
 });
 
 test('the local plan refuses a head that is not checked out', async () => {
@@ -405,39 +363,6 @@ test('the local plan refuses a head that is not checked out', async () => {
   // An unresolvable head (a shallow depth-1 qualification checkout has no
   // HEAD~1; this ref exists nowhere) fails closed with the same error.
   await assert.rejects(() => createPlan({ head: 'refs/heads/orch-no-such-plan-head' }), /Plan head must match/);
-});
-
-test('logical OR platform skips are evaluated per platform', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-or-'));
-  const file = 'orch/test/or.test.mjs';
-  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
-  fs.writeFileSync(path.join(root, file),
-    "import { test } from 'node:test';\n" +
-    "test('win or mac only', { skip: process.platform === 'win32' || process.platform === 'darwin' }, () => {});\n");
-  try {
-    assert.ok(declaredTests(root, [file], 'linux').get(file).run.has('win or mac only'));
-    assert.ok(declaredTests(root, [file], 'win32').get(file).skip.has('win or mac only'));
-    assert.ok(declaredTests(root, [file], 'darwin').get(file).skip.has('win or mac only'));
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('body-discarding wrappers are not declaration sources', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-wrap-'));
-  const file = 'orch/test/wrap.test.mjs';
-  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
-  fs.writeFileSync(path.join(root, file),
-    "import { test } from 'node:test';\n" +
-    "const fakeWin = (name, fn) => test(name, { skip: process.platform !== 'win32' }, () => {});\n" +
-    "fakeWin('discarded', () => { throw new Error('never runs'); });\n");
-  try {
-    const d = declaredTests(root, [file], 'linux').get(file);
-    assert.ok(!d.skip.has('discarded'), 'body-discarding wrapper must not grant a permit');
-    assert.ok(!d.run.has('discarded'), 'body-discarding wrapper must not be inventoried at all');
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
 });
 
 test('group deadlines share one shard budget and exempt stress from the per-group cap', () => {
@@ -458,26 +383,6 @@ test('signal handlers are removed after each batch', async (t) => {
   await executeGroups(root, policy, ['g'], { label: 't', quiet: true });
   await executeGroups(root, policy, ['g'], { label: 't', quiet: true });
   assert.deepEqual([process.listenerCount('SIGINT'), process.listenerCount('SIGTERM')], before);
-});
-
-test('if(false) declarations grant no permit and describe-registered tests are inventoried', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-gate-'));
-  const file = 'orch/test/gate.test.mjs';
-  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
-  fs.writeFileSync(path.join(root, file),
-    "import { test, describe } from 'node:test';\n" +
-    "if (false) { test('dead', { skip: process.platform !== 'win32' }, () => {}); }\n" +
-    "describe('suite', () => { test('inside describe', () => {}); });\n" +
-    "if (process.platform === 'linux') { test('linux only', () => {}); }\n");
-  try {
-    const d = declaredTests(root, [file], 'linux').get(file);
-    assert.ok(!d.skip.has('dead') && !d.run.has('dead'), 'if(false) declaration is unreachable');
-    assert.ok(d.run.has('inside describe'), 'describe-registered test is inventoried');
-    assert.ok(d.run.has('linux only'), 'platform-true if registers on linux');
-    assert.ok(!declaredTests(root, [file], 'win32').get(file).run.has('linux only'), 'platform if gates per platform');
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
 });
 
 test('a stalled file is killed at the shared deadline and queued files are recorded as timed out', async (t) => {
@@ -589,7 +494,7 @@ test('workflow expressions use only GitHub Actions operators (no ?? nullish coal
     'both shard timeout expressions fall back with ||');
 });
 
-test('executeGroups captures skip names end to end with per-file attribution and count reconciliation', async (t) => {
+test('executeGroups rejects unexpected skips and captures their names end to end with per-file attribution and count reconciliation', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-skips-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
@@ -600,7 +505,8 @@ test('executeGroups captures skip names end to end with per-file attribution and
     `test('skipped one', { skip: 'other os only' }, () => {});\n`);
   const policy = { groups: { g: { execution: 'parallel', files: [file] } }, stress: [] };
   const r = await executeGroups(root, policy, ['g'], { label: 't', quiet: true });
-  assert.equal(r.code, 0);
+  assert.equal(r.code, 1);
+  assert.match(r.phases[0].perFile[file].error, /Unexpected or missing platform skip/);
   const phase = r.phases[0];
   assert.equal(phase.counts.skipped, 2);
   assert.deepEqual(phase.skips, ['skipped one', 'skipped one']);
@@ -654,9 +560,9 @@ test('workflow keeps the protected name in the caller and each OS waits only for
   assert.equal(smoke[1].split('|').length, 2);
   assert.match(caller, /if: always\(\)/);
   assert.match(caller, /pattern: evidence-.*github.run_attempt/, 'the gate downloads only this run and attempt (evidence artifacts)');
-  assert.match(caller, /pattern: digest-.*github.run_attempt/, 'the gate also downloads the per-shard digest artifacts');
+  assert.doesNotMatch(caller + os, /digest-\$\{\{/);
   assert.match(os, /name: evidence-.*github.run_attempt/);
-  assert.match(os, /name: digest-.*github.run_attempt/, 'each shard uploads its evidence digest next to the evidence');
+  assert.equal((os.match(/uses: actions\/upload-artifact@/g) ?? []).length, 3);
   assert.match(os, /integration:\s+needs: commit/);
   assert.match(os, /stress:\s+needs: commit/);
   assert.match(os, /max-parallel: 2/);
@@ -682,7 +588,7 @@ test('the CI gate job waits for the security job and requires it to succeed', ()
   assert.ok(gate, 'CI gate job exists');
   const needs = (gate[1].match(/^ {4}needs: \[(.+)\]$/m) || [])[1]?.split(',').map((s) => s.trim());
   assert.ok(needs?.includes('security'), 'CI gate needs security');
-  assert.match(gate[1], /^ {10}CI_SECURITY_REQUIRED: true$/m);
+  assert.match(gate[1], /needs\.security\.result != 'success'/);
 });
 test('the CI gate job waits for the lint job and requires it to succeed', () => {
   const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
@@ -693,7 +599,7 @@ test('the CI gate job waits for the lint job and requires it to succeed', () => 
   assert.ok(gate, 'CI gate job exists');
   const needs = (gate[1].match(/^ {4}needs: \[(.+)\]$/m) || [])[1]?.split(',').map((s) => s.trim());
   assert.ok(needs?.includes('lint'), 'CI gate needs lint');
-  assert.match(gate[1], /^ {10}CI_LINT_REQUIRED: true$/m);
+  assert.match(gate[1], /needs\.lint\.result != 'success'/);
 });
 test('gitleaks allows exactly the two reviewed false positives, each in its own file', () => {
   const toml = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.gitleaks.toml'), 'utf8');
@@ -763,204 +669,21 @@ test('the macOS process helper is built by an explicit step, not the install lif
     'each helper build is gated on macOS and runs the reviewed tool directly');
 });
 
-test('the shard tree guard rejects committed, restored, masked and excluded tampering', (t) => {
-  // Each case gets a fresh fixture repository so fingerprints start clean.
-  const fresh = () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-tree-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const git = (...args) => execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', ...args],
-      { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-    git('init', '-q');
-    fs.writeFileSync(path.join(root, 'helper.mjs'), 'original\n');
-    git('add', '.');
-    git('commit', '-qm', 'base');
-    return { root, git, head: git('rev-parse', 'HEAD').trim() };
-  };
-  // Committed tampering leaves a clean status but a different commit.
-  {
-    const { root, git, head } = fresh();
-    fs.writeFileSync(path.join(root, 'helper.mjs'), 'tampered\n');
-    git('add', 'helper.mjs');
-    git('commit', '-qm', 'tamper');
-    assert.throws(() => treeGuard(root, head).assert('fixture'), /HEAD moved/);
-  }
-  // A modified tracked file is caught even with status.showUntrackedFiles=no.
-  {
-    const { root, git, head } = fresh();
-    git('config', 'status.showUntrackedFiles', 'no');
-    fs.writeFileSync(path.join(root, 'helper.mjs'), 'tampered\n');
-    assert.throws(() => treeGuard(root, head).assert('fixture'), /Worktree changed/);
-    git('checkout', '--', 'helper.mjs');
-    treeGuard(root, head).assert('fixture');
-  }
-  // An untracked helper appended to .git/info/exclude cannot mask itself.
-  {
-    const { root, head } = fresh();
-    const guard = treeGuard(root, head);
-    fs.writeFileSync(path.join(root, 'untracked-helper.mjs'), 'x\n');
-    fs.appendFileSync(path.join(root, '.git/info/exclude'), 'untracked-helper.mjs\n');
-    assert.throws(() => guard.assert('fixture'), /Repository config or excludes changed/);
-  }
-  // An untracked file stays visible despite the masking config.
-  {
-    const { root, git, head } = fresh();
-    git('config', 'status.showUntrackedFiles', 'no');
-    fs.writeFileSync(path.join(root, 'untracked-helper.mjs'), 'x\n');
-    assert.throws(() => treeGuard(root, head).assert('fixture'), /Worktree changed/);
-  }
-  // The skip-worktree bit cannot hide a modification.
-  {
-    const { root, git, head } = fresh();
-    fs.writeFileSync(path.join(root, 'helper.mjs'), 'tampered\n');
-    git('update-index', '--skip-worktree', 'helper.mjs');
-    assert.throws(() => treeGuard(root, head).assert('fixture'), /skip-worktree/);
-  }
-  // A clean, unchanged tree passes.
-  {
-    const { root, head } = fresh();
-    treeGuard(root, head).assert('fixture');
-  }
-});
-
-test('a tampered worktree fails the batch at the next file boundary and queues nothing on it', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-guard-'));
+test('hosted checkout boundaries catch accidental changes', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-checkout-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
-  fs.writeFileSync(path.join(root, 'helper.mjs'), 'original\n');
-  fs.writeFileSync(path.join(root, 'orch/test/a.test.mjs'),
-    "import { test } from 'node:test';\n" +
-    "import fs from 'node:fs';\n" +
-    "import { fileURLToPath } from 'node:url';\n" +
-    "test('tamper', () => { fs.writeFileSync(fileURLToPath(new URL('../helper.mjs', import.meta.url)), 'tampered\\n'); });\n");
-  fs.writeFileSync(path.join(root, 'orch/test/b.test.mjs'),
-    "import fs from 'node:fs';\nimport { fileURLToPath } from 'node:url';\n" +
-    "fs.writeFileSync(fileURLToPath(new URL('../started-b', import.meta.url)), 'x');\n");
-  const git = (...args) => execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', ...args],
-    { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
   git('init', '-q');
-  git('add', '.');
-  git('commit', '-qm', 'base');
-  const head = git('rev-parse', 'HEAD').trim();
-  const guard = treeGuard(root, head);
-  const policy = { groups: { g: { execution: 'serial', files: ['orch/test/a.test.mjs', 'orch/test/b.test.mjs'] } }, stress: [] };
-  const out = await executeGroups(root, policy, ['g'], { label: 't', quiet: true, guard });
-  assert.notEqual(out.code, 0);
-  const perFile = out.phases[0].perFile;
-  assert.equal(perFile['orch/test/a.test.mjs'].code, 1, 'the tampering file is recorded as failed');
-  assert.match(perFile['orch/test/a.test.mjs'].error, /worktree integrity failure/);
-  assert.equal(perFile['orch/test/b.test.mjs'].error, 'not started: worktree integrity failure', 'the queued file is recorded as not started');
-  assert.equal(out.phases[0].signal, 'INTEGRITY', 'the phase reports the integrity failure');
-  assert.equal(fs.existsSync(path.join(root, 'orch/started-b')), false, 'no later file runs on the tampered tree');
+  git('-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'base');
+  const head = git('rev-parse', 'HEAD');
+  checkCheckout(root, head);
+  assert.throws(() => checkCheckout(root, 'wrong'), /HEAD moved/);
+  fs.writeFileSync(path.join(root, 'unexpected'), 'change');
+  assert.throws(() => checkCheckout(root, head), /Worktree changed/);
 });
 
-test('dead control flow grants no skip permit and no run requirement', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-dead-'));
-  const file = 'orch/test/dead.test.mjs';
-  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
-  fs.writeFileSync(path.join(root, file),
-    "import { test } from 'node:test';\n" +
-    "false && test('dead and', { skip: process.platform !== 'win32' }, () => {});\n" +
-    "true || test('dead or', { skip: process.platform !== 'win32' }, () => {});\n" +
-    "false ? test('dead ternary', { skip: process.platform !== 'win32' }, () => {}) : null;\n" +
-    "for (let i = 0; i < 0; i++) test('dead loop', { skip: process.platform !== 'win32' }, () => {});\n" +
-    "while (false) test('dead while', { skip: process.platform !== 'win32' }, () => {});\n" +
-    "switch (process.platform) { case 'plan9': test('dead case', { skip: process.platform !== 'win32' }, () => {}); break; default: break; }\n" +
-    "test('live', { skip: process.platform !== 'win32' }, () => {});\n");
-  try {
-    const dead = ['dead and', 'dead or', 'dead ternary', 'dead loop', 'dead while', 'dead case'];
-    for (const plat of ['linux', 'darwin', 'win32']) {
-      const d = declaredTests(root, [file], plat).get(file);
-      for (const name of dead) {
-        assert.ok(!d.skip.has(name), name + ' must not be a permit on ' + plat);
-        assert.ok(!d.run.has(name), name + ' must not be a requirement on ' + plat);
-      }
-      if (plat === 'win32') assert.ok(d.run.has('live'), 'the live test still runs on win32');
-      else assert.ok(d.skip.has('live'), 'the live test is still permitted to skip on ' + plat);
-    }
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('runtime guards fail closed: a possibly-unrun declaration never mints a permit', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-envguard-'));
-  const file = 'orch/test/envguard.test.mjs';
-  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
-  fs.writeFileSync(path.join(root, file),
-    "import { test } from 'node:test';\n" +
-    "if (process.env.MAYBE) test('env if skip', { skip: process.platform !== 'win32' }, () => {});\n" +
-    "process.env.MAYBE && test('env and skip', { skip: process.platform !== 'win32' }, () => {});\n" +
-    "false || process.env.MAYBE ? test('env ternary skip', { skip: process.platform !== 'win32' }, () => {}) : null;\n" +
-    "if (process.env.MAYBE) test('env if plain', () => {});\n");
-  try {
-    for (const plat of ['linux', 'darwin', 'win32']) {
-      const d = declaredTests(root, [file], plat).get(file);
-      for (const name of ['env if skip', 'env and skip', 'env ternary skip']) {
-        assert.ok(!d.skip.has(name), name + ' behind a runtime guard must not be a permit on ' + plat);
-        assert.ok(d.run.has(name), name + ' behind a runtime guard registers as must-run on ' + plat);
-      }
-      assert.ok(d.run.has('env if plain'));
-    }
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('platform guards in &&, ternaries and switch clauses register per platform', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-live-'));
-  const file = 'orch/test/live.test.mjs';
-  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
-  fs.writeFileSync(path.join(root, file),
-    "import { test } from 'node:test';\n" +
-    "process.platform === 'win32' && test('and permit', { skip: process.platform === 'win32' }, () => {});\n" +
-    "process.platform === 'win32' ? test('ternary win', () => {}) : test('ternary other', () => {});\n" +
-    "switch (process.platform) { case 'win32': test('switch win', { skip: process.platform !== 'win32' }, () => {}); break; default: test('switch default', () => {}); }\n");
-  try {
-    const win = declaredTests(root, [file], 'win32').get(file);
-    assert.ok(win.skip.has('and permit'), 'the && declaration permits its win32 skip');
-    assert.ok(!win.run.has('and permit'));
-    assert.ok(win.run.has('ternary win') && !win.run.has('ternary other'));
-    assert.ok(win.run.has('switch win') && win.run.has('switch default'));
-    const linux = declaredTests(root, [file], 'linux').get(file);
-    for (const name of ['and permit', 'ternary win', 'switch win'])
-      assert.ok(!linux.skip.has(name) && !linux.run.has(name), name + ' is dead on linux');
-    assert.ok(linux.run.has('ternary other') && linux.run.has('switch default'));
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('the reaper contains a descendant that outlives its test process', async (t) => {
-  const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
-  // The root is spawned like a ci-run test child: detached on POSIX, so it
-  // leads its own process group. The sleeper outlives it the way a leftover
-  // test descendant does: still in the group on POSIX (killable through the
-  // recorded group), detached on Windows (where a non-detached child would
-  // die with its parent's job object, and the orphan keeps the dead root's
-  // pid as its parent, so it is found through the recorded root).
-  const sleeperOpts = "{ stdio: 'ignore', detached: " + (process.platform === 'win32') + " }";
-  const root = spawn(process.execPath, ['-e',
-    "const { spawn } = require('node:child_process');" +
-    "const s = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], " + sleeperOpts + ");" +
-    "s.unref();" +
-    "process.stdout.write(String(s.pid));"],
-    { stdio: ['ignore', 'pipe', 'ignore'], detached: process.platform !== 'win32' });
-  const pid = Number(await new Promise((resolve, reject) => {
-    let out = '';
-    root.stdout.on('data', d => { out += d; });
-    root.on('error', reject);
-    root.on('close', () => resolve(out.trim()));
-  }));
-  t.after(() => { try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } });
-  assert.ok(Number.isInteger(pid) && pid > 0, 'fixture spawned a sleeper');
-  assert.ok(alive(pid), 'the sleeper outlived its test process');
-  reapDescendants([root.pid]);
-  await new Promise(r => setTimeout(r, 300));
-  assert.equal(alive(pid), false, 'the reaper found and killed the detached descendant through the recorded root');
-});
-
-test('the gate recomputes and compares the per-shard evidence digest', (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-digest-'));
+test('the gate accepts exactly one evidence directory for each expected origin', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-artifacts-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const shards = ['commit'];
   const build = () => {
@@ -971,32 +694,18 @@ test('the gate recomputes and compares the per-shard evidence digest', (t) => {
       const p = path.join(dir, name);
       fs.mkdirSync(p);
       fs.writeFileSync(path.join(p, 'commit.json'), JSON.stringify({ context: { platform, shard: 'commit' }, result: { code: 0 } }));
-      const dp = path.join(dir, 'digest-17-2-' + OS_LABELS[platform] + '-commit');
-      fs.mkdirSync(dp);
-      fs.writeFileSync(path.join(dp, 'evidence-digest.txt'), evidenceDigest(p) + '\n');
     }
   };
   build();
   assert.equal(collectGateEvidence(dir, shards, '17', '2').length, 3, 'every origin is collected');
-  // Evidence changed after the shard wrote it fails the digest comparison.
-  build();
-  fs.appendFileSync(path.join(dir, 'evidence-17-2-' + OS_LABELS.win32 + '-commit', 'commit.json'), ' ');
-  assert.throws(() => collectGateEvidence(dir, shards, '17', '2'), /Evidence digest mismatch/);
-  // A missing digest artifact fails closed.
-  build();
-  fs.rmSync(path.join(dir, 'digest-17-2-' + OS_LABELS.darwin + '-commit'), { recursive: true, force: true });
-  assert.throws(() => collectGateEvidence(dir, shards, '17', '2'), /Missing evidence digest/);
   // A missing evidence origin fails closed.
   build();
   fs.rmSync(path.join(dir, 'evidence-17-2-' + OS_LABELS.linux + '-commit'), { recursive: true, force: true });
   assert.throws(() => collectGateEvidence(dir, shards, '17', '2'), /Missing evidence origin/);
-  // Unexpected origins on either artifact fail closed.
+  // Unexpected origins fail closed.
   build();
   fs.mkdirSync(path.join(dir, 'evidence-17-2-ubuntu-latest-review'));
   assert.throws(() => collectGateEvidence(dir, shards, '17', '2'), /Unexpected evidence origin/);
-  build();
-  fs.mkdirSync(path.join(dir, 'digest-17-2-ubuntu-latest-review'));
-  assert.throws(() => collectGateEvidence(dir, shards, '17', '2'), /Unexpected digest origin/);
   // Non-JSON evidence files fail closed.
   build();
   fs.writeFileSync(path.join(dir, 'evidence-17-2-' + OS_LABELS.win32 + '-commit', 'notes.txt'), 'x');
