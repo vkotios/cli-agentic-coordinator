@@ -9,33 +9,9 @@ const ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
 export function checkRequiredJobs(results, required) { const names = [...(required.full ? ['full'] : ['plan', 'commit', ...(required.integration ? ['integration'] : []), ...(required.stress ? ['stress'] : [])]), ...(required.security ? ['security'] : []), ...(required.lint ? ['lint'] : [])]; for (const name of names)
     if (results[name] !== 'success')
         throw Error(`Required ${name} job did not succeed: ${results[name] ?? 'missing'}`); return true; }
-// Incremental spec-reporter parser: retains only test names and summary counts,
-// so a verbose or hung file cannot grow the parent's memory without bound.
-// Test lines are `<marker> name (Xms)` with an optional `# ...` annotation;
-// markers: U+2714 pass, U+2716 fail, U+25CC/U+FE63 skip (color-dependent).
-export function createSpecParser() {
-    const counts = {}, skips = [], names = [];
-    let buf = '', duplicateSummary = false;
-    const testRe = /^\s*([\u2714\u2716\u25CC\uFE63])\s+(.+?)\s+\(\d+(?:\.\d+)?ms\)(?:\s+#.*)?$/;
-    const countRe = /(?:ℹ|#)\s+(tests|pass|fail|cancelled|skipped)\s+(\d+)\s*$/;
-    const line = l => {
-        const t = testRe.exec(l);
-        if (t) {
-            if (t[1] === '\u25CC' || t[1] === '\uFE63') skips.push(t[2]);
-            else names.push(t[2]);
-            return;
-        }
-        const c = countRe.exec(l);
-        if (c) {
-            if (c[1] in counts) duplicateSummary = true;
-            counts[c[1]] = Number(c[2]);
-        }
-    };
-    return {
-        push(chunk) { buf += chunk; const lines = buf.split('\n'); buf = lines.pop(); for (const l of lines) line(l); },
-        finish() { if (buf) line(buf); buf = ''; return { counts, skips, names, duplicateSummary }; },
-    };
-}
+const reporter = new URL('./ci-reporter.mjs', import.meta.url).href;
+const fileTimeoutMs = 30 * 60 * 1000;
+
 // Pids of every test process this runner spawns. The shard reaper walks from
 // these roots as well as from the runner itself, so descendants of a test
 // process that already exited are still found and contained.
@@ -49,61 +25,53 @@ function runOneTestFile(root, file, stress, quiet, killers, deadline, specDir) {
                 delete env[key];
         // A nested runner must start a new test process, not inherit Node's IPC test context.
         delete env.NODE_TEST_CONTEXT;
-        // Reporter output goes to a dedicated file inside a private per-batch
-        // directory (0700, random name), so test-controlled stdout/stderr can
-        // never forge the evidence and no predictable path can be symlinked.
-        const specFile = path.join(specDir, randomUUID() + '.out');
-        const args = ['--test', '--test-concurrency=1', '--test-force-exit', '--test-timeout=1800000', '--test-reporter=spec', '--test-reporter-destination=' + specFile, path.join(root, file)], started = Date.now();
+        const report = path.join(specDir, randomUUID() + '.json');
+        // Let Node flush test events. --test-force-exit can discard the last
+        // events even when every test ran. Bound open handles from the parent.
+        const args = ['--test', '--test-concurrency=1', '--test-timeout=' + fileTimeoutMs,
+            '--test-reporter=spec', '--test-reporter-destination=stdout',
+            '--test-reporter=' + reporter, '--test-reporter-destination=' + report, path.join(root, file)];
+        const started = Date.now();
         let launchError = null, timedOut = false, settled = false;
-        const child = spawn(process.execPath, args, { cwd: path.join(root, 'orch'), env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+        const child = spawn(process.execPath, args, { cwd: path.join(root, 'orch'), env, windowsHide: true, stdio: quiet ? 'ignore' : ['ignore', 'inherit', 'inherit'], detached: process.platform !== 'win32' });
         if (child.pid) testRoots.add(child.pid);
         const killTree = () => {
             if (process.platform === 'win32') {
-                try { execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); }
+                try { execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5000 }); }
                 catch { try { child.kill('SIGKILL'); } catch { /* already gone */ } }
             } else {
                 try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* already gone */ } }
             }
-            // Orphaned grandchildren can hold the pipes open; destroying them lets
-            // 'close' fire even if a stray process survives the tree kill.
-            try { child.stdout.destroy(); child.stderr.destroy(); } catch { /* already destroyed */ }
         };
-        const onDeadline = () => { timedOut = true; deadline.fired = true; killTree(); setTimeout(() => finish(1, 'TIMEOUT'), 5000); };
+        const onDeadline = () => {
+            if (timedOut || settled) return;
+            timedOut = true;
+            deadline.fired = true;
+            killTree();
+            setTimeout(() => finish(1, 'TIMEOUT'), 5000).unref();
+        };
+        const timer = setTimeout(onDeadline, fileTimeoutMs);
         killers.add(onDeadline);
-        const output = (chunk, stream) => { if (!quiet)
-            stream.write(chunk); };
-        child.stdout.on('data', b => output(b, process.stdout));
-        child.stderr.on('data', b => output(b, process.stderr));
         child.on('error', e => { launchError = e.message; });
         function finish(code, signal) {
             if (settled) return;
             settled = true;
             killers.delete(onDeadline);
-            let parsed = { counts: {}, skips: [], names: [], duplicateSummary: false };
+            clearTimeout(timer);
+            let parsed;
             try {
-                // Stat first and read only the last 32 MB via an offset, so a
-                // huge reporter file cannot OOM the parent.
-                const CAP = 32 * 1024 * 1024;
-                const size = fs.statSync(specFile).size;
-                const fd = fs.openSync(specFile, 'r');
-                try {
-                    const start = Math.max(0, size - CAP);
-                    const buf = Buffer.alloc(size - start);
-                    fs.readSync(fd, buf, 0, buf.length, start);
-                    const parser = createSpecParser();
-                    parser.push(buf.toString('utf8'));
-                    parsed = parser.finish();
-                } finally {
-                    fs.closeSync(fd);
-                }
-            } catch { /* missing reporter file: counts stay null and the file fails */ } finally {
-                try { fs.rmSync(specFile, { force: true }); } catch { /* best effort */ }
+                parsed = JSON.parse(fs.readFileSync(report, 'utf8'));
+            } catch (error) {
+                launchError ??= 'Missing or unreadable test report: ' + error.message;
             }
-            const counts = {};
-            for (const key of ['tests', 'pass', 'fail', 'cancelled', 'skipped'])
-                counts[key] = key in parsed.counts ? parsed.counts[key] : null;
-            const valid = !parsed.duplicateSummary && Object.values(counts).every(v => v !== null) && counts.tests > 0 && counts.fail === 0 && counts.cancelled === 0;
-            resolve({ file, elapsedMs: Date.now() - started, code: timedOut || code !== 0 || !valid || launchError ? (code || 1) : 0, signal, counts, skips: parsed.skips, names: parsed.names, ...(timedOut ? { timedOut: true } : {}), ...(launchError ? { error: launchError } : {}) });
+            const counts = parsed?.counts ?? { tests: 0, pass: 0, fail: 0, cancelled: 0, skipped: 0 };
+            const valid = parsed?.complete && counts.tests > 0 && counts.fail === 0 && counts.cancelled === 0;
+            const error = timedOut ? 'Test file exceeded its deadline' :
+                launchError ?? (code !== 0 ? 'Test process failed (' + (signal ?? code) + ')' :
+                    !valid ? 'Incomplete or empty test report' : null);
+            if (error && !quiet) console.error(file + ': ' + error);
+            resolve({ file, elapsedMs: Date.now() - started, code: error ? (code || 1) : 0, signal, counts,
+                skips: parsed?.skips ?? [], names: parsed?.names ?? [], ...(timedOut ? { timedOut } : {}), ...(error ? { error } : {}) });
         }
         child.on('close', finish);
     });

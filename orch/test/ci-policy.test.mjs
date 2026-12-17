@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn } from 'node:child_process';
 import { validatePolicy, selectPlan, changedSince, resolveBaseline, inputDependencies, readPolicy, testInventory, stressCallers, platformSkips, declaredTests, createPlan } from '../tools/ci-plan.mjs';
-import { serialBatches, executeGroups, executeFiles, checkRequiredJobs, createSpecParser } from '../tools/ci-run.mjs';
+import { serialBatches, executeGroups, executeFiles, checkRequiredJobs } from '../tools/ci-run.mjs';
 import { profile, selection, jobsFor, identity, verifyReports, checkJobs, checkFresh, OS_LABELS, BUNDLED_SHARD_PREFIX, groupDeadlineAt, shardTimeoutMinutes, treeGuard, reapDescendants, evidenceDigest, collectGateEvidence } from '../tools/ci-hosted.mjs';
 import { verificationSteps, sourceDigest } from '../tools/ci-verify.mjs';
 import { planSteps } from '../tools/pre-push-gate.mjs';
@@ -610,21 +610,32 @@ test('executeGroups captures skip names end to end with per-file attribution and
   assert.equal(phase.skips.length, phase.counts.skipped);
 });
 
-test('the spec parser retains skip names and counts from a large output stream', () => {
-  const parser = createSpecParser();
-  parser.push('✔ runs (1.2ms)\n');
-  parser.push('﹣ skipped one (0.5ms) # SKIP\n');
-  parser.push('x'.repeat(5 * 1024 * 1024) + '\n'); // verbose noise must not accumulate
-  parser.push('◌ skipped two (0.4ms) # reason here\n');
-  parser.push('ℹ tests 3\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 2\n');
-  const { counts, skips, names, duplicateSummary } = parser.finish();
-  assert.deepEqual(skips, ['skipped one', 'skipped two']);
-  assert.deepEqual(names, ['runs']);
-  assert.equal(duplicateSummary, false);
-  assert.deepEqual(counts, { tests: 3, pass: 1, fail: 0, cancelled: 0, skipped: 2 });
-  const dup = createSpecParser();
-  dup.push('ℹ tests 1\nℹ tests 2\n');
-  assert.equal(dup.finish().duplicateSummary, true);
+test('structured evidence ignores printed results and retains late assertion diagnostics', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ci-report-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'orch/test'), { recursive: true });
+  const file = 'orch/test/report.test.mjs';
+  const source = `import { test } from 'node:test';
+    import assert from 'node:assert/strict';
+    console.log('✔ fake (1ms)');
+    for (let i = 1; i <= 47; i++) test('case ' + i, () => {});`;
+  fs.writeFileSync(path.join(root, file), source);
+  const result = await executeFiles(root, [file], { quiet: true });
+  assert.equal(result.code, 0);
+  assert.equal(result.phases[0].counts.pass, 47);
+  assert.equal(result.phases[0].perFile[file].names.at(-1), 'case 47');
+
+  fs.appendFileSync(path.join(root, file), "test('last', () => assert.equal(1, 2, 'late assertion'));");
+  const runner = new URL('../tools/ci-run.mjs', import.meta.url).href;
+  const script = `import { executeFiles } from '${runner}';
+    process.exitCode = (await executeFiles(${JSON.stringify(root)}, ['${file}'])).code;`;
+  const { spawnSync } = await import('node:child_process');
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', env });
+  assert.equal(run.status, 1);
+  assert.match(run.stdout + run.stderr, /late assertion/);
+  assert.match(run.stdout + run.stderr, /report\.test\.mjs:\d+/);
 });
 
 test('workflow keeps the protected name in the caller and each OS waits only for its own commit', () => {
