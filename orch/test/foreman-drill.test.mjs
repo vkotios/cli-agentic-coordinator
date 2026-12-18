@@ -169,14 +169,13 @@ test('source hash resolves symlinked imports from the real directory', (t) => {
   const dir = tempStateRoot(t, 'orch-drill-link-');
   const real = path.join(dir, 'real');
   fs.mkdirSync(real);
+  const alias = path.join(dir, 'alias');
   try {
-    fs.symlinkSync(real, path.join(dir, 'alias'), 'dir');
+    fs.symlinkSync(real, alias, 'dir');
   } catch (error) {
-    if (error.code === 'EPERM' || error.code === 'EACCES') {
-      t.skip(`symlink unavailable: ${error.code}`);
-      return;
-    }
-    throw error;
+    if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes(error.code)) throw error;
+    // A junction exercises real-directory resolution without the Windows symlink privilege.
+    fs.symlinkSync(real, alias, 'junction');
   }
   const entry = path.join(dir, 'entry.mjs');
   const dep = path.join(real, 'dep.mjs');

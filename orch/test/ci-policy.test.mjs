@@ -475,9 +475,9 @@ test('the superseded-PR freshness check rejects every stale live state', async (
 
 test('PR edits cannot supersede a qualifying run or bypass its prerequisites', () => {
   const wf = fs.readFileSync(new URL('../../.github/workflows/test.yml', import.meta.url), 'utf8');
-  assert.match(wf, /^  pull_request:\n(?:    #.*\n)*    types: \[opened, synchronize, reopened, ready_for_review, converted_to_draft\]$/m);
+  assert.match(wf, /^ {2}pull_request:\n(?: {4}#.*\n)* {4}types: \[opened, synchronize, reopened, ready_for_review, converted_to_draft\]$/m);
   assert.doesNotMatch(wf, /\bedited\b|Metadata edit|needs\.plan\.result != 'skipped'/);
-  assert.match(wf, /^        if: cancelled\(\) \|\| needs\.security\.result != 'success' \|\| needs\.lint\.result != 'success' \|\| needs\.plan\.result != 'success'$/m);
+  assert.match(wf, /^ {8}if: cancelled\(\) \|\| needs\.security\.result != 'success' \|\| needs\.lint\.result != 'success' \|\| needs\.plan\.result != 'success'$/m);
 });
 
 test('bundled shard timeouts are derived from member count and the per-group cap', () => {
