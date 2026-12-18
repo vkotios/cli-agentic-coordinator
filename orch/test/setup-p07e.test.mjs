@@ -87,7 +87,12 @@ test('P07e: Windows self identity bounds a hung query and refuses launch failure
   mock.method(childProcess,'execFile',()=>({kill(){killed++;return true;}}));
   syncBuiltinESMExports();t.after(()=>{mock.restoreAll();syncBuiltinESMExports();});
   t.mock.timers.enable({apis:['setTimeout']});
-  const pending=nativeControllerIdentity();t.mock.timers.tick(30250);
+  const pending=nativeControllerIdentity();
+  t.mock.timers.tick(15250);
+  assert.equal(killed,0);
+  t.mock.timers.tick(14999);
+  assert.equal(killed,0);
+  t.mock.timers.tick(1);
   assert.equal(await pending,null);assert.equal(killed,1);
   mock.restoreAll();mock.method(childProcess,'execFile',()=>{throw Error('spawn refused');});syncBuiltinESMExports();
   assert.equal(await nativeControllerIdentity(),null);assert.equal(killed,1);

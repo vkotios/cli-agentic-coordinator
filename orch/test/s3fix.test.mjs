@@ -305,6 +305,36 @@ test('FIX a2: the client closing stdout (EPIPE) does not crash orch mcp', { time
   assert.doesNotMatch(srv.stderr, /Unhandled 'error' event|EPIPE.*at /);
 });
 
+test('MCP logs coded, code-less and primitive output errors once and stops writing', () => {
+  // Use a child because serveMcp installs process-wide handlers.
+  const script = `
+    import { PassThrough } from 'node:stream';
+    import { serveMcp } from './src/mcp.mjs';
+
+    const errors = [
+      Object.assign(new Error('broken pipe'), { code: 'EPIPE' }),
+      new Error('closed stream'),
+      'closed pipe',
+    ];
+    const input = new PassThrough();
+    const output = new PassThrough();
+    output.pipe(process.stdout);
+    const serving = serveMcp({ input, output });
+    output.emit('error', errors[Number(process.argv[1])]);
+    output.emit('error', new Error('second error'));
+    input.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) + '\\n');
+    await serving;
+  `;
+  for (const [index, message] of ['EPIPE', 'Error: closed stream', 'closed pipe'].entries()) {
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, String(index)],
+      { cwd: KIT, encoding: 'utf8', windowsHide: true, timeout: 10000 });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(child.stdout, '');
+    assert.equal(child.stderr.trim(), `orch mcp: stdout closed (${message}); answers are dropped`);
+  }
+});
+
 test('FIX a4: prototype property names are unknown tools (-32602), not a TypeError', { timeout: 60000 }, async (t) => {
   const c = makeCase('s3fix-a4');
   const srv = server(c.env);

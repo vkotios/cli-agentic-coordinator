@@ -712,11 +712,10 @@ export async function serveMcp({ stateRoot = null, input = process.stdin, output
   // EPIPE); without a listener that event would crash the server.
   let outputBroken = false;
   output.on('error', (e) => {
-    if (!outputBroken) {
-      const code = e && 'code' in e ? e.code : null;
-      process.stderr.write(`orch mcp: stdout closed (${code || e}); answers are dropped\n`);
-    }
+    if (outputBroken) return;
     outputBroken = true;
+    const code = e && (typeof e === 'object' || typeof e === 'function') && 'code' in e ? e.code : null;
+    process.stderr.write(`orch mcp: stdout closed (${code || String(e)}); answers are dropped\n`);
   });
   // FIX a1 (second line of defence): nothing that escapes a handler may end the server.
   process.on('unhandledRejection', (/** @type {any} */ e) => process.stderr.write(`orch mcp: unhandled rejection (kept serving): ${(e && e.message) || e}\n`));
