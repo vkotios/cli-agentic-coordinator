@@ -118,10 +118,12 @@ for (const author of ['declared', 'unknown', 'run']) {
       craftRun(c, implId, { keeperLinesText: '', spawned: null, extra: { status: 'completed', wp: 'WP-R', slice, model_requested: models[0] } });
       source = ['--run', implId];
     }
+    // Keep the fake worker alive for the keeper's bounded Windows CIM query.
+    const hold = process.platform === 'win32' ? '20' : '5';
     const result = await orch([
       'review', ...source, '--ref', 'HEAD', '--reviewer', 'fake', '--model', 'qwen3.8-27b',
       '--prompt', c.handoffPath, '--by', 'codex', '--review-root', path.join(c.base, 'reviews'),
-      '--no-window', '--json', '--flag', '--hold', '--flag', '5',
+      '--no-window', '--json', '--flag', '--hold', '--flag', hold,
     ], c.env);
     assert.equal(result.code, 0, result.stdout + result.stderr);
     const { id } = JSON.parse(result.stdout);

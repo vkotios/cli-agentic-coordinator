@@ -18,6 +18,8 @@ export async function nativeControllerIdentity(){
   if(process.platform!=='win32'){const observed=await creationTimesOf([process.pid]);return observed.times[process.pid]??null;}
   // This Node process stays alive while awaiting its own birth time, so its PID cannot
   // be reused. Read the OS process directly; do not depend on the CIM provider here.
+  // Allow for a cold PowerShell launch on a loaded Windows runner.
+  const timeoutMs = 2 * IDENTITY_QUERY_MS;
   const script=["$ErrorActionPreference='Stop'",
     `$p=[Diagnostics.Process]::GetProcessById(${process.pid})`,
     "try { $at=([DateTimeOffset]$p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds(); [pscustomobject]@{pid=$p.Id;createdAt=('ms:'+$at)} | ConvertTo-Json -Compress } finally { $p.Dispose() }"].join('; ');
@@ -25,14 +27,14 @@ export async function nativeControllerIdentity(){
     let settled=false,timer,child;
     const finish=value=>{if(settled)return;settled=true;clearTimeout(timer);resolve(value);};
     try{child=execFile('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-Command',script],
-      {encoding:'utf8',windowsHide:true,timeout:IDENTITY_QUERY_MS,maxBuffer:4096},(error,stdout)=>{
+      {encoding:'utf8',windowsHide:true,timeout:timeoutMs,maxBuffer:4096},(error,stdout)=>{
         if(error){finish(null);return;}
         try{const row=JSON.parse(stdout),point=creationPoint(row?.createdAt);
           finish(row?.pid===process.pid&&point?.kind==='wall'&&point.value>=0?row.createdAt:null);
         }catch{finish(null);}
       });
     }catch{finish(null);return;}
-    if(!settled){timer=setTimeout(()=>{try{child.kill();}catch{/* best effort */}finish(null);},IDENTITY_QUERY_MS+250);timer.unref?.();}
+    if(!settled){timer=setTimeout(()=>{try{child.kill();}catch{/* best effort */}finish(null);},timeoutMs+250);timer.unref?.();}
   });
 }
 export function controllerFailureState(stage){const attempted=['spawn','controller-identity','completion','native-export'].includes(stage);return {state:attempted?'uncertain':'preflight-refused',controllerLaunchAttempted:attempted};}
