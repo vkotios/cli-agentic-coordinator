@@ -1,7 +1,7 @@
 # Third-party attribution — `orch`
 
-`orch` declares two runtime dependencies: `@modelcontextprotocol/sdk` version `1.32.0`,
-licensed under MIT (Copyright (c) 2024 Anthropic, PBC), and `typescript` ^5.9.2,
+`orch` declares two runtime dependencies: `@modelcontextprotocol/sdk` version `1.32.2`,
+licensed under MIT (Copyright (c) 2024 Anthropic, PBC), and `typescript` ^6.0.3,
 licensed under Apache-2.0, used for task case validation and type checking
 (`tsc --noEmit --checkJs`). Type checking does not compile or generate JavaScript. On macOS,
 installation can build the native process helper locally. It also uses Node built-ins
@@ -12,7 +12,7 @@ programs already on the machine (`powershell.exe`, `taskkill.exe`, `where.exe`, 
 
 | package | version | licence | why |
 |---|---|---|---|
-| `@types/node` | ^24 | MIT | type definitions for the Node built-ins used above |
+| `@types/node` | ^22 | MIT | type definitions for the Node built-ins used above |
 | `eslint` | ^10.16.0 | MIT | `npm run lint` and the local pre-push gate |
 | `@eslint/js` | ^10.0.1 | MIT | ESLint's recommended rule set used by `orch/eslint.config.mjs` |
 | `globals` | ^17.15.0 | MIT | Node and browser global names for the ESLint configuration |

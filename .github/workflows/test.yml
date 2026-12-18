@@ -4,7 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
+    # Editing the description must not supersede CI. Reopen or push after retargeting.
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   release:
     types: [published]
   workflow_dispatch:
@@ -23,12 +24,11 @@ permissions:
 
 # Only obsolete runs for the same PR are cancelled. Main/release/manual runs are independent.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null) && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null) }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   plan:
-    if: ${{ !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -36,12 +36,12 @@ jobs:
       shards: ${{ steps.plan.outputs.shards }}
       shard_timeouts: ${{ steps.plan.outputs.shard_timeouts }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: orch/package.json
           cache: npm
@@ -62,7 +62,7 @@ jobs:
 
   qualify:
     needs: [plan, security, lint]
-    if: ${{ !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null) && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     strategy:
       fail-fast: false
       matrix:
@@ -75,15 +75,12 @@ jobs:
       shard_timeouts: ${{ needs.plan.outputs.shard_timeouts }}
 
   security:
-    # Secret, dependency and static-analysis scans. Runs for every event except
-    # metadata-only PR edits; the CI gate requires it unless that edit skipped it.
-    if: ${{ !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ github.sha }}
@@ -126,17 +123,16 @@ jobs:
         run: pipx run semgrep==1.189.0 scan --metrics=off --config p/security-audit --config p/javascript --error orch/src orch/bin orch/gui hooks
 
   lint:
-    if: ${{ !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: orch/package.json
           cache: npm
@@ -150,8 +146,7 @@ jobs:
 
   ci:
     name: >-
-      ${{ (github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null) && 'Metadata edit'
-          || (github.event_name == 'pull_request' && github.event.pull_request.draft) && 'Draft preflight'
+      ${{ (github.event_name == 'pull_request' && github.event.pull_request.draft) && 'Draft preflight'
           || ((github.event_name == 'push' && github.ref == 'refs/heads/main')
               || (github.event_name == 'pull_request' && github.event.pull_request.draft == false && github.base_ref == 'main')) && 'CI'
           || (github.event_name == 'pull_request' && 'Branch qualification')
@@ -162,17 +157,13 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Reject cancellation or failed prerequisites
-        if: cancelled() || (needs.security.result != 'success' && !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null)) || (needs.lint.result != 'success' && !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null)) || (needs.plan.result != 'success' && !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null))
+        if: cancelled() || needs.security.result != 'success' || needs.lint.result != 'success' || needs.plan.result != 'success'
         run: exit 1
-      # Metadata-only edits skip the planner; the evaluator then needs no
-      # checkout, install or gate run — it only reports the intentional skip.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: needs.plan.result != 'skipped'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        if: needs.plan.result != 'skipped'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: orch/package.json
           cache: npm
@@ -180,15 +171,13 @@ jobs:
       # No install scripts: this job runs the gate with GITHUB_TOKEN in its
       # environment, so PR-controlled dependency scripts must not run here.
       - run: npm ci --ignore-scripts
-        if: needs.plan.result != 'skipped'
         working-directory: orch
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.qualify.result == 'success'
         with:
           pattern: evidence-${{ github.run_id }}-${{ github.run_attempt }}-*
           path: evidence
       - run: node orch/tools/ci-hosted.mjs gate
-        if: needs.plan.result != 'skipped'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           CI_PLAN: ${{ needs.plan.outputs.plan }}

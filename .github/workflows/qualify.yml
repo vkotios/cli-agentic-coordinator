@@ -34,11 +34,11 @@ jobs:
       # bounds every group (the cap is min(this, remaining)).
       ORCH_CI_GROUP_TIMEOUT_MS: 2100000
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: orch/package.json
           cache: npm
@@ -60,7 +60,7 @@ jobs:
         working-directory: orch
       - run: node orch/tools/release-scan.mjs
       - run: node orch/tools/ci-hosted.mjs run
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.os }}-${{ env.CI_SHARD }}
@@ -83,11 +83,11 @@ jobs:
       CI_SHARD: ${{ matrix.shard }}
       ORCH_CI_JOB_TIMEOUT_MIN: ${{ fromJSON(inputs.shard_timeouts)[matrix.shard] || 30 }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: orch/package.json
           cache: npm
@@ -106,7 +106,7 @@ jobs:
         if: runner.os == 'macOS'
         run: node orch/tools/build-darwin-helper.mjs
       - run: node orch/tools/ci-hosted.mjs run
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.os }}-${{ env.CI_SHARD }}
@@ -124,11 +124,11 @@ jobs:
       CI_SHARD: stress
       ORCH_CI_JOB_TIMEOUT_MIN: 90
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: orch/package.json
           cache: npm
@@ -147,7 +147,7 @@ jobs:
         if: runner.os == 'macOS'
         run: node orch/tools/build-darwin-helper.mjs
       - run: node orch/tools/ci-hosted.mjs run
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.os }}-${{ env.CI_SHARD }}

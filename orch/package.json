@@ -38,12 +38,12 @@
     "install": "node tools/build-darwin-helper.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.0",
-    "typescript": "^5.9.2"
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "typescript": "^6.0.3"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@types/node": "^24.0.0",
+    "@types/node": "^22.20.8",
     "eslint": "^10.16.0",
     "globals": "^17.15.0"
   }

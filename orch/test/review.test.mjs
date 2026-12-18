@@ -118,11 +118,24 @@ for (const author of ['declared', 'unknown', 'run']) {
       craftRun(c, implId, { keeperLinesText: '', spawned: null, extra: { status: 'completed', wp: 'WP-R', slice, model_requested: models[0] } });
       source = ['--run', implId];
     }
-    const result = await orch([
+    const release = path.join(c.base, 'release-reviewer');
+    const pending = await orch([
       'review', ...source, '--ref', 'HEAD', '--reviewer', 'fake', '--model', 'qwen3.8-27b',
       '--prompt', c.handoffPath, '--by', 'codex', '--review-root', path.join(c.base, 'reviews'),
-      '--no-window', '--json', '--flag', '--hold', '--flag', '5',
+      '--no-window', '--no-wait', '--json', '--flag', '--wait-for-file', '--flag', release,
     ], c.env);
+    assert.equal(pending.code, 0, pending.stdout + pending.stderr);
+    const { review_id, run_id } = JSON.parse(pending.stdout);
+    assert.ok(review_id && run_id, pending.stdout);
+    try {
+      // Wait for the keeper's identity capture, including any Windows CIM retries.
+      await waitFor(() => keeperLines(c.stateRoot, run_id).some(row => row.event === 'worker-identity'),
+        { what: `the keeper to capture reviewer identity for ${run_id}` });
+    } finally {
+      fs.writeFileSync(release, '');
+    }
+    await waitForStatus(c.stateRoot, run_id, 'completed', { timeoutMs: 30000 });
+    const result = await orch(['review', '--finish', review_id, '--by', 'codex', '--json'], c.env);
     assert.equal(result.code, 0, result.stdout + result.stderr);
     const { id } = JSON.parse(result.stdout);
     const review = JSON.parse(fs.readFileSync(path.join(c.stateRoot, 'reviews', `${id}.json`), 'utf8'));

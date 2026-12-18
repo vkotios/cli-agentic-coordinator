@@ -21,7 +21,6 @@ export const OS_LABELS = { linux: 'ubuntu-latest', darwin: 'macos-latest', win32
 
 export function profile(event, payload) {
   if (event === 'pull_request') {
-    if (payload.action === 'edited' && payload.changes && !payload.changes.base) return 'metadata';
     if (typeof payload.pull_request?.draft !== 'boolean') throw Error('Missing draft state');
     return payload.pull_request.draft ? 'draft' : 'affected';
   }
@@ -63,7 +62,7 @@ export function jobsFor(policy, plan) {
   const commit = groups.filter(id => policy.groups[id].stage === 'commit');
   if (plan.mode === 'full') return { full: groups };
   if (plan.mode === 'stress') return { stress: ['stress'] };
-  if (['metadata', 'draft'].includes(plan.mode)) return {};
+  if (plan.mode === 'draft') return {};
   assert.ok(['fast', 'affected'].includes(plan.mode));
   const jobs = new Map([['commit', commit]]);
   // Keep long groups independently schedulable. Each bundled group still
