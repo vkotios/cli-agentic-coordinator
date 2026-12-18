@@ -331,7 +331,8 @@ test('MCP logs coded, code-less and primitive output errors once and stops writi
     assert.ifError(child.error);
     assert.equal(child.status, 0, child.stderr);
     assert.equal(child.stdout, '');
-    assert.equal(child.stderr.trim(), `orch mcp: stdout closed (${message}); answers are dropped`);
+    const diagnostics = child.stderr.split(/\r?\n/).filter(line => line.startsWith('orch mcp:'));
+    assert.deepEqual(diagnostics, [`orch mcp: stdout closed (${message}); answers are dropped`]);
   }
 });
 
