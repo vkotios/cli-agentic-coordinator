@@ -236,10 +236,11 @@ test('every GitHub Action in the workflow is pinned to a full commit SHA', () =>
 
 test('draft preflight and fresh ready qualification share a SHA but never a result', () => {
   const pr = (action, draft, changes = undefined) => profile('pull_request', { action, pull_request: { draft }, changes });
-  assert.equal(pr('edited', false, { title: {} }), 'metadata');
+  assert.equal(pr('edited', false, { title: {} }), 'affected');
   assert.equal(pr('edited', false, { base: {} }), 'affected');
   assert.equal(pr('edited', false), 'affected');
   for (const action of ['opened', 'converted_to_draft', 'synchronize']) assert.equal(pr(action, true), 'draft');
+  assert.equal(pr('reopened', false), 'affected');
   assert.equal(pr('ready_for_review', false), 'affected');
   assert.equal(profile('push', {}), 'affected');
   assert.equal(profile('release', {}), 'full');
@@ -472,18 +473,11 @@ test('the superseded-PR freshness check rejects every stale live state', async (
   assert.equal(calls, 1);
 });
 
-test('the metadata-only edit predicate is identical and exact-count everywhere in test.yml', () => {
+test('PR edits cannot supersede a qualifying run or bypass its prerequisites', () => {
   const wf = fs.readFileSync(new URL('../../.github/workflows/test.yml', import.meta.url), 'utf8');
-  const predicate = "github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes != null && github.event.changes.base == null";
-  // concurrency group + cancel, plan/qualify/security/lint ifs, evaluator name, reject step (x3 on one line)
-  assert.equal(wf.split(predicate).length - 1, 10, 'exact copy count of the metadata predicate');
-  assert.equal((wf.match(/github\.event\.action == 'edited'/g) || []).length, 10, 'no extra action clauses');
-  // pin the job-level copies including their negation, not just the predicate
-  assert.match(wf, /^ {4}if: \$\{\{ !\(/m, 'plan job copy is negated');
-  assert.match(wf, new RegExp("^ {4}if: \\$\\{\\{ \\!\\(" + predicate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + "\\) \\}\\}$", 'm'), 'a job if carries the full negated predicate');
-  // the JS classifier in profile() must agree on the same fields
-  assert.equal(profile('pull_request', { action: 'edited', pull_request: { draft: false }, changes: { title: {} } }), 'metadata');
-  assert.equal(profile('pull_request', { action: 'edited', pull_request: { draft: false }, changes: { base: {} } }), 'affected');
+  assert.match(wf, /^  pull_request:\n(?:    #.*\n)*    types: \[opened, synchronize, reopened, ready_for_review, converted_to_draft\]$/m);
+  assert.doesNotMatch(wf, /\bedited\b|Metadata edit|needs\.plan\.result != 'skipped'/);
+  assert.match(wf, /^        if: cancelled\(\) \|\| needs\.security\.result != 'success' \|\| needs\.lint\.result != 'success' \|\| needs\.plan\.result != 'success'$/m);
 });
 
 test('bundled shard timeouts are derived from member count and the per-group cap', () => {
@@ -590,7 +584,6 @@ test('structured evidence ignores printed results and retains late assertion dia
 test('workflow keeps the protected name in the caller and each OS waits only for its own commit', () => {
   const caller = fs.readFileSync(new URL('../../.github/workflows/test.yml', import.meta.url), 'utf8');
   const os = fs.readFileSync(new URL('../../.github/workflows/qualify.yml', import.meta.url), 'utf8');
-  assert.match(caller, /ready_for_review, converted_to_draft, edited/);
   assert.match(caller, /qualify:\s+needs: \[plan, security, lint\]/);
   assert.match(caller, /github\.event\.pull_request\.draft == false && github\.base_ref == 'main'/);
   assert.match(caller, /github\.ref == 'refs\/heads\/main'/);
@@ -626,7 +619,7 @@ test('the CI gate job waits for the security job and requires it to succeed', ()
   const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
   const sec = wf.match(/^ {2}security:\n([\s\S]*?)(?=^ {2}\S)/m);
   assert.ok(sec, 'security job exists');
-  assert.match(sec[1], /^ {4}if: \$\{\{ !\(github\.event_name == 'pull_request' && github\.event\.action == 'edited' && github\.event\.changes != null && github\.event\.changes\.base == null\) \}\}$/m, 'security skips only metadata-only PR edits');
+  assert.doesNotMatch(sec[1], /^ {4}if:/m);
   const gate = wf.match(/^ {2}ci:\n([\s\S]*?)(?=^ {2}\S|(?![\s\S]))/m);
   assert.ok(gate, 'CI gate job exists');
   const needs = (gate[1].match(/^ {4}needs: \[(.+)\]$/m) || [])[1]?.split(',').map((s) => s.trim());
@@ -637,7 +630,7 @@ test('the CI gate job waits for the lint job and requires it to succeed', () => 
   const wf = fs.readFileSync(path.join(fileURLToPath(new URL('../../', import.meta.url)), '.github', 'workflows', 'test.yml'), 'utf8');
   const lint = wf.match(/^ {2}lint:\n([\s\S]*?)(?=^ {2}\S)/m);
   assert.ok(lint, 'lint job exists');
-  assert.match(lint[1], /^ {4}if: \$\{\{ !\(github\.event_name == 'pull_request' && github\.event\.action == 'edited' && github\.event\.changes != null && github\.event\.changes\.base == null\) \}\}$/m, 'lint skips only metadata-only PR edits');
+  assert.doesNotMatch(lint[1], /^ {4}if:/m);
   const gate = wf.match(/^ {2}ci:\n([\s\S]*?)(?=^ {2}\S|(?![\s\S]))/m);
   assert.ok(gate, 'CI gate job exists');
   const needs = (gate[1].match(/^ {4}needs: \[(.+)\]$/m) || [])[1]?.split(',').map((s) => s.trim());

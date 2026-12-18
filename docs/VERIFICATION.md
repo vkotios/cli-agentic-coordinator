@@ -6,7 +6,10 @@ tests that qualify a revision. The following outcomes define acceptance.
 - **Coverage.** Every ready revision gets commit checks on Linux, macOS and
   Windows, the selected integrations and all registered stress repetitions
   when required. Keep real process, filesystem, Git and concurrency coverage.
-  Draft preflight, metadata edits and manual runs cannot authorize a merge.
+  Draft preflight and manual runs cannot authorize a merge. Title and body
+  edits do not trigger CI. GitHub groups base changes with those edits, so
+  after retargeting a PR, close and reopen it or push a new commit to run
+  checks against the new base.
 - **Correctness.** Failed, cancelled, incomplete or unexpectedly skipped work
   cannot qualify. A missing file or missing required test result is a failure
   even if the runner exited successfully. Preserve legitimate platform skips.
