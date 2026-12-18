@@ -47,7 +47,7 @@ test('P07e: Windows self identity survives PowerShell startup beyond five second
   }));
   syncBuiltinESMExports();t.after(()=>{mock.restoreAll();syncBuiltinESMExports();});
   assert.equal(await nativeControllerIdentity(),expected);
-  assert.equal(queries.length,1);assert.equal(queries[0].timeout,15000);assert.ok(queries[0].elapsedMs>=6000);
+  assert.equal(queries.length,1);assert.equal(queries[0].timeout,30000);assert.ok(queries[0].elapsedMs>=6000);
 });
 function mockIdentityQuery(t, answer) {
   mock.method(childProcess, 'execFile', (exe,args,options,callback) => {
@@ -60,14 +60,17 @@ function mockIdentityQuery(t, answer) {
 test('P07e: Windows self identity bypasses an unavailable CIM provider', {skip:process.platform!=='win32'}, async t=>{
   const calls=[];
   mockIdentityQuery(t,(exe,script,options,done)=>{
-    calls.push(script);assert.equal(exe,'powershell.exe');assert.equal(options.timeout,15000);
+    calls.push({exe,script,timeout:options.timeout});
     if(script.includes('Get-CimInstance')){done(Object.assign(Error('controlled CIM timeout'),{killed:true,signal:'SIGTERM'}),'','');return;}
-    assert.ok(script.includes('[Diagnostics.Process]::GetProcessById('+process.pid+')'));
-    assert.match(script,/StartTime/);assert.match(script,/ToUnixTimeMilliseconds/);assert.match(script,/Dispose/);
     done(null,JSON.stringify({pid:process.pid,createdAt:'ms:1790000000123'}),'');
   });
   assert.equal(await nativeControllerIdentity(),'ms:1790000000123');
-  assert.equal(calls.length,1);assert.ok(calls.every(s=>!s.includes('Get-CimInstance')));
+  assert.equal(calls.length,1);
+  const {exe,script,timeout}=calls[0];
+  assert.equal(exe,'powershell.exe');assert.equal(timeout,30000);
+  assert.doesNotMatch(script,/Get-CimInstance/);
+  assert.ok(script.includes('[Diagnostics.Process]::GetProcessById('+process.pid+')'));
+  assert.match(script,/StartTime/);assert.match(script,/ToUnixTimeMilliseconds/);assert.match(script,/Dispose/);
 });
 test('P07e: Windows self identity refuses unreadable, malformed and foreign process evidence', {skip:process.platform!=='win32'}, async t=>{
   let reply='',error=null,calls=0;
@@ -79,12 +82,12 @@ test('P07e: Windows self identity refuses unreadable, malformed and foreign proc
   for(const failure of [Object.assign(Error('timeout'),{killed:true,signal:'SIGTERM'}),Object.assign(Error('access denied'),{code:'EACCES'})]){error=failure;assert.equal(await nativeControllerIdentity(),null);}
   assert.equal(calls,10,'one bounded native query per read; no fallback or relaunch');
 });
-test('P07e: Windows self identity bounds a hung query and refuses launch failure', {skip:process.platform!=='win32'}, async t=>{
+test('P07e: Windows self identity bounds a hung query and refuses launch failure', {skip:process.platform!=='win32',timeout:5000}, async t=>{
   let killed=0;
   mock.method(childProcess,'execFile',()=>({kill(){killed++;return true;}}));
   syncBuiltinESMExports();t.after(()=>{mock.restoreAll();syncBuiltinESMExports();});
   t.mock.timers.enable({apis:['setTimeout']});
-  const pending=nativeControllerIdentity();t.mock.timers.tick(15250);
+  const pending=nativeControllerIdentity();t.mock.timers.tick(30250);
   assert.equal(await pending,null);assert.equal(killed,1);
   mock.restoreAll();mock.method(childProcess,'execFile',()=>{throw Error('spawn refused');});syncBuiltinESMExports();
   assert.equal(await nativeControllerIdentity(),null);assert.equal(killed,1);
