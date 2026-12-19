@@ -420,6 +420,7 @@ async function reviewLocked(args, io, cfg, opts, implId, directoryReview = null)
     rv.launch_error = String((e && e.message) || e);
     if (e?.code === 'quota-deferred') rv.admission = 'quota-refused';
   }
+  if (launch?.quota?.forecastMode === 'advisory') warnings.push(...launch.quota.warnings);
   rv.run_id = launch ? launch.id : null;
   rv.admission = launch ? launch.admission : (rv.admission || 'launch-error');
   if (launch && launch.admission !== 'acquired') {

@@ -75,6 +75,22 @@ unknown cycle metadata does not starve a subscription with known headroom. No cy
 capacity is invented. There are no jobs created simply
 to spend unused quota.
 
+### Forecast enforcement
+
+The top-level quota policy setting `"forecastMode": "advisory"` allows a
+qualified subscription route when every applicable window reports a fresh,
+positive balance. Estimated holds, reserves and job costs can trigger a
+warning even when they exceed that balance. They cannot veto the launch.
+An exhausted, stale, unreadable or unbound window still blocks the route.
+Account, capability, reservation integrity and reviewer checks still apply.
+
+Among equally qualified subscriptions in the same family preference group,
+orch prefers routes that fit the estimated budget. If all are short, it
+prefers the smallest fractional shortfall in the tightest window. Pacing
+and rotation break ties. A direct launch stays on the requested route.
+A provider can still stop a running job when the balance runs out.
+
+The default `"forecastMode": "enforce"` requires the estimate to fit.
 Normal work leaves controller, review and retry reserves. Reviews can use review
 reserve; `--quota-purpose retry` lets an explicitly authorized retry use retry reserve.
 Controller reserve remains protected for child launches. All numbers are native-unit
@@ -82,10 +98,12 @@ Controller reserve remains protected for child launches. All numbers are native-
 change real consumption. Configured costs supply initial forecasts for each route.
 Holds may temporarily double-count consumption already reported for an active run.
 
-Set `controller` to zero on windows where no controller needs protection. For a
-pool with small jobs, set `capReservesAtForecast: true` on the pool to cap each
-applicable reserve at that job's forecast. For example, a 1% review with 5%
-controller and retry reserves then needs 3% available. The default keeps fixed
+Set `controller` to zero on windows where no controller needs protection.
+With `capReservesAtForecast: true`, each controller or review reserve is capped
+at the largest forecast for that role, size and window. Without such a route
+the fixed reserve remains. The retry reserve uses the selected job's forecast.
+For example, a 1% review, 4% controller forecast and 5% fixed controller and retry
+reserves give an estimated total of 6% (1% + 4% + 1%). The default keeps fixed
 reserves. All clients sharing the pool should load the same policy and code.
 
 ### Automatic forecasts
@@ -112,11 +130,11 @@ past 30 days, orch uses the configured forecast. The revised series identifier
 excludes measurements collected before harness and capability were recorded.
 
 Orch takes the 80th percentile (nearest rank) of the last eight positive decreases
-and adds 25%. With fewer than three samples the estimate stays at least one
-quarter of the configured forecast. The upper bound is twice the configured
+and adds 25%. Enforced forecasts stay at least one quarter of the configured
+cost. Advisory forecasts can fall below that floor after three samples. The upper bound is twice the configured
 forecast. Orch then rounds up to 0.01 percentage points, 0.000001 credits or one
 whole count or second. With a 10% configured forecast, a first decrease of
-0.5 points gives 2.5%. Three such observations give 0.63%.
+0.5 points gives 2.5%. Three such observations give 0.63% in advisory mode.
 
 The shared store keeps one zero reading per series for diagnostics. At the
 byte limit, zero readings go first, followed by the oldest reading from the

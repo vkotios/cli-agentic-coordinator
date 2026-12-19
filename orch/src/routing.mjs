@@ -118,7 +118,7 @@ export function adviceShortlist(decision, policy){
     if(policy.preference!=='rotation'&&profile[rank]!==decision.profile[rank])return false;
     if(decision.quota){
       const q=decision.quota.routes.find(r=>r.cli===p.cli&&r.model===p.model);
-      if(!q?.eligible||!!q.ordinaryKind!==bestOrdinary)return false;
+      if(!q?.eligible||!!q.ordinaryKind!==bestOrdinary||q.forecastRisk!==quotaBest?.forecastRisk)return false;
       if(decision.quota.allocationMode==='reset-cycle'&&q.pacingDeficit!==quotaBest?.pacingDeficit)return false;
     }
     return true;

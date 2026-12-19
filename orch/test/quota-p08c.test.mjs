@@ -62,8 +62,8 @@ test('forecast cap applies independently per pool, route and protected reserve',
   assert.deepEqual(d.routes.map(r=>r.windows[0].reserve),[10,2]);
   assert.equal(decide({policy:p,usage:usage([4,3.99]),role:'reviewer',size:'XS'}).pick,null);
   const capped=purpose=>decide({policy:p,purpose,size:'XS'}).routes[1].windows[0].reserve;
-  assert.equal(capped('normal'),10);
-  assert.equal(capped('retry'),5);
+  assert.equal(capped('normal'),7);
+  assert.equal(capped('retry'),2);
   Object.assign(b,{capReservesAtForecast:'false'});
   assert.throws(()=>quota.validateQuotaPolicy(raw,rawUsage,process.cwd()),/boolean/);
 });
@@ -500,7 +500,9 @@ test('learned forecasts limit outliers and isolate harness and capability',()=>{
   };
   assert.equal(estimate([0.01]),2.5);
   assert.equal(estimate([90]),20);
-  assert.equal(estimate([0.5,0.5,0.5]),0.63);
+  assert.equal(estimate([0.01,0.01,0.01]),2.5);
+  const key=quota.seriesKey(route,'S','session','percent');
+  assert.equal(quota.forecastFor({[key]:[0.5,0.5,0.5]},route,'S',{id:'session',unit:'percent'},'advisory').forecast,0.63);
   assert.equal(estimate([3.1234567],'credits'),3.904321);
   for(const unit of ['requests','tokens','seconds'])assert.equal(estimate([3],unit),4);
   for(const change of [{cli:'vibe'},{capability:'other'},{binding:'other'}])
@@ -722,4 +724,64 @@ test('a third overlapping launch prevents restoring a contaminated baseline',asy
   const {leases}=quota.readQuotaState(s.policy);
   assert.deepEqual(leases.map(l=>l.id),['prior','last']);
   assert.ok(leases.every(l=>!l.baseline));
+});
+
+test('advisory forecasts rank risk but positive balances survive estimated shortfalls',()=>{
+  const raw={...rawPolicy(),forecastMode:'advisory'};
+  const p=quota.validateQuotaPolicy(raw,rawUsage,process.cwd());
+  const choose=(balances,opts={})=>decide({policy:p,usage:usage(balances),...opts});
+  const d=choose([8.71,31]);
+  assert.equal(d.pick.cli,'vibe');
+  assert.equal(d.routes[0].eligible,true);
+  assert.match(d.routes[0].warnings.join(' '),/8.71% reported remaining.*Launch allowed/);
+  assert.equal(choose([1,8]).pick.cli,'vibe');
+  const held={poolKey:p.pools[0].key,costs:{session:{unit:'percent',amount:90}}};
+  const tight=choose([0.01,0],{leases:[held]});
+  assert.equal(tight.pick.cli,'codex');
+  assert.match(tight.reason,/90% held/);
+  assert.equal(choose([0,0]).pick,null);
+  assert.equal(choose([1,1],{capability:'unqualified'}).pick,null);
+  assert.equal(choose([1,1],{stateError:'quota-state-unsafe'}).pick,null);
+  const u=usage([1,1]);
+  u.pools[0].observation.bindingVerified=false;
+  u.pools[1].observation.windows[0].freshness='stale';
+  assert.equal(decide({policy:p,usage:u}).pick,null);
+  assert.equal(decide({usage:usage([8.71,1])}).pick,null);
+  assert.throws(()=>quota.validateQuotaPolicy({...raw,forecastMode:'typo'},rawUsage,process.cwd()),/forecastMode/);
+});
+
+test('advisory never bypasses a second exhausted or unreadable window',()=>{
+  const raw={...rawPolicy(),forecastMode:'advisory'};
+  raw.pools[0].windows.push({...raw.pools[0].windows[0],id:'week'});
+  for(const r of raw.routes.filter(r=>r.binding.startsWith('a')))Object.assign(r.costs,{week:r.costs.session});
+  const p=quota.validateQuotaPolicy(raw,rawUsage,process.cwd());
+  for(const remaining of [0,null,0.1]) {
+    const u=usage([5,0]);
+    const windows=u.pools[0].observation.windows;
+    windows.push({...windows[0],id:'week',remaining});
+    assert.equal(!!decide({policy:p,usage:u}).pick,remaining===0.1);
+  }
+});
+
+test('advisory direct launches keep the requested route even when estimated holds exceed quota',async t=>{
+  const s=setup(t,1);
+  fs.writeFileSync(s.policyFile,JSON.stringify({...rawPolicy(),forecastMode:'advisory'}));
+  await reserve(s,'earlier');
+  const booked=await reserve(s,'requested',async q=>q);
+  assert.equal(booked.pool,'a');
+  assert.equal(booked.forecastMode,'advisory');
+  assert.equal(booked.windows[0].held,10);
+  assert.ok(booked.warnings.some(w=>w.includes('Launch allowed')));
+  assert.equal(quota.readQuotaState(s.policy).leases.length,2);
+});
+
+test('a cheap worker cannot reduce protection for a larger controller or reviewer',()=>{
+  const raw=rawPolicy();
+  Object.assign(raw.pools[0],{capReservesAtForecast:true});
+  raw.routes.find(r=>r.binding==='aworker').costs.session.S=1;
+  raw.routes.find(r=>r.binding==='acontroller').costs.session.S=4;
+  const p=quota.validateQuotaPolicy(raw,rawUsage,process.cwd());
+  assert.equal(decide({policy:p}).routes[0].windows[0].reserve,15);
+  p.routes=p.routes.filter(r=>r.role!=='controller');
+  assert.equal(decide({policy:p}).routes[0].windows[0].reserve,16);
 });
