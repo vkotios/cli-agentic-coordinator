@@ -4,6 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
+import {collectUntil} from '../src/usage-completion.mjs';
+import {getUsage} from '../src/usage.mjs';
+import {cmdReview} from '../src/review.mjs';
 import {makeCase,orch,waitFor,waitForStatus} from './helpers.mjs';
 import {makeRepo,craftFinishedRun} from './wf-helpers.mjs';
 import {loadConfig} from '../src/config.mjs';
@@ -12,7 +15,7 @@ import {cmdRun} from '../src/commands.mjs';
 import {cmdPick} from '../src/ledger.mjs';
 /** @type {any} */
 const quota = await import('../src/quota.mjs').catch(() => ({}));
-const now = Date.parse('2026-01-10T12:00:00Z');
+const now = Date.now()-120000;
 const iso = n => new Date(n).toISOString();
 const rawUsage = {version:1,pools:['a','b'].map(id=>({id,provider:id,account:'personal',workspace:'default',billing:'subscription',collector:{kind:'json',command:process.execPath,args:[],version:'1',source:'json',accountFingerprint:id.repeat(64)}})),bindings:['a','b'].flatMap(pool=>['controller','worker','reviewer'].map(role=>({id:pool+role,role,harness:pool==='a'?'codex':'vibe',model:pool+'-model',pool})))};
 function rawPolicy() {
@@ -56,6 +59,9 @@ test('forecast cap applies independently per pool, route and protected reserve',
   assert.equal(d.pick.cli,'vibe');
   assert.deepEqual(d.routes.map(r=>r.windows[0].reserve),[10,2]);
   assert.equal(decide({policy:p,usage:usage([4,3.99]),role:'reviewer',size:'XS'}).pick,null);
+  const capped=purpose=>decide({policy:p,purpose,size:'XS'}).routes[1].windows[0].reserve;
+  assert.equal(capped('normal'),10);
+  assert.equal(capped('retry'),5);
   Object.assign(b,{capReservesAtForecast:'false'});
   assert.throws(()=>quota.validateQuotaPolicy(raw,rawUsage,process.cwd()),/boolean/);
 });
@@ -230,13 +236,41 @@ test('status alone cannot release a hold; completion also needs a newer fresh ob
   assert.equal(next.samples.length,1);
   assert.equal(next.samples[0].before-next.samples[0].after,0.5);
   assert.equal(next.samples[0].binding,'aworker');
-  for(const change of [{status:'failed'},{model_actual:'fallback'},{model_verified:false},{role:'review'}]) {
+  for(const change of [{status:'failed'},{model_actual:'fallback'},{model_verified:false},{role:'review'},{cli:'vibe'},{model_mismatch:true},{quota:{reservation:'other',size:'S'}},{quota:{reservation:'done',size:'M'}}]) {
     save(change);
     const skipped=quota.reconcileQuota(s.policy,state,u);
     assert.equal(skipped.samples.length,0);
     assert.equal(skipped.leases.length,0);
   }
+  save({status:'running'});
+  const waiting=quota.reconcileQuota(s.policy,state,u);
+  assert.equal(waiting.leases.length,1);
+  const statePath=path.join(s.policy.stateRoot,'quota','reservations.json');
+  fs.writeFileSync(statePath,JSON.stringify(waiting));
+  await reserve(s,'subsequent');
+  const sequential=quota.readQuotaState(s.policy);
+  assert.equal(sequential.leases.length,2);
+  assert.ok(sequential.leases.every(l=>l.baseline));
+  assert.equal(sequential.leases[0].ending.windows[0].remaining,79.5);
+  assert.equal(quota.reconcileQuota(s.policy,state,u,now+600000).leases.length,0);
   save({});
+  window.remaining=75;
+  assert.equal(quota.reconcileQuota(s.policy,sequential,u).samples[0].after,79.5);
+  window.remaining=81;
+  assert.equal(quota.reconcileQuota(s.policy,state,u).samples.length,0);
+  window.remaining=80;
+  assert.equal(quota.reconcileQuota(s.policy,state,u).samples[0].after,80);
+  window.remaining=79.5;
+  start.at=iso(now-606000);
+  assert.equal(quota.reconcileQuota(s.policy,state,u).samples.length,0);
+  start.at=iso(now-6000);
+  const exitFile=path.join(dir,'keeper.ndjson');
+  const original=fs.readFileSync(exitFile,'utf8');
+  fs.writeFileSync(exitFile,original.replace('"code":0','"code":1'));
+  const failed=quota.reconcileQuota(s.policy,state,u);
+  assert.equal(failed.leases.length,0);
+  assert.equal(failed.samples.length,0);
+  fs.writeFileSync(exitFile,original);
   u.pools[0].observation.observedAt=iso(now+602000);
   assert.equal(quota.reconcileQuota(s.policy,state,u).samples.length,0);
   u.pools[0].observation.observedAt=iso(now+2000);
@@ -247,10 +281,10 @@ test('status alone cannot release a hold; completion also needs a newer fresh ob
   const file=path.join(s.policy.stateRoot,'quota','reservations.json');
   fs.writeFileSync(file,JSON.stringify(next));
   const snapshot=await quota.quotaSnapshot({policyFile:s.policyFile});
-  const check=(opts={})=>decide({policy:snapshot.policy,usage:usage([21,21]),...opts});
+  const check=(opts={})=>decide({policy:snapshot.policy,measurements:snapshot.measurements,usage:usage([23,23]),...opts});
   const d=check(),learned=d.routes[0].windows[0];
   assert.equal(d.pick.cli,'codex');
-  assert.equal(learned.forecast,0.63);
+  assert.equal(learned.forecast,2.5);
   assert.equal(learned.configuredForecast,10);
   assert.equal(learned.sampleCount,1);
   assert.equal(learned.forecastSource,'measured');
@@ -264,12 +298,12 @@ test('status alone cannot release a hold; completion also needs a newer fresh ob
   const samples=[20,1,1,1,1,1,1,2,10,0].map((delta,i)=>({...next.samples[0],id:'sample'+i,after:80-delta}));
   fs.writeFileSync(file,JSON.stringify({...next,samples}));
   const updated=await quota.quotaSnapshot({policyFile:s.policyFile});
-  const estimate=check({policy:updated.policy}).routes[0].windows[0];
+  const estimate=check({policy:updated.policy,measurements:updated.measurements}).routes[0].windows[0];
   assert.equal(estimate.forecast,2.5);
   assert.equal(estimate.sampleCount,8);
   const other=updated.policy.routes.find(r=>r.binding==='aworker');
   other.poolKey='different-account';
-  assert.equal(check({policy:updated.policy}).routes[0].windows[0].forecast,10);
+  assert.equal(check({policy:updated.policy,measurements:updated.measurements}).routes[0].windows[0].forecast,10);
 });
 for(const trigger of ['admission','completion'])test(`${trigger} learns both review windows independently of worker costs`,async t=>{
   const s=setup(t),raw=rawPolicy();
@@ -296,28 +330,38 @@ for(const trigger of ['admission','completion'])test(`${trigger} learns both rev
     cache.lastAttemptAt=iso(Date.now()-120000);
     fs.writeFileSync(target,JSON.stringify(cache));
   }
-  reading(27,30);
+  reading(26,30);
   if(trigger==='completion') {
     const [lease]=quota.readQuotaState(s.policy).leases;
-    const check=()=>new Promise((resolve,reject)=>{
-      const child=spawn(process.execPath,[path.resolve('src/usage-completion.mjs'),s.policyFile,lease.id,lease.createdAt,
-        String(process.pid),'','monitored'],{windowsHide:true,stdio:'ignore'});
+    const request={file:s.policyFile,id:lease.id,createdAt:lease.createdAt,keeperPid:process.pid,keeperCreatedAt:null,monitored:true};
+    const check=(changes={})=>new Promise((resolve,reject)=>{
+      const child=spawn(process.execPath,[path.resolve('src/usage-completion.mjs'),JSON.stringify({...request,...changes})],
+        {windowsHide:true,stdio:'ignore'});
       child.once('error',reject);
       child.once('exit',resolve);
     });
+    assert.equal(await check({createdAt:iso(now)}),0);
+    const keeper=path.join(dir,'keeper.ndjson');
+    const good=fs.readFileSync(keeper,'utf8');
+    for(const invalid of [good.replaceAll('"write_failures":0','"write_failures":1'),good.replace('streams-closed','streams-close-timeout'),good.replace('worker-exit','missing')]) {
+      fs.writeFileSync(keeper,invalid);
+      assert.equal(await check(),0);
+      assert.equal(quota.readQuotaState(s.policy).leases.length,1);
+    }
+    fs.writeFileSync(keeper,good);
     assert.equal(await check(),0);
     const completed=quota.readQuotaState(s.policy);
     assert.equal(completed.leases.length,0);
-    assert.deepEqual(completed.samples.map(s=>s.before-s.after),[4,1]);
+    assert.deepEqual(completed.samples.map(s=>s.before-s.after),[5,1]);
     assert.equal(await check(),0);
     assert.deepEqual(quota.readQuotaState(s.policy),completed);
   }
   const second=await review('review2');
-  assert.deepEqual(second.windows.map(w=>w.forecast),[5,1.25]);
+  assert.deepEqual(second.windows.map(w=>w.forecast),[6.25,5]);
   const snap=await quota.quotaSnapshot({policyFile:s.policyFile});
-  assert.deepEqual(snap.accountDeltas.map(d=>d.current.forecast),[5,1.25]);
+  assert.deepEqual(snap.accountDeltas.map(d=>d.current.forecast),[6.25,5]);
   assert.deepEqual(snap.leases.map(l=>l.id),['review2']);
-  const worker=decide({policy:snap.policy,usage:snap.usage,size:'M'});
+  const worker=decide({policy:snap.policy,measurements:snap.measurements,usage:snap.usage,size:'M'});
   assert.deepEqual(worker.routes[0].windows.map(w=>w.forecast),[20,20]);
 });
 test('corrupt shared state refuses admission and remains byte-identical',async t=>{
@@ -364,23 +408,24 @@ test('direct quota refusal occurs before adapter config, run records or worker l
   await assert.rejects(cmdRun({_ : [],...s.args,'state-root':s.runRoot,cli:'codex',model:'a-model',dir,handoff,json:true},{log:()=>{}}),{code:'quota-deferred'});
   assert.deepEqual(fs.readdirSync(dir),[]);assert.deepEqual(fs.readdirSync(s.cfg.runsDir),[]);
 });
-test('completion refreshes only the charged subscription after cooldown without another command',async t=>{
-  const c=makeCase('quota-admitted');t.after(()=>c.cleanup());
+for(const monitored of [true,false])test('completion refreshes only the charged subscription after cooldown, monitored='+monitored,async t=>{
+  const c=makeCase('quota-admitted-'+monitored);t.after(()=>c.cleanup());
   const s=setup(t,80),raw=JSON.parse(fs.readFileSync(path.join(s.root,'usage.json'),'utf8'));
   raw.minRefreshSeconds=10;
   raw.bindings.find(b=>b.id==='aworker').harness='fake';fs.writeFileSync(path.join(s.root,'usage.json'),JSON.stringify(raw));s.policy=quota.loadQuotaPolicy(s.policyFile);
-  const run=await orch(['run','--cli','fake','--model','a-model','--dir',c.work,'--handoff',c.handoffPath,'--no-window','--quota-policy',s.policyFile,'--capability','coding','--size','S','--json'],c.env);
+  const run=await orch(['run',...(monitored?[]:['--no-monitor']),'--cli','fake','--model','a-model','--dir',c.work,'--handoff',c.handoffPath,'--no-window','--quota-policy',s.policyFile,'--capability','coding','--size','S','--json'],c.env);
   assert.equal(run.code,0,run.stderr);const r=JSON.parse(run.stdout);
   assert.equal(r.quota.pool,'a');assert.equal(r.quota.estimates,true);
   const rec=JSON.parse(fs.readFileSync(path.join(c.stateRoot,'runs',r.id,'run.json'),'utf8'));assert.deepEqual(rec.quota,r.quota);
   const cached=i=>JSON.parse(fs.readFileSync(path.join(s.policy.stateRoot,'usage',s.policy.pools[i].key+'.json'),'utf8'));
   const before=cached(0),other=cached(1);
   fs.writeFileSync(s.values,JSON.stringify({remaining:79}));
-  await waitForStatus(c.stateRoot,r.id,['completed','failed'],{timeoutMs:30000});
+  if(monitored)await waitForStatus(c.stateRoot,r.id,['completed','failed'],{timeoutMs:30000});
   await waitFor(()=>!quota.readQuotaState(s.policy).leases.length,{timeoutMs:30000,what:'automatic quota reconciliation'});
   assert.equal(cached(0).observation.windows[0].remaining,79);
   assert.ok(Date.parse(cached(0).lastAttemptAt)-Date.parse(before.lastAttemptAt)>=10000);
   assert.deepEqual(cached(1),other);
+  assert.equal(quota.readQuotaState(s.policy).samples.length,0);
 });
 test('quota-deferred reviewer preserves its decision and cleans its detached review worktree',async t=>{
   const c=makeCase('quota-review-deferred');t.after(()=>c.cleanup());const s=setup(t,12);
@@ -391,4 +436,99 @@ test('quota-deferred reviewer preserves its decision and cleans its detached rev
   assert.ok(result.stdout,result.stderr);const r=JSON.parse(result.stdout);assert.equal(r.run_id,null);assert.match(r.launch_error,/deferred: fake\/a-model: .*need 20%/);assert.equal(r.worktree_removed,true);assert.ok(!fs.existsSync(r.worktree));
   assert.equal(r.containment,'not-applicable');
   assert.equal(r.evidence.source_check,'quota refused before launch');
+  const file=path.join(c.stateRoot,'reviews',r.id+'.json');
+  for(const change of [{run_id:impl},{status:'running'},{continuation_ids:[impl]},{latest_run_id:impl},{admission:'launch-error'}]) {
+    fs.writeFileSync(file,JSON.stringify({...r,finished_at:null,status:'not-launched',worktree_created:false,...change}));
+    const inspected=await cmdReview({finish:r.id,'state-root':c.stateRoot,by:'codex',json:true},{...console,log:()=>{}},{inspectOnly:true});
+    assert.equal(inspected.containment,'unknown');
+    assert.ok(inspected.unknown.includes('no source snapshot was taken before the launch'));
+  }
+});
+
+test('learned forecasts limit outliers and isolate harness and capability',()=>{
+  const route=policy().routes.find(r=>r.binding==='aworker');
+  const estimate=(values,unit='percent',candidate=route)=>{
+    const key=quota.seriesKey(route,'S','session',unit);
+    return quota.forecastFor({[key]:values},candidate,'S',{id:'session',unit}).forecast;
+  };
+  assert.equal(estimate([0.01]),2.5);
+  assert.equal(estimate([90]),20);
+  assert.equal(estimate([0.5,0.5,0.5]),0.63);
+  assert.equal(estimate([3.1234567],'credits'),3.904321);
+  for(const unit of ['requests','tokens','seconds'])assert.equal(estimate([3],unit),4);
+  for(const change of [{cli:'vibe'},{capability:'other'},{binding:'other'}])
+    assert.equal(estimate([3],'percent',{...route,...change}),10);
+});
+
+test('retention rejects invalid and expired samples, preserves quiet routes and never evicts leases',()=>{
+  const p=policy();
+  function history(binding) {
+    const route=p.routes.find(r=>r.binding===binding);
+    return Array.from({length:13},(_,i)=>({id:binding+i,binding,size:'S',window:'session',unit:'percent',
+      series:quota.seriesKey(route,'S','session','percent'),forecast:10,before:80,after:i<11?79:80,
+      from:iso(now-5000),to:iso(now+i)}));
+  }
+  const a=history('aworker'),b=history('bworker');
+  const bad=[{unit:'credits'},{series:'wrong'},{size:'X'},{after:100},{id:'bad id'},{forecast:0},
+    {from:iso(now+100)},{from:iso(now-32*86400000),to:iso(now-31*86400000)}];
+  const samples=[...bad.map((change,i)=>({...a[0],id:'bad'+i,...change})),...a,...b];
+  const kept=quota.reconcileQuota(p,{leases:[],samples},{pools:[]}).samples;
+  assert.deepEqual(kept.filter(s=>s.binding==='aworker'),[...a.slice(3,11),a[12]]);
+  assert.equal(kept.length,18);
+  const leases=[{padding:'x'.repeat(261300)}];
+  const trimmed=quota.retainSamples(p,{leases,samples:[b[0],...a]});
+  assert.ok(trimmed.some(s=>s.binding==='bworker'));
+  assert.ok(trimmed.some(s=>s.binding==='aworker'));
+  assert.ok(trimmed.every(s=>s.before>s.after));
+  assert.ok(Buffer.byteLength(JSON.stringify({leases,samples:trimmed}))<=262144);
+});
+
+test('overlap during preflight only releases the failed reservation; cap changes conflict',async t=>{
+  const s=setup(t,80);
+  await assert.rejects(reserve(s,'first',async()=>{
+    await reserve(s,'second');
+    throw Error('preflight failed');
+  }),/preflight failed/);
+  const leases=quota.readQuotaState(s.policy).leases;
+  assert.deepEqual(leases.map(l=>l.id),['second']);
+  assert.equal(leases[0].baseline,undefined);
+  const raw=rawPolicy();
+  Object.assign(raw.pools[0],{capReservesAtForecast:true});
+  fs.writeFileSync(s.policyFile,JSON.stringify(raw));
+  await assert.rejects(reserve(s,'third'),/contract changed/);
+});
+
+test('a changed account cannot trigger completion reads or retire the original hold',async t=>{
+  const s=setup(t,80);
+  await reserve(s,'original');
+  const configFile=s.policy.usageConfig,raw=JSON.parse(fs.readFileSync(configFile,'utf8'));
+  raw.pools[0].collector.accountFingerprint='c'.repeat(64);
+  fs.writeFileSync(configFile,JSON.stringify(raw));
+  for(const pool of ['a','missing'])await assert.rejects(getUsage({configFile,stateRoot:s.policy.stateRoot,
+    pool,refresh:true,expectedPoolKey:s.policy.pools[0].key}),{code:'bad-usage-selection'});
+  await assert.rejects(quota.reconcileCachedQuota(s.policy,'a'),{code:'bad-usage-selection'});
+  assert.equal(quota.readQuotaState(s.policy).leases.length,1);
+});
+
+test('completion retries busy, stale, failed, repeated cooldown, lock contention and incomplete reconciliation',async()=>{
+  let time=now,attempts=0,remaining=true;
+  const fresh={freshness:'fresh',observation:{bindingVerified:true,observedAt:iso(now)}};
+  const cooldown=()=>({refreshState:'cooldown',nextRefreshAt:iso(time+10000)});
+  const reads=[()=>({refreshState:'refresh-busy'}),cooldown,()=>({error:true}),cooldown,()=>({freshness:'stale'}),()=>fresh,()=>fresh,()=>fresh];
+  const options={completed:now,pending:()=>remaining,clock:()=>time,pause:async ms=>{time+=ms;},
+    read:async()=>reads.shift()(),reconcile:async()=>{
+      if(++attempts===1)throw Object.assign(Error('busy'),{code:'resource-locked'});
+      if(attempts===3)remaining=false;
+    }};
+  await collectUntil(options);
+  assert.equal(remaining,false);
+  assert.equal(reads.length,0);
+  remaining=true;
+  for(const nextRefreshAt of ['invalid',iso(time+3600001)]) {
+    const before=time;
+    await collectUntil({...options,read:async()=>({refreshState:'cooldown',nextRefreshAt})});
+    assert.equal(time,before);
+  }
+  await collectUntil({...options,read:async()=>({error:true})});
+  assert.ok(time<=now+600000&&time>=now+585000);
 });
