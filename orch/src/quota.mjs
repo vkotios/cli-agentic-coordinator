@@ -12,7 +12,7 @@ import { PUBLIC_ADAPTERS, getAdapter } from './adapters/index.mjs';
 import { withOperationLock, resolvedPath } from './resources.mjs';
 import { keeperFacts, paths, readRun, TERMINAL } from './store.mjs';
 import { readArchived } from './archive.mjs';
-import { readTailLines, writeJsonAtomic } from './util.mjs';
+import { readTailLines, writeFileAtomic } from './util.mjs';
 
 const ID=/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
 const UNITS=new Set(['percent','tokens','requests','seconds','credits']);
@@ -278,8 +278,11 @@ function writeState(policy,state) {
   readQuotaState(policy);
   const file=stateFile(policy);
   const output={...state,samples:retainSamples(policy,state)};
-  if(path.resolve(file)!==resolvedPath(file)||Buffer.byteLength(JSON.stringify(output))>262144)fail('Quota reservation storage is unsafe or full','quota-state-unsafe');
-  fs.mkdirSync(path.dirname(file),{recursive:true});writeJsonAtomic(file,output);
+  // Use the exact representation budgeted in retainSamples. Pretty-printing
+  // here can publish a file larger than readQuotaState will accept.
+  const encoded=JSON.stringify(output);
+  if(path.resolve(file)!==resolvedPath(file)||Buffer.byteLength(encoded)>262144)fail('Quota reservation storage is unsafe or full','quota-state-unsafe');
+  writeFileAtomic(file,encoded);
 }
 
 function collectSamples(policy,l,run,facts,completed,observation) {

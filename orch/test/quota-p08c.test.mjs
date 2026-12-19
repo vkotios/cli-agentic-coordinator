@@ -349,7 +349,17 @@ for(const trigger of ['admission','completion'])test(`${trigger} learns both rev
       assert.equal(quota.readQuotaState(s.policy).leases.length,1);
     }
     fs.writeFileSync(keeper,good);
-    assert.equal(await check(),0);
+    // The collector should snapshot usage even before monitor verification.
+    const record=path.join(dir,'run.json'),verified=fs.readFileSync(record,'utf8');
+    fs.writeFileSync(record,JSON.stringify({status:'running'}));
+    const collecting=check();
+    try {
+      await waitFor(()=>quota.readQuotaState(s.policy).leases[0]?.ending,
+        {timeoutMs:5000,what:'ending quota captured before model verification'});
+    } finally {
+      fs.writeFileSync(record,verified);
+      assert.equal(await collecting,0);
+    }
     const completed=quota.readQuotaState(s.policy);
     assert.equal(completed.leases.length,0);
     assert.deepEqual(completed.samples.map(s=>s.before-s.after),[5,1]);
@@ -531,4 +541,22 @@ test('completion retries busy, stale, failed, repeated cooldown, lock contention
   }
   await collectUntil({...options,read:async()=>({error:true})});
   assert.ok(time<=now+600000&&time>=now+585000);
+});
+
+test('reservation byte limit applies to the exact file written and read back',async t=>{
+  const s=setup(t,80);
+  const file=path.join(s.policy.stateRoot,'quota','reservations.json');
+  fs.mkdirSync(path.dirname(file),{recursive:true});
+  const leases=Array.from({length:200},(_,i)=>({
+    id:'active'+i,poolKey:'0'.repeat(64),contract:'1'.repeat(64),createdAt:iso(now),
+    runRoot:s.runRoot,costs:{session:{unit:'percent',amount:1}}
+  }));
+  const state={version:1,leases,samples:[]};
+  const extra=Math.floor((256000-Buffer.byteLength(JSON.stringify(state)))/leases.length);
+  for(const l of leases)l.runRoot+='x'.repeat(extra);
+  fs.writeFileSync(file,JSON.stringify(state));
+  await reserve(s,'next');
+  const bytes=fs.statSync(file).size;
+  assert.ok(bytes<=262144,'published '+bytes+' bytes');
+  assert.equal(quota.readQuotaState(s.policy).leases.length,201);
 });

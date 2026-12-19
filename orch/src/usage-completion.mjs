@@ -21,7 +21,7 @@ function parseRequest(arg) {
 }
 
 async function waitForCompletion(lease,request,pending) {
-  const {id,keeperPid:pid,keeperCreatedAt:birth,monitored,createdAt}=request;
+  const {id,keeperPid:pid,keeperCreatedAt:birth,createdAt}=request;
   const expires=Date.parse(createdAt)+24*3600000;
   const cfg=loadConfig(lease.runRoot),run=paths(cfg,id);
   let checkAt=Date.now()+60000;
@@ -29,12 +29,6 @@ async function waitForCompletion(lease,request,pending) {
     const facts=keeperFacts(readTailLines(run.keeper,32768));
     if(facts.keeperExit) {
       if(!facts.workerExit||facts.streamsClosed!=='streams-closed'||facts.keeperExit.write_failures!==0)return;
-      // Model verification is published shortly after the keeper exits.
-      const deadline=Date.parse(facts.keeperExit.at)+VERIFY_GRACE_MS;
-      while(monitored&&Date.now()<deadline&&!TERMINAL.has(readRun(cfg,id)?.status)) {
-        if(!pending())return;
-        await sleep(1000);
-      }
       return Date.parse(facts.keeperExit.at);
     }
     if(Date.now()>=checkAt) {
@@ -90,7 +84,18 @@ async function main(request) {
   const options={stateRoot:policy.stateRoot,configFile:policy.usageConfig,pool,expectedPoolKey:lease.poolKey};
   await collectUntil({completed,pending,
     read:async()=>(await getUsage({...options,refresh:true})).pools[0],
-    reconcile:()=>reconcileCachedQuota(policy,pool)});
+    reconcile:async()=>{
+      // Freeze the account reading before waiting for model evidence. A slow
+      // monitor must not widen the interval charged to this job.
+      await reconcileCachedQuota(policy,pool);
+      if(!request.monitored||!pending()?.ending)return;
+      const cfg=loadConfig(lease.runRoot);
+      while(Date.now()<completed+VERIFY_GRACE_MS&&!TERMINAL.has(readRun(cfg,id)?.status)) {
+        if(!pending())return;
+        await sleep(1000);
+      }
+      await reconcileCachedQuota(policy,pool);
+    }});
 }
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {

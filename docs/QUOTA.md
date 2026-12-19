@@ -98,7 +98,9 @@ This runs independently of the CLI, MCP session and model. It does not delay the
 run result or hold the lane. A later admission or refresh can still reconcile
 the hold if the helper or collector fails.
 
-The helper checks for completion for up to 24 hours. It allows up to eight
+The helper checks for completion for up to 24 hours. After the worker exits,
+it takes the first available reading even when the monitor is still verifying
+the model. It allows up to eight
 minutes for the monitor to publish model verification and retries transient
 read failures and busy locks within ten minutes of completion. A refresh
 that arrives before verification preserves the ending reading and holds the
