@@ -2,20 +2,22 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { setting, loadConfig } from './config.mjs';
-import { getUsage, validateUsageConfig } from './usage.mjs';
+import { getUsage, usagePoolKey, validateUsageConfig } from './usage.mjs';
 import { OrchError } from './errors.mjs';
 import { canonicalId } from './models.mjs';
 import { PUBLIC_ADAPTERS, getAdapter } from './adapters/index.mjs';
 import { withOperationLock, resolvedPath } from './resources.mjs';
-import { keeperFacts, paths } from './store.mjs';
+import { keeperFacts, paths, readRun } from './store.mjs';
 import { readArchived } from './archive.mjs';
 import { readTailLines, writeJsonAtomic } from './util.mjs';
 
 const ID=/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
 const UNITS=new Set(['percent','tokens','requests','seconds','credits']);
 const hash=v=>crypto.createHash('sha256').update(JSON.stringify(v)).digest('hex');
-const poolContract=p=>hash([p.windows.map(w=>[w.id,w.unit,w.controller,w.review,w.retry,(w.models??[]).map(canonicalId).sort()]).sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0),Object.keys(p.ignore).sort()]);
+const poolContract=p=>hash([p.windows.map(w=>[w.id,w.unit,w.controller,w.review,w.retry,(w.models??[]).map(canonicalId).sort()]).sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0),Object.keys(p.ignore).sort(),...(p.capReservesAtForecast?['capReservesAtForecast']:[])]);
 const fail=(message,code='bad-quota-policy')=>{throw new OrchError(message,code);};
 
 /** Absent `--capability` is fine; a supplied empty or whitespace value is not. */
@@ -51,7 +53,8 @@ export function validateQuotaPolicy(raw,usageConfig,baseDir) {
       const ignore=p.ignore??{};
       if(typeof ignore!=='object'||Array.isArray(ignore)||Object.keys(ignore).length>32)fail('Invalid ignored windows');
       for(const [key,reason] of Object.entries(ignore))if(!ID.test(key)||typeof reason!=='string'||!reason.trim()||reason.length>256||windows.some(w=>w.id===key))fail('Ignored windows need distinct IDs and explanations');
-      return {id:source.id,key:hash([source.provider,source.collector.accountFingerprint,source.collector.kind==='codexbar'?null:source.workspace]),windows,ignore:{...ignore}};
+      if(p.capReservesAtForecast!==undefined&&typeof p.capReservesAtForecast!=='boolean')fail('capReservesAtForecast must be boolean');
+      return {id:source.id,key:usagePoolKey(source),windows,ignore:{...ignore},capReservesAtForecast:p.capReservesAtForecast===true};
     });
     if(new Set(pools.map(p=>p.id)).size!==pools.length||new Set(pools.map(p=>p.key)).size!==pools.length)fail('Billing aliases must share one policy pool');
     const routes=raw.routes.map(r=>{
@@ -83,8 +86,11 @@ export function validateQuotaPolicy(raw,usageConfig,baseDir) {
   } catch(e) {if(e instanceof OrchError&&e.code==='bad-quota-policy')throw e;fail('Invalid quota policy: explicitly bind subscription pools, capabilities, windows, reserves and forecasts');}
 }
 
+function quotaFile(policyFile) {
+  return policyFile===undefined?setting('ORCH_QUOTA_POLICY','quotaPolicy',null,{isPath:true}):policyFile;
+}
 export function loadQuotaPolicy(policyFile=undefined) {
-  const file=policyFile===undefined?setting('ORCH_QUOTA_POLICY','quotaPolicy',null,{isPath:true}):policyFile;
+  const file=quotaFile(policyFile);
   if(!file)return null;
   try {
     const raw=readFile(path.resolve(file)),base=path.dirname(path.resolve(file));
@@ -95,6 +101,35 @@ export function loadQuotaPolicy(policyFile=undefined) {
 }
 
 const applies=(models,model)=>!models?.length||models.some(m=>canonicalId(m)===canonicalId(model));
+
+// Bind observations to the subscription identity, not a reusable policy alias.
+const seriesKey=(route,size,window,unit)=>hash([route.poolKey,route.model,route.role,size,window,unit]);
+const HISTORY=8;
+const MAX_GAP_MS=10*60*1000;
+
+function forecastFor(policy,route,size,rule) {
+  const configuredForecast=route.costs[rule.id]?.[size];
+  const key=seriesKey(route,size,rule.id,rule.unit);
+  const values=policy.measurements?.[key]??[];
+  if(!values.length)return {forecast:configuredForecast,configuredForecast,forecastSource:'configured',sampleCount:0};
+  // Nearest-rank P80 plus a margin. Discrete allowances need whole units.
+  const sorted=[...values].sort((a,b)=>a-b);
+  const estimate=sorted[Math.ceil(sorted.length*0.8)-1]*1.25;
+  const scale=rule.unit==='percent'?100:rule.unit==='credits'?1000000:1;
+  const forecast=Math.ceil(estimate*scale)/scale;
+  return {forecast,configuredForecast,forecastSource:'measured',sampleCount:values.length};
+}
+
+function calibratedPolicy(policy,state) {
+  const measurements=new Map();
+  for(const s of Array.isArray(state.samples)?state.samples:[]) {
+    if(!s||typeof s.series!=='string'||!finite(s.before)||!finite(s.after)||s.before<=s.after||
+       !Number.isFinite((s.before-s.after)*1.25e6)||!(Date.parse(s.from)<Date.parse(s.to)))continue;
+    const values=measurements.get(s.series)??[];
+    measurements.set(s.series,[...values,s.before-s.after].slice(-HISTORY));
+  }
+  return {...policy,measurements:Object.fromEntries(measurements)};
+}
 /** Pure decision; candidates must already pass roster/workload/permission/reviewer checks. */
 export function evaluateQuota({policy,usage,leases=[],stateError=null,candidates,role,size,capability,purpose='normal',now=Date.now(),allowUnmanaged=false}) {
   if(!['controller','worker','reviewer'].includes(role)||!['XS','S','M'].includes(size)||!['normal','retry'].includes(purpose)||!ID.test(capability??''))fail('Quota selection needs role, size, capability and normal|retry purpose','bad-quota-selection');
@@ -109,31 +144,37 @@ export function evaluateQuota({policy,usage,leases=[],stateError=null,candidates
     if(allowUnmanaged&&policy.managedHarnesses&&!policy.managedHarnesses.includes(candidate.cli)) {
       result.eligible=true;result.ordinaryKind='unmanaged';return result;
     }
-    if(!r||r.capability!==capability)return reject('route is not explicitly qualified for this capability');
+    if(!r)return reject(`no registered ${role} route for ${capability}`);
+    if(r.capability!==capability)return reject(`${role} route qualified for ${r.capability}, requested ${capability}`);
     if(stateError)return reject('shared quota reservations unavailable; inspect protected state');
     if(role!=='controller'&&!PUBLIC_ADAPTERS.includes(candidate.cli)&&!(candidate.cli==='fake'&&process.env.ORCH_ALLOW_FAKE==='1'))return reject('no installed orch launch adapter for this harness');
     const p=policy.pools.find(p=>p.id===r.pool),observed=usage.pools.find(p=>p.id===r.pool);
     if(leases.some(l=>l.poolKey===p.key&&l.contract&&l.contract!==poolContract(p)))return reject('shared pool window/reserve contract changed while holds remain');
-    if(!observed||observed.billing!=='subscription'||observed.freshness!=='fresh'||observed.error||!observed.observation?.bindingVerified)return reject('subscription observation is missing, stale, unbound or failed');
+    if(!observed||observed.billing!=='subscription'||observed.freshness!=='fresh'||observed.error||!observed.observation?.bindingVerified)return reject(`${p.id}: quota unreadable (subscription observation missing, stale, unbound or failed)`);
     const actual=observed.observation.windows.filter(w=>w.kind==='quota'&&applies(w.models,r.model));
     for(const w of actual)if(!p.windows.some(rule=>rule.id===w.id&&applies(rule.models,r.model))&&!Object.hasOwn(p.ignore,w.id))return reject(`unaccounted quota window ${w.id}`);
     for(const rule of p.windows.filter(w=>applies(w.models,r.model))) {
       const w=actual.find(w=>w.id===rule.id);
-      if(!w||w.unit!==rule.unit||w.freshness!=='fresh'||!finite(w.remaining)||(w.resetsAt&&Date.parse(w.resetsAt)<=now))return reject(`unknown, stale or incompatible window ${rule.id}`);
+      if(!w||!finite(w.remaining))return reject(`${p.id}/${rule.id}: quota unreadable (missing remaining allowance)`);
+      if(w.unit!==rule.unit||w.freshness!=='fresh'||(w.resetsAt&&Date.parse(w.resetsAt)<=now))return reject(`${p.id}/${rule.id}: stale or incompatible quota window`);
       const holds=leases.filter(l=>l.poolKey===p.key).map(l=>Object.hasOwn(l.costs,rule.id)?l.costs[rule.id]:null).filter(Boolean);
       if(holds.some(h=>h.unit!==w.unit||!finite(h.amount)))return reject(`incompatible reservations for ${rule.id}`);
       const held=holds.reduce((a,h)=>a+h.amount,0),remaining=w.remaining-held;
-      const reserve=rule.controller+(role==='reviewer'?0:rule.review)+(purpose==='retry'?0:rule.retry);
-      const forecast=r.costs[rule.id]?.[size];
+      const estimate=forecastFor(policy,r,size,rule),forecast=estimate.forecast;
       if(!finite(forecast)||forecast<=0)return reject(`missing forecast for ${rule.id}`);
+      const protect=amount=>p.capReservesAtForecast?Math.min(amount,forecast):amount;
+      const reserve=protect(rule.controller)+(role==='reviewer'?0:protect(rule.review))+(purpose==='retry'?0:protect(rule.retry));
       let pacingDeficit=null;
       if(finite(w.limit)&&w.limit>0&&finite(w.durationMinutes)&&w.durationMinutes>0&&w.resetsAt) {
         const elapsed=1-Math.min(1,Math.max(0,(Date.parse(w.resetsAt)-now)/(w.durationMinutes*60000)));
         pacingDeficit=elapsed-(1-Math.max(0,Math.min(w.limit,remaining))/w.limit);
       }
-      result.windows.push({id:w.id,unit:w.unit,reportedRemaining:w.remaining,held,remaining,reserve,forecast,pacingDeficit,resetsAt:w.resetsAt,observedAt:observed.observation.observedAt});
+      result.windows.push({id:w.id,unit:w.unit,reportedRemaining:w.remaining,held,remaining,reserve,...estimate,pacingDeficit,resetsAt:w.resetsAt,observedAt:observed.observation.observedAt});
       if(remaining<=rule.warn)result.warnings.push(`${p.id}/${w.id}: low subscription headroom; checkpoint controller work`);
-      if(remaining-forecast<reserve)result.reasons.push(`${p.id}/${w.id}: forecast would consume protected reserves`);
+      if(remaining<forecast+reserve) {
+        const fmt=n=>`${Number(n.toPrecision(6))}${w.unit==='percent'?'%':' '+w.unit}`;
+        result.reasons.push(`${p.id}/${w.id}: ${fmt(remaining)} available after ${fmt(held)} held, need ${fmt(forecast+reserve)} (${fmt(forecast)} forecast + ${fmt(reserve)} protected reserves)`);
+      }
     }
     if(!result.windows.length)return reject('no applicable known subscription windows');
     result.eligible=!result.reasons.length;
@@ -156,7 +197,8 @@ export function evaluateQuota({policy,usage,leases=[],stateError=null,candidates
     return a.index-b.index;
   });
   const best=eligible[0];
-  let allocationMode='rotation-unknown-cycle',reason='deferred: no qualified subscription route has known usable headroom';
+  let allocationMode='rotation-unknown-cycle',reason='deferred: no candidate routes';
+  if(!best&&routes.length)reason='deferred: '+routes.map(r=>`${r.cli}/${r.model}: ${r.reasons.join('; ')}`).join(' | ');
   if(best?.ordinaryKind){
     allocationMode='ordinary-fallback';
     reason=`no eligible subscription route in the preferred family band; selected an ordinary ${best.ordinaryKind} route`;
@@ -187,11 +229,13 @@ function writeState(policy,state) {
   // Inspect existing leaf and parents again before atomic publication.
   readQuotaState(policy);
   const file=stateFile(policy);
+  while(state.samples?.length && Buffer.byteLength(JSON.stringify(state))>262144)state.samples.shift();
   if(path.resolve(file)!==resolvedPath(file)||Buffer.byteLength(JSON.stringify(state))>262144)fail('Quota reservation storage is unsafe or full','quota-state-unsafe');
   fs.mkdirSync(path.dirname(file),{recursive:true});writeJsonAtomic(file,state);
 }
 export function reconcileQuota(policy,state,usage) {
-  return {...state,leases:state.leases.filter(l=>{
+  const samples=Array.isArray(state.samples)?state.samples.slice():[];
+  const leases=state.leases.filter(l=>{
     const p=policy.pools.find(p=>p.key===l.poolKey),o=usage.pools.find(o=>o.id===p?.id);
     if(!o||o.freshness!=='fresh'||o.error||!o.observation?.bindingVerified)return true;
     try {
@@ -201,9 +245,64 @@ export function reconcileQuota(policy,state,usage) {
       const completed=facts.workerExit&&facts.streamsClosed==='streams-closed'&&facts.keeperExit?.write_failures===0?facts.keeperExit.at:!facts.spawned?facts.blocked?.at:null;
       if(!Number.isFinite(Date.parse(completed)))return true;
       if(Object.keys(l.costs).some(id=>{const w=o.observation.windows.find(w=>w.id===id);return !w||w.kind!=='quota'||w.unit!==l.costs[id].unit||w.freshness!=='fresh';}))return true;
-      return Date.parse(o.observation.observedAt)<Date.parse(completed);
+      if(Date.parse(o.observation.observedAt)<Date.parse(completed))return true;
+      const start=l.baseline;
+      if(facts.spawned&&start&&l.contract===poolContract(p)&&!state.leases.some(other=>other!==l&&other.poolKey===l.poolKey)) {
+        const route=policy.routes.find(r=>r.poolKey===l.poolKey&&r.binding===start.binding);
+        // Missing run evidence must never prevent release of a completed hold.
+        let run;
+        try { run=archived?.record??readRun(cfg,l.id); } catch { return false; }
+        const lead=Date.parse(facts.spawned)-Date.parse(start.at);
+        const lag=Date.parse(o.observation.observedAt)-Date.parse(completed);
+        if(!route||start.identity!==hash([route.poolKey,route.model,route.role])||
+           facts.workerExit?.code!==0||run?.status!=='completed'||run.model_verified!==true||run.model_mismatch===true||
+           !run.model_actual||canonicalId(run.model_actual)!==canonicalId(route.model)||run.cli!==route.cli||
+           run.role!==(route.role==='reviewer'?'review':'implement')||run.quota?.reservation!==l.id||run.quota.size!==start.size||
+           !(lead>=0&&lead<=MAX_GAP_MS&&lag>=0&&lag<=MAX_GAP_MS))return false;
+        for(const [window,cost] of Object.entries(l.costs)) {
+          const before=start.windows?.[window],after=o.observation.windows.find(w=>w.id===window);
+          if(!before||((before.reset||after.resetsAt)&&Date.parse(before.reset)!==Date.parse(after.resetsAt))||!finite(before.remaining)||
+             !finite(after.remaining)||after.remaining>before.remaining||!(Date.parse(start.at)<Date.parse(completed)))continue;
+          const series=seriesKey(route,start.size,window,cost.unit);
+          samples.push({id:l.id,series,binding:start.binding,size:start.size,window,unit:cost.unit,forecast:cost.amount,
+            before:before.remaining,after:after.remaining,from:start.at,to:o.observation.observedAt});
+        }
+      }
+      return false;
     } catch {return true;}
-  })};
+  });
+  // A busy route must not evict quieter models from a single global FIFO.
+  const counts=new Map();
+  const recent=samples.reverse().filter(s=>{
+    if(!s?.series)return false;
+    const key=s.series+(s.before===s.after?':zero':'');
+    const count=(counts.get(key)??0)+1;
+    counts.set(key,count);
+    return count<=(s.before===s.after?1:HISTORY);
+  }).reverse();
+  return {...state,leases,samples:recent};
+}
+
+function quotaDeltas(policy,state) {
+  return (Array.isArray(state.samples)?state.samples.slice(-32):[]).flatMap(s=>{
+    const route=policy.routes.find(r=>r.binding===s?.binding);
+    if(!route||s.series!==seriesKey(route,s.size,s.window,s.unit)||!ID.test(s.id)||!['XS','S','M'].includes(s.size)||!Object.hasOwn(route.costs,s.window)||
+       !UNITS.has(s.unit)||![s.before,s.after,s.forecast].every(finite)||typeof s.from!=='string'||typeof s.to!=='string'||
+       !(Date.parse(s.from)<Date.parse(s.to)))return [];
+    const current=forecastFor(policy,route,s.size,{id:s.window,unit:s.unit});
+    return [{id:s.id,pool:route.pool,model:route.model,role:route.role,size:s.size,window:s.window,unit:s.unit,current,
+      forecast:s.forecast,before:s.before,after:s.after,accountDelta:s.before-s.after,from:s.from,to:s.to}];
+  });
+}
+
+export function reconcileCachedQuota(policy,pool=undefined,now=undefined) {
+  return withOperationLock({stateRoot:policy.stateRoot},'quota-admission',async()=>{
+    const expectedPoolKey=pool?policy.pools.find(p=>p.id===pool)?.key:undefined;
+    const cached=await getUsage({stateRoot:policy.stateRoot,configFile:policy.usageConfig,pool,expectedPoolKey,now});
+    const old=readQuotaState(policy),next=reconcileQuota(policy,old,cached);
+    if(next.leases.length!==old.leases.length)writeState(policy,next);
+    return next;
+  },5000);
 }
 
 /** Cached snapshots never create/reconcile state. Refresh can retire confirmed holds. */
@@ -213,31 +312,39 @@ export async function quotaSnapshot({policyFile=undefined,refresh=false,now=unde
   const usage=await getUsage({stateRoot:policy.stateRoot,configFile:policy.usageConfig,refresh,now});
   let state={version:1,leases:[]},stateError=null;
   try {state=readQuotaState(policy);
-  if(refresh)state=await withOperationLock({stateRoot:policy.stateRoot},'quota-admission',async()=>{
-    const cached=await getUsage({stateRoot:policy.stateRoot,configFile:policy.usageConfig,now});
-    const old=readQuotaState(policy),next=reconcileQuota(policy,old,cached);
-    if(next.leases.length!==old.leases.length)writeState(policy,next);
-    return next;
-  },5000);
+  if(refresh)state=await reconcileCachedQuota(policy,undefined,now);
   } catch(e) {if(!['quota-state-unsafe','resource-locked','resource-path-unsafe'].includes(e.code))throw e;stateError=e.code;}
   const warnings=[];
   if(stateError)warnings.push('shared quota reservations unknown; subscription admission deferred');
   for(const p of policy.pools) {
     const o=usage.pools.find(o=>o.id===p.id);
-    if(o?.freshness!=='fresh'||o.error)warnings.push(`${p.id}: subscription headroom unknown or stale`);
+    if(o?.freshness!=='fresh'||o.error)warnings.push(`${p.id}: quota unreadable or stale`);
     else for(const w of p.windows) {
       const actual=o.observation?.windows.find(x=>x.id===w.id);
       const held=state.leases.filter(l=>l.poolKey===p.key).reduce((sum,l)=>sum+(l.costs[w.id]?.amount??0),0);
-      if(actual?.freshness!=='fresh'||actual.remaining==null)warnings.push(`${p.id}/${w.id}: headroom unknown`);
+      if(actual?.freshness!=='fresh'||actual.remaining==null)warnings.push(`${p.id}/${w.id}: quota unreadable or stale`);
       else if(actual.remaining-held<=w.warn)warnings.push(`${p.id}/${w.id}: low headroom; checkpoint controller work`);
     }
   }
-  return {enabled:true,policy,usage,leases:state.leases,stateError,warnings};
+  const calibrated=calibratedPolicy(policy,state);
+  return {enabled:true,policy:calibrated,usage,leases:state.leases,stateError,warnings,accountDeltas:quotaDeltas(calibrated,state)};
+}
+
+// The launching CLI may already be gone at completion. Keep telemetry separate
+// from the keeper, monitor and worker, including for --no-monitor launches.
+function scheduleCompletion(file,lease,result) {
+  const helper=fileURLToPath(new URL('./usage-completion.mjs',import.meta.url));
+  const child=spawn(process.execPath,[helper,path.resolve(file),lease.id,lease.createdAt,String(result.keeper_pid),String(result.keeper_created_at??''),result.monitor_pid?'monitored':'unmonitored'],{
+    cwd:path.dirname(helper),detached:true,windowsHide:true,stdio:'ignore',
+  });
+  child.on('error',()=>{}); // Normal refresh still reconciles the durable hold.
+  child.unref();
 }
 
 /** Atomic forecast hold precedes all launch side effects. Never reroutes a direct launch. */
 export async function withQuotaAdmission({args,cfg,cli,model,role,id},launch) {
-  const policy=loadQuotaPolicy(args['quota-policy']);
+  const file=quotaFile(args['quota-policy']);
+  const policy=loadQuotaPolicy(file);
   // An unmanaged harness bypasses quota, but an explicit local route for it must still
   // reach the local-route branch below: skipping it would drop the `billing: 'local'`
   // result and the run-record provenance.
@@ -249,20 +356,37 @@ export async function withQuotaAdmission({args,cfg,cli,model,role,id},launch) {
   await getUsage({stateRoot:policy.stateRoot,configFile:policy.usageConfig,refresh:true});
   const reservation=await withOperationLock({stateRoot:policy.stateRoot},'quota-admission',async()=>{
     const usage=await getUsage({stateRoot:policy.stateRoot,configFile:policy.usageConfig});
-    const state=reconcileQuota(policy,readQuotaState(policy),usage);
-    const decision=evaluateQuota({policy,usage,leases:state.leases,candidates:[{cli,model}],role:role==='review'?'reviewer':'worker',size:args.size,capability:args.capability,purpose:args['quota-purpose']??'normal'});
-    if(!decision.pick)fail(`${decision.reason}; ${decision.routes.flatMap(r=>r.reasons).join('; ')}. Use orch pick with the same capability for equal alternatives. Running jobs continue.`, 'quota-deferred');
+    const old=readQuotaState(policy),state=reconcileQuota(policy,old,usage);
+    if(state.leases.length!==old.leases.length)writeState(policy,state);
+    const decision=evaluateQuota({policy:calibratedPolicy(policy,state),usage,leases:state.leases,candidates:[{cli,model}],role:role==='review'?'reviewer':'worker',size:args.size,capability:args.capability,purpose:args['quota-purpose']??'normal'});
+    if(!decision.pick)fail(`${decision.reason}. Use orch pick with the same capability for equal alternatives. Running jobs continue.`, 'quota-deferred');
     if(state.leases.length>=256||state.leases.some(l=>l.id===id))fail('Quota reservation capacity exhausted or run ID already reserved','quota-deferred');
     const route=decision.routes[0],p=policy.pools.find(p=>p.id===route.pool);
     const lease={id,poolKey:p.key,contract:poolContract(p),runRoot:path.resolve(cfg.stateRoot),createdAt:new Date().toISOString(),costs:Object.fromEntries(route.windows.map(w=>[w.id,{unit:w.unit,amount:w.forecast}]))};
-    writeState(policy,{version:1,leases:[...state.leases,lease]});
+    const overlapping=state.leases.filter(l=>l.poolKey===p.key);
+    if(overlapping.length) {
+      for(const prior of overlapping)delete prior.baseline;
+    } else {
+      const selected=policy.routes.find(r=>r.cli===cli&&r.model===model&&r.role===decision.role);
+      Object.assign(lease,{baseline:{binding:selected.binding,identity:hash([selected.poolKey,selected.model,selected.role]),size:args.size,at:route.windows[0].observedAt,
+        windows:Object.fromEntries(route.windows.map(w=>[w.id,{remaining:w.reportedRemaining,reset:w.resetsAt}]))}});
+    }
+    writeState(policy,{...state,leases:[...state.leases,lease]});
     return {lease,decision};
   },5000);
   let attempted=false;
-  try {return await launch({reservation:id,pool:reservation.decision.pick.pool,capability:args.capability,size:args.size,purpose:args['quota-purpose']??'normal',estimates:true,windows:reservation.decision.routes[0].windows,warnings:reservation.decision.routes[0].warnings},()=>{attempted=true;});}
+  try {
+    const result=await launch({reservation:id,pool:reservation.decision.pick.pool,capability:args.capability,size:args.size,purpose:args['quota-purpose']??'normal',estimates:true,windows:reservation.decision.routes[0].windows,warnings:reservation.decision.routes[0].warnings},()=>{attempted=true;});
+    if(result?.admission==='acquired'&&result.id===id) {
+      try {scheduleCompletion(file,reservation.lease,result);} catch { /* Never turn an admitted job into a launch failure. */ }
+    }
+    return result;
+  }
   catch(e) {
     if(!attempted)try {await withOperationLock({stateRoot:policy.stateRoot},'quota-admission',()=>{
-      const state=readQuotaState(policy);writeState(policy,{...state,leases:state.leases.filter(l=>hash(l)!==hash(reservation.lease))});
+      // A concurrent admission can discard a baseline without changing ownership.
+      const identity=lease=>hash({...lease,baseline:undefined});
+      const state=readQuotaState(policy);writeState(policy,{...state,leases:state.leases.filter(l=>identity(l)!==identity(reservation.lease))});
     },5000);}catch { /* Unknown state stays held. Never mask the launch error. */ }
     throw e;
   }
@@ -271,7 +395,7 @@ export async function withQuotaAdmission({args,cfg,cli,model,role,id},launch) {
 export async function cmdQuota(args,io) {
   if(args._.length||Object.keys(args).some(k=>!['_','json','quota-policy','refresh','state-root'].includes(k)))fail('Usage: orch quota [--quota-policy <private file>] [--refresh] [--json]','bad-quota-selection');
   const snapshot=await quotaSnapshot({policyFile:args['quota-policy'],refresh:args.refresh===true});
-  const out={enabled:snapshot.enabled,estimates:true,usage:snapshot.usage,stateError:snapshot.stateError??null,holds:snapshot.stateError?null:snapshot.leases.map(l=>({id:l.id,poolKey:l.poolKey,createdAt:l.createdAt,costs:l.costs})),warnings:snapshot.warnings};
+  const out={enabled:snapshot.enabled,estimates:true,usage:snapshot.usage,stateError:snapshot.stateError??null,holds:snapshot.stateError?null:snapshot.leases.map(l=>({id:l.id,poolKey:l.poolKey,createdAt:l.createdAt,costs:l.costs})),accountDeltas:snapshot.accountDeltas??[],warnings:snapshot.warnings};
   if(args.json)io.log(JSON.stringify(out));
   else io.log(out.enabled?`${out.holds?.length??'unknown'} forecast holds; ${out.warnings.join('; ')||'no low-headroom warnings'}`:'Subscription quota policy is disabled.');
   return out;

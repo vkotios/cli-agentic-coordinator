@@ -79,8 +79,47 @@ Normal work leaves controller, review and retry reserves. Reviews can use review
 reserve; `--quota-purpose retry` lets an explicitly authorized retry use retry reserve.
 Controller reserve remains protected for child launches. All numbers are native-unit
 **forecasts**, not measured consumption or hard billing caps; size/model/context can
-change real consumption. Configure conservative forecasts and revise them from evidence.
+change real consumption. Configured costs supply initial forecasts for each route.
 Holds may temporarily double-count consumption already reported for an active run.
+
+Set `controller` to zero on windows where no controller needs protection. For a
+pool with small jobs, set `capReservesAtForecast: true` on the pool to cap each
+applicable reserve at that job's forecast. For example, a 1% review with 5%
+controller and retry reserves then needs 3% available. The default keeps fixed
+reserves. All clients sharing the pool should load the same policy and code.
+
+### Automatic forecasts
+
+Each subscription learns separately by account, model, role, size, window and
+unit. Each admitted subscription run starts a detached local helper that watches
+for the worker to finish and its output streams to close. It then checks only
+the charged subscription, waiting out the collector cooldown if necessary.
+This runs independently of the CLI, MCP session and model. It does not delay the
+run result or hold the lane. A later admission or refresh can still reconcile
+the hold if the helper or collector fails.
+
+The first usable decrease replaces the configured
+forecast for that combination. Selection and launch use the same calculation.
+Existing holds keep their original amounts. The policy file stays unchanged.
+
+Orch takes the 80th percentile (nearest rank) of the last eight positive decreases,
+adds 25% and rounds up to 0.01 percentage points, 0.000001 credits or one whole
+unit for counts and seconds. For example, a first decrease of 0.5 percentage
+points gives a forecast of 0.63. The shared store drops older readings when it
+reaches its size limit.
+
+Only successful runs with a verified matching model qualify. An unmonitored
+run can release its hold but lacks model verification. The starting reading
+must be within ten minutes before launch and the ending reading within ten minutes
+after completion. Overlapping holds in the same pool invalidate both samples.
+Changes in reset time or increases in remaining allowance invalidate that window.
+Where both reset times are absent, resets may go undetected. Other account use
+and reporting delays can affect measurements. An unchanged reading never makes
+a job free.
+
+`orch quota --refresh --json` shows up to 32 recent readings in `accountDeltas`,
+including the original forecast and the current estimate. Each decision window
+includes `forecast`, `forecastSource`, `sampleCount` and `configuredForecast`.
 
 Unknown/stale/reset-stale, failed or incompatible telemetry defers that route. `pick`
 explains every exclusion, window, forecast, reserve, hold and warning; if a qualified
