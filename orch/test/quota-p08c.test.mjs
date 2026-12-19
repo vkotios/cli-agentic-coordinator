@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
-import {collectUntil} from '../src/usage-completion.mjs';
+import {digest,evidencePath,stamp} from '../src/archive.mjs';
+import {keeperFacts} from '../src/store.mjs';
+import {collectUntil,waitForCompletion} from '../src/usage-completion.mjs';
 import {getUsage} from '../src/usage.mjs';
 import {cmdReview} from '../src/review.mjs';
 import {makeCase,orch,waitFor,waitForStatus} from './helpers.mjs';
@@ -215,16 +217,16 @@ test('known pre-launch errors release the hold; an attempted or crashed launch r
   await assert.rejects(reserve(s,'uncertain',async(q,mark)=>{assert.equal(q.estimates,true);mark();throw new Error('unknown spawn');}),/unknown spawn/);
   assert.equal(quota.readQuotaState(s.policy).leases.length,1);
 });
-test('status alone cannot release a hold; completion also needs a newer fresh observation',async t=>{
+async function completedRun(t) {
   const s=setup(t,80);await reserve(s,'done');
   const dir=path.join(s.cfg.runsDir,'done');fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,'run.json'),JSON.stringify({status:'completed',ended_at:iso(now)}));
   let state=quota.readQuotaState(s.policy),u=usage();
-  assert.equal(quota.reconcileQuota(s.policy,state,u).leases.length,1);
+
   const events=[{event:'spawned',at:iso(now-5000)},{event:'worker-exit',at:iso(now+1000),code:0},{event:'streams-closed',at:iso(now+1000)},{event:'keeper-exit',at:iso(now+1000),write_failures:0}];
   fs.writeFileSync(path.join(dir,'keeper.ndjson'),events.map(e=>JSON.stringify(e)).join('\n')+'\n');
-  assert.equal(quota.reconcileQuota(s.policy,state,u).leases.length,1);
+
   u.pools[0].observation.observedAt=iso(now+2000);
-  assert.equal(quota.reconcileQuota(s.policy,state,u).leases.length,0);
+
   const start=state.leases[0].baseline,window=u.pools[0].observation.windows[0];
   const record={status:'completed',model_actual:'a-model',model_verified:true,role:'implement',cli:'codex',quota:{reservation:'done',size:'S'}};
   const save=changes=>fs.writeFileSync(path.join(dir,'run.json'),JSON.stringify({...record,...changes}));
@@ -232,16 +234,30 @@ test('status alone cannot release a hold; completion also needs a newer fresh ob
   start.at=iso(now-6000);
   start.windows.session.reset=window.resetsAt;
   window.remaining=79.5;
-  const next=quota.reconcileQuota(s.policy,state,u);
-  assert.equal(next.samples.length,1);
-  assert.equal(next.samples[0].before-next.samples[0].after,0.5);
-  assert.equal(next.samples[0].binding,'aworker');
+  return {s,dir,state,u,window,start,save,record,events};
+}
+
+test('status alone and readings predating exit cannot release a hold',async t=>{
+  const {s,state,u,dir}=await completedRun(t);
+  u.pools[0].observation.observedAt=iso(now);
+  assert.equal(quota.reconcileQuota(s.policy,state,u).leases.length,1);
+  fs.writeFileSync(path.join(dir,'keeper.ndjson'),'');
+  u.pools[0].observation.observedAt=iso(now+2000);
+  assert.equal(quota.reconcileQuota(s.policy,state,u).leases.length,1);
+});
+
+test('model, role, reservation and size must match to learn',async t=>{
+  const {s,state,u,save}=await completedRun(t);
   for(const change of [{status:'failed'},{model_actual:'fallback'},{model_verified:false},{role:'review'},{cli:'vibe'},{model_mismatch:true},{quota:{reservation:'other',size:'S'}},{quota:{reservation:'done',size:'M'}}]) {
     save(change);
     const skipped=quota.reconcileQuota(s.policy,state,u);
     assert.equal(skipped.samples.length,0);
     assert.equal(skipped.leases.length,0);
   }
+});
+
+test('frozen ending survives late verification, another launch and a collector outage',async t=>{
+  const {s,state,u,window,save}=await completedRun(t);
   save({status:'running'});
   const waiting=quota.reconcileQuota(s.policy,state,u);
   assert.equal(waiting.leases.length,1);
@@ -256,6 +272,13 @@ test('status alone cannot release a hold; completion also needs a newer fresh ob
   save({});
   window.remaining=75;
   assert.equal(quota.reconcileQuota(s.policy,sequential,u).samples[0].after,79.5);
+  const settled=quota.reconcileQuota(s.policy,waiting,{pools:[]});
+  assert.equal(settled.leases.length,0);
+  assert.equal(settled.samples[0].after,79.5);
+});
+
+test('failed exits, gaps, reset boundaries and increases cannot produce positive samples',async t=>{
+  const {s,state,u,window,start,dir}=await completedRun(t);
   window.remaining=81;
   assert.equal(quota.reconcileQuota(s.policy,state,u).samples.length,0);
   window.remaining=80;
@@ -278,8 +301,22 @@ test('status alone cannot release a hold; completion also needs a newer fresh ob
   assert.equal(quota.reconcileQuota(s.policy,state,u).samples.length,0);
   u.pools[0].observation.windows[0].freshness='reset-stale';assert.equal(quota.reconcileQuota(s.policy,state,u).leases.length,1);
 
+});
+
+test('qualified observations drive subsequent admission and stay isolated by account',async t=>{
+  const {s,state,u}=await completedRun(t);
+  const next=quota.reconcileQuota(s.policy,state,u);
+  assert.equal(next.samples.length,1);
+  assert.equal(next.samples[0].before-next.samples[0].after,0.5);
+  assert.equal(next.samples[0].binding,'aworker');
   const file=path.join(s.policy.stateRoot,'quota','reservations.json');
-  fs.writeFileSync(file,JSON.stringify(next));
+  fs.writeFileSync(file,JSON.stringify({...next,samples:[...next.samples,...next.samples]}));
+  const logs=[];
+  await quota.cmdQuota({_ : [],json:true,refresh:true,'quota-policy':s.policyFile},{log:l=>logs.push(l)});
+  const output=JSON.parse(logs[0]);
+  assert.equal(output.accountDeltas.length,1);
+  const [delta]=output.accountDeltas;
+  assert.deepEqual([delta.forecast,delta.current.forecast,delta.current.sampleCount,delta.accountDelta],[10,2.5,1,0.5]);
   const snapshot=await quota.quotaSnapshot({policyFile:s.policyFile});
   const check=(opts={})=>decide({policy:snapshot.policy,measurements:snapshot.measurements,usage:usage([23,23]),...opts});
   const d=check(),learned=d.routes[0].windows[0];
@@ -487,10 +524,10 @@ test('retention rejects invalid and expired samples, preserves quiet routes and 
   assert.equal(kept.length,18);
   const leases=[{padding:'x'.repeat(261300)}];
   const trimmed=quota.retainSamples(p,{leases,samples:[b[0],...a]});
-  assert.ok(trimmed.some(s=>s.binding==='bworker'));
+  assert.deepEqual(trimmed.map(s=>s.id),['bworker0','aworker9','aworker10']);
   assert.ok(trimmed.some(s=>s.binding==='aworker'));
   assert.ok(trimmed.every(s=>s.before>s.after));
-  assert.ok(Buffer.byteLength(JSON.stringify({leases,samples:trimmed}))<=262144);
+  assert.ok(Buffer.byteLength(JSON.stringify({leases,samples:trimmed}))<=quota.MAX_STATE_BYTES);
 });
 
 test('overlap during preflight only releases the failed reservation; cap changes conflict',async t=>{
@@ -516,6 +553,7 @@ test('a changed account cannot trigger completion reads or retire the original h
   fs.writeFileSync(configFile,JSON.stringify(raw));
   for(const pool of ['a','missing'])await assert.rejects(getUsage({configFile,stateRoot:s.policy.stateRoot,
     pool,refresh:true,expectedPoolKey:s.policy.pools[0].key}),{code:'bad-usage-selection'});
+  await assert.rejects(quota.reconcileCachedQuota(s.policy),{code:'bad-usage-selection'});
   await assert.rejects(quota.reconcileCachedQuota(s.policy,'a'),{code:'bad-usage-selection'});
   assert.equal(quota.readQuotaState(s.policy).leases.length,1);
 });
@@ -557,6 +595,131 @@ test('reservation byte limit applies to the exact file written and read back',as
   fs.writeFileSync(file,JSON.stringify(state));
   await reserve(s,'next');
   const bytes=fs.statSync(file).size;
-  assert.ok(bytes<=262144,'published '+bytes+' bytes');
+  assert.ok(bytes<=quota.MAX_STATE_BYTES,'published '+bytes+' bytes');
   assert.equal(quota.readQuotaState(s.policy).leases.length,201);
+});
+
+test('failed preflight restores the still-active prior baseline',async t=>{
+  const s=setup(t,80);
+  await reserve(s,'first');
+  const original=quota.readQuotaState(s.policy).leases;
+  await assert.rejects(reserve(s,'refused',async()=>{throw Error('preflight');}),/preflight/);
+  assert.deepEqual(quota.readQuotaState(s.policy).leases,original);
+});
+
+test('pick uses the retained estimate where the configured estimate would defer',async t=>{
+  const {s,state,u}=await completedRun(t);
+  fs.writeFileSync(path.join(s.policy.stateRoot,'quota','reservations.json'),JSON.stringify(quota.reconcileQuota(s.policy,state,u)));
+  const roster=path.join(s.root,'roster.json');
+  fs.writeFileSync(roster,JSON.stringify({models:[{cli:'codex',model:'a-model',lane:'cloud',workloads:['implement'],family:'a'}]}));
+  fs.writeFileSync(s.values,JSON.stringify({remaining:23}));
+  for(const file of fs.readdirSync(path.join(s.policy.stateRoot,'usage')).filter(f=>f.endsWith('.json'))) {
+    const target=path.join(s.policy.stateRoot,'usage',file),cache=JSON.parse(fs.readFileSync(target,'utf8'));
+    cache.lastAttemptAt=iso(Date.now()-120000);
+    fs.writeFileSync(target,JSON.stringify(cache));
+  }
+  const result=await cmdPick(s.cfg,{...s.args,roster,workload:'implement',refresh:true,json:true},{log:()=>{}});
+  assert.equal(result.pick.cli,'codex');
+  const [w]=result.quota.routes[0].windows;
+  assert.deepEqual([w.forecast,w.forecastSource,w.remaining],[2.5,'measured',23]);
+});
+
+test('corrupt run record releases a verified completed hold without learning',async t=>{
+  const {s,state,u,dir}=await completedRun(t);
+  fs.writeFileSync(path.join(dir,'run.json'),'{');
+  const next=quota.reconcileQuota(s.policy,state,u);
+  assert.deepEqual([next.leases.length,next.samples.length],[0,0]);
+});
+
+test('archived-only run supports verified quota settlement',async t=>{
+  const {s,state,u,record,events}=await completedRun(t),id='retired';
+  state.leases[0].id=id;
+  const data={record:{...record,id,quota:{...record.quota,reservation:id}},facts:keeperFacts(events.map(e=>JSON.stringify(e))),
+    quiescent:true,transcripts:{},source_files:{},control_files:{}};
+  const entry={version:1,id,kind:'run',state_root:s.cfg.stateRoot,state_identity:stamp(s.cfg.stateRoot),
+    original:{path:path.join(s.cfg.runsDir,id)},data,sha256:digest(JSON.stringify(data))};
+  const journal={version:1,id,kind:'run',state:'complete',directory_state:'removed',files:{},controls:{},archive_sha256:digest(JSON.stringify(entry))};
+  for(const [area,doc] of Object.entries({archive:entry,retired:journal})) {
+    const file=evidencePath(s.cfg,area,'run',id);
+    fs.mkdirSync(path.dirname(file),{recursive:true});
+    fs.writeFileSync(file,JSON.stringify(doc));
+  }
+  const result=quota.reconcileQuota(s.policy,state,u);
+  assert.equal(result.leases.length,0);
+  assert.equal(result.samples[0].id,id);
+});
+
+test('discrete refusal amounts are exact above six digits',()=>{
+  const p=policy(),u=usage();
+  p.pools[0].windows[0].unit='tokens';
+  p.routes.find(r=>r.binding==='aworker').costs.session.S=1234567;
+  Object.assign(u.pools[0].observation.windows[0],{unit:'tokens',remaining:1234566,limit:2000000});
+  assert.match(decide({policy:p,usage:u}).routes[0].reasons[0],/1234566 tokens available.*need 1234587 tokens/);
+});
+
+test('quota warns about retained holds after account rotation and prolonged missing evidence',async t=>{
+  const s=setup(t,80);
+  await reserve(s,'oldjob');
+  const aged=await quota.quotaSnapshot({policyFile:s.policyFile,now:Date.now()+86400000});
+  assert.match(aged.warnings.join(' '),/oldjob.*awaiting completion/);
+  const file=s.policy.usageConfig,raw=JSON.parse(fs.readFileSync(file,'utf8'));
+  raw.pools[0].collector.accountFingerprint='c'.repeat(64);
+  fs.writeFileSync(file,JSON.stringify(raw));
+  const rotated=await quota.quotaSnapshot({policyFile:s.policyFile});
+  assert.match(rotated.warnings.join(' '),/oldjob.*account no longer/);
+  assert.equal(rotated.leases.length,1);
+});
+
+test('helper stops on protected or cleanup-pending caches',async()=>{
+  for(const refreshState of ['cache-protected','cleanup-pending']) {
+    let calls=0;
+    await collectUntil({completed:now,clock:()=>now,pending:()=>true,read:async()=>{calls++;return {refreshState};},
+      pause:async()=>assert.fail('unexpected retry'),reconcile:async()=>assert.fail('unexpected release')});
+    assert.equal(calls,1);
+  }
+});
+
+test('helper retries transient process failure and rechecks evidence on keeper disappearance',async t=>{
+  const {state,dir,events}=await completedRun(t);
+  const [lease]=state.leases,keeper=path.join(dir,'keeper.ndjson');
+  for(const verdict of ['gone','mismatch'])for(const finalExit of [false,true]) {
+    fs.writeFileSync(keeper,'');
+    let time=now,attempts=0;
+    const request={id:lease.id,createdAt:iso(now),keeperPid:process.pid,keeperCreatedAt:null};
+    const end=await waitForCompletion(lease,request,()=>true,{
+      clock:()=>time,pause:async ms=>{time+=ms;},
+      processTable:async()=>{if(++attempts===1)throw Error('temporary');return [];},
+      identity:()=>{if(finalExit)fs.writeFileSync(keeper,events.map(e=>JSON.stringify(e)).join('\n')+'\n');return {verdict};}
+    });
+    assert.equal(attempts,2);
+    assert.equal(end,finalExit?now+1000:undefined);
+  }
+});
+
+test('controller, review and retry caps apply to configured and learned forecasts',()=>{
+  const raw=rawPolicy();
+  Object.assign(raw.pools[0],{capReservesAtForecast:true});
+  for(const r of raw.routes)r.costs.session.S=1;
+  const p=quota.validateQuotaPolicy(raw,rawUsage,process.cwd());
+  const measurements=Object.fromEntries(p.routes.map(r=>[quota.seriesKey(r,'S','session','percent'),[0.4]]));
+  for(const [role,protectedCount] of [['reviewer',2],['worker',3]]) {
+    for(const [forecast,history] of [[1,{}],[0.5,measurements]]) {
+      const available=Number(forecast)*(Number(protectedCount)+1);
+      const check=left=>decide({policy:p,role,measurements:history,usage:usage([left,0])});
+      assert.equal(check(available).pick.cli,'codex');
+      assert.equal(check(available-0.01).pick,null);
+    }
+  }
+});
+
+test('a third overlapping launch prevents restoring a contaminated baseline',async t=>{
+  const s=setup(t,99);
+  await reserve(s,'prior');
+  await assert.rejects(reserve(s,'middle',async()=>{
+    await reserve(s,'last');
+    throw Error('preflight');
+  }),/preflight/);
+  const {leases}=quota.readQuotaState(s.policy);
+  assert.deepEqual(leases.map(l=>l.id),['prior','last']);
+  assert.ok(leases.every(l=>!l.baseline));
 });

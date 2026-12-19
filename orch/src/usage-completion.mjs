@@ -1,8 +1,7 @@
 // Detached once per admitted subscription run. Reads the keeper's existing
 // evidence and never writes the run directory or participates in the lane.
-import path from 'node:path';
+import { parseCompletionRequest } from './usage-completion-request.mjs';
 import { pathToFileURL } from 'node:url';
-import fs from 'node:fs';
 import { loadConfig } from './config.mjs';
 import { readProcessTable, verifyIdentity } from './procs.mjs';
 import { loadQuotaPolicy, readQuotaState, reconcileCachedQuota, MAX_GAP_MS, VERIFY_GRACE_MS } from './quota.mjs';
@@ -10,35 +9,31 @@ import { keeperFacts, paths, readRun, TERMINAL } from './store.mjs';
 import { getUsage } from './usage.mjs';
 import { readTailLines, sleep } from './util.mjs';
 
-function parseRequest(arg) {
-  const request=JSON.parse(arg);
-  const {file,id,createdAt,keeperPid,keeperCreatedAt,monitored}=request;
-  if(typeof file!=='string'||!path.isAbsolute(file)||typeof id!=='string'||!id||
-     typeof createdAt!=='string'||!Number.isFinite(Date.parse(createdAt))||
-     !Number.isSafeInteger(keeperPid)||keeperPid<=0||typeof monitored!=='boolean'||
-     !(keeperCreatedAt===null||typeof keeperCreatedAt==='string'||Number.isFinite(keeperCreatedAt)))throw Error('Invalid completion request');
-  return request;
-}
-
-async function waitForCompletion(lease,request,pending) {
+export async function waitForCompletion(lease,request,pending,{clock=Date.now,pause=sleep,processTable=readProcessTable,identity=verifyIdentity}={}) {
   const {id,keeperPid:pid,keeperCreatedAt:birth,createdAt}=request;
   const expires=Date.parse(createdAt)+24*3600000;
-  const cfg=loadConfig(lease.runRoot),run=paths(cfg,id);
-  let checkAt=Date.now()+60000;
-  while(Date.now()<expires&&fs.existsSync(run.record)) {
-    const facts=keeperFacts(readTailLines(run.keeper,32768));
-    if(facts.keeperExit) {
-      if(!facts.workerExit||facts.streamsClosed!=='streams-closed'||facts.keeperExit.write_failures!==0)return;
-      return Date.parse(facts.keeperExit.at);
-    }
-    if(Date.now()>=checkAt) {
-      if(!pending())return;
-      const table=await readProcessTable({pids:[Number(pid)]});
-      const {verdict}=verifyIdentity(Number(pid),birth||null,table);
-      if(['gone','mismatch'].includes(verdict)&&!keeperFacts(readTailLines(run.keeper,32768)).keeperExit)return;
-      checkAt=Date.now()+60000;
-    }
-    await sleep(Math.min(10000,1500+Math.max(0,Date.now()-Date.parse(createdAt))/600));
+  const run=paths(loadConfig(lease.runRoot),id);
+  const evidence=()=>keeperFacts(readTailLines(run.keeper,32768));
+  let checkAt=clock()+60000;
+  while(clock()<expires) {
+    try {
+      const facts=evidence();
+      if(facts.keeperExit) {
+        if(!facts.workerExit||facts.streamsClosed!=='streams-closed'||facts.keeperExit.write_failures!==0)return;
+        return Date.parse(facts.keeperExit.at);
+      }
+      if(clock()>=checkAt) {
+        if(!pending())return;
+        const table=await processTable({pids:[pid]});
+        const {verdict}=identity(pid,birth??null,table);
+        if(['gone','mismatch'].includes(verdict)) {
+          if(evidence().keeperExit)continue;
+          return;
+        }
+        checkAt=clock()+60000;
+      }
+    } catch { /* A temporary read failure is not evidence of keeper exit. */ }
+    await pause(Math.min(10000,1500+Math.max(0,clock()-Date.parse(createdAt))/600));
   }
 }
 
@@ -47,23 +42,25 @@ async function waitForCompletion(lease,request,pending) {
 export async function collectUntil({completed,pending,read,reconcile,clock=Date.now,pause=sleep}) {
   const deadline=completed+MAX_GAP_MS;
   let backoff=1000;
-  while(clock()<deadline&&pending()) {
+  while(clock()<deadline) {
     let delay=backoff;
     try {
-      const reading=await read();
-      if(!reading.error&&reading.freshness==='fresh'&&reading.observation?.bindingVerified&&
-         Date.parse(reading.observation.observedAt)>=completed) {
+      const lease=pending();
+      if(!lease)return;
+      const reading=lease.ending?null:await read();
+      if(lease.ending||(!reading.error&&reading.freshness==='fresh'&&reading.observation?.bindingVerified&&
+         Date.parse(reading.observation.observedAt)>=completed)) {
         await reconcile();
         if(!pending())return;
       }
-      if(reading.refreshState==='cooldown') {
+      if(reading?.refreshState==='cooldown') {
         const remaining=Date.parse(reading.nextRefreshAt)-clock();
         if(!Number.isFinite(remaining)||remaining>3600000)return;
         delay=Math.max(100,remaining+50);
       }
-      if(['cache-protected','cleanup-pending'].includes(reading.refreshState))return;
+      if(['cache-protected','cleanup-pending'].includes(reading?.refreshState))return;
     } catch(e) {
-      if(!['resource-locked','usage-cache-unwritable'].includes(e.code))throw e;
+      if(!['resource-locked','usage-cache-unwritable','quota-state-unsafe','EBUSY','EPERM','EACCES'].includes(e.code))throw e;
     }
     if(clock()+delay>=deadline)return;
     await pause(delay);
@@ -75,7 +72,10 @@ async function main(request) {
   const {file,id,createdAt}=request;
   const policy=loadQuotaPolicy(file);
   const pending=()=>readQuotaState(policy).leases.find(l=>l.id===id&&l.createdAt===createdAt);
-  const lease=pending();
+  let lease;
+  for(let attempt=0;attempt<3;attempt++) {
+    try {lease=pending();break;} catch {await sleep(500);}
+  }
   if(!lease)return;
   const pool=policy.pools.find(p=>p.key===lease.poolKey)?.id;
   if(!pool)return;
@@ -90,8 +90,11 @@ async function main(request) {
       await reconcileCachedQuota(policy,pool);
       if(!request.monitored||!pending()?.ending)return;
       const cfg=loadConfig(lease.runRoot);
-      while(Date.now()<completed+VERIFY_GRACE_MS&&!TERMINAL.has(readRun(cfg,id)?.status)) {
-        if(!pending())return;
+      while(Date.now()<completed+VERIFY_GRACE_MS) {
+        try {
+          if(!pending())return;
+          if(TERMINAL.has(readRun(cfg,id)?.status))break;
+        } catch { /* Retry while the verification grace period remains. */ }
         await sleep(1000);
       }
       await reconcileCachedQuota(policy,pool);
@@ -99,5 +102,5 @@ async function main(request) {
 }
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {
-  main(parseRequest(process.argv[2])).catch(()=>{process.exitCode=1;});
+  main(parseCompletionRequest(process.argv[2])).catch(()=>{process.exitCode=1;});
 }

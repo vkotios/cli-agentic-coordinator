@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {makeCase,orch,waitForStatus} from './helpers.mjs';
 import {loadConfig} from '../src/config.mjs';
+import {seriesKey} from '../src/quota.mjs';
 import {cmdPick} from '../src/ledger.mjs';
 import {callTool} from '../src/mcp.mjs';
 import {makeRepo,craftFinishedRun} from './wf-helpers.mjs';
@@ -70,4 +71,15 @@ test('subscription launch records routing plus atomic quota provenance after fre
   fs.writeFileSync(usageFile,JSON.stringify({version:1,pools:[{id:'a',provider:'fixture',account:'personal',workspace:'default',billing:'subscription',collector:{kind:'json',command:process.execPath,args:[path.resolve('test/fixtures/quota-helper.mjs'),values],version:'1',source:'json',accountFingerprint:'a'.repeat(64)}}],bindings:[{id:'worker',role:'worker',harness:'fake',model:'a-model',pool:'a'}]}));
   fs.writeFileSync(quotaFile,JSON.stringify({version:1,usageConfig:'usage.json',stateRoot:'shared-quota',pools:[{id:'a',windows:[{id:'session',unit:'percent',controller:5,review:10,retry:5,warn:25}]}],routes:[{binding:'worker',capability:'coding',costs:{session:{XS:5,S:10,M:20}}}]}));
   const r=await orch(['run','--cli','fake','--model','a-model','--dir',s.c.work,'--handoff',s.c.handoffPath,'--no-window','--routing-policy',s.routingFile,'--task',s.taskFile,'--profile','a','--roster',s.rosterFile,'--quota-policy',quotaFile,'--json'],s.c.env);assert.equal(r.code,0,r.stderr);const out=JSON.parse(r.stdout);assert.equal(out.routing.profile,'a');assert.equal(out.quota.pool,'a');const record=JSON.parse(fs.readFileSync(path.join(s.c.stateRoot,'runs',out.id,'run.json'),'utf8'));assert.deepEqual(record.routing,out.routing);await waitForStatus(s.c.stateRoot,out.id,['completed','failed'],{timeoutMs:30000});
+});
+
+test('routing uses the same learned estimate as admission at marginal capacity',()=>{
+  const {profiles,quota}=cloudQuota([23,0]);
+  const p=policy(profiles);
+  assert.equal(decide({policy:p,quota}).status,'quota-deferred');
+  const key=seriesKey(quota.policy.routes[0],'S','session','percent');
+  const d=decide({policy:p,quota:{...quota,measurements:{[key]:[0.5]}}});
+  assert.equal(d.profile.id,'a');
+  const [w]=d.quota.routes[0].windows;
+  assert.deepEqual([w.forecast,w.forecastSource],[2.5,'measured']);
 });

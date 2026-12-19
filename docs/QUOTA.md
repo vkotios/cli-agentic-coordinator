@@ -152,10 +152,20 @@ uncertain launches, resets and policy changes.
 All controllers must agree on each pool's window, model scope and protected-reserve
 contract. A differing contract defers that pool while earlier holds remain; changing
 an ignore rule cannot hide a peer controller's unfinished consumption.
-A definite pre-keeper launch failure releases its own hold. Otherwise release requires keeper completion/closed-stream
+On a definite pre-keeper failure, orch waits up to 20 seconds for the admission
+lock to release its own hold. If cleanup fails, the hold stays visible. Otherwise release requires keeper completion/closed-stream
 evidence (or an explicit keeper refusal before spawn), and fresh compatible telemetry
 observed after completion. A terminal status alone is insufficient. Compact run evidence
 retains the quota decision and forecast provenance.
+
+A verified ending reading remains usable after the collector goes stale.
+The quota report warns about holds older than 24 hours and holds with an account
+no longer in the policy. Age alone cannot prove the worker stopped. For a rotated
+account, restore the original binding if available and refresh. If completion
+evidence is missing, inspect the run, keeper and provider activity first.
+Before manual repair, stop new admissions across shared clients, back up the
+reservation file, remove only the verified inactive reservation and check the
+remaining holds with `orch quota --json`. Keep uncertain reservations.
 
 Corrupt, linked, oversized or incompatible state defers admission instead of discarding
 holds. An interrupted lock is never automatically taken over. Inspect the recorded run,

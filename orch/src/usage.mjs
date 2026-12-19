@@ -89,8 +89,8 @@ async function onePool(stateRoot,pool,config,refresh,now,clock) {
   }
 }
 
-/** @param {{stateRoot:string,configFile?:string,refresh?:boolean,pool?:string,expectedPoolKey?:string,role?:string,now?:number}} options */
-export async function getUsage({stateRoot,configFile,refresh=false,pool:poolId,expectedPoolKey,role,now}) {
+/** @param {{stateRoot:string,configFile?:string,refresh?:boolean,pool?:string,expectedPoolKey?:string,expectedPoolKeys?:Record<string,string>,role?:string,now?:number}} options */
+export async function getUsage({stateRoot,configFile,refresh=false,pool:poolId,expectedPoolKey,expectedPoolKeys,role,now}) {
   const started=performance.now();
   const wallClock=now===undefined;
   now??=Date.now();
@@ -111,6 +111,11 @@ export async function getUsage({stateRoot,configFile,refresh=false,pool:poolId,e
   const bindings=config.bindings.filter(b=>(!role || b.role===role) && (!poolId || b.pool===poolId));
   const pools=config.pools.filter(p=>(!poolId || p.id===poolId) && (!role || bindings.some(b=>b.pool===p.id)));
   if(expectedPoolKey&&(pools.length!==1||usagePoolKey(pools[0])!==expectedPoolKey))throw new OrchError('Subscription account changed during run','bad-usage-selection');
+  // Validate the whole selection before starting any collector.
+  for(const [id,key] of Object.entries(expectedPoolKeys??{})) {
+    const selected=pools.find(p=>p.id===id);
+    if(!selected||usagePoolKey(selected)!==key)throw new OrchError('Subscription account changed during run','bad-usage-selection');
+  }
   const results=Array(pools.length);
   let next=0;
   // At most two waves of four 30-second helpers; MCP bounds the whole call at 90 seconds.

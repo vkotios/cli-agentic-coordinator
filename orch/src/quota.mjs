@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { buildCompletionRequest } from './usage-completion-request.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setting, loadConfig } from './config.mjs';
@@ -14,6 +15,7 @@ import { keeperFacts, paths, readRun, TERMINAL } from './store.mjs';
 import { readArchived } from './archive.mjs';
 import { readTailLines, writeFileAtomic } from './util.mjs';
 
+export const MAX_STATE_BYTES=256*1024;
 const ID=/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
 const UNITS=new Set(['percent','tokens','requests','seconds','credits']);
 const hash=v=>crypto.createHash('sha256').update(JSON.stringify(v)).digest('hex');
@@ -33,7 +35,7 @@ function number(v) {if(!finite(v))fail('Quota estimates and reserves must be fin
 function readFile(file,owned=false) {
   if(owned && path.resolve(file)!==resolvedPath(file))fail('Quota state path traverses a link','quota-state-unsafe');
   const s=owned?fs.lstatSync(file):fs.statSync(file);
-  if(!s.isFile()||s.size>262144||(owned&&(s.isSymbolicLink()||s.nlink!==1)))fail('Quota file must be a regular bounded file','quota-state-unsafe');
+  if(!s.isFile()||s.size>MAX_STATE_BYTES||(owned&&(s.isSymbolicLink()||s.nlink!==1)))fail('Quota file must be a regular bounded file','quota-state-unsafe');
   return JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
 }
 
@@ -125,16 +127,26 @@ export function forecastFor(measurements,route,size,rule) {
 }
 
 const MAX_AGE_MS=30*86400000;
+function routeForBinding(policy,binding,poolKey=undefined) {
+  return policy.routes.find(r=>r.binding===binding&&(poolKey===undefined||r.poolKey===poolKey));
+}
+
+function wellFormedSample(policy,s) {
+  const route=routeForBinding(policy,s?.binding);
+  if(!route||typeof s.id!=='string'||!ID.test(s.id))return false;
+  if(!Object.hasOwn(route.costs,s.window)||!['XS','S','M'].includes(s.size))return false;
+  const rule=policy.pools.find(p=>p.key===route.poolKey)?.windows.find(w=>w.id===s.window);
+  if(!rule||rule.unit!==s.unit||s.series!==seriesKey(route,s.size,s.window,s.unit))return false;
+  if(![s.before,s.after,s.forecast].every(finite)||!s.forecast||s.before<s.after)return false;
+  if(s.unit==='percent'&&s.before>100)return false;
+  if(!Number.isFinite((s.before-s.after)*1.25e6))return false;
+  return typeof s.from==='string'&&typeof s.to==='string';
+}
+
 function validSamples(policy,state,now) {
   const valid=[],seen=new Set();
   for(const s of Array.isArray(state.samples)?state.samples:[]) {
-    const route=policy.routes.find(r=>r.binding===s?.binding);
-    const rule=route&&policy.pools.find(p=>p.key===route.poolKey)?.windows.find(w=>w.id===s.window);
-    if(!rule||rule.unit!==s.unit||!Object.hasOwn(route.costs,s.window)||typeof s.id!=='string'||!ID.test(s.id)||
-       !['XS','S','M'].includes(s.size)||s.series!==seriesKey(route,s.size,s.window,s.unit)||
-       ![s.before,s.after,s.forecast].every(finite)||!s.forecast||s.before<s.after||
-       (s.unit==='percent'&&s.before>100)||!Number.isFinite((s.before-s.after)*1.25e6)||
-       typeof s.from!=='string'||typeof s.to!=='string')continue;
+    if(!wellFormedSample(policy,s))continue;
     const end=Date.parse(s.to),key=s.series+':'+s.id;
     if(!(Date.parse(s.from)<end&&end<=now+5000&&now-end<=MAX_AGE_MS)||seen.has(key))continue;
     seen.add(key);
@@ -194,7 +206,7 @@ export function evaluateQuota({policy,measurements={},usage,leases=[],stateError
       result.windows.push({id:w.id,unit:w.unit,reportedRemaining:w.remaining,held,remaining,reserve,...estimate,pacingDeficit,resetsAt:w.resetsAt,observedAt:observed.observation.observedAt});
       if(remaining<=rule.warn)result.warnings.push(`${p.id}/${w.id}: low subscription headroom; checkpoint controller work`);
       if(remaining<forecast+reserve) {
-        const fmt=n=>`${Number(n.toPrecision(6))}${w.unit==='percent'?'%':' '+w.unit}`;
+        const fmt=n=>['tokens','requests','seconds'].includes(w.unit)?String(n)+' '+w.unit:`${Number(n.toPrecision(6))}${w.unit==='percent'?'%':' '+w.unit}`;
         result.reasons.push(`${p.id}/${w.id}: ${fmt(remaining)} available after ${fmt(held)} held, need ${fmt(forecast+reserve)} (${fmt(forecast)} forecast + ${fmt(reserve)} protected reserves)`);
       }
     }
@@ -258,10 +270,10 @@ export function retainSamples(policy,state,now=Date.now()) {
     return count<=(zero?1:HISTORY);
   }).reverse();
   let bytes=Buffer.byteLength(JSON.stringify({...state,samples:recent}));
-  if(bytes<=262144)return recent;
+  if(bytes<=MAX_STATE_BYTES)return recent;
   counts.clear();
   for(const s of recent)if(s.before>s.after)counts.set(s.series,(counts.get(s.series)??0)+1);
-  while(bytes>262144&&recent.length) {
+  while(bytes>MAX_STATE_BYTES&&recent.length) {
     let i=recent.findIndex(s=>s.before===s.after);
     if(i<0) {
       const max=Math.max(...counts.values());
@@ -281,20 +293,26 @@ function writeState(policy,state) {
   // Use the exact representation budgeted in retainSamples. Pretty-printing
   // here can publish a file larger than readQuotaState will accept.
   const encoded=JSON.stringify(output);
-  if(path.resolve(file)!==resolvedPath(file)||Buffer.byteLength(encoded)>262144)fail('Quota reservation storage is unsafe or full','quota-state-unsafe');
+  if(path.resolve(file)!==resolvedPath(file)||Buffer.byteLength(encoded)>MAX_STATE_BYTES)fail('Quota reservation storage is unsafe or full','quota-state-unsafe');
   writeFileAtomic(file,encoded);
+}
+
+function runQualifies(route,l,run,facts) {
+  if(!route||l.baseline.identity!==routeKey(route))return false;
+  if(facts.workerExit?.code!==0||run?.status!=='completed')return false;
+  if(run.model_verified!==true||run.model_mismatch===true||!run.model_actual)return false;
+  if(canonicalId(run.model_actual)!==canonicalId(route.model)||run.cli!==route.cli)return false;
+  if(run.role!==(route.role==='reviewer'?'review':'implement'))return false;
+  return run.quota?.reservation===l.id&&run.quota.size===l.baseline.size;
 }
 
 function collectSamples(policy,l,run,facts,completed,observation) {
   const start=l.baseline;
-  const route=policy.routes.find(r=>r.poolKey===l.poolKey&&r.binding===start.binding);
+  const route=routeForBinding(policy,start.binding,l.poolKey);
+  if(!runQualifies(route,l,run,facts))return [];
   const lead=Date.parse(facts.spawned)-Date.parse(start.at);
   const lag=Date.parse(observation.observedAt)-completed;
-  if(!route||start.identity!==routeKey(route)||facts.workerExit?.code!==0||
-     run?.status!=='completed'||run.model_verified!==true||run.model_mismatch===true||
-     !run.model_actual||canonicalId(run.model_actual)!==canonicalId(route.model)||run.cli!==route.cli||
-     run.role!==(route.role==='reviewer'?'review':'implement')||run.quota?.reservation!==l.id||run.quota.size!==start.size||
-     !(lead>=0&&lead<=MAX_GAP_MS&&lag>=0&&lag<=MAX_GAP_MS&&Date.parse(start.at)<completed))return [];
+  if(!(lead>=0&&lead<=MAX_GAP_MS&&lag>=0&&lag<=MAX_GAP_MS&&Date.parse(start.at)<completed))return [];
   const samples=[];
   for(const [window,cost] of Object.entries(l.costs)) {
     const before=start.windows?.[window],after=observation.windows.find(w=>w?.id===window);
@@ -310,9 +328,13 @@ function collectSamples(policy,l,run,facts,completed,observation) {
 export const VERIFY_GRACE_MS=8*60000;
 function completionEvidence(policy,l,usage) {
   const pool=policy.pools.find(p=>p.key===l.poolKey);
-  const reading=usage.pools.find(o=>o.id===pool?.id);
-  if(!reading||reading.freshness!=='fresh'||reading.error||!reading.observation?.bindingVerified)return null;
-  const observation=reading.observation;
+  if(!pool)return null;
+  const reading=usage.pools.find(o=>o.id===pool.id);
+  // A frozen reading was checked while fresh. Bind it to this lease and
+  // pool and recheck its window data, independent of later collector outages.
+  const frozen=l.ending?.poolKey===l.poolKey&&l.ending?.reservation===l.id&&l.contract===poolContract(pool);
+  if(!frozen&&(!reading||reading.freshness!=='fresh'||reading.error||!reading.observation?.bindingVerified))return null;
+  const observation=frozen?l.ending:reading.observation;
   const cfg=loadConfig(l.runRoot),archived=readArchived(cfg,'run',l.id);
   const facts=archived?.facts??keeperFacts(readTailLines(paths(cfg,l.id).keeper,32768));
   const closed=facts.workerExit&&facts.streamsClosed==='streams-closed'&&facts.keeperExit?.write_failures===0;
@@ -322,7 +344,7 @@ function completionEvidence(policy,l,usage) {
     const w=observation.windows.find(w=>w.id===id);
     if(!w||w.kind!=='quota'||w.unit!==cost.unit||w.freshness!=='fresh'||!finite(w.remaining))return null;
   }
-  return {pool,observation,cfg,archived,facts,completed};
+  return {pool,observation,cfg,archived,facts,completed,frozen};
 }
 
 export function reconcileQuota(policy,state,usage,now=Date.now()) {
@@ -331,19 +353,19 @@ export function reconcileQuota(policy,state,usage,now=Date.now()) {
     let evidence;
     try { evidence=completionEvidence(policy,l,usage); } catch { /* Unknown completion stays held. */ }
     if(!evidence) {leases.push(l);continue;}
-    const {pool,observation,cfg,archived,facts,completed}=evidence;
-    if(!facts.spawned||!l.baseline||l.contract!==poolContract(pool)||l.ending&&!Array.isArray(l.ending.windows))continue;
+    const {pool,observation,cfg,archived,facts,completed,frozen}=evidence;
+    if(!facts.spawned||!l.baseline||l.contract!==poolContract(pool))continue;
     let run;
     try {run=archived?.record??readRun(cfg,l.id);} catch {continue;}
     // If another refresh beats the monitor, freeze the end reading. A later
     // launch can then start its own interval without corrupting this sample.
     if(l.baseline.monitored&&run&&!TERMINAL.has(run.status)&&now<completed+VERIFY_GRACE_MS) {
-      const ending=l.ending??{observedAt:observation.observedAt,windows:observation.windows
-        .filter(w=>Object.hasOwn(l.costs,w.id)).map(({id,remaining,resetsAt})=>({id,remaining,resetsAt}))};
+      const ending=frozen?l.ending:{poolKey:l.poolKey,reservation:l.id,observedAt:observation.observedAt,windows:observation.windows
+        .filter(w=>Object.hasOwn(l.costs,w.id)).map(({id,kind,unit,freshness,remaining,resetsAt})=>({id,kind,unit,freshness,remaining,resetsAt}))};
       leases.push({...l,ending});
       continue;
     }
-    samples.push(...collectSamples(policy,l,run,facts,completed,l.ending??observation));
+    samples.push(...collectSamples(policy,l,run,facts,completed,observation));
   }
   const next={...state,leases,samples};
   return {...next,samples:retainSamples(policy,next,now)};
@@ -351,17 +373,23 @@ export function reconcileQuota(policy,state,usage,now=Date.now()) {
 
 function quotaDeltas(policy,samples,measurements) {
   return samples.slice(-32).flatMap(s=>{
-    const route=policy.routes.find(r=>r.binding===s.binding);
+    const route=routeForBinding(policy,s.binding);
     const current=forecastFor(measurements,route,s.size,{id:s.window,unit:s.unit});
     return [{id:s.id,pool:route.pool,model:route.model,role:route.role,size:s.size,window:s.window,unit:s.unit,current,
       forecast:s.forecast,before:s.before,after:s.after,accountDelta:s.before-s.after,from:s.from,to:s.to}];
   });
 }
 
+function policyUsage(policy,options={}) {
+  const expectedPoolKeys=Object.fromEntries(policy.pools.map(p=>[p.id,p.key]));
+  return getUsage({stateRoot:policy.stateRoot,configFile:policy.usageConfig,expectedPoolKeys,...options});
+}
+
 export function reconcileCachedQuota(policy,pool=undefined,now=undefined) {
   return withOperationLock({stateRoot:policy.stateRoot},'quota-admission',async()=>{
     const expectedPoolKey=pool?policy.pools.find(p=>p.id===pool)?.key:undefined;
-    const cached=await getUsage({stateRoot:policy.stateRoot,configFile:policy.usageConfig,pool,expectedPoolKey,now});
+    const cached=pool?await getUsage({stateRoot:policy.stateRoot,configFile:policy.usageConfig,pool,expectedPoolKey,now})
+      :await policyUsage(policy,{now});
     const old=readQuotaState(policy),next=reconcileQuota(policy,old,cached,now);
     if(hash(next.leases)!==hash(old.leases))writeState(policy,next);
     return next;
@@ -372,13 +400,21 @@ export function reconcileCachedQuota(policy,pool=undefined,now=undefined) {
 export async function quotaSnapshot({policyFile=undefined,refresh=false,now=undefined}={}) {
   const policy=loadQuotaPolicy(policyFile);
   if(!policy)return {enabled:false,policy:null,usage:null,leases:[],warnings:[]};
-  const usage=await getUsage({stateRoot:policy.stateRoot,configFile:policy.usageConfig,refresh,now});
+  const usage=await policyUsage(policy,{refresh,now});
   let state={version:1,leases:[]},stateError=null;
   try {state=readQuotaState(policy);
   if(refresh)state=await reconcileCachedQuota(policy,undefined,now);
   } catch(e) {if(!['quota-state-unsafe','resource-locked','resource-path-unsafe'].includes(e.code))throw e;stateError=e.code;}
   const warnings=[];
   if(stateError)warnings.push('shared quota reservations unknown; subscription admission deferred');
+  for(const l of state.leases) {
+    const age=Math.max(0,Math.floor(((now??Date.now())-Date.parse(l.createdAt))/60000));
+    const pool=policy.pools.find(p=>p.key===l.poolKey);
+    if(!pool||age>=1440) {
+      const reason=!pool?'subscription account no longer in policy':'still awaiting completion evidence or a usable quota reading';
+      warnings.push('hold '+l.id+' ('+age+' min): '+reason+'; inspect before recovery');
+    }
+  }
   for(const p of policy.pools) {
     const o=usage.pools.find(o=>o.id===p.id);
     if(o?.freshness!=='fresh'||o.error)warnings.push(`${p.id}: quota unreadable or stale`);
@@ -397,9 +433,7 @@ export async function quotaSnapshot({policyFile=undefined,refresh=false,now=unde
 // from the keeper, monitor and worker, including for --no-monitor launches.
 function scheduleCompletion(file,lease,result) {
   const helper=fileURLToPath(new URL('./usage-completion.mjs',import.meta.url));
-  const request={file:path.resolve(file),id:lease.id,createdAt:lease.createdAt,keeperPid:result.keeper_pid,
-    keeperCreatedAt:result.keeper_created_at??null,monitored:!!result.monitor_pid};
-  const child=spawn(process.execPath,[helper,JSON.stringify(request)],{
+  const child=spawn(process.execPath,[helper,buildCompletionRequest(file,lease,result)],{
     cwd:path.dirname(helper),detached:true,windowsHide:true,stdio:'ignore',
   });
   child.on('error',()=>{}); // Normal refresh still reconciles the durable hold.
@@ -418,9 +452,9 @@ export async function withQuotaAdmission({args,cfg,cli,model,role,id},launch) {
   if(!args.capability||!args.size)fail('Quota-managed launches require --capability and --size','bad-quota-selection');
   if(!['XS','S','M'].includes(args.size)||!['normal','retry'].includes(args['quota-purpose']??'normal'))fail('Invalid quota size or purpose','bad-quota-selection');
   if(policy.localRoutes.some(r=>r.role===(role==='review'?'reviewer':'worker')&&r.cli===cli&&r.model===model&&r.capability===args.capability))return launch({billing:'local',reserved:false,capability:args.capability,size:args.size},()=>{});
-  await getUsage({stateRoot:policy.stateRoot,configFile:policy.usageConfig,refresh:true});
+  await policyUsage(policy,{refresh:true});
   const reservation=await withOperationLock({stateRoot:policy.stateRoot},'quota-admission',async()=>{
-    const usage=await getUsage({stateRoot:policy.stateRoot,configFile:policy.usageConfig});
+    const usage=await policyUsage(policy);
     const old=readQuotaState(policy),state=reconcileQuota(policy,old,usage);
     if(hash(state.leases)!==hash(old.leases))writeState(policy,state);
     const decision=evaluateQuota({policy,measurements:measurementsFrom(state.samples),usage,leases:state.leases,candidates:[{cli,model}],role:role==='review'?'reviewer':'worker',size:args.size,capability:args.capability,purpose:args['quota-purpose']??'normal'});
@@ -432,15 +466,22 @@ export async function withQuotaAdmission({args,cfg,cli,model,role,id},launch) {
     // this reading separates the intervals. Without that boundary a delta
     // spans both jobs even if their processes never ran at the same time.
     const overlapping=state.leases.filter(l=>l.poolKey===p.key&&!l.ending);
+    const displaced=[];
     if(overlapping.length) {
-      for(const prior of overlapping)delete prior.baseline;
+      // A later overlapping reservation supersedes this rollback token even
+      // if it finishes before our own preflight fails.
+      for(const prior of overlapping) {
+        if(prior.baseline)displaced.push({id:prior.id,createdAt:prior.createdAt,baseline:prior.baseline});
+        prior.overlap=id;
+        delete prior.baseline;
+      }
     } else {
       const selected=policy.routes.find(r=>r.cli===cli&&r.model===model&&r.role===decision.role);
       Object.assign(lease,{baseline:{binding:selected.binding,identity:routeKey(selected),monitored:!args['no-monitor'],size:args.size,at:route.windows[0].observedAt,
         windows:Object.fromEntries(route.windows.map(w=>[w.id,{remaining:w.reportedRemaining,reset:w.resetsAt}]))}});
     }
     writeState(policy,{...state,leases:[...state.leases,lease]});
-    return {lease,decision};
+    return {lease,decision,displaced};
   },5000);
   let attempted=false;
   try {
@@ -453,9 +494,19 @@ export async function withQuotaAdmission({args,cfg,cli,model,role,id},launch) {
   catch(e) {
     if(!attempted)try {await withOperationLock({stateRoot:policy.stateRoot},'quota-admission',()=>{
       // A concurrent admission can discard a baseline without changing ownership.
-      const identity=lease=>hash({...lease,baseline:undefined});
-      const state=readQuotaState(policy);writeState(policy,{...state,leases:state.leases.filter(l=>identity(l)!==identity(reservation.lease))});
-    },5000);}catch { /* Unknown state stays held. Never mask the launch error. */ }
+      const identity=lease=>hash({...lease,baseline:undefined,overlap:undefined});
+      const state=readQuotaState(policy);
+      const leases=state.leases.filter(l=>identity(l)!==identity(reservation.lease));
+      if(leases.length===state.leases.length)return;
+      for(const saved of reservation.displaced) {
+        const prior=leases.find(l=>l.id===saved.id&&l.createdAt===saved.createdAt);
+        if(prior?.overlap===id&&!prior.baseline&&!prior.ending) {
+          prior.baseline=saved.baseline;
+          delete prior.overlap;
+        }
+      }
+      writeState(policy,{...state,leases});
+    },20000);}catch { /* Unknown state stays held. Never mask the launch error. */ }
     throw e;
   }
 }
