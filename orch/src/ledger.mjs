@@ -418,7 +418,7 @@ export async function cmdPick(cfg, args, io) {
         : `among unmanaged routes: ${ordinary.reason}`;
     res={...ordinary,excluded:[...fullExcluded,...capabilityExcluded],reason};
   } else if (snapshot.enabled) {
-    quota = evaluateQuota({policy:snapshot.policy,usage:snapshot.usage,leases:snapshot.leases,stateError:snapshot.stateError,candidates:res.candidates,role:workload==='review'?'reviewer':'worker',size,capability:args.capability,purpose:args['quota-purpose']??'normal'});
+    quota = evaluateQuota({policy:snapshot.policy,measurements:snapshot.measurements,usage:snapshot.usage,leases:snapshot.leases,stateError:snapshot.stateError,candidates:res.candidates,role:workload==='review'?'reviewer':'worker',size,capability:args.capability,purpose:args['quota-purpose']??'normal'});
     const chosen = quota.pick && roster.find(m=>m.cli===quota.pick.cli && m.model===quota.pick.model);
     res = {...res,pick:chosen?{cli:chosen.cli,model:chosen.model,canonical:canonicalId(chosen.model),family:familyOf(chosen.model,roster),lane:chosen.lane,cost_class:chosen.cost_class??null}:null,reason:res.candidates.length?quota.reason:res.reason};
   }

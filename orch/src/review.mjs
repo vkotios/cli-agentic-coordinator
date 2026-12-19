@@ -645,9 +645,13 @@ async function doFinish(cfg, rv, file, args, io, opts = {}) {
   }
 
   // The source repository and the implementer worktree.
-  const srcPost = await snapshotSource(cfg, rv.source_repo, rv.implementer_dir);
+  // Admission refused before adapter preflight. Keep the worktree checks above,
+  // but no reviewer could have touched the source or implementer directory.
+  const refused = rv.admission === 'quota-refused' && rv.status === 'not-launched' && !rv.run_id && !hadContinuation;
+  const srcPost = refused ? null : await snapshotSource(cfg, rv.source_repo, rv.implementer_dir);
   const srcPre = (rv.pre && rv.pre.source) || null;
-  if (!srcPre) unknown.push('no source snapshot was taken before the launch');
+  if (refused) evidence.source_check = 'quota refused before launch';
+  else if (!srcPre) unknown.push('no source snapshot was taken before the launch');
   else {
     for (const k of Object.keys(srcPre)) {
       const a = srcPre[k];
@@ -681,7 +685,7 @@ async function doFinish(cfg, rv, file, args, io, opts = {}) {
     }
   }
 
-  const containment = breaches.length ? 'containment-breach' : unknown.length ? 'unknown' : 'clean';
+  const containment = breaches.length ? 'containment-breach' : unknown.length ? 'unknown' : refused ? 'not-applicable' : 'clean';
 
   // CODE-REVIEW FIX a1: containment says what the reviewer did to the repositories; the
   // OUTCOME says whether a review happened at all. A reviewer that was never launched
