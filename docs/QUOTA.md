@@ -11,10 +11,9 @@ its illustrative rules. Its `usageConfig` path selects the telemetry configurati
 spending these accounts. Paths resolve relative to the policy file. Keep account
 configuration, state, forecasts and routing decisions out of public commits.
 
-Each policy pool names an existing usage pool. Windows declare their original unit,
-controller/review/retry reserves and a low-headroom warning threshold. Each route binds
-an exact existing usage binding, including role, harness and model, to an explicit
-capability group and positive XS/S/M forecasts for every applicable window. A group
+Each policy pool names an existing usage pool. Windows declare their original
+unit and optional model scope. Each route connects an exact usage binding
+(role, harness and model) to an explicit capability group. A group
 means the owner has qualified those routes for equivalent work; orch does not infer
 ability from a model name or family. Telemetry support alone does not provide an orch
 launch adapter. Controller bindings can still be monitored without a launch adapter.
@@ -75,14 +74,19 @@ unknown cycle metadata does not starve a subscription with known headroom. No cy
 capacity is invented. There are no jobs created simply
 to spend unused quota.
 
-### Forecast enforcement
+### Advisory forecasts
 
-The default top-level setting `"forecastMode": "advisory"` allows a
-qualified subscription route when every applicable window reports a fresh,
-positive balance. Estimated holds, reserves and job costs can trigger a
-warning even when they exceed that balance. They cannot veto the launch.
-An exhausted, stale, unreadable or unbound window still blocks the route.
-Account, capability, reservation integrity and reviewer checks still apply.
+Orch learns costs from observed consumption. Every applicable window must
+report a fresh positive balance. Unknown job cost, estimated holds and
+projected shortfalls never veto a launch. An exhausted, stale, unreadable
+or unbound window still blocks the route. Account, capability, reservation
+integrity and reviewer checks still apply.
+
+Older policies work without editing. Orch ignores route `costs`, window
+`controller`, `review`, `retry` and `warn` amounts, `capReservesAtForecast` and
+`forecastMode`, including the former enforcement setting. Update all clients
+sharing a store together. Orch tracks holds matching the original policy as unpriced until they settle.
+An incompatible window or route contract still defers admission.
 
 Among equally qualified subscriptions in the same family preference group,
 orch prefers routes that fit the estimated budget. If all are short, it
@@ -90,13 +94,11 @@ prefers the smallest fractional shortfall in the tightest window. Pacing
 and rotation break ties. A direct launch stays on the requested route.
 A provider can still stop a running job when the balance runs out.
 
-Set `"forecastMode": "enforce"` explicitly to require the estimate to fit.
-Normal work leaves controller, review and retry reserves. Reviews can use review
-reserve; `--quota-purpose retry` lets an explicitly authorized retry use retry reserve.
-Controller reserve remains protected for child launches. All numbers are native-unit
-**forecasts**, not measured consumption or hard billing caps; size/model/context can
-change real consumption. Configured costs supply initial forecasts for each route.
-Holds may temporarily double-count consumption already reported for an active run.
+A job with no qualifying measurements reports `forecast: null` and
+`forecastSource: "unknown"`. Orch records the starting balance and an
+unpriced hold so completion can supply the first measurement. This hold
+helps identify overlapping jobs without deducting a guessed amount.
+Holds can temporarily double-count usage already reported for active runs.
 
 Orch infers the controller from the MCP client name or, for direct CLI calls,
 Codex or Claude session markers. No controller setting is required. Existing
@@ -105,20 +107,20 @@ precedence when present. An unknown caller, ambiguous account or missing
 measurement gives a zero controller reserve. The caller name never grants
 permissions or verifies a billing account.
 
-Each decision window reports `controllerReserve` separately. Orch uses the
-largest matching measured 80th percentile plus 25%, up to the window's
-`controller` amount. When controller usage is unavailable, measured worker
-usage for the same harness, pool, size and window serves as a proxy. Model
-restrictions still apply. This estimate belongs to the current request and
-never changes the shared pool contract.
+Each decision window reports three advisory reserves. A reserve with no
+matching measurement contributes nothing to the estimated demand.
 
-By default the review reserve is limited to the largest reviewer forecast
-for the requested size and applicable window, across capabilities.
-Retry uses the selected job's forecast. For example, a review forecast of
-1% uses no review reserve. With a 4% controller forecast and 5% configured
-controller and retry allowances, the total is 6% (1% job + 4% controller
-+ 1% retry). Explicit `"capReservesAtForecast": false` retains fixed amounts
-for review and retry reserves. All clients sharing a pool should load the same policy and code.
+- `controllerReserve` uses the largest matching controller forecast. If no
+  controller measurement exists, worker measurements on the same harness,
+  pool, size and window serve as a proxy. Model restrictions still apply.
+- `reviewReserve` covers one review at the largest measured reviewer forecast
+  for that size and window. Reviews themselves skip this reserve.
+- `retryReserve` uses the job's own forecast. A retry marked with
+  `--quota-purpose retry` skips this reserve.
+
+For example, a review with a 1% forecast and a 4% controller reserve has
+6% estimated demand including one 1% retry. An 8.71% balance covers that
+estimate. A smaller positive balance still permits the review with a warning.
 
 ### Automatic forecasts
 
@@ -139,16 +141,13 @@ that arrives before verification preserves the ending reading and holds the
 reservation during that grace period. The helper never cancels a run.
 
 Selection and launch use the same forecast. Existing holds keep their original
-amounts. The policy file stays unchanged. With no qualifying readings in the
-past 30 days, orch uses the configured forecast. The revised series identifier
-excludes measurements collected before harness and capability were recorded.
+amounts. The policy file stays unchanged. Samples expire after 30 days.
 
-Orch takes the 80th percentile (nearest rank) of the last eight positive decreases
-and adds 25%. Enforced forecasts stay at least one quarter of the configured
-cost. After three positive observations, advisory mode uses a quarter of the largest recent charge as its floor, capped at a quarter of the configured cost. The upper bound is twice the configured
-forecast. Orch then rounds up to 0.01 percentage points, 0.000001 credits or one
-whole count or second. With a 10% configured forecast, a first decrease of
-0.5 points gives 2.5%. Three such observations give 0.63% in advisory mode.
+Orch takes the 80th percentile (nearest rank) of the last eight positive
+decreases and adds 25%. A floor of one quarter of the largest recent
+decrease accounts for delayed billing. Orch rounds up to 0.01 percentage
+points, 0.000001 credits or one whole count or second. A first measured
+decrease of 0.5 percentage points gives a forecast of 0.63% immediately.
 
 The shared store keeps one zero reading per series for diagnostics. At the
 byte limit, zero readings go first, followed by the oldest reading from the
@@ -167,7 +166,7 @@ a job free.
 
 `orch quota --refresh --json` shows up to 32 recent readings in `accountDeltas`,
 including the original forecast and the current estimate. Each decision window
-includes `forecast`, `forecastSource`, `sampleCount` and `configuredForecast`.
+includes `forecast`, `forecastSource`, `sampleCount` and the three reserve amounts.
 
 Unknown/stale/reset-stale, failed or incompatible telemetry defers that route. `pick`
 explains every exclusion, window, forecast, reserve, hold and warning; if a qualified
@@ -181,8 +180,8 @@ Reservations live in `quota/reservations.json` below the shared store, bounded t
 holds and 256 KiB. A shared operation lock serializes admission across processes;
 provider refresh happens before that lock. Forecasts remain held across crashes,
 uncertain launches, resets and policy changes.
-All controllers must agree on each pool's window, model scope and protected-reserve
-contract, including mode, route identity and per-size forecasts. A differing contract defers that pool while earlier holds remain; changing
+All controllers must agree on each pool's window, model scope and route identity.
+A differing contract defers that pool while earlier holds remain. Changing
 an ignore rule cannot hide a peer controller's unfinished consumption.
 On a definite pre-keeper failure, orch waits up to 20 seconds for the admission
 lock to release its own hold. If cleanup fails, the hold stays visible. Otherwise release requires keeper completion/closed-stream

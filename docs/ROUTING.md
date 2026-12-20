@@ -71,7 +71,7 @@ A refused direct launch never silently changes the selected profile or transfers
 Selection first preserves roster workload/size/permission/reviewer/failure exclusions, then
 filters for task-specific fit, qualification and availability. Review family preference remains
 ahead of pacing, with critical independence mandatory. Quota distribution applies only among
-the remaining acceptable routes, preserving controller/review/retry reserves. Owner `cost` or
+the remaining acceptable routes. Measured costs and reserves inform ranking and warnings. Owner `cost` or
 `latency` preference breaks quota ties; default `rotation` preserves existing exploration.
 Cost/latency ranks (0–100, lower preferred) are declared tie preferences, not billing estimates
 or measured performance scores. Pacing and reserves remain native-unit P08 forecasts.
