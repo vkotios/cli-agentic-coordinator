@@ -41,13 +41,13 @@ test('local adapter size limit holds even if a roster candidate claims a cloud l
 
 function cloudQuota(remaining=[80,80]){
   const profiles=['a','b'].map((id,i)=>profile(id,{cli:i?'vibe':'codex',billing:'subscription',account:id}));
-  const pools=['a','b'].map(id=>({id,controllerPool:true,key:id.repeat(64),ignore:{},windows:[{id:'session',unit:'percent',controller:5,review:10,retry:5,warn:25,models:[]}]}));
+  const pools=['a','b'].map(id=>({id,key:id.repeat(64),ignore:{},windows:[{id:'session',unit:'percent',controller:5,review:10,retry:5,warn:25,models:[]}]}));
   return {profiles,quota:{enabled:true,measurements:{},policy:{forecastMode:'enforce',pools,localRoutes:[],routes:profiles.map(p=>({cli:p.cli,model:p.model,role:'worker',pool:p.account,capability:'coding',costs:{session:{XS:5,S:10,M:20}}}))},leases:[],usage:{pools:pools.map((p,i)=>({id:p.id,billing:'subscription',freshness:'fresh',error:null,observation:{bindingVerified:true,observedAt:iso,windows:[{id:'session',kind:'quota',unit:'percent',remaining:remaining[i],limit:100,durationMinutes:100,resetsAt:new Date(now+(i?90:10)*60000).toISOString(),models:[],freshness:'fresh'}]}}))}}};
 }
 test('quota pace outranks owner cost preference among task-qualified subscriptions',()=>{const {profiles,quota}=cloudQuota();profiles[0].costRank=100;const d=decide({policy:policy(profiles,{preference:'cost'}),quota});assert.equal(d.profile.id,'a');assert.equal(d.quota.allocationMode,'reset-cycle');});
 test('quota alternative cannot lower task-specific capability and exhausted fit routes defer',()=>{const {profiles,quota}=cloudQuota([10,80]);profiles[1].supports.tools=[];const d=decide({policy:policy(profiles),quota});assert.equal(d.status,'quota-deferred');assert.equal(d.profile,null);});
 test('profile account mismatch cannot spend another quota binding',()=>{const {profiles,quota}=cloudQuota();profiles[0].account='different';const d=decide({policy:policy([profiles[0]]),quota});assert.equal(d.status,'availability-unknown');});
-test('explicit retry reserve class reaches the P08 selection service',()=>{const {profiles,quota}=cloudQuota([25,0]);assert.equal(decide({policy:policy(profiles),quota}).status,'quota-deferred');assert.equal(decide({policy:policy(profiles),quota,purpose:'retry'}).status,'selected');});
+test('explicit retry reserve class reaches the P08 selection service',()=>{const {profiles,quota}=cloudQuota([20,0]);assert.equal(decide({policy:policy(profiles),quota}).status,'quota-deferred');assert.equal(decide({policy:policy(profiles),quota,purpose:'retry'}).status,'selected');});
 
 function disk(t,profiles=[profile('a')]){
   const c=makeCase('routing-p05a');t.after(()=>c.cleanup());

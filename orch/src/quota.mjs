@@ -1,5 +1,6 @@
 // Opt-in subscription admission. Forecast holds are estimates, never provider usage.
 import fs from 'node:fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { buildCompletionRequest } from './usage-completion-request.mjs';
@@ -25,7 +26,7 @@ function poolContract(policy,pool) {
   const routes=policy.routes.filter(r=>r.pool===pool.id).map(r=>[
     r.binding,routeKey(r),Object.entries(r.costs).map(([id,c])=>[id,c.XS,c.S,c.M]).sort(byId)
   ]).sort(byId);
-  return hash([windows,Object.keys(pool.ignore).sort(),pool.capReservesAtForecast,pool.controllerPool,policy.forecastMode,routes]);
+  return hash([windows,Object.keys(pool.ignore).sort(),pool.capReservesAtForecast,policy.forecastMode,routes]);
 }
 const fail=(message,code='bad-quota-policy')=>{throw new OrchError(message,code);};
 
@@ -65,8 +66,7 @@ export function validateQuotaPolicy(raw,usageConfig,baseDir) {
       if(typeof ignore!=='object'||Array.isArray(ignore)||Object.keys(ignore).length>32)fail('Invalid ignored windows');
       for(const [key,reason] of Object.entries(ignore))if(!ID.test(key)||typeof reason!=='string'||!reason.trim()||reason.length>256||windows.some(w=>w.id===key))fail('Ignored windows need distinct IDs and explanations');
       if(p.capReservesAtForecast!==undefined&&typeof p.capReservesAtForecast!=='boolean')fail('capReservesAtForecast must be boolean');
-      if(p.controllerPool!==undefined&&typeof p.controllerPool!=='boolean')fail('controllerPool must be boolean');
-      return {controllerPool:p.controllerPool,id:source.id,key:usagePoolKey(source),windows,ignore:{...ignore},capReservesAtForecast:p.capReservesAtForecast!==false};
+      return {id:source.id,key:usagePoolKey(source),windows,ignore:{...ignore},capReservesAtForecast:p.capReservesAtForecast!==false};
     });
     if(new Set(pools.map(p=>p.id)).size!==pools.length||new Set(pools.map(p=>p.key)).size!==pools.length)fail('Billing aliases must share one policy pool');
     const routes=raw.routes.map(r=>{
@@ -120,40 +120,85 @@ export const seriesKey=(route,size,window,unit)=>hash([routeKey(route),size,wind
 const HISTORY=8;
 export const MAX_GAP_MS=10*60*1000;
 
+function measuredCost(values) {
+  const sorted=[...values].sort((a,b)=>a-b);
+  return sorted[Math.ceil(sorted.length*0.8)-1]*1.25;
+}
+
+function roundCost(estimate,unit) {
+  const scale=unit==='percent'?100:unit==='credits'?1000000:1;
+  return Math.ceil(estimate*scale)/scale;
+}
+
 export function forecastFor(measurements,route,size,rule,mode='enforce') {
   const configuredForecast=route.costs[rule.id]?.[size];
   const key=seriesKey(route,size,rule.id,rule.unit);
   const values=measurements?.[key]??[];
   if(!values.length)return {forecast:configuredForecast,configuredForecast,forecastSource:'configured',sampleCount:0};
   // Nearest-rank P80 plus a margin. Discrete allowances need whole units.
-  const sorted=[...values].sort((a,b)=>a-b);
-  const raw=sorted[Math.ceil(sorted.length*0.8)-1]*1.25;
+  const raw=measuredCost(values);
   // Early observations may precede billing or include unrelated account use.
   // Retain a quarter of the largest recent charge against delayed billing,
   // bounded by the cold-start floor so one spike cannot raise that floor.
   const floor=mode==='advisory'&&values.length>=3
-    ?Math.min(configuredForecast,sorted.at(-1))/4:configuredForecast/4;
+    ?Math.min(configuredForecast,Math.max(...values))/4:configuredForecast/4;
   const estimate=Math.min(configuredForecast*2,Math.max(floor,raw));
-  const scale=rule.unit==='percent'?100:rule.unit==='credits'?1000000:1;
-  const forecast=Math.ceil(estimate*scale)/scale;
+  const forecast=roundCost(estimate,rule.unit);
   return {forecast,configuredForecast,forecastSource:'measured',sampleCount:values.length};
 }
 
-// Protect the role the reserve is for. If several routes share that
-// window, allow for the largest forecast of the requested size.
-function roleReserve(policy,measurements,pool,rule,role,size,amount) {
-  if(!amount)return 0;
-  const controller=role==='controller';
-  if(controller&&pool.controllerPool===false)return 0;
-  const applicable=policy.routes.filter(r=>r.pool===pool.id&&applies(rule.models,r.model)&&Object.hasOwn(r.costs,rule.id));
-  let protectedRoutes=applicable.filter(r=>r.role===role);
-  if(controller&&!protectedRoutes.length) {
-    if(!pool.controllerPool)return 0;
-    protectedRoutes=applicable.filter(r=>r.role==='worker');
+// Client names are hints for budgeting only. Never use them for ownership,
+// account verification, credentials or permission to launch.
+const caller=new AsyncLocalStorage();
+const clients=new Map([
+    ['codex','codex'],['codex-cli','codex'],['codex-mcp-client','codex'],['codex_desktop','codex'],
+    ['codex_cli_rs','codex'],['codex_app_server','codex'],['codex-app-server','codex'],
+    ['claude','claude'],['claude-code','claude'],['claude code','claude'],
+    ['vibe','vibe'],['mistral-vibe','vibe'],['muse','muse'],['agy','agy'],
+    ['antigravity','agy'],['copilot','copilot'],['github copilot','copilot'],['opencode','opencode']
+]);
+export function withQuotaCaller(name,fn) {
+  const label=typeof name==='string'?name.trim().toLowerCase():'';
+  return caller.run(clients.get(label)??null,fn);
+}
+
+export function shellCaller(env) {
+  const codex=!!(env.CODEX_THREAD_ID||env.CODEX_SESSION_ID);
+  const claude=env.CLAUDECODE==='1'||!!env.CLAUDE_CODE_SESSION_ID;
+  return codex===claude?null:codex?'codex':'claude';
+}
+
+function controllerFor(usage) {
+  const client=caller.getStore();
+  const harness=client===undefined?shellCaller(process.env):client;
+  if(!harness)return null;
+  const matches=(usage.bindings??[]).filter(b=>b.harness===harness);
+  const controllers=matches.filter(b=>b.role==='controller');
+  const bindings=controllers.length?controllers:matches;
+  if(new Set(bindings.map(b=>b.pool)).size!==1)return null;
+  return {harness,pool:bindings[0].pool,models:controllers.map(b=>b.model).filter(Boolean)};
+}
+
+function controllerBudget(policy,measurements,controller,pool,rule,size) {
+  if(!controller||controller.pool!==pool.id||!rule.controller)return 0;
+  const direct=[],proxy=[];
+  for(const r of policy.routes) {
+    if(r.pool!==pool.id||r.cli!==controller.harness||!['controller','worker'].includes(r.role))continue;
+    if(controller.models.length&&!applies(controller.models,r.model))continue;
+    if(!applies(rule.models,r.model)||!Object.hasOwn(r.costs,rule.id))continue;
+    const values=measurements[seriesKey(r,size,rule.id,rule.unit)];
+    if(!values?.length)continue;
+    (r.role==='controller'?direct:proxy).push(measuredCost(values));
   }
-  if(!pool.capReservesAtForecast)return amount;
-  const costs=protectedRoutes.map(r=>forecastFor(measurements,r,size,rule,policy.forecastMode).forecast);
-  return costs.length?Math.min(amount,Math.max(...costs)):0;
+  const estimates=direct.length?direct:proxy;
+  return estimates.length?Math.min(rule.controller,roundCost(Math.max(...estimates),rule.unit)):0;
+}
+
+function reviewBudget(policy,measurements,pool,rule,size) {
+  if(!pool.capReservesAtForecast||!rule.review)return rule.review;
+  const costs=policy.routes.filter(r=>r.pool===pool.id&&r.role==='reviewer'&&applies(rule.models,r.model)&&Object.hasOwn(r.costs,rule.id))
+    .map(r=>forecastFor(measurements,r,size,rule,policy.forecastMode).forecast);
+  return costs.length?Math.min(rule.review,Math.max(...costs)):0;
 }
 
 const MAX_AGE_MS=30*86400000;
@@ -200,6 +245,7 @@ function measurementsFrom(samples) {
 export function evaluateQuota({policy,measurements,usage,leases=[],stateError=null,candidates,role,size,capability,purpose='normal',now=Date.now(),allowUnmanaged=false}) {
   if(!['controller','worker','reviewer'].includes(role)||!['XS','S','M'].includes(size)||!['normal','retry'].includes(purpose)||!ID.test(capability??''))fail('Quota selection needs role, size, capability and normal|retry purpose','bad-quota-selection');
   if(!measurements||typeof measurements!=='object'||Array.isArray(measurements))fail('Quota decision requires a measurements snapshot','bad-quota-selection');
+  const session=controllerFor(usage);
   const advisory=policy.forecastMode==='advisory';
   const routes=candidates.map((candidate,index)=>{
     const r=policy.routes.find(r=>r.role===role&&r.cli===candidate.cli&&r.model===candidate.model);
@@ -231,8 +277,8 @@ export function evaluateQuota({policy,measurements,usage,leases=[],stateError=nu
       const held=holds.reduce((a,h)=>a+h.amount,0),remaining=w.remaining-held;
       const estimate=forecastFor(measurements,r,size,rule,policy.forecastMode),forecast=estimate.forecast;
       if(!finite(forecast)||forecast<=0)return reject(`missing forecast for ${rule.id}`);
-      const controller=roleReserve(policy,measurements,p,rule,'controller',size,rule.controller);
-      const review=role==='reviewer'?0:roleReserve(policy,measurements,p,rule,'reviewer',size,rule.review);
+      const controller=controllerBudget(policy,measurements,session,p,rule,size);
+      const review=role==='reviewer'?0:reviewBudget(policy,measurements,p,rule,size);
       const retry=purpose==='retry'?0:p.capReservesAtForecast?Math.min(rule.retry,forecast):rule.retry;
       const reserve=controller+review+retry;
       let pacingDeficit=null;
@@ -240,7 +286,7 @@ export function evaluateQuota({policy,measurements,usage,leases=[],stateError=nu
         const elapsed=1-Math.min(1,Math.max(0,(Date.parse(w.resetsAt)-now)/(w.durationMinutes*60000)));
         pacingDeficit=elapsed-(1-Math.max(0,Math.min(w.limit,remaining))/w.limit);
       }
-      result.windows.push({id:w.id,unit:w.unit,reportedRemaining:w.remaining,held,remaining,reserve,...estimate,pacingDeficit,resetsAt:w.resetsAt,observedAt:observed.observation.observedAt});
+      result.windows.push({id:w.id,unit:w.unit,reportedRemaining:w.remaining,held,remaining,reserve,controllerReserve:controller,...estimate,pacingDeficit,resetsAt:w.resetsAt,observedAt:observed.observation.observedAt});
       if(remaining<=rule.warn)result.warnings.push(`${p.id}/${w.id}: low subscription headroom; checkpoint controller work`);
       if(remaining<forecast+reserve) {
         const fmt=n=>['tokens','requests','seconds'].includes(w.unit)?String(n)+' '+w.unit:`${Number(n.toPrecision(6))}${w.unit==='percent'?'%':' '+w.unit}`;

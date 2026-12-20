@@ -20,6 +20,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, runCommand } from './cli.mjs';
+import { withQuotaCaller } from './quota.mjs';
 import { OrchError } from './errors.mjs';
 
 const PKG = path.resolve(fileURLToPath(new URL('../package.json', import.meta.url)));
@@ -644,7 +645,7 @@ const ok = (id, result) => ({ jsonrpc: '2.0', id, result });
  * Handle one decoded JSON-RPC message. Returns the response object, or null for a
  * notification / a response to a request we never sent.
  * @param {any} msg
- * @param {{stateRoot:string|null, legacyVersion:string|null}} ctx
+ * @param {{stateRoot:string|null, legacyVersion:string|null,clientName?:string|null}} ctx
  */
 export async function handleMessage(msg, ctx) {
   if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0') {
@@ -669,6 +670,7 @@ export async function handleMessage(msg, ctx) {
       const asked = typeof params.protocolVersion === 'string' ? params.protocolVersion : null;
       const protocolVersion = asked && LEGACY_VERSIONS.includes(asked) ? asked : LEGACY_VERSIONS[0];
       ctx.legacyVersion = protocolVersion;
+      ctx.clientName = typeof params.clientInfo?.name === 'string' ? params.clientInfo.name : null;
       return ok(id, { protocolVersion, capabilities, serverInfo: SERVER_INFO, instructions: INSTRUCTIONS });
     }
     case 'server/discover':
@@ -690,7 +692,8 @@ export async function handleMessage(msg, ctx) {
       if (typeof name !== 'string' || !Object.hasOwn(TOOLS, name)) return err(id, -32602, `Unknown tool: ${name}`);
       const args = params.arguments == null ? {} : params.arguments;
       if (typeof args !== 'object' || Array.isArray(args)) return err(id, -32602, 'arguments must be an object');
-      const result = await callTool(name, args, { stateRoot: ctx.stateRoot });
+      const client = modern ? meta['io.modelcontextprotocol/clientInfo']?.name : ctx.clientName;
+      const result = await withQuotaCaller(client, () => callTool(name, args, { stateRoot: ctx.stateRoot }));
       return ok(id, complete(result));
     }
     default:

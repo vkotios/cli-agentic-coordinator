@@ -12,7 +12,7 @@ import {cmdReview} from '../src/review.mjs';
 import {makeCase,orch,waitFor,waitForStatus} from './helpers.mjs';
 import {makeRepo,craftFinishedRun} from './wf-helpers.mjs';
 import {loadConfig} from '../src/config.mjs';
-import {callTool} from '../src/mcp.mjs';
+import {callTool,handleMessage} from '../src/mcp.mjs';
 import {cmdRun} from '../src/commands.mjs';
 import {cmdPick} from '../src/ledger.mjs';
 /** @type {any} */
@@ -47,7 +47,7 @@ test('refusal names each route and distinguishes qualification, telemetry and ca
   const p=policy(),u=usage([8.71,80]);
   p.routes=p.routes.filter(r=>r.binding!=='breviewer');
   const d=decide({policy:p,usage:u,role:'reviewer'});
-  assert.match(d.reason,/codex\/a-model: a\/session: 8.71% available after 0% held, need 20% \(10% forecast \+ 10% protected reserves\)/);
+  assert.match(d.reason,/codex\/a-model: a\/session: 8.71% available after 0% held, need 15% \(10% forecast \+ 5% protected reserves\)/);
   assert.match(d.reason,/vibe\/b-model: no registered reviewer route for coding/);
   u.pools[1].observation.windows[0].remaining=null;
   assert.match(decide({usage:u}).reason,/b\/session: quota unreadable/);
@@ -60,7 +60,7 @@ test('forecast cap applies independently per pool, route and protected reserve',
   const p=quota.validateQuotaPolicy(raw,rawUsage,process.cwd());
   const d=decide({policy:p,usage:usage([4,4]),role:'reviewer',size:'XS'});
   assert.equal(d.pick.cli,'vibe');
-  assert.deepEqual(d.routes.map(r=>r.windows[0].reserve),[10,2]);
+  assert.deepEqual(d.routes.map(r=>r.windows[0].reserve),[5,2]);
   assert.equal(decide({policy:p,usage:usage([4,3.99]),role:'reviewer',size:'XS'}).pick,null);
   const capped=purpose=>decide({policy:p,purpose,size:'XS'}).routes[1].windows[0].reserve;
   assert.equal(capped('normal'),7);
@@ -74,12 +74,12 @@ test('review family preference and existing candidate order break pacing ties',(
   assert.equal(decide({usage:usage(),candidates:[{...candidates[0],same_family:true},candidates[1]]}).pick.cli,'vibe');
 });
 test('low capacity warns and chooses an available equally capable pool; otherwise defers',()=>{
-  const d=decide({usage:usage([25,80])});
+  const d=decide({usage:usage([24,80])});
   assert.equal(d.pick.cli,'vibe');assert.ok(d.routes[0].warnings.length);
-  assert.equal(decide({usage:usage([25,25])}).pick,null);
+  assert.equal(decide({usage:usage([24,24])}).pick,null);
 });
 test('controller, review and retry reserves differ by role and purpose',()=>{
-  const u=usage([26,26]);
+  const u=usage([21,21]);
   assert.equal(decide({usage:u}).pick,null);
   assert.ok(decide({usage:u,role:'reviewer'}).pick);
   assert.ok(decide({usage:u,purpose:'retry'}).pick);
@@ -189,7 +189,7 @@ test('owned quota fixture resolves a temporary-directory alias before protected 
   const s=setup(t,80,alias);assert.equal(s.root,fs.realpathSync.native(s.root));await reserve(s,'canonical-fixture');assert.equal(quota.readQuotaState(s.policy).leases.length,1);
 });
 test('durable holds serialize same-pool launches across controllers and allow a different subscription',async t=>{
-  const s=setup(t,35);
+  const s=setup(t,34);
   await reserve(s,'first');
   await assert.rejects(reserve(s,'second'),{code:'quota-deferred'});
   await quota.withQuotaAdmission({args:s.args,cfg:loadConfig(path.join(s.root,'other-controller')),cli:'vibe',model:'b-model',role:'implement',id:'other'},async()=>{});
@@ -202,7 +202,7 @@ test('overlapping jobs in one pool invalidate both measurement baselines',async 
   assert.ok(quota.readQuotaState(s.policy).leases.every(l=>!l.baseline));
 });
 test('two child processes cannot both reserve the final usable job allowance',async t=>{
-  const s=setup(t,35);await quota.quotaSnapshot({policyFile:s.policyFile,refresh:true});
+  const s=setup(t,34);await quota.quotaSnapshot({policyFile:s.policyFile,refresh:true});
   const child=id=>new Promise((resolve,reject)=>{
     const p=spawn(process.execPath,[path.resolve('test/fixtures/quota-contender.mjs'),s.policyFile,path.join(s.root,id),id],{windowsHide:true,shell:false,stdio:['ignore','pipe','pipe']});
     let out='',err='';p.stdout.on('data',d=>out+=d);p.stderr.on('data',d=>err+=d);p.on('error',reject);p.on('close',code=>resolve({code,out,err}));
@@ -485,7 +485,7 @@ test('quota-deferred reviewer preserves its decision and never creates a review 
   const repo=path.join(c.base,'repo'),head=makeRepo(repo,{'a.txt':'fixture\n'});
   const impl=craftFinishedRun(c.stateRoot,{dir:repo,baseline:head,allow:['a.txt'],extra:{model_requested:'b-model',model_canonical:'b-model',size:'S'}});
   const result=await orch(['review','--run',impl,'--ref',head,'--reviewer','fake','--model','a-model','--prompt',c.handoffPath,'--by','codex','--review-root',path.join(c.base,'reviews'),'--no-window','--quota-policy',s.policyFile,'--capability','coding','--size','S','--json'],c.env);
-  assert.ok(result.stdout,result.stderr);const r=JSON.parse(result.stdout);assert.equal(r.run_id,null);assert.match(r.launch_error,/deferred: fake\/a-model: .*need 20%/);assert.equal(r.worktree_removed,true);assert.ok(!fs.existsSync(r.worktree));
+  assert.ok(result.stdout,result.stderr);const r=JSON.parse(result.stdout);assert.equal(r.run_id,null);assert.match(r.launch_error,/deferred: fake\/a-model: .*need 15%/);assert.equal(r.worktree_removed,true);assert.ok(!fs.existsSync(r.worktree));
   assert.equal(r.containment,'clean');assert.equal(r.worktree_created,false);assert.ok(!fs.existsSync(path.dirname(r.worktree)));
   assert.equal(r.evidence.source_check,'quota refused before launch');
   const file=path.join(c.stateRoot,'reviews',r.id+'.json');
@@ -663,7 +663,7 @@ test('discrete refusal amounts are exact above six digits',()=>{
   p.pools[0].windows[0].unit='tokens';
   p.routes.find(r=>r.binding==='aworker').costs.session.S=1234567;
   Object.assign(u.pools[0].observation.windows[0],{unit:'tokens',remaining:1234566,limit:2000000});
-  assert.match(decide({policy:p,usage:u}).routes[0].reasons[0],/1234566 tokens available.*need 1234587 tokens/);
+  assert.match(decide({policy:p,usage:u}).routes[0].reasons[0],/1234566 tokens available.*need 1234582 tokens/);
 });
 
 test('quota warns about retained holds after account rotation and prolonged missing evidence',async t=>{
@@ -713,8 +713,8 @@ test('controller, review and retry caps apply to configured and learned forecast
   const measurements=Object.fromEntries(p.routes.map(r=>[quota.seriesKey(r,'S','session','percent'),[0.4]]));
   for(const [role,protectedCount] of [['reviewer',2],['worker',3]]) {
     for(const [forecast,history] of [[1,{}],[0.5,measurements]]) {
-      const available=Number(forecast)*(Number(protectedCount)+1);
-      const check=left=>decide({policy:p,role,measurements:history,usage:usage([left,0])});
+      const available=Number(forecast)*(Number(protectedCount)+(history===measurements?1:0));
+      const check=left=>quota.withQuotaCaller('codex',()=>decide({policy:p,role,measurements:history,usage:usage([left,0])}));
       assert.equal(check(available).pick.cli,'codex');
       assert.equal(check(available-0.01).pick,null);
     }
@@ -788,24 +788,23 @@ test('a cheap worker cannot reduce protection for a larger controller or reviewe
   raw.routes.find(r=>r.binding==='aworker').costs.session.S=1;
   raw.routes.find(r=>r.binding==='acontroller').costs.session.S=4;
   const p=quota.validateQuotaPolicy(raw,rawUsage,process.cwd());
-  assert.equal(decide({policy:p}).routes[0].windows[0].reserve,15);
-  p.routes=p.routes.filter(r=>r.role!=='controller');
-  assert.equal(decide({policy:p}).routes[0].windows[0].reserve,11);
+  const route=p.routes.find(r=>r.binding==='acontroller');
+  const measurements={[quota.seriesKey(route,'S','session','percent')]:[3.2]};
+  const reserve=()=>decide({policy:p,measurements}).routes[0].windows[0].reserve;
+  assert.equal(quota.withQuotaCaller('codex',reserve),15);
+  assert.equal(quota.withQuotaCaller('vibe',reserve),11);
+  assert.equal(quota.withQuotaCaller(null,reserve),11);
 });
 
-test('default forecasts allow positive balances and reserve only for registered controllers',()=>{
+test('default forecasts allow positive balances without an unmeasured controller reserve',()=>{
   const raw=rawPolicy();
   Reflect.deleteProperty(raw,'forecastMode');
   for(const pool of raw.pools)Reflect.deleteProperty(pool,'capReservesAtForecast');
-  raw.routes=raw.routes.filter(r=>r.binding!=='acontroller');
   for(const r of raw.routes)r.costs.session.S=1;
-  const check=()=>decide({policy:quota.validateQuotaPolicy(raw,rawUsage,process.cwd()),usage:usage([0.1,0.1]),role:'reviewer'});
-  const d=check();
+  const d=decide({policy:quota.validateQuotaPolicy(raw,rawUsage,process.cwd()),usage:usage([0.1,0.1]),role:'reviewer'});
   assert.equal(d.forecastMode,'advisory');
   assert.equal(d.pick.cli,'codex');
-  assert.deepEqual(d.routes.map(r=>r.windows[0].reserve),[1,2]);
-  Object.assign(raw.pools[0],{controllerPool:true});
-  assert.equal(check().routes[0].windows[0].reserve,2);
+  assert.deepEqual(d.routes.map(r=>r.windows[0].reserve),[1,1]);
   const r=policy().routes[0],key=quota.seriesKey(r,'S','session','percent');
   const f=values=>quota.forecastFor({[key]:values},r,'S',{id:'session',unit:'percent'},'advisory');
   assert.equal(f([8,0.01,0.01,0.01,0.01]).forecast,2);
@@ -814,7 +813,7 @@ test('default forecasts allow positive balances and reserve only for registered 
 });
 
 test('risk compares fractions in the tightest window, independent of absolute deficit',()=>{
-  const p=policy(),u=usage([15,60]);
+  const p=policy(),u=usage([12.5,57]);
   p.forecastMode='advisory';
   for(const pool of p.pools)pool.windows.push({...pool.windows[0],id:'week'});
   for(const route of p.routes)route.costs.week=route.costs.session;
@@ -927,4 +926,48 @@ test('outer preflight can fail before the nested one without losing the original
   release();
   await assert.rejects(last,/last/);
   assert.equal(quota.readQuotaState(s.policy).leases[0].baseline.windows.session.remaining,99);
+});
+
+test('shell detection ignores unsupported and conflicting session markers',()=>{
+  assert.equal(quota.shellCaller({CODEX_THREAD_ID:'session'}),'codex');
+  assert.equal(quota.shellCaller({CLAUDECODE:'1'}),'claude');
+  assert.equal(quota.shellCaller({CLAUDECODE:'1',CODEX_SESSION_ID:'session'}),null);
+  assert.equal(quota.shellCaller({USER:'codex'}),null);
+});
+
+test('controller reserve needs an unambiguous binding and matching measured usage',()=>{
+  const p=policy(),u=structuredClone(usage());
+  const worker=p.routes.find(r=>r.binding==='aworker');
+  const measurements={[quota.seriesKey(worker,'S','session','percent')]:[0.4]};
+  const amounts=(name,size='S')=>quota.withQuotaCaller(name,()=>decide({policy:p,usage:u,measurements,size}).routes.map(r=>r.windows[0].controllerReserve));
+  assert.deepEqual(amounts('codex'),[0.5,0]);
+  assert.deepEqual(amounts('codex','M'),[0,0]);
+  assert.deepEqual(amounts('unknown'),[0,0]);
+  assert.deepEqual(amounts('vibe'),[0,0]);
+  u.bindings.push({...u.bindings[0],pool:'b'});
+  assert.deepEqual(amounts('codex'),[0,0]);
+  u.bindings=u.bindings.filter(b=>b.role!=='controller');
+  assert.deepEqual(amounts('codex'),[0.5,0]);
+  u.bindings.push({...rawUsage.bindings[0],model:'different'});
+  assert.deepEqual(amounts('codex'),[0,0]);
+});
+
+test('concurrent MCP requests use their own client identity and share one quota contract',async t=>{
+  const {s,state,u}=await completedRun(t);
+  const settled=quota.reconcileQuota(s.policy,state,u);
+  fs.writeFileSync(path.join(s.policy.stateRoot,'quota','reservations.json'),JSON.stringify(settled));
+  const roster=path.join(s.root,'roster.json');
+  fs.writeFileSync(roster,JSON.stringify({models:[{cli:'codex',model:'a-model',lane:'cloud',workloads:['implement'],family:'a'}]}));
+  const ctx={stateRoot:s.runRoot,legacyVersion:null};
+  await handleMessage({jsonrpc:'2.0',id:1,method:'initialize',params:{clientInfo:{name:'codex-mcp-client'}}},ctx);
+  const pick=async name=>{
+    const meta=name===null?{}:{_meta:{'io.modelcontextprotocol/protocolVersion':'2026-07-28','io.modelcontextprotocol/clientInfo':{name}}};
+    const reply=await handleMessage({jsonrpc:'2.0',id:2,method:'tools/call',params:{...meta,name:'pick',arguments:{...s.args,roster,workload:'implement'}}},ctx);
+    return reply.result.structuredContent.output.quota.routes[0].windows[0].controllerReserve;
+  };
+  assert.deepEqual(await Promise.all([pick(null),pick('vibe'),pick('codex'),pick('other')]),[0.63,0,0.63,0]);
+  const first=await quota.withQuotaCaller('codex',()=>reserve(s,'first',async q=>q));
+  const second=await quota.withQuotaCaller('vibe',()=>reserve(s,'second',async q=>q));
+  assert.equal(first.windows[0].controllerReserve,0.63);
+  assert.equal(second.windows[0].controllerReserve,0);
 });

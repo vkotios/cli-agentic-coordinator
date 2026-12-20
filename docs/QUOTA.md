@@ -98,19 +98,27 @@ Controller reserve remains protected for child launches. All numbers are native-
 change real consumption. Configured costs supply initial forecasts for each route.
 Holds may temporarily double-count consumption already reported for an active run.
 
-A controller reserve applies only where a controller route covers the window
-or the pool explicitly declares `"controllerPool": true`. In the latter case,
-when a controller has no model-specific route, orch estimates its cost from
-worker routes on that window. A generic usage binding alone does not activate
-the reserve. Set `"controllerPool": false` to disable it.
+Orch infers the controller from the MCP client name or, for direct CLI calls,
+Codex or Claude session markers. No controller setting is required. Existing
+usage bindings must identify one pool for the caller. Controller bindings take
+precedence when present. An unknown caller, ambiguous account or missing
+measurement gives a zero controller reserve. The caller name never grants
+permissions or verifies a billing account.
 
-By default each role reserve is limited to the largest forecast among its
-routes for the requested size and applicable window, across capabilities.
+Each decision window reports `controllerReserve` separately. Orch uses the
+largest matching measured 80th percentile plus 25%, up to the window's
+`controller` amount. When controller usage is unavailable, measured worker
+usage for the same harness, pool, size and window serves as a proxy. Model
+restrictions still apply. This estimate belongs to the current request and
+never changes the shared pool contract.
+
+By default the review reserve is limited to the largest reviewer forecast
+for the requested size and applicable window, across capabilities.
 Retry uses the selected job's forecast. For example, a review forecast of
 1% uses no review reserve. With a 4% controller forecast and 5% configured
 controller and retry allowances, the total is 6% (1% job + 4% controller
 + 1% retry). Explicit `"capReservesAtForecast": false` retains fixed amounts
-for protected roles. All clients sharing a pool should load the same policy and code.
+for review and retry reserves. All clients sharing a pool should load the same policy and code.
 
 ### Automatic forecasts
 
