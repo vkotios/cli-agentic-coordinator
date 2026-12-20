@@ -16,10 +16,11 @@ function safeJson(file) {
   if(!s.isFile() || s.isSymbolicLink() || s.nlink!==1 || s.size>65536) throw new Error('unsafe file');
   return JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
 }
+export const usagePoolKey=pool=>hash([pool.provider,pool.collector.accountFingerprint,pool.collector.kind==='codexbar'?null:pool.workspace]);
 function cachePaths(stateRoot,pool) {
   const dir=path.join(stateRoot,'usage');
   if(fs.existsSync(dir)) {const s=fs.lstatSync(dir);if(!s.isDirectory() || s.isSymbolicLink()) throw new OrchError('Usage cache directory must be an ordinary directory','usage-cache-unsafe');}
-  const key=hash([pool.provider,pool.collector.accountFingerprint,pool.collector.kind==='codexbar'?null:pool.workspace]);
+  const key=usagePoolKey(pool);
   return {dir,file:path.join(dir,key+'.json'),lock:path.join(dir,key+'.lock')};
 }
 /** @returns {any} */
@@ -88,8 +89,8 @@ async function onePool(stateRoot,pool,config,refresh,now,clock) {
   }
 }
 
-/** @param {{stateRoot:string,configFile?:string,refresh?:boolean,pool?:string,role?:string,now?:number}} options */
-export async function getUsage({stateRoot,configFile,refresh=false,pool:poolId,role,now}) {
+/** @param {{stateRoot:string,configFile?:string,refresh?:boolean,pool?:string,expectedPoolKey?:string,expectedPoolKeys?:Record<string,string>,role?:string,now?:number}} options */
+export async function getUsage({stateRoot,configFile,refresh=false,pool:poolId,expectedPoolKey,expectedPoolKeys,role,now}) {
   const started=performance.now();
   const wallClock=now===undefined;
   now??=Date.now();
@@ -109,6 +110,12 @@ export async function getUsage({stateRoot,configFile,refresh=false,pool:poolId,r
   if(poolId && !config.pools.some(p=>p.id===poolId)) throw new OrchError('Unknown configured usage pool','bad-usage-selection');
   const bindings=config.bindings.filter(b=>(!role || b.role===role) && (!poolId || b.pool===poolId));
   const pools=config.pools.filter(p=>(!poolId || p.id===poolId) && (!role || bindings.some(b=>b.pool===p.id)));
+  if(expectedPoolKey&&(pools.length!==1||usagePoolKey(pools[0])!==expectedPoolKey))throw new OrchError('Subscription account changed during run','bad-usage-selection');
+  // Validate the whole selection before starting any collector.
+  for(const [id,key] of Object.entries(expectedPoolKeys??{})) {
+    const selected=pools.find(p=>p.id===id);
+    if(!selected||usagePoolKey(selected)!==key)throw new OrchError('Subscription account changed during run','bad-usage-selection');
+  }
   const results=Array(pools.length);
   let next=0;
   // At most two waves of four 30-second helpers; MCP bounds the whole call at 90 seconds.

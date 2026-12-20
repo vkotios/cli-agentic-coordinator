@@ -28,7 +28,7 @@ Carry its exact `profile` and launch selectors to `run`/`review`; launch still r
 own task, availability, independence, permissions and atomic quota admission.
 
 Only normally qualified task-fit profiles can enter the adviser shortlist. It preserves
-the best reviewer-family tier, quota eligibility and reset-cycle pacing tier, owner
+the best reviewer-family tier, quota eligibility, forecast risk and reset-cycle pacing tier, owner
 cost/latency preference, and least-recorded-use exploration tier. It cannot introduce models,
 lower requirements, restore exhausted subscriptions, grant permissions, change accounts or
 transfer a running controller. C0, qualification trials, unavailable/deferred decisions and

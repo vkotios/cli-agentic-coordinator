@@ -517,6 +517,9 @@ async function runLocked(args, io, opts) {
     io.log(`  cli=${cliName} lane=${laneName} model=${model} dir=${dir}`);
     io.log(`  record ${P.record}`);
     io.log(`  keeper pid ${keeper.pid}${spawned.monitor_pid ? ` monitor pid ${spawned.monitor_pid}` : ' (no monitor)'}`);
+    if (out.quota?.forecastMode === 'advisory') {
+      for (const warning of out.quota.warnings) io.log('  WARNING: ' + warning);
+    }
     if (out.monitor_error) io.log(`  WARNING: ${out.monitor_error}`);
   }
   return { ...out, exitCode: 0 };

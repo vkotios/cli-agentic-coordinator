@@ -251,8 +251,8 @@ Notes:
 ## Subscription usage
 
 Optional [quota policy](docs/QUOTA.md) adds equal-capability reset-aware allocation and
-atomic forecast holds for new launches. `orch quota --refresh --json` shows shared headroom
-and controller warnings. Unknown capacity defers assignments; running jobs continue.
+advisory forecasts learned from measured usage. `orch quota --refresh --json` shows shared headroom
+and controller warnings. Missing quota readings defer assignments. Missing cost history allows a first run.
 See [the policy example](quota.config.example.json). Collector installation alone does not enable it.
 Optional [task-fit routing](docs/ROUTING.md) filters exact execution profiles by complexity,
 review risk, context/tools and qualification before quota allocation. It requires a typed task
