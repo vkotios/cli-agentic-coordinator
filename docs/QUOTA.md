@@ -77,7 +77,7 @@ to spend unused quota.
 
 ### Forecast enforcement
 
-The top-level quota policy setting `"forecastMode": "advisory"` allows a
+The default top-level setting `"forecastMode": "advisory"` allows a
 qualified subscription route when every applicable window reports a fresh,
 positive balance. Estimated holds, reserves and job costs can trigger a
 warning even when they exceed that balance. They cannot veto the launch.
@@ -90,7 +90,7 @@ prefers the smallest fractional shortfall in the tightest window. Pacing
 and rotation break ties. A direct launch stays on the requested route.
 A provider can still stop a running job when the balance runs out.
 
-The default `"forecastMode": "enforce"` requires the estimate to fit.
+Set `"forecastMode": "enforce"` explicitly to require the estimate to fit.
 Normal work leaves controller, review and retry reserves. Reviews can use review
 reserve; `--quota-purpose retry` lets an explicitly authorized retry use retry reserve.
 Controller reserve remains protected for child launches. All numbers are native-unit
@@ -98,13 +98,19 @@ Controller reserve remains protected for child launches. All numbers are native-
 change real consumption. Configured costs supply initial forecasts for each route.
 Holds may temporarily double-count consumption already reported for an active run.
 
-Set `controller` to zero on windows where no controller needs protection.
-With `capReservesAtForecast: true`, each controller or review reserve is capped
-at the largest forecast for that role, size and window. Without such a route
-the fixed reserve remains. The retry reserve uses the selected job's forecast.
-For example, a 1% review, 4% controller forecast and 5% fixed controller and retry
-reserves give an estimated total of 6% (1% + 4% + 1%). The default keeps fixed
-reserves. All clients sharing the pool should load the same policy and code.
+A controller reserve applies only where a controller route covers the window
+or the pool explicitly declares `"controllerPool": true`. In the latter case,
+when a controller has no model-specific route, orch estimates its cost from
+worker routes on that window. A generic usage binding alone does not activate
+the reserve. Set `"controllerPool": false` to disable it.
+
+By default each role reserve is limited to the largest forecast among its
+routes for the requested size and applicable window, across capabilities.
+Retry uses the selected job's forecast. For example, a review forecast of
+1% uses no review reserve. With a 4% controller forecast and 5% configured
+controller and retry allowances, the total is 6% (1% job + 4% controller
++ 1% retry). Explicit `"capReservesAtForecast": false` retains fixed amounts
+for protected roles. All clients sharing a pool should load the same policy and code.
 
 ### Automatic forecasts
 
@@ -131,7 +137,7 @@ excludes measurements collected before harness and capability were recorded.
 
 Orch takes the 80th percentile (nearest rank) of the last eight positive decreases
 and adds 25%. Enforced forecasts stay at least one quarter of the configured
-cost. Advisory forecasts can fall below that floor after three samples. The upper bound is twice the configured
+cost. After three positive observations, advisory mode uses a quarter of the largest recent charge as its floor, capped at a quarter of the configured cost. The upper bound is twice the configured
 forecast. Orch then rounds up to 0.01 percentage points, 0.000001 credits or one
 whole count or second. With a 10% configured forecast, a first decrease of
 0.5 points gives 2.5%. Three such observations give 0.63% in advisory mode.
@@ -145,7 +151,7 @@ run can release its hold but lacks model verification. The starting reading
 must be within ten minutes before launch and the ending reading within ten minutes
 after completion. Separate runs need a reading between them. If a cooldown
 leaves two jobs sharing the same interval, orch skips both samples because
-it cannot split the account charge reliably.
+it cannot split the account charge reliably. Only shared windows lose their samples. Disjoint windows keep learning independently.
 Changes in reset time or increases in remaining allowance invalidate that window.
 Where both reset times are absent, resets may go undetected. Other account use
 and reporting delays can affect measurements. An unchanged reading never makes
@@ -160,7 +166,7 @@ explains every exclusion, window, forecast, reserve, hold and warning; if a qual
 alternative is usable, it proposes it. If none is usable, defer new launches. `run` and
 `review` recheck the chosen route and reserve it atomically before adapter preflight or
 keeper start. A direct refusal reports `quota-deferred` and directs the controller to
-`pick`; it never silently changes the harness/model of an existing handoff. Running jobs
+`pick`; it never silently changes the harness/model of an existing handoff. Reviews check quota before creating a worktree and repeat admission at launch. Running jobs
 continue. Billing modes, overages, API fallback and controller claims are unchanged.
 
 Reservations live in `quota/reservations.json` below the shared store, bounded to 256
@@ -168,7 +174,7 @@ holds and 256 KiB. A shared operation lock serializes admission across processes
 provider refresh happens before that lock. Forecasts remain held across crashes,
 uncertain launches, resets and policy changes.
 All controllers must agree on each pool's window, model scope and protected-reserve
-contract. A differing contract defers that pool while earlier holds remain; changing
+contract, including mode, route identity and per-size forecasts. A differing contract defers that pool while earlier holds remain; changing
 an ignore rule cannot hide a peer controller's unfinished consumption.
 On a definite pre-keeper failure, orch waits up to 20 seconds for the admission
 lock to release its own hold. If cleanup fails, the hold stays visible. Otherwise release requires keeper completion/closed-stream
@@ -177,13 +183,11 @@ observed after completion. A terminal status alone is insufficient. Compact run 
 retains the quota decision and forecast provenance.
 
 A verified ending reading remains usable after the collector goes stale.
-The quota report warns about holds older than 24 hours and holds with an account
-no longer in the policy. Age alone cannot prove the worker stopped. For a rotated
-account, restore the original binding if available and refresh. If completion
-evidence is missing, inspect the run, keeper and provider activity first.
-Before manual repair, stop new admissions across shared clients, back up the
-reservation file, remove only the verified inactive reservation and check the
-remaining holds with `orch quota --json`. Keep uncertain reservations.
+The quota report flags failed automatic checks and account changes.
+When evidence is unavailable, the next admission or refresh expires a hold
+24 hours after it was created. This removes only an estimate, even if the
+worker is still running. It never changes worker status or records a sample.
+Cached reports do not mutate the store. Use `orch quota --refresh` to reconcile.
 
 Corrupt, linked, oversized or incompatible state defers admission instead of discarding
 holds. An interrupted lock is never automatically taken over. Inspect the recorded run,

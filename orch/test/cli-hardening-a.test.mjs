@@ -66,7 +66,7 @@ test('metered subscription beats ordinary unmanaged even when the unmanaged cand
     { cli: 'opencode', model: 'local-model', same_family: false },
     { cli: 'codex', model: 'a-model', same_family: false },
   ];
-  const d = evaluateQuota({
+  const d = evaluateQuota({measurements:{},
     policy: p, usage: usage(), leases: [], candidates, role: 'worker', size: 'S',
     capability: 'coding', purpose: 'normal', now, allowUnmanaged: true,
   });
@@ -81,7 +81,7 @@ test('ordinary local fallback wins only when preferred-family metered routes are
   p.localRoutes = [{ cli: 'opencode', model: 'local-model', role: 'worker', capability: 'coding' }];
   const u = usage();
   u.pools.forEach((pool) => { pool.error = { code: 'collector-exit' }; });
-  const d = evaluateQuota({
+  const d = evaluateQuota({measurements:{},
     policy: p, usage: u, leases: [],
     candidates: [{ cli: 'codex', model: 'a-model', same_family: false }, { cli: 'opencode', model: 'local-model', same_family: false }],
     role: 'worker', size: 'S', capability: 'coding', purpose: 'normal', now,

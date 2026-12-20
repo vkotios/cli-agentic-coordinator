@@ -359,7 +359,7 @@ export function computePick({ roster, rows, workload, size, implementerModels = 
     cands.push({ entry: m, idx, canonical: c, runs: mine.length, failures, family: fam, sameFamily: workload === 'review' && implFam.has(fam) });
   });
   cands.sort((a, b) => (a.sameFamily === b.sameFamily ? 0 : a.sameFamily ? 1 : -1) || a.runs - b.runs || a.idx - b.idx);
-  if (!cands.length) return { pick: null, reason: `no suited model for ${workload} ${size}`, excluded, candidates: [] };
+  if (!cands.length) return { pick: null, reason: `no suited model for ${workload} ${size}: ` + (excluded.map(e=>e.model+' '+e.why).join(' | ')||'no roster entries'), excluded, candidates: [] };
   const best = cands[0];
   const parts = [`${best.runs} recorded ${workload} run${best.runs === 1 ? '' : 's'} (fewest among ${cands.length} suited)`];
   if (workload === 'review' && implCanon.size) parts.push(best.sameFamily ? `SAME family as the implementer (${best.family}) - no other family available` : `family ${best.family} differs from the implementer's`);

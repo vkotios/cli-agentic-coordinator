@@ -4,30 +4,32 @@ import { parseCompletionRequest } from './usage-completion-request.mjs';
 import { pathToFileURL } from 'node:url';
 import { loadConfig } from './config.mjs';
 import { readProcessTable, verifyIdentity } from './procs.mjs';
-import { loadQuotaPolicy, readQuotaState, reconcileCachedQuota, MAX_GAP_MS, VERIFY_GRACE_MS } from './quota.mjs';
+import { loadQuotaPolicy, readQuotaState, reconcileCachedQuota, MAX_GAP_MS, VERIFY_GRACE_MS, HOLD_TIMEOUT_MS, completionTime, markHelperFailed } from './quota.mjs';
 import { keeperFacts, paths, readRun, TERMINAL } from './store.mjs';
 import { getUsage } from './usage.mjs';
 import { readTailLines, sleep } from './util.mjs';
 
 export async function waitForCompletion(lease,request,pending,{clock=Date.now,pause=sleep,processTable=readProcessTable,identity=verifyIdentity}={}) {
   const {id,keeperPid:pid,keeperCreatedAt:birth,createdAt}=request;
-  const expires=Date.parse(createdAt)+24*3600000;
+  const expires=Date.parse(createdAt)+HOLD_TIMEOUT_MS;
   const run=paths(loadConfig(lease.runRoot),id);
   const evidence=()=>keeperFacts(readTailLines(run.keeper,32768));
   let checkAt=clock()+60000;
   while(clock()<expires) {
     try {
       const facts=evidence();
-      if(facts.keeperExit) {
-        if(!facts.workerExit||facts.streamsClosed!=='streams-closed'||facts.keeperExit.write_failures!==0)return;
-        return Date.parse(facts.keeperExit.at);
+      if(facts.keeperExit||facts.blocked) {
+        const at=completionTime(facts);
+        return Number.isFinite(at)?at:undefined;
       }
+    } catch { /* Still check the lease and keeper identity below. */ }
+    try {
       if(clock()>=checkAt) {
         if(!pending())return;
         const table=await processTable({pids:[pid]});
         const {verdict}=identity(pid,birth??null,table);
         if(['gone','mismatch'].includes(verdict)) {
-          if(evidence().keeperExit)continue;
+          try {if(evidence().keeperExit)continue;} catch { /* keeper gone */ }
           return;
         }
         checkAt=clock()+60000;
@@ -42,7 +44,8 @@ export async function waitForCompletion(lease,request,pending,{clock=Date.now,pa
 export async function collectUntil({completed,pending,read,reconcile,clock=Date.now,pause=sleep}) {
   const deadline=completed+MAX_GAP_MS;
   let backoff=1000;
-  while(clock()<deadline) {
+  for(;;) {
+    const finalAttempt=clock()>=deadline;
     let delay=backoff;
     try {
       const lease=pending();
@@ -62,8 +65,8 @@ export async function collectUntil({completed,pending,read,reconcile,clock=Date.
     } catch(e) {
       if(!['resource-locked','usage-cache-unwritable','quota-state-unsafe','EBUSY','EPERM','EACCES'].includes(e.code))throw e;
     }
-    if(clock()+delay>=deadline)return;
-    await pause(delay);
+    if(finalAttempt)return;
+    await pause(Math.max(0,Math.min(delay,deadline-clock())));
     backoff=Math.min(15000,backoff*2);
   }
 }
@@ -79,26 +82,30 @@ async function main(request) {
   if(!lease)return;
   const pool=policy.pools.find(p=>p.key===lease.poolKey)?.id;
   if(!pool)return;
-  const completed=await waitForCompletion(lease,request,pending);
-  if(!Number.isFinite(completed))return;
-  const options={stateRoot:policy.stateRoot,configFile:policy.usageConfig,pool,expectedPoolKey:lease.poolKey};
-  await collectUntil({completed,pending,
-    read:async()=>(await getUsage({...options,refresh:true})).pools[0],
-    reconcile:async()=>{
-      // Freeze the account reading before waiting for model evidence. A slow
-      // monitor must not widen the interval charged to this job.
-      await reconcileCachedQuota(policy,pool);
-      if(!request.monitored||!pending()?.ending)return;
-      const cfg=loadConfig(lease.runRoot);
-      while(Date.now()<completed+VERIFY_GRACE_MS) {
-        try {
-          if(!pending())return;
-          if(TERMINAL.has(readRun(cfg,id)?.status))break;
-        } catch { /* Retry while the verification grace period remains. */ }
-        await sleep(1000);
-      }
-      await reconcileCachedQuota(policy,pool);
-    }});
+  try {
+    const completed=await waitForCompletion(lease,request,pending);
+    if(!Number.isFinite(completed))return;
+    const options={stateRoot:policy.stateRoot,configFile:policy.usageConfig,pool,expectedPoolKey:lease.poolKey};
+    await collectUntil({completed,pending,
+      read:async()=>(await getUsage({...options,refresh:true})).pools[0],
+      reconcile:async()=>{
+        // Freeze the account reading before waiting for model evidence. A slow
+        // monitor must not widen the interval charged to this job.
+        await reconcileCachedQuota(policy,pool);
+        if(!request.monitored||!pending()?.ending)return;
+        const cfg=loadConfig(lease.runRoot);
+        while(Date.now()<completed+VERIFY_GRACE_MS) {
+          try {
+            if(!pending())return;
+            if(TERMINAL.has(readRun(cfg,id)?.status))break;
+          } catch { /* Retry while the verification grace period remains. */ }
+          await sleep(1000);
+        }
+        await reconcileCachedQuota(policy,pool);
+      }});
+  } finally {
+    if(pending())await markHelperFailed(policy,lease);
+  }
 }
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {

@@ -30,7 +30,7 @@ import crypto from 'node:crypto';
 import { readEvidence, listReviewEvidence } from './archive.mjs';
 import { beginReviewMetadata, confirmReviewMetadata } from './metadata.mjs';
 import { OrchError } from './errors.mjs';
-import { assertCapabilityOption } from './quota.mjs';
+import { assertCapabilityOption, withQuotaAdmission } from './quota.mjs';
 import { reconcileUnstarted, effectiveReviewRunId, withReviewLocks, sessionKey } from './resume.mjs';
 import { loadConfig, setting, localAppData } from './config.mjs';
 import { nowIso, writeJsonAtomic, readTailLines, sleep, newRunId } from './util.mjs';
@@ -313,8 +313,6 @@ async function reviewLocked(args, io, cfg, opts, implId, directoryReview = null)
   const reviewId = `rv-${newRunId()}`;
   const wt = path.join(root, reviewId);
   if (fs.existsSync(wt)) throw new OrchError(`refusing: ${wt} already exists`, 'path-exists');
-  fs.mkdirSync(root, { recursive: true });
-
   const rv = {
     id: reviewId,
     implementer_run: implId,
@@ -339,9 +337,18 @@ async function reviewLocked(args, io, cfg, opts, implId, directoryReview = null)
     status: 'creating',
     created_at: nowIso(),
   };
+  // Check before setup, then reserve atomically in cmdRun since another
+  // job may start while the worktree is being prepared.
+  try {
+    await withQuotaAdmission({args:{...args,size:args.size||impl.size},cfg,cli:reviewerCli,model,role:'review',id:reviewId,checkOnly:true},()=>{});
+  } catch (e) {
+    if(e.code!=='quota-deferred')throw e;
+    Object.assign(rv,{admission:'quota-refused',status:'not-launched',run_id:null,launch_error:e.message});
+  }
   fs.mkdirSync(reviewsDir(cfg), { recursive: true });
   beginReviewMetadata(cfg, reviewId);
   writeJsonAtomic(reviewFile(cfg, reviewId), rv);
+  if(rv.status==='not-launched')return finishReview(cfg,reviewId,args,io,opts);
 
   // CODE-REVIEW FIX c4: from the moment the worktree exists until the reviewer is launched,
   // ANY failure removes the worktree again (orch created and recorded it) and says so.
@@ -350,6 +357,7 @@ async function reviewLocked(args, io, cfg, opts, implId, directoryReview = null)
     await withWpOperation(cfg, wp, async () => {
     if (directoryReview || (wp && opts.expectedClaimToken !== undefined)) requireClaim(cfg, wp, by, opts.expectedClaimToken);
     assertPackageOpen(cfg, wp, by);
+    fs.mkdirSync(root, { recursive: true });
     const resource = await beginResource(cfg, { id: reviewId, kind: 'review', review_id: reviewId, wp, by, repo: source, root, path: wt, baseline: commit });
     await withResourceLock(cfg, resource, async () => {
     await gitOk(['worktree', 'add', '--detach', wt, commit], { cwd: source, timeoutMs: 120000 });
@@ -686,7 +694,7 @@ async function doFinish(cfg, rv, file, args, io, opts = {}) {
     }
   }
 
-  const containment = breaches.length ? 'containment-breach' : unknown.length ? 'unknown' : refused ? 'not-applicable' : 'clean';
+  const containment = breaches.length ? 'containment-breach' : unknown.length ? 'unknown' : 'clean';
 
   // CODE-REVIEW FIX a1: containment says what the reviewer did to the repositories; the
   // OUTCOME says whether a review happened at all. A reviewer that was never launched
@@ -724,7 +732,7 @@ async function doFinish(cfg, rv, file, args, io, opts = {}) {
     breaches,
     unknown,
     evidence,
-    worktree_removed: false,
+    worktree_removed: !rv.worktree_created,
     worktree_remove_error: null,
     reviewer_run_status: runRec ? runRec.status : null,
     reviewer_run_reason: runRec ? runRec.reason : null,
