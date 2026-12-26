@@ -67,7 +67,7 @@ export function planSteps({ has, base = 'origin/main', platform = process.platfo
   const eslint = path.join(ORCH, 'node_modules', 'eslint', 'bin', 'eslint.js');
   /** @type {Step[]} */
   const steps = [
-    { name: 'typecheck', required: true, cmd: node, args: [path.join(ORCH, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', 'tsconfig.json'], cwd: ORCH },
+    { name: 'typecheck', required: true, cmd: node, args: [path.join(ORCH, 'node_modules', 'typescript7', 'bin', 'tsc'), '-p', 'tsconfig.json'], cwd: ORCH },
     { name: 'lint (orch)', required: true, cmd: node, args: [eslint, '--max-warnings', '0', '.'], cwd: ORCH },
     { name: 'lint (hooks)', required: true, cmd: node, args: [eslint, '--config', 'orch/eslint.config.mjs', '--max-warnings', '0', 'hooks'], cwd: ROOT },
     { name: 'tests (commit stage)', required: true, cmd: node, args: ['tools/ci-run.mjs', '--mode', 'commit'], cwd: ORCH },

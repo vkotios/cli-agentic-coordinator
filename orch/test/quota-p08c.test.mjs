@@ -148,6 +148,7 @@ function setup(t,remaining=40,parent=os.tmpdir()) {
   fs.writeFileSync(usageFile,JSON.stringify(u));fs.writeFileSync(policyFile,JSON.stringify(rawPolicy()));
   return {root,policyFile,runRoot,values,policy:quota.loadQuotaPolicy(policyFile),args:{'quota-policy':policyFile,capability:'coding',size:'S'},cfg:loadConfig(runRoot)};
 }
+/** @param {ReturnType<typeof setup>} s @param {string} id @param {(quota:any,mark:()=>void)=>Promise<any>} [launch] */
 const reserve=(s,id,launch=async()=>{})=>quota.withQuotaAdmission({args:s.args,cfg:s.cfg,cli:'codex',model:'a-model',role:'implement',id},launch);
 
 test('scoped quota limits managed harnesses and preserves ordinary OpenCode launches',async t=>{

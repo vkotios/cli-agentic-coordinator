@@ -1031,7 +1031,7 @@ test('recovery during a running seam skips it and leaves it alone', async (t) =>
   const fx = setup(t, 'recover-active');
   const { planId, ids } = livePlan(fx.store, fx.repo, fx.A, [{ id: 'a', ...baseItem() }]);
   let releaseCheck = /** @type {() => void} */ (() => {});
-  const gate = new Promise((resolve) => { releaseCheck = () => resolve(); });
+  const gate = /** @type {Promise<void>} */ (new Promise((resolve) => { releaseCheck = () => resolve(); }));
   const seamPromise = callSeam(fx, {
     planId,
     itemId: ids.a,
@@ -1250,7 +1250,7 @@ test('a recovery never deletes a record another actor wrote: its delete lands on
   fx.store.kvSet(key, raw);
   // Recovery A pauses at its release, after reading the record above and removing the worktree.
   let openGate = /** @type {() => void} */ (() => {});
-  const gate = new Promise((resolve) => { openGate = () => resolve(); });
+  const gate = /** @type {Promise<void>} */ (new Promise((resolve) => { openGate = () => resolve(); }));
   const releaseBoundA = async (input) => { await gate; return fx.call.releaseBound(input); };
   const recoveryA = recoverSeamScratch({ store: fx.store, call: fx.call, releaseBound: releaseBoundA, locateWorktree: fx.call.locateWorktree });
   assert.equal(await waitUntil(() => fx.call.worktrees.size === 0), true, 'recovery A removed the worktree and reached its release');

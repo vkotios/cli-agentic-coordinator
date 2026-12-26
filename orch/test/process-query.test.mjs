@@ -10,7 +10,7 @@ const keeperSource=fs.readFileSync(new URL('../src/keeper.mjs',import.meta.url),
 const captureSource=keeperSource.slice(keeperSource.indexOf('function captureWorkerIdentity('),keeperSource.indexOf('\nfunction closeFds('));
 async function captureIdentity({stdout='',error=null,exited=false,pid=42,parent=43,native=false,nativeDelayMs=0,spawnFailure=false}={}){
   const events=[],timers=[];let command,calls=0,context;
-  await new Promise(resolve=>{
+  await /** @type {Promise<void>} */ (new Promise(resolve=>{
     // setTimeout only records the keeper's bounded retry; retryAll() below runs them.
     context=vm.createContext({process:{platform:'win32',pid:parent},workerExited:exited,F:{keeper:'keeper.ndjson'},nowIso:()=>new Date().toISOString(),
       setTimeout:(fn,ms)=>{timers.push({fn,ms});return {unref(){}};},
@@ -22,7 +22,7 @@ async function captureIdentity({stdout='',error=null,exited=false,pid=42,parent=
         queueMicrotask(()=>{callback(error,stdout);resolve();});return {on(){}};
       }});
     vm.runInContext(captureSource+'\ncaptureWorkerIdentity('+pid+');',context);
-  });
+  }));
   const retryAll=async({exitAfter=Infinity}={})=>{
     for(let n=0;timers.length;n++){
       if(n>=exitAfter)context.workerExited=true;
