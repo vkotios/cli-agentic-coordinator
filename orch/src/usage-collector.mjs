@@ -35,7 +35,7 @@ function invokeOne(pool,args,format,spawnHelper) {
     let output='',bytes=0,settled=false,timer,closed=false;
     const closeWaiters=[];
     child.on('close',()=>{closed=true;for(const resolve of closeWaiters)resolve();});
-    const waitForClose=()=>closed?Promise.resolve():new Promise(resolve=>{const timer=setTimeout(resolve,250);closeWaiters.push(()=>{clearTimeout(timer);resolve();});});
+    const waitForClose=()=>closed?Promise.resolve():/** @type {Promise<void>} */ (new Promise(resolve=>{const timer=setTimeout(resolve,250);closeWaiters.push(()=>{clearTimeout(timer);resolve();});}));
     const identity=process.platform==='win32' && child.pid?ownChildCreationTime(child.pid,{deadlineMs:IDENTITY_QUERY_MS}):Promise.resolve(null);
     const finish=result=>{
       if(settled)return;

@@ -18,14 +18,14 @@ const barrier = Number(barrierRaw);
 setTimeout(() => process.exit(96), 120000).unref();
 
 function spinToBarrier() {
-  return new Promise((resolve) => {
+  return /** @type {Promise<void>} */ (new Promise((resolve) => {
     const tick = () => {
       const left = barrier - Date.now();
       if (left <= 0) return resolve();
       setTimeout(tick, left > 25 ? left - 20 : 1);
     };
     tick();
-  });
+  }));
 }
 
 await spinToBarrier();
