@@ -1,6 +1,6 @@
 # Third-party attribution — `orch`
 
-`orch` declares two runtime dependencies: `@modelcontextprotocol/sdk` version `1.32.2`,
+`orch` declares two runtime dependencies: `@modelcontextprotocol/sdk` version `1.32.3`,
 licensed under MIT (Copyright (c) 2024 Anthropic, PBC), and `typescript` ^6.0.3,
 licensed under Apache-2.0, used for task case validation and type checking
 (`tsc --noEmit --checkJs`). Type checking does not compile or generate JavaScript. On macOS,
