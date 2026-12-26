@@ -522,10 +522,10 @@ async function prepareReview(cfg, rv, { wt, source, impl, warnings, promptFile }
  * How long removal keeps retrying while the run's monitor is still exiting. The monitor
  * publishes the terminal record first and then closes its viewer (up to about 21 s).
  */
-const MONITOR_EXIT_WAIT_MS = 25000;
+export const MONITOR_EXIT_WAIT_MS = 25000;
 
 /** Is this refusal only about the monitor of the (already terminal) run it names? */
-function monitorStillExiting(cfg, blocked) {
+export function monitorStillExiting(cfg, blocked) {
   if (blocked?.check !== 'process-liveness' || !blocked.pid) return false;
   // A replacement monitor unlinks monitor.alive just before it exits; run.json still names it.
   if (readRun(cfg, blocked.run)?.monitor_pid === blocked.pid) return true;
@@ -557,12 +557,13 @@ async function removeReviewWorktree(cfg, rv, { monitorExitWaitMs = MONITOR_EXIT_
       retained = { removed: result.state === 'removed', error: result.reason || null };
       if (retained.removed || !monitorStillExiting(cfg, result.blocked_by)) return retained;
     } catch (e) {
-      // Another command may take the resource between two attempts; the first one still reports it.
+      // Another command may take the resource between two attempts; only the first one throws.
       if (e.code !== 'resource-locked' || !retained) throw e;
+      retained = { removed: false, error: e.message };
     }
     until ??= Date.now() + monitorExitWaitMs;
-    if (Date.now() >= until) return retained;
-    await sleep(250);
+    if (!(Date.now() < until)) return retained; // also ends on a wait that is not a number
+    await sleep(1000); // every attempt is a full inspection with several subprocesses
   }
 }
 

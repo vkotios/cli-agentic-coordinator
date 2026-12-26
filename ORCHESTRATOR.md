@@ -131,7 +131,7 @@ Never treat a catalogue update as roster enablement or qualification.
 ## 6. Review loop and convergence
 - Reviewer ≠ implementer, compared by **canonical model id**, not by CLI (the same model behind two CLIs is the same model). Script-enforced. Prefer a different model family. Security-sensitive diffs get two reviewers from different families.
 - **Scope guard (script, before any review):** changed paths = `git diff --name-only <baseline>` plus untracked files; every path must be in the handoff's allowed list, otherwise the run is rejected or sent back — it never reaches review.
-- Review is **blind** (no prior findings, no round number) and **read-only** in a throwaway detached worktree; the worktree must be clean afterwards, then removed.
+- Review is **blind** (no prior findings, no round number) and **read-only** in a throwaway detached worktree; the worktree must be clean afterwards, then removed. If only the run's own monitor is still exiting, `orch review` keeps retrying the removal: new attempts start for up to 25 s after the first refusal, and the last one may finish later. Other commands on that work package can report a lock error meanwhile; retry them.
 - You grade every finding: **High** (contradicts spec/owner decision; security, privacy, data loss; breaks behaviour) / **Medium** (wrong but contained; required test missing; misleading doc) / **Low**.
 - **In scope** only if it traces to this WP's spec, the project invariants, or code this diff changed. Everything else is filed (§7), never fixed here. This is the guard against scope expansion.
 - Confirm every High against the code (read it; run something where possible) before it becomes work: `confirmed` / `refuted` / `unverifiable`. Reviewers never instruct implementers directly.
