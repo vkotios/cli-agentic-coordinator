@@ -83,7 +83,7 @@ export function protocolErrorText(events) {
  *  8  dirEvidence === 'none' and the adapter has one         -> failed: directory-unverified
  *  9  exit 0, non-empty output, evidence satisfied           -> completed
  *
- * @param {object[]} adapterRules
+ * @param {{name:string, test:(o:Outcome)=>boolean, status:string|((o:Outcome)=>string), reason:string|((o:Outcome)=>string)}[]} adapterRules
  * @param {Outcome} outcome
  * @returns {{status:string, reason:string, rule:string, terminal:boolean, note?:string}}
  */

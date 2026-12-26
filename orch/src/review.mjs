@@ -518,17 +518,53 @@ async function prepareReview(cfg, rv, { wt, source, impl, warnings, promptFile }
   return handoffFile;
 }
 
-/** Remove an orch-created review worktree; never anything unregistered. */
-async function removeReviewWorktree(cfg, rv) {
-  const r = readResource(cfg, rv.id);
-  if (!r) return { removed: !!rv.worktree_removed, error: 'legacy resource: confirmed identity unavailable' };
-  if (r.state === 'removed') return { removed: true, error: null };
-  return withResourceLock(cfg, r, async () => {
-    const run = rv.run_id ? readRun(cfg, rv.run_id) : null;
-    if (run && run.orch_written) { r.owned_files = run.orch_written; saveResource(cfg, r); }
-    const result = await removeResource(cfg, r, { review: rv });
-    return { removed: result.state === 'removed', error: result.reason || null };
+/**
+ * How long removal keeps retrying while the run's monitor is still exiting. The monitor
+ * publishes the terminal record first and then closes its viewer (up to about 21 s).
+ */
+export const MONITOR_EXIT_WAIT_MS = 25000;
+
+/** Is this refusal only about the monitor of the (already terminal) run it names? */
+export function monitorStillExiting(cfg, blocked) {
+  if (blocked?.check !== 'process-liveness' || !blocked.pid) return false;
+  // A replacement monitor unlinks monitor.alive just before it exits; run.json still names it.
+  if (readRun(cfg, blocked.run)?.monitor_pid === blocked.pid) return true;
+  const P = paths(cfg, blocked.run);
+  return [[P.spawned, 'monitor_pid'], [P.monitorAlive, 'pid']].some(([file, key]) => {
+    try { return JSON.parse(fs.readFileSync(file, 'utf8'))[key] === blocked.pid; } catch { return false; }
   });
+}
+
+/**
+ * Remove an orch-created review worktree; never anything unregistered.
+ * A monitor that is still exiting is waited for, never killed, and every attempt repeats
+ * the whole inspection. The wait limits when an attempt may start, not how long it takes.
+ * The caller keeps its work-package, session and run locks; the resource lock is free
+ * between attempts.
+ */
+async function removeReviewWorktree(cfg, rv, { monitorExitWaitMs = MONITOR_EXIT_WAIT_MS } = {}) {
+  let until = null, retained = null;
+  for (;;) {
+    const r = readResource(cfg, rv.id);
+    if (!r) return { removed: !!rv.worktree_removed, error: 'legacy resource: confirmed identity unavailable' };
+    if (r.state === 'removed') return { removed: true, error: null };
+    try {
+      const result = await withResourceLock(cfg, r, async () => {
+        const run = rv.run_id ? readRun(cfg, rv.run_id) : null;
+        if (run && run.orch_written) { r.owned_files = run.orch_written; saveResource(cfg, r); }
+        return removeResource(cfg, r, { review: rv });
+      });
+      retained = { removed: result.state === 'removed', error: result.reason || null };
+      if (retained.removed || !monitorStillExiting(cfg, result.blocked_by)) return retained;
+    } catch (e) {
+      // Another command may take the resource between two attempts; only the first one throws.
+      if (e.code !== 'resource-locked' || !retained) throw e;
+      retained = { removed: false, error: e.message };
+    }
+    until ??= Date.now() + monitorExitWaitMs;
+    if (!(Date.now() < until)) return retained; // also ends on a wait that is not a number
+    await sleep(1000); // every attempt is a full inspection with several subprocesses
+  }
 }
 
 /** Wait (no kill, ever) for the reviewer's worker exit, then briefly for the final record. */
@@ -573,7 +609,7 @@ async function finishReviewLocked(cfg, reviewId, args, io, file, rv, opts = {}) 
     const r = readResource(cfg, rv.id);
     if (r && r.state !== 'removed') {
       if (rv.wp) cleanupAuthority(cfg, rv.wp, args.by);
-      const rm = await removeReviewWorktree(cfg, rv);
+      const rm = await removeReviewWorktree(cfg, rv, opts);
       const out = { ...rv, worktree_removed: rm.removed, worktree_remove_error: rm.error };
       emit(args, io, out, reviewText(out));
       return { ...out, exitCode: exitFor(out) || (rm.removed ? 0 : 3) };
@@ -743,7 +779,7 @@ async function doFinish(cfg, rv, file, args, io, opts = {}) {
   writeJsonAtomic(file, rv);
   confirmReviewMetadata(cfg, rv.id);
   // Logical result is durable and immutable before any cleanup attempt.
-  const rm = rv.worktree_created ? await removeReviewWorktree(cfg, rv) : { removed: true, error: null };
+  const rm = rv.worktree_created ? await removeReviewWorktree(cfg, rv, opts) : { removed: true, error: null };
   const out = { ...rv, worktree_removed: rm.removed, worktree_remove_error: rm.error };
   emit(args, io, out, reviewText(out));
   return { ...out, exitCode: exitFor(out) || (rm.removed ? 0 : 3) };
