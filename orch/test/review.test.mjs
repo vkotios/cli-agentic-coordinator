@@ -29,6 +29,8 @@ import { makeRepo } from './wf-helpers.mjs';
 import { readProcessTable } from '../src/procs.mjs';
 import { laneScope } from '../src/lanescope.mjs';
 import { cmdReview } from '../src/review.mjs';
+import { loadConfig } from '../src/config.mjs';
+import { readResource, withResourceLock, withWpOperation } from '../src/resources.mjs';
 import { scanNewestMtime } from '../src/util.mjs';
 
 const FAKE_VIEWER = path.join(KIT, 'test', 'fake-viewer.mjs');
@@ -696,4 +698,100 @@ test('agy g12: every synchronous child-process call in src/ carries a timeout', 
     }
   }
   assert.deepEqual(offenders, [], `unbounded synchronous process calls:\n${offenders.join('\n')}`);
+});
+
+/* ================================================ monitor still exiting ==== */
+
+/** A finished reviewer run whose review has not been finalized, plus a live process this test owns. */
+async function finishableReview(t, name) {
+  const c = makeCase(name);
+  const decoy = await startDecoy();
+  t.after(async () => {
+    await killOwnedChecked(decoy.pid, decoy.createdAt);
+    c.cleanup();
+  });
+  makeRepo(c.work, { 'src/a.js': '1\n' });
+  const claim = await orch(['claim', 'WP-R', '--by', 'codex'], c.env);
+  assert.equal(claim.code, 0, claim.stderr);
+  const release = path.join(c.base, 'release-reviewer');
+  const pending = await orch([
+    'review', '--dir', c.work, '--wp', 'WP-R', '--size', 'S', '--author', 'unknown', '--ref', 'HEAD',
+    '--reviewer', 'fake', '--model', 'qwen3.8-27b', '--prompt', c.handoffPath, '--by', 'codex',
+    '--review-root', path.join(c.base, 'reviews'), '--no-window', '--no-wait', '--json',
+    '--flag', '--wait-for-file', '--flag', release,
+  ], c.env);
+  assert.equal(pending.code, 0, pending.stdout + pending.stderr);
+  const { review_id, run_id } = JSON.parse(pending.stdout);
+  try {
+    await waitFor(() => keeperLines(c.stateRoot, run_id).some((row) => row.event === 'worker-identity'),
+      { what: `the keeper to capture reviewer identity for ${run_id}` });
+  } finally {
+    fs.writeFileSync(release, '');
+  }
+  const run = await waitForStatus(c.stateRoot, run_id, 'completed', { timeoutMs: 30000 });
+  // The real monitor must be gone, so that the decoy is the only live dependency.
+  await waitFor(async () => (await identityOf(run.monitor_pid, spawnedIdentity(c.stateRoot, run_id).monitor_created_at)) === 'gone',
+    { what: `the monitor of ${run_id} to exit` });
+  const runDir = path.join(c.stateRoot, 'runs', run_id);
+  const patch = (file, change) => {
+    const full = path.join(runDir, file);
+    fs.writeFileSync(full, JSON.stringify({ ...JSON.parse(fs.readFileSync(full, 'utf8')), ...change }));
+  };
+  const review = () => JSON.parse(fs.readFileSync(path.join(c.stateRoot, 'reviews', `${review_id}.json`), 'utf8'));
+  return { c, decoy, review_id, run_id, runDir, patch, review };
+}
+
+test('review --finish waits for the run\'s own monitor to exit and then removes the worktree', { timeout: 180000 }, async (t) => {
+  const f = await finishableReview(t, 'review-monitor-exiting');
+  f.patch('spawned.json', { monitor_pid: f.decoy.pid, monitor_created_at: f.decoy.createdAt });
+  const cfg = loadConfig(f.c.stateRoot);
+  const finishing = orch(['review', '--finish', f.review_id, '--by', 'codex', '--json'], f.c.env);
+  await waitFor(() => f.review().finished_at, { what: 'the review result to be durable' });
+  // The wait keeps the work package locked, but not the worktree itself.
+  await assert.rejects(withWpOperation(cfg, 'WP-R', async () => {}), { code: 'resource-locked' });
+  await waitFor(async () => {
+    try {
+      return await withResourceLock(cfg, readResource(cfg, f.review_id), async () => { await new Promise((r) => setTimeout(r, 1500)); return true; });
+    } catch (e) { if (e.code === 'resource-locked') return false; throw e; }
+  }, { intervalMs: 20, timeoutMs: 15000, what: 'the resource lock between two attempts' });
+  await killOwnedChecked(f.decoy.pid, f.decoy.createdAt);
+  const result = await finishing;
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  const out = JSON.parse(result.stdout);
+  assert.equal(out.worktree_removed, true);
+  assert.equal(out.worktree_remove_error, null);
+  assert.equal(fs.existsSync(out.worktree), false);
+});
+
+for (const monitor of ['original', 'replacement']) test(`review --finish keeps the worktree when the ${monitor} monitor never exits, and kills nothing`, { timeout: 180000 }, async (t) => {
+  const f = await finishableReview(t, `review-monitor-stuck-${monitor}`);
+  if (monitor === 'original') f.patch('spawned.json', { monitor_pid: f.decoy.pid, monitor_created_at: f.decoy.createdAt });
+  else fs.writeFileSync(path.join(f.runDir, 'monitor.alive'), JSON.stringify({ pid: f.decoy.pid, created_at: f.decoy.createdAt, at: new Date().toISOString() }));
+  const out = await cmdReview({ 'state-root': f.c.stateRoot, finish: f.review_id, by: 'codex' }, /** @type {any} */ ({ log() {} }), { monitorExitWaitMs: 3000 });
+  assert.ok(Date.now() - Date.parse(f.review().finished_at) >= 3000, 'the wait for the monitor was not used up');
+  assert.equal(out.exitCode, 3);
+  assert.equal(out.worktree_removed, false);
+  assert.equal(out.worktree_remove_error, `run ${f.run_id} process ${f.decoy.pid} still live or uncertain`);
+  assert.equal(fs.existsSync(out.worktree), true);
+  assert.equal(await identityOf(f.decoy.pid, f.decoy.createdAt), 'match', 'the live monitor was killed');
+});
+
+test('review --finish does not wait for a blocker other than the monitor', { timeout: 180000 }, async (t) => {
+  const f = await finishableReview(t, 'review-other-blocker');
+  const finish = async () => {
+    const started = Date.now();
+    const out = await cmdReview({ 'state-root': f.c.stateRoot, finish: f.review_id, by: 'codex' }, /** @type {any} */ ({ log() {} }), { monitorExitWaitMs: 90000 });
+    assert.ok(Date.now() - started < 45000, `waited for: ${out.worktree_remove_error}`);
+    assert.equal(out.exitCode, 3);
+    return out.worktree_remove_error;
+  };
+  const audit = readRunRecord(f.c.stateRoot, f.run_id).helper_audit;
+  f.patch('run.json', { helper_audit: { state: 'unknown' } });
+  assert.equal(await finish(), `run ${f.run_id} helper ancestry unverified`);
+  // A live keeper: the same check and message shape, but not the monitor.
+  f.patch('run.json', { helper_audit: audit });
+  f.patch('spawned.json', { keeper_pid: f.decoy.pid, keeper_created_at: f.decoy.createdAt });
+  const keeper = path.join(f.runDir, 'keeper.ndjson');
+  fs.writeFileSync(keeper, fs.readFileSync(keeper, 'utf8').split('\n').filter((line) => !line.includes('"keeper-exit"')).join('\n'));
+  assert.equal(await finish(), `run ${f.run_id} process ${f.decoy.pid} still live or uncertain`);
 });
